@@ -1,0 +1,9 @@
+# Groudon kernel Kyogre manifest
+[packages]
+l0 = "src/l0_abi"
+l1 = "src/l1_hal"
+l2 = "src/l2_mm"
+l3 = "src/l3_core"
+l4 = "src/l4_dev"
+l5 = "src/l5_sys"
+boot = "boot"
