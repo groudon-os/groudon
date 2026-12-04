@@ -38,7 +38,6 @@ def main() -> int:
             "-serial", "stdio",
             "-display", "none",
             "-no-reboot",
-            "-no-shutdown",
         ]
     else:
         cpu = args.cpu or "max"

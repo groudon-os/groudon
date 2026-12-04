@@ -269,8 +269,8 @@ region text
                 kphys = in_kphys
                 movi @kbase, typ.GROUDON_KERNEL_VBASE
 
-                cnt:32 = mem32[in_plan + ElfLoadPlan.seg_count]
                 seg = in_plan
+                cnt:32 = mem32[seg + ElfLoadPlan.seg_count]
                 seg += ElfLoadPlan.segs
 
                 while cnt ~= 0 do
@@ -321,13 +321,17 @@ region text
     mmap_normalize:
         do
             let in_arr @ abi.arg0, in_cnt @ abi.arg1
-            let arr @ abi.s0, limit @ abi.s1, pmask @ abi.s2
+            let arr @ abi.s0, limit @ abi.s1, pmask @ abi.s2, orig_cnt @ abi.s3
             let i @ abi.arg0, out_n @ abi.arg1, cur @ abi.arg2, dst @ abi.arg3
             let base_v @ abi.arg4, end_v @ abi.arg5, kind @ abi.t0, flg @ abi.t1
             let res @ abi.ret0
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(k_base: u64, k_len: u64, k_meta: u64, n_tmp: u64), align 16
+            assert_distinct out_n, orig_cnt
+            assert_distinct i, orig_cnt
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(k_base: u64, k_len: u64, k_meta: u64, n_tmp: u64), align 16
                 arr = in_arr
+                orig_cnt = in_cnt
                 movi @limit, typ.GROUDON_HHDM_LIMIT
                 movi @pmask, typ.PAGE_MASK
 
@@ -336,7 +340,7 @@ region text
                 out_n = 0
                 cur = arr
                 dst = arr
-                while i <u in_cnt do
+                while i <u orig_cnt do
                     base_v = mem64[cur + bi.GroudonMemRegion.base]
                     end_v = mem64[cur + bi.GroudonMemRegion.len]
                     kind:32 = mem32[cur + bi.GroudonMemRegion.kind]

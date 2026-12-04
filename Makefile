@@ -33,12 +33,12 @@ $(KERNEL_ARM64): src/spine.asm $(wildcard src/l*/*.asm src/l*/*/*.asm) | $(BUILD
 # ---- Fast CI Direct-Boot Shims (embed exact kernel ELF via incbin) ----
 direct: $(PVH_X64) $(IMG_ARM64)
 
-$(PVH_X64): boot/direct/x86_64_pvh.asm $(KERNEL_X64) | $(BUILD_DIR)
-	$(KYOGRE) build --target x86 --emit bin -I $(BUILD_DIR) \
+$(PVH_X64): boot/direct/x86_64_pvh.asm boot/common/elf_load.asm $(KERNEL_X64) | $(BUILD_DIR)
+	$(KYOGRE) build --target sysv_x64 --emit bin -I $(BUILD_DIR) -D BOOT_INJECT_FAULT=0 \
 		-o $@ -m $(BUILD_DIR)/groudon-pvh.map -d $(BUILD_DIR)/groudon-pvh.d $<
 
-$(IMG_ARM64): boot/direct/aarch64_fdt.asm $(KERNEL_ARM64) | $(BUILD_DIR)
-	$(KYOGRE) build --target aarch64 --emit bin -I $(BUILD_DIR) \
+$(IMG_ARM64): boot/direct/aarch64_fdt.asm boot/common/elf_load.asm $(KERNEL_ARM64) | $(BUILD_DIR)
+	$(KYOGRE) build --target aapcs64 --emit bin -I $(BUILD_DIR) -D BOOT_INJECT_FAULT=0 \
 		-o $@ -m $(BUILD_DIR)/Image.map -d $(BUILD_DIR)/Image.d $<
 
 # ---- Static Gates (G0, G3 W^X, G5 DAG/LOC/Stdlib) ----
