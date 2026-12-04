@@ -165,7 +165,7 @@ def check_zero_byte_on_import(rel: str, layer: int, lines: list[str], errors: li
         if not s:
             continue
 
-        # Track nested blocks opened by region / struct / enum / contract / if_*
+        # Track nested `... end` blocks (region/struct/enum/contract/do/frame/if/while/match/if_*)
         if s.startswith("region "):
             if layer == 0:
                 errors.append(f"{rel}:{lineno}: L0 ABI module must emit 0 bytes (region disallowed)")
@@ -180,10 +180,22 @@ def check_zero_byte_on_import(rel: str, layer: int, lines: list[str], errors: li
         if s.startswith("contract "):
             block_stack.append("contract")
             continue
+        if s == "do" or s.startswith("do "):
+            block_stack.append("do")
+            continue
+        if s == "frame" or s.startswith("frame "):
+            block_stack.append("frame")
+            continue
+        if s.startswith("while ") or s.startswith("match "):
+            block_stack.append("ctrl")
+            continue
+        if s.startswith("if ") and s.endswith(" then"):
+            block_stack.append("ctrl")
+            continue
         if s.startswith(("if_arch ", "if_abi ", "if_const ", "if_gpu ")):
             block_stack.append("if")
             continue
-        if s.startswith(("elseif_arch ", "elseif_abi ", "elseif_const ", "elseif_gpu ", "else")):
+        if s.startswith(("elseif_arch ", "elseif_abi ", "elseif_const ", "elseif_gpu ", "elseif ", "else")):
             continue
         if s == "end":
             if block_stack:
