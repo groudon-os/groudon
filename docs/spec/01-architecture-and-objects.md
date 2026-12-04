@@ -41,7 +41,7 @@ Groudon is a bare-metal monolithic kernel designed to expose real hardware perfo
 
 Three traps of naive zero-copy are explicitly prevented by kernel contract (see `docs/spec/02-boot-and-platform.md`, `docs/spec/03-memory-and-vmm.md`, and `docs/spec/10-simplicity-and-complexity-budget.md`):
 1. **Validation races (TOCTOU):** Userspace can mutate shared memory between validation and device fetch. **Contract:** The kernel snapshots all syscall structs and submission descriptors into kernel-private memory before validation and hardware enqueue.
-2. ***"Death is not a DMA fence"***: Killing a `Proc` or closing a handle does not halt an in-flight bus-master DMA write. **Contract:** Before recycling any physical page, the kernel must quiesce the queue, reset the device/context, or invalidate the IOMMU mapping and observe hardware completion. If hardware fails to quiesce before deadline, the kernel **quarantines** the affected pages permanently and **offlines** the device.
+2. ***"Death is not a DMA fence"***: Killing a `Proc` or closing a handle does not halt an in-flight bus-master DMA write. **Contract:** Before recycling any physical page, the kernel must quiesce the queue or complete device reset/FLR AND complete synchronous IOMMU/SMMU/GPUVM translation invalidation and observe hardware completion. If hardware fails to quiesce before deadline, the kernel **quarantines** the affected pages permanently and **offlines** the device.
 3. **Monolithic driver trust:** Unbounded third-party driver sprawl destroys TCB simplicity. **Contract:** Keep the in-kernel driver matrix tight and audited (VirtIO, NVMe, GOP/simple-scanout, targeted NIC/RDNA); return an honest `ERR_UNSUPPORTED` rather than emulating unsupported hardware or accepting complexity bloat.
 
 ---
@@ -78,12 +78,12 @@ Every kernel-managed capability is an instance of exactly one of 12 public objec
 
 ### 4.1 Handle Layout & Rights Bitmask
 
-Handles are opaque 64-bit process-local tokens packing a table slot index and non-zero generation counter (`u64` wire form: `(gen << 32) | slot_idx`). Generation `0` is reserved for `HANDLE_INVALID`.
+Handles are opaque 64-bit process-local tokens packing a table slot index and non-zero generation counter (`u64` wire form: `(gen << 32) | slot_idx`). Generation `0` is reserved for `HANDLE_INVALID`. When a handle table slot reaches `gen == 0xFFFF_FFFF`, the slot is **permanently retired** (never reused), guaranteeing that a previously issued `u64` handle token can never repeat or revalidate a stale capability.
 
 ```kyogre
 struct Handle {
     slot_idx: u32, // +0x00: index into process handle table
-    gen:      u32, // +0x04: slot generation (0 == invalid; skips 0 on wrap)
+    gen:      u32, // +0x04: slot generation (0 == invalid; slot permanently retired at 0xFFFF_FFFF)
 }
 assert Handle.SIZE == 8
 
@@ -109,28 +109,28 @@ const RIGHT_DMA:       u32 = 1 << 20 // DmaBuf/Device: bind or submit hardware D
 const RIGHT_MODESET:   u32 = 1 << 21 // Device (display): change mode, CRTC, or lease
 ```
 
-**Monotonicity Rule:** Duplication (`handle_dup`) requires `RIGHT_DUP` and may only **attenuate** (subtract) rights: `(requested & ~held) == 0`. Attempting to amplify rights, set unknown bits, or combine rights invalid for the target object type returns `ERR_INVAL`.
+**Monotonicity & Derivation Rule:** Duplication (`handle_dup`) requires `RIGHT_DUP` and may only **attenuate** (subtract) rights: `(requested & ~held) == 0`. Attempting to amplify rights, set unknown bits, or combine rights invalid for the target object type returns `ERR_INVAL`. All authority-creating and authority-deriving calls (`dir_open`, `file_open`, `dev_open`, `vm_map`, `dmabuf_create`, `job_create`) obey the normative per-argument rights matrix in `docs/spec/05-syscall-abi-ports-and-ipc.md`, bounded by the scope's delegable rights and ancestor `Job` quotas.
 
 ### 4.2 Atomic Process Spawn (`proc_spawn`)
 
-`proc_spawn(job, image_vmo, startup_desc)` creates a `Proc`, `VmSpace`, and initial `Thread` inside `job` (`RIGHT_SPAWN`) from an executable `image_vmo` (`RIGHT_READ | RIGHT_EXEC`). The child's initial handle table is installed **atomically before instruction 0**: there is zero ambient root `Dir`, zero inherited fd table, and zero ambient `Device` access. The kernel snapshots `startup_desc` and the `HandleGrant` array before validation; any failure rolls back all state, preserves caller handles, and leaves **no runnable half-child**.
+`proc_spawn(job, image_vmo, startup_desc)` creates a `Proc`, `VmSpace`, and initial `Thread` inside `job` (`RIGHT_SPAWN`) from an executable `image_vmo` (`RIGHT_READ | RIGHT_EXEC`). The child's initial handle table is installed **atomically before instruction 0**: there is zero ambient root `Dir`, zero inherited fd table, and zero ambient `Device` access. The kernel validates `grants_len <= 64` before copying the `HandleGrant` array (`P0-1`), snapshots `startup_desc` and all grants before validation, and on any failure rolls back all state, preserves caller handles, and leaves **no runnable half-child**.
 
 ```kyogre
-const GRANT_MOVE:      u32 = 1 << 0 // move handle from caller (else duplicate)
+const GRANT_MOVE:      u32 = 1 << 0 // move handle from caller (else duplicate on proc_spawn)
 const SPAWN_SUSPENDED: u32 = 1 << 0 // create main thread in suspended state
 
 struct HandleGrant {
     src_handle:  Handle, // +0x00: handle in caller's table
     dst_slot:    u32,    // +0x08: deterministic slot index in child's handle table
     rights_mask: u32,    // +0x0C: attenuation mask (granted = src.rights & rights_mask)
-    flags:       u32,    // +0x10: GRANT_MOVE (requires RIGHT_TRANSFER), else dup (+RIGHT_DUP)
+    flags:       u32,    // +0x10: proc_spawn: GRANT_MOVE (RIGHT_TRANSFER) or 0=dup (RIGHT_DUP); chan_send: GRANT_MOVE only
     _pad:        u32,    // +0x14: reserved, must be 0
 }
 assert HandleGrant.SIZE == 24
 
 struct ProcSpawnDesc {
     grants_ptr:     u64,    // +0x00: user VA of HandleGrant[grants_len]
-    grants_len:     u32,    // +0x08: count of initial handle grants
+    grants_len:     u32,    // +0x08: count of initial handle grants (<= 64, checked pre-copy)
     flags:          u32,    // +0x0C: SPAWN_SUSPENDED; unknown bits -> ERR_INVAL
     entry_arg:      u64,    // +0x10: opaque u64 delivered in arg0 at instruction 0
     stack_bytes:    u64,    // +0x18: initial user stack bytes (0 = kernel default)
@@ -143,10 +143,13 @@ struct ProcSpawnDesc {
 assert ProcSpawnDesc.SIZE == 64
 ```
 
+- **Grant Flag Semantics & Bounds:** `grants_len` is strictly bounded (`<= 64`) and checked before array copy (`P0-1`; excess returns `ERR_INVAL`). On `proc_spawn`, `HandleGrant.flags == GRANT_MOVE` moves the handle (requires `RIGHT_TRANSFER`) and `0` duplicates it (requires `RIGHT_DUP`); unknown bits return `ERR_INVAL`. On `ChannelEnd` (`chan_send`), transfers are strictly **move-only** (`GRANT_MOVE` required; `0` returns `ERR_INVAL`).
+- **Bootstrap Delivery & Suspended Start:** `proc_spawn` returns the child `Proc` handle to the caller. Before instruction 0, the child starts with its own `VmSpace` handle installed at reserved slot `0` and its own `Proc` handle at reserved slot `1`, unless overridden by explicit `HandleGrant`s. Callers holding `RIGHT_CONTROL` on a `SPAWN_SUSPENDED` child `Proc` inspect/map its address space via `proc_get_vmspace` and start execution via `proc_start` (see `docs/spec/05-syscall-abi-ports-and-ipc.md`).
+
 ### 4.3 Channel Transfer, Revocation & Budget Ownership
 
-- **Channel Transfer:** Enqueueing a message on a `ChannelEnd` performs an **atomic move-on-enqueue** for all attached handles (requiring `RIGHT_TRANSFER`), with optional per-handle rights attenuation. Every `ChannelEnd` bounds **both** queued bytes and queued handle count; if either limit is exceeded, the syscall returns `ERR_AGAIN` and leaves all sender handles completely intact.
-- **Real Revocation Boundaries:** *"Generation is not revocation."* Closing a handle advances only that caller's slot generation and drops its local reference; existing duplicates remain valid. True revocation occurs exclusively at enforcement boundaries:
+- **Channel Transfer:** Enqueueing a message on a `ChannelEnd` (`chan_send`) performs an **atomic move-on-enqueue** for all attached handles (`GRANT_MOVE` required and `RIGHT_TRANSFER` held; `flags == 0` returns `ERR_INVAL`), with optional per-handle rights attenuation. Every `ChannelEnd` bounds **both** queued bytes and queued handle count; if either limit is exceeded, the syscall returns `ERR_AGAIN` and leaves all sender handles completely intact.
+- **Real Revocation Boundaries:** *"Generation is not revocation."* Closing a handle advances only that caller's slot generation and drops its local reference; existing duplicates remain valid. When a slot reaches `gen == 0xFFFF_FFFF`, it is **permanently retired** (never reused) so no previously issued `u64` handle token can ever repeat or revalidate a stale capability. True revocation occurs exclusively at enforcement boundaries:
   1. **`Job` kill/stop:** recursively terminates all descendant `Job`s/`Proc`s and closes their handle tables.
   2. **`VmSpace` unmap/teardown:** clears page-table entries and completes TLB shootdowns.
   3. **`Device` session/lease invalidation:** increments the device lease epoch, rejects stale submissions with `ERR_DEVICE_LOST`, and quiesces DMA before reassignment.
