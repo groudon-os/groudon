@@ -28,13 +28,13 @@ Groudon produces its higher-half ELF64 kernel (`groudon.elf` via `std/abi/elf64.
 
 | Artifact | Entry Module | Emitter | Format & Layout Invariants |
 | :--- | :--- | :--- | :--- |
-| `groudon-{x64,arm64}.elf` | `src/l5_sys/spine.asm` | `std/abi/elf64.asm` | ELF64 @ `0xFFFF_FFFF_8000_0000`, 3 W^X `PT_LOAD` (4 KiB gap), `nobits` `.bss`, non-exec `PT_GNU_STACK` |
+| `groudon-{x64,arm64}.elf` | `src/spine.asm` | `std/abi/elf64.asm` | ELF64 @ `0xFFFF_FFFF_8000_0000`, 3 W^X `PT_LOAD` (4 KiB gap), `nobits` `.bss`, non-exec `PT_GNU_STACK` |
 | `BOOTX64.EFI` / `BOOTAA64.EFI` | `boot/uefi/{x86_64,aarch64}.asm` | `std/pe64.asm` | PE32+ `Subsystem = 10` (`EFI_APPLICATION`), 100% PIC + minimal valid `.reloc` block (`02-boot-and-platform.md`) |
 | `groudon-pvh.elf` / `Image` | `boot/direct/{x86_64_pvh,aarch64_fdt}.asm` | `std/abi/elf64.asm` / raw | QEMU `-kernel` CI shims (~80 ms boot); emit identical `GroudonBootInfo` v1 |
-| `groudon.debug.elf` *(opt)* | `src/l5_sys/spine.asm` | `--emit obj` + `lld` | Non-gating secondary target for GDB `.symtab`/DWARF alongside Defogger |
+| `groudon.debug.elf` *(opt)* | `src/spine.asm` | `--emit obj` + `lld` | Non-gating secondary target for GDB `.symtab`/DWARF alongside Defogger |
 
 ```kyogre
-// src/l5_sys/spine.asm -- single-image higher-half ELF64 composition
+// src/spine.asm -- root composition spine (above L0..L5) for single-image higher-half ELF64
 import "std/abi/elf64.asm" as elf
 import "src/l1_hal/entry.asm" as hal_entry
 import "src/l1_hal/uaccess.asm" as hal_uaccess
@@ -84,8 +84,8 @@ end
 ## 2. Kernel Source Layering (`L0`–`L5`) & Zero-Byte-On-Import Rule
 
 Every kernel source module obeys two structural invariants enforced automatically in CI:
-- **Strictly Acyclic DAG:** Layer `N` imports only modules from Layers `0..N-1` plus audited Layer-1 freestanding `kyogre/std/` modules. Upward or cross-layer cycles fail the build immediately.
-- **Zero-Byte-On-Import:** Importing any module emits `0` bytes at the import site. All machine code and static data live exclusively inside named `region` blocks (`mod.text`, `mod.rodata`, `mod.data`, `mod.bss`) composed in deterministic order by `src/l5_sys/spine.asm`.
+- **Strictly Acyclic DAG:** Layer `N` imports only modules from Layers `0..N-1` plus audited Layer-1 freestanding `kyogre/std/` modules (`L5` itself imports strictly `L0..L4`). The sole top-level composition root, `src/spine.asm`, sits above `L0`–`L5` and imports `L0..L5` cleanly. Upward, same-layer, or cross-layer cycles fail the build immediately.
+- **Zero-Byte-On-Import:** Importing any module emits `0` bytes at the import site. All machine code and static data live exclusively inside named `region` blocks (`mod.text`, `mod.rodata`, `mod.data`, `mod.bss`) composed in deterministic order by `src/spine.asm`.
 
 | Layer | Directory | Allowed Imports | Responsibilities & Contents |
 | :---: | :--- | :--- | :--- |
@@ -94,7 +94,8 @@ Every kernel source module obeys two structural invariants enforced automaticall
 | **`L2`** | `src/l2_mm/` | `L0..L1`, Layer-1 `std/` | PMM buddy + per-CPU magazines, VMM (`VmSpace`/`VmObj`/`DmaBuf`), `std/slab.asm` & `std/arena.asm` wrappers, zero-overcommit accounting (`03-memory-and-vmm.md`) |
 | **`L3`** | `src/l3_core/` | `L0..L2`, Layer-1 `std/` | `Job`, `Proc`, `Thread`, `CpuLocal`, job-fair SMP scheduler, `SpinLock`/`WaitQueue`/futex, handle table, `Port`, `ChannelEnd`, `ByteStream` (`04-arch-hal-traps-and-scheduling.md`) |
 | **`L4`** | `src/l4_dev/` | `L0..L3`, Layer-1 `std/` | PCIe ECAM/MSI-X, IOMMU/SMMU, VirtIO 1.x PCI (`blk`/`net`/`gpu`/`input`/`rng`), NVMe, xHCI/HID, GOP/display, RDNA GPU, `BlockVolume`, `GFS` transactional FS, `initrd.lz4` |
-| **`L5`** | `src/l5_sys/` | `L0..L4`, Layer-1 `std/` | Syscall dispatch table, `proc_spawn` + ELF64 user loader, `ktest` in-kernel test harness, `spine.asm` (ELF64 header & W^X segment layout) |
+| **`L5`** | `src/l5_sys/` | `L0..L4`, Layer-1 `std/` | Syscall dispatch table, `proc_spawn` + ELF64 user loader, `ktest` in-kernel test harness |
+| **Root** | `src/spine.asm` | `L0..L5`, `std/abi/elf64.asm` | Top-level image composition spine above `L0`–`L5`; emits ELF64 header & deterministic W^X segment layout |
 
 ---
 
@@ -118,7 +119,7 @@ Groudon reuses audited Layer-1 freestanding modules from `sharkkhq/kyogre/std/` 
 | :--- | :--- | :--- |
 | `std/types.asm` | **Direct Reuse** | Fixed-width integer aliases, alignment/size helpers (0 emitted bytes) |
 | `std/arch/{x86_64,aarch64}.asm` | **Direct Reuse** | ISA register/encoding helpers for `L1` HAL and boot adapters |
-| `std/abi/elf64.asm` | **Direct Reuse** | Kernel image emission in `spine.asm` + `proc_spawn` user ELF64 validation (`L5`) |
+| `std/abi/elf64.asm` | **Direct Reuse** | Kernel image emission in `src/spine.asm` + `proc_spawn` user ELF64 validation (`L5`) |
 | `std/pe64.asm` | **Direct Reuse** | `BOOTX64.EFI` / `BOOTAA64.EFI` UEFI image emission (with `GAP-K5` extensions) |
 | `std/mem.asm` | **Audit / RAM Only** | `memcpy`/`memset`/`memcmp` on Normal-WB RAM **ONLY** — **STRICTLY FORBIDDEN on Device MMIO** (unaligned Device-nGnRnE accesses fault on AArch64; use `L1` `mmio_read/write{8,16,32,64}`) |
 | `std/str.asm` | **Direct Reuse** | Bounded slice/UTF-8 parsing for `cmdline`, ACPI/FDT strings, and GFS names |
@@ -161,7 +162,7 @@ Every gap is mapped to its blocking bring-up gate (`09-bringup-milestones-and-ve
 | :--- | :---: | :---: | :--- | :--- | :--- |
 | **`GAP-K1`** | **P0** | `M0` | AArch64 higher-half `adrp`/`add` signed 21-bit offset arithmetic at `org 0xFFFF_FFFF_8000_0000` | Verify generated encodings against `objdump` on `M0` smoke image; isolate any failing symbol via `movz`/`movk` helper | Fix signed 64-bit page-delta arithmetic in AArch64 encoder + add immediate oracle regression test at `0xFFFF_FFFF_8000_0000` |
 | **`GAP-K2`** | **P0** | `M0` | `--emit bin` multi-region VMA vs file-offset separation, `align = 4096` W^X gaps, `nobits` `.bss` without file inflation, and cross-module `emit mod.region` | Emit minimal 3-region flat layout with explicit page-pad macro and CI `.bss` zero-tail check | First-class `region <name> @ vma=..., align=..., nobits` + cross-module `emit` in Kyogre backend |
-| **`GAP-K3`** | **P0** | `M1` | `kyogre check --contracts` rejects trap/IRQ/syscall stubs exiting via `iretq`/`sysretq`/`eret` without standard prologue/epilogue | Isolate raw trap stubs in dedicated `arch/*/traps.asm`; run `--contracts` on all portable Kyogre callees | Add `naked` / `raw_entry` annotation to `kyogre check --contracts` honoring explicit stack/clobber bounds |
+| **`GAP-K3`** | **P0** | `M1` | `kyogre check --contracts` rejects trap/IRQ/syscall stubs exiting via `iretq`/`sysretq`/`eret` without standard prologue/epilogue | Isolate raw stubs in `arch/*/traps.asm` — **NOT** excluded from `G1` stack proofs: during `M1` (before upstream `naked` lands), every raw entry stub carries an explicit audited stack summary verified in CI and composed with `--contracts` callee proofs across **all** root entries (syscalls, IRQs, exceptions, kernel threads, and distinct IST1/IST2/IST3 emergency stacks) | Add `naked` / `raw_entry` annotation to `kyogre check --contracts` honoring explicit stack/clobber bounds across all root entries |
 | **`GAP-K4`** | **P1** | `M1`–`M2` | `kyogre check` lacks global `--no-simd` verifier (zero `xmm`/`ymm`/`zmm`/`v0..v31` outside `fpu.asm`) and `--pin` enforcement (`r15`/`x28` never clobbered) | CI post-build disassembly grep forbidding vector opcodes outside `fpu.asm` + mandatory IRQ `r15`/`x28` reload (`04-arch-hal-traps-and-scheduling.md`) | Add global `--no-simd` (with per-file allowlist for `fpu.asm`) and `--pin` reservation checks to `kyogre check` |
 | **`GAP-K5`** | **P1** | `M1`–`M2` | `std/pe64.asm` lacks UEFI `EFI_APPLICATION` (`Subsystem = 10`), `IMAGE_FILE_MACHINE_ARM64` (`0xAA64`), minimal valid `.reloc` block, and `ms_x64` ABI target | Use `boot/direct/` shims in `M0`–`M1` CI; wrap UEFI calls with tiny `efi_call0..6` trampoline + 12-byte dummy `.reloc` block | Extend `std/pe64.asm` (`Subsystem = 10`, `0xAA64`, dummy `.reloc`) and add `--target ms_x64` ABI profile |
 | **`GAP-K6`** | **P1** | `M3` | `std/atomic.asm` assumes ARMv8.1 LSE (`casal`/`ldaddal`), faulting on ARMv8.0 CPUs (Cortex-A72 / RPi4 class) | Provide tiny `L1` `arch/aarch64/atomic_llsc.asm` fallback (`ldaxr`/`stlxr` + `dmb ish`) | Add ARMv8.0 LL/SC profile toggle (`--arch-profile armv8.0`) to `std/atomic.asm` with barrier test suite |
@@ -174,22 +175,22 @@ Every gap is mapped to its blocking bring-up gate (`09-bringup-milestones-and-ve
 
 Every commit runs four deterministic static gates prior to QEMU boot tests (`09-bringup-milestones-and-verification.md`):
 
-1. **Contract, Stack & Register Gate:** `kyogre check --target sysv_x64,aapcs64 --contracts` passes cleanly, proving `max(syscall_stack) + max(irq_stack) + 2 * sizeof(TrapFrame) <= 12 KiB` (`04-arch-hal-traps-and-scheduling.md`), zero vector opcodes outside `fpu.asm`, and pinned `r15`/`x28` safety (`GAP-K3`, `GAP-K4`).
-2. **Acyclic Layer & Zero-Byte-On-Import Gate:** Static DAG lint verifies strict `L0`→`L5` import order and confirms every module emits `0` bytes outside named `region` blocks.
-3. **Binary W^X & PE32+ Header Gate:** Post-build inspector verifies `groudon.elf` has zero `PF_W|PF_X` `PT_LOAD` segments, 4 KiB page separation across `.text`/`.rodata`/`.data`, non-exec `PT_GNU_STACK`, zero `.got`/`.plt`, and `BOOTX64.EFI`/`BOOTAA64.EFI` carry `Subsystem = 10` plus a valid `.reloc` entry (`02-boot-and-platform.md`).
+1. **Contract, Stack & Register Gate (`G1`):** `kyogre check --target sysv_x64,aapcs64 --contracts` passes cleanly across **all** root entries (syscalls, IRQs, exceptions, kernel threads, and distinct IST1/IST2/IST3 emergency stacks), proving `max(syscall_stack) + max(irq_stack) + 2 * sizeof(TrapFrame) <= 12 KiB` (`04-arch-hal-traps-and-scheduling.md`), zero vector opcodes outside `fpu.asm`, and pinned `r15`/`x28` safety (`GAP-K3`, `GAP-K4`). Raw trap/IRQ/syscall stubs (`arch/*/traps.asm`) are **NOT** excluded: during `M1` (before upstream `naked` lands), every raw entry stub carries an explicit audited stack summary verified in CI and included in the whole-program `G1` proof.
+2. **Acyclic Layer & Zero-Byte-On-Import Gate:** Static DAG lint verifies strict `L0`→`L5` import order (`L5` imports strictly `L0..L4`; `src/spine.asm` is the sole composition root above `L0`–`L5` importing `L0..L5`) and confirms every module emits `0` bytes outside named `region` blocks.
+3. **Binary W^X & PE32+ Header Gate:** Post-build inspector runs the ELF64 W^X gate from **`M0`** (verifying `groudon.elf` has zero `PF_W|PF_X` `PT_LOAD` segments, 4 KiB page separation across `.text`/`.rodata`/`.data`, non-exec `PT_GNU_STACK`, and zero `.got`/`.plt`), while the PE32+ header gate activates at **`M2`** when UEFI bootloaders enter the build (verifying `BOOTX64.EFI`/`BOOTAA64.EFI` carry `Subsystem = 10` plus a valid `.reloc` entry; `02-boot-and-platform.md`, `09-bringup-milestones-and-verification.md`).
 4. **Stdlib Isolation Gate:** Rejects imports of `std/simd/*`, `std/os/*`, `std/net/*`, `std/crypto/*`, or `std/slab.asm`'s `region linux`, and verifies zero `std/mem.asm` invocations on MMIO pointers (`03-memory-and-vmm.md`).
 
 ### Canonical Build & Check Invocations
 
 ```bash
 # 1. Whole-program contract, stack_max (<= 12 KiB), no-simd & pin verification
-kyogre check src/l5_sys/spine.asm --target sysv_x64,aapcs64 --contracts
+kyogre check src/spine.asm --target sysv_x64,aapcs64 --contracts
 
 # 2. Primary production & CI kernel images (single-image W^X ELF64 + dead-code prune)
-kyogre build src/l5_sys/spine.asm --target sysv_x64  --emit bin --prune -o build/groudon-x64.elf
-kyogre build src/l5_sys/spine.asm --target aapcs64   --emit bin --prune -o build/groudon-arm64.elf
+kyogre build src/spine.asm --target sysv_x64  --emit bin --prune -o build/groudon-x64.elf
+kyogre build src/spine.asm --target aapcs64   --emit bin --prune -o build/groudon-arm64.elf
 
-# 3. Production UEFI PE32+ loaders (100% PIC, Subsystem = 10, minimal .reloc)
+# 3. Production UEFI PE32+ loaders (100% PIC, Subsystem = 10, minimal .reloc; active from M2)
 kyogre build boot/uefi/x86_64.asm  --target sysv_x64 --emit bin --prune -o build/BOOTX64.EFI
 kyogre build boot/uefi/aarch64.asm --target aapcs64  --emit bin --prune -o build/BOOTAA64.EFI
 ```
