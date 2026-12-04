@@ -14,7 +14,7 @@ This specification suite defines **Groudon**, a from-scratch, bare-metal monolit
 | **02** | [Boot Protocol & Platform Bring-Up](02-boot-and-platform.md) | `GroudonBootInfo` v1 (192 B), PIC UEFI PE32+ loaders, ~80 ms QEMU direct shims, static ACPI/DTB, kernel-owned SMP |
 | **03** | [Memory Model, Virtual Layout & Zero-Overcommit VMM](03-memory-and-vmm.md) | Shared 48-bit VA map, RAM-only HHDM, dual-gate zero-overcommit, `VM_GUARD_BOTH`, alias-safe W^X, `DmaBuf` quarantine, PMM/slab, `ExFixupTable[]` |
 | **04** | [Architecture HAL, Traps, Interrupts & SMP Scheduling](04-arch-hal-traps-and-scheduling.md) | `r15`/`x28` pinned `CpuLocal` + IRQ reload invariant, `TrapFrame`, `stack_max <= 12 KiB`, `no_simd` + eager FPU, `Job`-fair SMP scheduler, `(VmObj, offset)` futexes, zero POSIX signals / `FaultRecord` |
-| **05** | [Unified Syscall ABI, SysPage, Ports & IPC](05-syscall-abi-ports-and-ipc.md) | 51 dual-arch syscalls, `(ret0, ret1)` tuple, 128 B `GroudonSysPage` SeqLock clock, `Port` completion/backpressure & SPSC SQ/CQ rings, `ChannelEnd`, `ByteStream`, zero-PTY `Console` |
+| **05** | [Unified Syscall ABI, SysPage, Ports & IPC](05-syscall-abi-ports-and-ipc.md) | 54 dual-arch syscalls, `(ret0, ret1)` tuple, 128 B `GroudonSysPage` SeqLock clock, `Port` completion/backpressure & SPSC SQ/CQ rings, `ChannelEnd`, `ByteStream`, zero-PTY `Console` |
 | **06** | [Display Scanout, Input Events & Zero-Libc GPU](06-display-input-and-gpu.md) | `DisplayLease` vs `PresentEndpoint`, 32 B `Surface`, split feedback/release, 48 B `InputEvent` + overflow reset, `/sys/fonts`, 3-gate GPU security boundary aligned with `shader_ir` |
 | **07** | [Storage, Transactional Filesystem & Userspace Networking](07-storage-fs-and-networking.md) | `BlockVolume` mediated SQ/CQ, single native CoW transactional `GFS`, `NetQueue` rings + single restartable userspace `netd` |
 | **08** | [Kyogre Toolchain Strategy, `std/` Audit & Gap Matrix](08-kyogre-toolchain-and-gaps.md) | Single-image `--emit bin` W^X ELF64/PE32+, `L0`–`L5` acyclic DAG, Kyogre `.asm` vs Hydro policy, freestanding `std/` audit, `GAP-K1`..`GAP-K8` |
@@ -31,7 +31,7 @@ This specification suite defines **Groudon**, a from-scratch, bare-metal monolit
 | :--- | :---: | :--- |
 | **Public Kernel Object Types** | `12` | Capability table & handle dispatcher (`01`, `10`) |
 | **Canonical Error Codes** | `18` | Exhaustive `ERR_*` enum returned in `ret1` (`01`, `05`) |
-| **Unified Dual-Arch Syscalls** | `51` | Single dispatch table `0x00..0x7F` on `x86_64` & `aarch64` (`05`) |
+| **Unified Dual-Arch Syscalls** | `54` | Single dispatch table `0x00..0x7F` on `x86_64` & `aarch64` (`05`) |
 | **Worst-Case Kernel Stack** | `<= 12 KiB` | Whole-program `kyogre check --contracts` on `16 KiB` double-guarded stacks (`04`, `08`) |
 | **v0.1 Kernel Complexity Ceiling** | `<= 30,000 LOC` | CI line-count gate across acyclic `L0`–`L5` source layers (`08`, `10`) |
 | **RWX Pages (Kernel & User)** | `0` | W^X `PT_LOAD` verification + alias-safe `vmobj_seal_exec` (`03`, `08`) |
@@ -77,9 +77,10 @@ Groudon enforces a strict acyclic six-layer module hierarchy with zero-byte-on-i
 | **`L2`** | `src/l2_mm/` | PMM buddy + per-CPU magazines, VMM (`VmSpace`/`VmObj`/`DmaBuf`), slab/arena wrappers, dual-gate zero-overcommit, DMA quarantine |
 | **`L3`** | `src/l3_core/` | `Job`, `Proc`, `Thread`, `CpuLocal` (`r15`/`x28`), `Job`-fair SMP scheduler, futexes, handle table, `Port`, `ChannelEnd`, `ByteStream` |
 | **`L4`** | `src/l4_dev/` | PCIe/IOMMU/SMMU, VirtIO 1.x, NVMe, xHCI/HID, GOP/display, RDNA GPU, mediated `BlockVolume`, `GFS` transactional FS, `NetQueue` |
-| **`L5`** | `src/l5_sys/` | Unified 51-syscall dispatch spine, `proc_spawn`/ELF64 loader, `ktest` harness, and `spine.asm` (W^X ELF64 image layout) |
+| **`L5`** | `src/l5_sys/` | Unified 54-syscall dispatch table, `proc_spawn`/ELF64 loader, `ktest` harness |
+| **Root** | `src/spine.asm` | Single-image W^X ELF64 composition root importing `L0`–`L5` (zero cycles) |
 
-> **Zero-Byte-On-Import:** Importing any module emits `0` bytes at the import site; all code and data live in named `region` blocks composed deterministically by `src/l5_sys/spine.asm`.
+> **Zero-Byte-On-Import:** Importing any module emits `0` bytes at the import site; all code and data live in named `region` blocks composed deterministically by `src/spine.asm`.
 
 ---
 

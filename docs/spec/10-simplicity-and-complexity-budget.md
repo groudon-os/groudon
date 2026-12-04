@@ -25,7 +25,7 @@ Groudon achieves a single-engineer-auditable TCB not by cutting safety corners, 
 
 | Stack Layer | Legacy Tax Removed | Groudon Surface Retained |
 | :--- | :--- | :--- |
-| **Kernel ABI Surface** | ~450 divergent x86/ARM syscalls, ~130 errno codes, 6 wait engines, ambient `/` | 12 public object types, 18 canonical errors (`OK`..`ERR_RANGE`), 1 unified dual-arch syscall table (`0x00..0x64`) |
+| **Kernel ABI Surface** | ~450 divergent x86/ARM syscalls, ~130 errno codes, 6 wait engines, ambient `/` | 12 public object types, 18 canonical errors (`OK`..`ERR_RANGE`), 54 unified dual-arch syscalls (`0x00..0x6F`) |
 | **Rotom (Terminal / UI)** | `wayland.asm` + `x11.asm` (~5.1k), `xkb.asm` (~1.6k), `sysfont.asm` (~1.4k), `pty.asm` (~0.8k), signal/timer plumbing (~0.6k) ≈ **~9,500 LOC** | `PresentEndpoint` (`32 B Surface`), `48 B InputEvent`, RO `/sys/fonts`, `(ByteStream, ChannelEnd)` `Console`, `Port` |
 | **Regigigas (Engine / Server)** | `auxv` scraping, 3-syscall guard slabs, `openat2` sandboxing, 4-step WAL/`fsync`/`renameat2`, 4 preview backends | `GroudonSysPage`, atomic `VM_GUARD_BOTH`, scoped `Dir`, `fs_tx_commit`, `PresentEndpoint`, gated `GpuSubmitDesc` |
 | **Build & Boot Sovereignty** | GRUB2/Limine C trees, `ld`/`lld` linker scripts, `.percpu`/`.ex_table` relocations, UEFI runtime callbacks | Pure Kyogre `--emit bin`, `std/pe64.asm` UEFI loaders, `CpuLocal[MAX_CPUS]`, static `.rodata` `ExFixupTable[]` |
@@ -36,7 +36,7 @@ Groudon achieves a single-engineer-auditable TCB not by cutting safety corners, 
 
 Groudon's **irreducible kernel complexity** is strictly bounded to six responsibilities: dual-arch boot/HAL (`x86_64` + `aarch64`), zero-overcommit VMM + IOMMU quarantine, `Job`-fair SMP scheduling + 12-object capability enforcement, mediated zero-copy I/O (`Port`), tight audited drivers + `GFS` crash durability, and syscall/ELF64 dispatch.
 
-Every commit is checked against the **`G5` Complexity & Sovereignty Gate** (`09-bringup-milestones-and-verification.md`), counting non-blank, non-comment source lines across `boot/` and `src/l0_abi/`–`src/l5_sys/` (reused freestanding Layer-1 `kyogre/std/` modules are audited separately under `08-kyogre-toolchain-and-gaps.md`):
+Every commit is checked against the **`G5` Complexity & Sovereignty Gate** (`09-bringup-milestones-and-verification.md`), counting non-blank, non-comment source lines across `boot/`, `src/spine.asm`, and `src/l0_abi/`–`src/l5_sys/` (reused freestanding Layer-1 `kyogre/std/` modules are audited separately under `08-kyogre-toolchain-and-gaps.md`):
 
 | Layer / Tree | Directory | Core Scope | v0.1 (`M0`–`M8`) Ceiling | Share |
 | :---: | :--- | :--- | :---: | :---: |
@@ -46,8 +46,8 @@ Every commit is checked against the **`G5` Complexity & Sovereignty Gate** (`09-
 | **`L2`** | `src/l2_mm/` | PMM buddy + per-CPU magazines, VMM, `VmSpace`/`VmObj`/`DmaBuf`, zero-overcommit | **`<= 3,500 LOC`** | 11.7% |
 | **`L3`** | `src/l3_core/` | `Job`/`Proc`/`Thread`, `Job`-fair SMP sched, locks/futex, handle table, `Port`/IPC | **`<= 5,000 LOC`** | 16.7% |
 | **`L4`** | `src/l4_dev/` | PCIe/IOMMU, VirtIO 1.x suite, NVMe, xHCI/HID, GOP/display, fixed RDNA compute, `GFS`, `initrd` | **`<= 11,000 LOC`** | 36.7% |
-| **`L5`** | `src/l5_sys/` | Syscall dispatch, `proc_spawn` + ELF64 loader, `ktest`, `spine.asm` | **`<= 3,000 LOC`** | 10.0% |
-| **Total** | **`boot/` + `src/l0_abi/`–`src/l5_sys/`** | **Complete v0.1 Monolithic Kernel (excl. userspace `netd`, compositor, Rotom, Regigigas)** | **`<= 30,000 LOC`** | **100%** |
+| **`L5`** | `src/l5_sys/` + `src/spine.asm` | Syscall dispatch, `proc_spawn` + ELF64 loader, `ktest`, root `src/spine.asm` | **`<= 3,000 LOC`** | 10.0% |
+| **Total** | **`boot/` + `src/spine.asm` + `src/l0_abi/`–`src/l5_sys/`** | **Complete v0.1 Monolithic Kernel (excl. userspace `netd`, compositor, Rotom, Regigigas)** | **`<= 30,000 LOC`** | **100%** |
 
 ### 2.1 High-Weight Layer Sub-Budgets (`L1`, `L3`, `L4`)
 
@@ -121,7 +121,7 @@ These six hardening invariants are **non-negotiable release blockers** verified 
 | `IoSubmitEntry` | `64 B` | `port_submit_batch` / SQ ring | Copy **every** SQ entry into kernel memory before inspecting `opcode`, handles, or offsets (`05`). |
 | `PresentReq` + `RectU32[]` | `64 B` + `16 B/ea` | Display `PresentEndpoint` | Snapshot `Surface`, `damage_count <= 16`, and damage rects before backend enqueue (`06`). |
 | `BlockReq` | `48 B` | `BlockVolume` SQ | Snapshot before LBA range (`ERR_RANGE`), sector alignment (`ERR_INVAL`), and `DmaBuf` bounds check (`07`). |
-| `GpuSubmitDesc` + `GpuBufUse[]` + fences | `64 B` + `16 B/ea` | GPU `Device` submit | Snapshot header, residency list, and `wait_fences[]` before queue admission (`06`). |
+| `GpuSubmitDesc` + `GpuBufUse[]` + fences | `64 B` + `16 B/ea` | GPU `Device` submit | Snapshot header, residency list, and `wait_fences[]` before queue admission; in `GPU_SUB_CHECKED_SUBSET` mode, copy & validate the command stream into kernel-private memory and synthesize hardware packets into kernel-owned immutable ring/IB storage—never letting hardware fetch mutable user command bytes (`06`). |
 
 - **Failure Contract:** Any unmapped or out-of-range user pointer faults through static `ExFixupTable[]` and returns `(0, ERR_FAULT)` with zero partial side effects (`05-syscall-abi-ports-and-ipc.md`).
 
@@ -132,9 +132,9 @@ These six hardening invariants are **non-negotiable release blockers** verified 
 ### P0-3 — Alias-Safe Strict W^X & Hardware Isolation
 - **Contract:** Zero `RWX` pages may exist in kernel or user address spaces at any instant:
   1. `groudon.elf` separates `.text` (`PF_R|PF_X`), `.rodata` (`PF_R`), and `.data`/`.bss` (`PF_R|PF_W`) by 4 KiB boundaries with non-exec `PT_GNU_STACK` (`08-kyogre-toolchain-and-gaps.md`).
-  2. `vm_map` rejects `VM_PROT_WRITE | VM_PROT_EXEC` with `ERR_INVAL`; `VM_PROT_EXEC` requires `VMO_F_EXEC_SEALED`, which `vmobj_seal_exec` grants **only** after verifying zero writable mappings across **all** `VmSpace`s and zero active DMA write leases (`03-memory-and-vmm.md`).
+  2. `vm_map` rejects `VM_PROT_WRITE | VM_PROT_EXEC` with `ERR_INVAL`; `VM_PROT_EXEC` requires `VMO_F_EXEC_SEALED`, which `vmobj_seal_exec` enforces as **immutable-after-seal** (zero `RWX`, zero mutable-to-exec-to-mutable JIT transitions in v1) **only** after verifying zero writable mappings across **all** `VmSpace`s and zero active DMA write leases, then **downgrades/splits HHDM aliases of sealed frames to kernel `RO` + ARM I-cache sync** (`03-memory-and-vmm.md`).
   3. Hardware isolation is mandatory from `M1`: `CR4.SMEP | SMAP`, `EFER.NXE`, `CR0.WP`, and `IA32_FMASK` clearing `RFLAGS.AC` (`x86_64`); `PXN`, `UXN`, and `PSTATE.PAN` with `SCTLR_EL1.SPAN = 0` (`aarch64`).
-  4. HHDM (`0xFFFF_8800_0000_0000`) maps **strictly usable RAM**—never MMIO or PCIe BARs—eliminating ARMv8 mismatched-attribute aliases and speculative MMIO reads.
+  4. HHDM (`0xFFFF_8800_0000_0000`) maps **direct-mappable normal RAM (`< 64 TiB`)**—strictly excluding MMIO, PCIe BARs, `ACPI_NVS`, and `FRAMEBUFFER`—eliminating ARMv8 mismatched-attribute aliases and speculative MMIO reads (`03-memory-and-vmm.md`).
 
 ### P0-4 — Bounded Everything & Zero OOM Killer
 - **Contract:** No unprivileged `Job` may induce unbounded kernel memory growth or trigger a heuristic OOM killer. Every kernel-managed resource carries an explicit hard bound billed to its owning `Job` until the **final** kernel reference drops (preventing memory laundering across `ChannelEnd` transfers; `01-architecture-and-objects.md`):
@@ -143,7 +143,7 @@ These six hardening invariants are **non-negotiable release blockers** verified 
 | :--- | :--- | :--- | :---: |
 | **Committed RAM (`VmObj`)** | `job.mem_limit` + `pmm.admissible_free` | Dual-gate upfront admission (backing + worst-case PTE/VMA metadata) → `ERR_QUOTA` / `ERR_OOM` | `03` |
 | **Pinned DMA (`DmaBuf`)** | `job.dma_pinned_limit` | Separate non-movable pin quota; frames stay billed until hardware quiescence/quarantine → `ERR_QUOTA` | `03` |
-| **Handle Table Slots** | Per-`Proc` cap within `Job` handle budget | Monotonic slot generation (skips `0`); closed slots reclaimable immediately → `ERR_QUOTA` | `01` |
+| **Handle Table Slots** | Per-`Proc` cap within `Job` handle budget | Monotonic slot generation (skips `0`); slots reaching `gen == 0xFFFF_FFFF` are **permanently retired (never reused)** so stale handle tokens can never repeat → `ERR_QUOTA` | `01` |
 | **`ChannelEnd` Queue** | `<= 4096 B/msg`, `<= 8 handles/msg`, depth `1..1024` | Bounded by both bytes & handle count; full queue returns `ERR_AGAIN` with sender handles intact | `05` |
 | **`ByteStream` Buffer** | `4 KiB..1 MiB` (default `64 KiB`) | Fixed ring billed to owning `Job`; partial writes return `(n > 0, OK)` or `(0, ERR_AGAIN)` | `05` |
 | **`Port` Completion Queue** | Fixed `cq_capacity` set at `port_create` | One CQ slot reserved on admission → `ERR_AGAIN` under backpressure (**zero silent drops**) | `05` |
@@ -158,8 +158,8 @@ These six hardening invariants are **non-negotiable release blockers** verified 
 
 ### P1-1 — Crash Durability & Deterministic Service Recovery
 - **Contract:**
-  1. **`GFS` Dual-Flush Atomic Checkpoints:** `fs_tx_commit` writes all new data and CoW B-tree blocks → issues `BLOCK_OP_FLUSH` → writes alternating `crc32c`-protected `GfsSuperblock` (slot `(generation + 1) & 1`) → issues a second `BLOCK_OP_FLUSH` before posting `OK` to `Port`. Blocks reachable from the prior committed generation are **never** overwritten until the post-superblock flush completes; concurrent conflicts fail cleanly with `ERR_CONFLICT`, and mount deterministically selects the highest valid `generation` (`07-storage-fs-and-networking.md`).
-  2. **Honest Service & Seat Recovery:** On `netd` crash/restart from `initrd.lz4`, existing app `ChannelEnd`/`ByteStream` handles fail promptly with `ERR_PEER_CLOSED` / `ERR_DEVICE_LOST` (no fake state survival). A kernel-intercepted **Secure Attention Key (SAK)** chord plus `RIGHT_CONTROL` on the display `Device` deterministically revokes a wedged `DisplayLease`, quiesces scanout DMA, and restores a clean recovery console (`06-display-input-and-gpu.md`).
+  1. **`GFS` Dual-Flush Atomic Checkpoints:** `fs_tx_commit` enforces the strict durability barrier: write all new data & CoW B-tree blocks and **await all writes** → issue & **await `FLUSH-1`** (`BLOCK_OP_FLUSH`) → write alternating 4 KiB-aligned `crc32c`-protected `GfsSuperblock` (**Block 0/1**, slot `(generation + 1) & 1`) and **await completion** → issue & **await `FLUSH-2`** (`BLOCK_OP_FLUSH`) before posting `OK` to `Port`. Blocks reachable from the prior committed generation are **never** overwritten until `FLUSH-2` completes; concurrent conflicts fail cleanly with `ERR_CONFLICT`, and mount deterministically selects the highest valid `generation` (`07-storage-fs-and-networking.md`).
+  2. **Honest Service & Seat Recovery:** On `netd` crash/restart from `initrd.lz4`, `netd` teardown emits **`STREAM_ABORT`** on existing app `ByteStream`s (strictly distinct from clean `STREAM_SHUT_WR` EOF) and closes app `ChannelEnd`s so handles fail promptly with `ERR_PEER_CLOSED` / `ERR_DEVICE_LOST` (no fake state survival). A kernel-intercepted **Secure Attention Key (SAK)** chord plus `RIGHT_CONTROL` on the display `Device` deterministically revokes a wedged `DisplayLease`, quiesces scanout DMA, and restores a clean recovery console (`06-display-input-and-gpu.md`).
 
 ### 4.1 Hardening Verification Matrix
 
