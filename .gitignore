@@ -1,0 +1,20 @@
+# Build & artifacts
+build/
+dist/
+out/
+*.o
+*.elf
+*.bin
+*.img
+*.iso
+*.qcow2
+*.raw
+*.map
+*.sym
+*.d
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store
+*~
