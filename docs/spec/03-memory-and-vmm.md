@@ -17,7 +17,7 @@ Both architectures run an identical 4-level, 48-bit paging geometry with a `4 Ki
 | `0x0000_0000_0001_0000` .. `0x0000_7FFF_FFFE_FFFF` | ~128 TiB | User Space (`VmSpace`) | Per-VMA (`R`, `RW`, or sealed `RX`; never `RWX`) |
 | `0x0000_7FFF_FFFF_0000` .. `0x0000_7FFF_FFFF_FFFF` | 64 KiB | `GroudonSysPage` | User `RO`, `NX`, `Normal-WB` (clock, `PAGE_SIZE`, topology) |
 | `0xFFFF_8000_0000_0000` .. `0xFFFF_87FF_FFFF_FFFF` | 8 TiB | Low Kernel Guard | Unmapped (HHDM underflow & boundary guard) |
-| `0xFFFF_8800_0000_0000` .. `0xFFFF_C7FF_FFFF_FFFF` | 64 TiB | **HHDM (RAM ONLY — NEVER MMIO)** | Kernel `RW`, `NX`, `Global`, `Normal-WB`, `1 GiB`/`2 MiB` pages |
+| `0xFFFF_8800_0000_0000` .. `0xFFFF_C7FF_FFFF_FFFF` | 64 TiB | **HHDM (Direct-Mappable RAM Only — NEVER MMIO)** | Kernel `RW`, `NX`, `Global`, `Normal-WB`, `1 GiB`/`2 MiB` pages (split to `4 KiB` `RO`/`Normal-NC` on seal or non-coherent DMA) |
 | `0xFFFF_C800_0000_0000` .. `0xFFFF_CFFF_FFFF_FFFF` | 8 TiB | MMIO / Device Window | Kernel `RW`, `NX`, `Device-nGnRnE`/`UC` (regs) or `Normal-NC`/`WC` (FB) |
 | `0xFFFF_D000_0000_0000` .. `0xFFFF_D7FF_FFFF_FFFF` | 8 TiB | `PageFrame[]` Sparse Array | Kernel `RW`, `NX`, `Normal-WB` (indexed by `PA >> 12`, covers 1 PiB PA) |
 | `0xFFFF_D800_0000_0000` .. `0xFFFF_EFFF_FFFF_FFFF` | 24 TiB | `vmalloc` / Kernel Dynamic | Kernel `RW`, `NX`, `Normal-WB` (non-contiguous slabs & buffers) |
@@ -28,10 +28,13 @@ Both architectures run an identical 4-level, 48-bit paging geometry with a `4 Ki
 ### Architectural Invariants
 
 1. **Why `-2 GiB` works cleanly on both architectures:** On `x86_64`, the kernel code model (`mcmodel=kernel`) places all symbols in `[-2 GiB, 0)`, allowing single-instruction `±2 GiB` RIP-relative addressing and 32-bit sign-extended immediates without GOT/PLT overhead. On `aarch64`, `adrp` + `add`/`ldr` reaches `±4 GiB` PC-relative, covering the entire 2 GiB kernel image in two instructions with zero literal-pool indirection (see `08-kyogre-toolchain-and-gaps.md`).
-2. **Why HHDM MUST NEVER map MMIO:** On ARMv8, concurrent virtual aliases to the same physical address with mismatched memory types (`Normal-WB` in HHDM vs `Device-nGnRnE` in MMIO) invoke CONSTRAINED UNPREDICTABLE behavior and silent bus corruption. Even without aliases, `Normal-WB` permits speculative reads, prefetching, and write merging against read-sensitive device registers (FIFOs, clear-on-read IRQ status). Boot HHDM setup (`02-boot-and-platform.md`) maps **strictly** usable RAM spans from the firmware memory map; every hole, ACPI region, and PCIe BAR is unmapped in HHDM and mapped exclusively via `0xFFFF_C800_0000_0000`.
+2. **HHDM Direct-Mappable RAM vs PMM-Allocatable RAM & `64 TiB` Cap (NEVER MMIO):**
+   - HHDM (`0xFFFF_8800_0000_0000`, `64 TiB`) maps **direct-mappable normal RAM** (`USABLE`, `BOOT_RECLAIM`, `ACPI_RECLAIM`, `KERNEL_IMAGE`, strictly `PA < 64 TiB` with overflow-checked `[base, end)` bounds) — **NEVER** `MMIO`, `RESERVED`, `ACPI_NVS`, or `FRAMEBUFFER`. Any physical RAM at `PA >= 64 TiB` is withheld during boot map normalization (`02-boot-and-platform.md`) so `hhdm_base + PA` can never overflow into the MMIO window (`0xFFFF_C800_0000_0000`).
+   - **PMM-allocatable RAM** is a strict subset: only `USABLE` enters PMM free lists at bootstrap, `BOOT_RECLAIM` and `ACPI_RECLAIM` are released into PMM only after their respective reclaim gates complete (`02-boot-and-platform.md`), and `KERNEL_IMAGE` is permanently excluded from PMM.
+   - **Why HHDM MUST NEVER map MMIO:** On ARMv8, concurrent virtual aliases to the same physical address with mismatched memory types (`Normal-WB` in HHDM vs `Device-nGnRnE` in MMIO) invoke CONSTRAINED UNPREDICTABLE behavior and silent bus corruption. Even without aliases, `Normal-WB` permits speculative reads, prefetching, and write merging against read-sensitive device registers (FIFOs, clear-on-read IRQ status). Every hole, `RESERVED`, `ACPI_NVS`, `FRAMEBUFFER`, and PCIe BAR remains unmapped in HHDM and is mapped exclusively via `0xFFFF_C800_0000_0000`.
 3. **Top-level kernel table synchronization:**
    - **`x86_64`**: A single `CR3` holds user (`PML4[0..255]`) and kernel (`PML4[256..511]`). During boot, Groudon pre-allocates and pins every kernel L3 PDPT root for all active upper-half slots (`256..511`) and copies those immutable entries into every new `VmSpace`. Because dynamic kernel mappings only mutate tables below L3, cross-process PML4 sync races and lazy kernel-PML4 faults are structurally impossible.
-   - **`aarch64`**: Hardware separates `TTBR0_EL1` (per-`VmSpace`, tagged with 16-bit ASID) from `TTBR1_EL1` (single shared kernel tree). Context switches write only `TTBR0_EL1` (`04-arch-hal-traps-and-scheduling.md`) without touching kernel translations or flushing global TLB entries.
+   - **`aarch64`**: Hardware separates `TTBR0_EL1` (per-`VmSpace`, tagged with hardware-detected `8`-bit or `16`-bit ASID per `ID_AA64MMFR0_EL1.ASIDBits`, with `TCR_EL1.AS` / `TCR_EL1.A1` programmed consistently) from `TTBR1_EL1` (single shared kernel tree). Context switches write only `TTBR0_EL1` (`04-arch-hal-traps-and-scheduling.md`) without touching kernel translations or flushing global TLB entries.
 
 ### Memory-Attribute Parity (`MAIR_EL1` vs `x86_64` `PAT`)
 
@@ -40,6 +43,8 @@ Both architectures run an identical 4-level, 48-bit paging geometry with a `4 Ki
 | `MEM_ATTR_WB` (`0`) | RAM, HHDM, kernel image, user anon | `Attr0 = 0xFF` (Inner/Outer WB-RWA) | `PAT0 = 0x06` (`WB`: `PWT=0, PCD=0, PAT=0`) |
 | `MEM_ATTR_WC` (`1`) | Framebuffers, WC BARs, non-coherent DMA | `Attr1 = 0x44` (`Normal-NC`, Inner/Outer NC) | `PAT1 = 0x01` (`WC`: `PWT=1, PCD=0, PAT=0`) |
 | `MEM_ATTR_UC` (`2`) | MMIO control/status registers | `Attr2 = 0x00` (`Device-nGnRnE`) | `PAT2 = 0x00` (`UC`: `PWT=0, PCD=1, PAT=0`) |
+
+- **Mandatory `IA32_PAT` Bring-Up Programming:** On `x86_64`, the BSP and **every** AP explicitly program MSR `IA32_PAT` (`0x277`) at bring-up (`PAT0 = 0x06`, `PAT1 = 0x01`, `PAT2 = 0x00`) rather than relying on x86 power-on reset defaults (where `PAT1` defaults to `WT = 0x04` and `PAT2` defaults to `UC- = 0x07`). On `aarch64`, the BSP and every AP program identical `MAIR_EL1` encodings before enabling the MMU.
 
 ---
 
@@ -59,13 +64,13 @@ Every committing operation must atomically pass **both** admission gates before 
 
 | Case | Contract & Semantics |
 |---|---|
-| **Sparse regions** | `vm_reserve` claims VA range only (charges bounded VMA metadata to `Job`, zero physical backing). `vm_commit` passes dual-gate admission and binds backing. Touching uncommitted reserved pages raises a deterministic user fault (`EX_PAGE_UNCOMMITTED`) — never a surprise demand allocation. |
-| **Guarded stacks & slabs (`VM_GUARD_BOTH`)** | A single `vm_map` / `vm_alloc` call atomically installs the VA reservation, inaccessible leading guard, committed usable range, and inaccessible trailing guard (eliminating `regigigas`'s 3-syscall `mmap` + 2×`mprotect` slab setup). User stacks in v1 are fixed-size committed allocations with no implicit stack-growth faults. |
+| **Sparse regions** | `vm_reserve` claims VA range only (charges bounded VMA metadata to `Job`, zero physical backing). `vm_commit` passes dual-gate admission and binds backing. Touching uncommitted reserved pages raises a deterministic user fault (`FAULT_PAGE_UNCOMMITTED`, `reason = 9` in `04-arch-hal-traps-and-scheduling.md`) — never a surprise demand allocation. |
+| **Guarded stacks & slabs (`VM_GUARD_BOTH`)** | A single `vm_map` (or `vm_reserve` + `vm_commit`) call atomically installs the VA reservation, inaccessible leading guard, committed usable range, and inaccessible trailing guard (eliminating `regigigas`'s 3-syscall `mmap` + 2×`mprotect` slab setup). User stacks in v1 are fixed-size committed allocations with no implicit stack-growth faults. |
 | **Shared pages** | Backing physical pages of a `VmObj` are charged **once** to the owning `Job`. Each mapping `VmSpace` is charged only for its own page-table and mapping metadata. Shared RO zero-page deduplication is allowed only when writable commit has already admitted full physical backing so write faults cannot fail with `ERR_OOM`. |
 | **Copy-on-write (COW)** | **Forbidden in v1.** Groudon has no `fork()` and no writable COW snapshots, eliminating latent write-fault OOM amplification. |
 | **Huge pages** | `VM_HUGE_HINT` requests best-effort `2 MiB`/`1 GiB` contiguous backing with silent `PAGE_SIZE` fallback at admission. `VM_HUGE_REQUIRE` must acquire contiguous huge-page backing synchronously at admission or fail immediately with `ERR_OOM`. |
 | **File mappings** | Immutable file-backed `VmObj` views in v1 (pins the file version; mutations use explicit write/staging APIs). Backing storage I/O failure returns `ERR_IO`, strictly distinct from `ERR_OOM`. |
-| **Alias-Safe Strict W^X** | `vmobj_seal_exec(vmo)` verifies zero writable mappings in **all** `VmSpace`s, zero active DMA write leases, and zero mutable aliases, then irreversibly sets `VMO_F_EXEC_SEALED`. Only sealed `VmObj`s may be mapped with `VM_PROT_EXEC`. Zero `RWX` pages exist anywhere; zero JIT `W -> X` transitions in v1. |
+| **Alias-Safe Strict W^X (Immutable-After-Seal)** | Permission state and memory attributes are enforced **per physical `PageFrame`** under `VmObj`/frame synchronization. `vmobj_seal_exec(vmo)` acquires `VmObj` + frame locks, verifies zero writable user mappings across **all** `VmSpace`s and zero active DMA write leases, **splits/downgrades the HHDM alias of every backing frame to kernel `RO` (removing the writable kernel alias)**, completes required global TLB shootdowns, executes ARMv8 I-cache synchronization (`dc cvau` + `dsb ish` + `ic ivau` + `dsb ish` + `isb`), marks every frame `PF_F_EXEC_SEALED`, and irreversibly sets `VMO_F_EXEC_SEALED` so **no future writable mapping or DMA write lease can ever be created**. Only sealed `VmObj`s may be mapped with `VM_PROT_EXEC`. Policy is **immutable-after-seal**: zero `RWX` pages anywhere and zero mutable-to-exec-to-mutable JIT transitions in v1. |
 
 ---
 
@@ -121,9 +126,13 @@ struct VmObjInfo {
 }
 assert VmObjInfo.SIZE == 48
 
-const DMA_TO_DEVICE      = 1  // CPU wrote -> clean D-cache to PoC before device read
-const DMA_FROM_DEVICE    = 2  // device wrote -> invalidate D-cache before CPU read
-const DMA_BIDIR          = 3  // clean + invalidate both directions
+const DMA_TO_DEVICE      = 1  // CPU wrote -> device reads
+const DMA_FROM_DEVICE    = 2  // device writes -> CPU reads
+const DMA_BIDIR          = 3  // bidirectional CPU <-> device transfer
+
+// Explicit ownership-transition phase (OR'd with DMA_* direction in dmabuf_sync)
+const DMA_PREPARE_DEVICE = 0x0100 // ownership CPU -> device (hand buffer to hardware)
+const DMA_FINISH_DEVICE  = 0x0200 // ownership device -> CPU (reclaim buffer for CPU)
 
 const DMA_F_COHERENT     = 0x0001  // hardware-coherent bus (sync degrades to barrier)
 const DMA_F_IOMMU_MAPPED = 0x0002  // iova_base translated via IOMMU/SMMU/GPUVM
@@ -149,6 +158,15 @@ const PF_STATE_VMO_BACKING = 3
 const PF_STATE_PTABLE      = 4
 const PF_STATE_QUARANTINED = 5  // unquiesceable DMA; never returned to PMM
 
+// Per-frame flags (PageFrame.flags)
+const PF_F_ZEROED          = 1 << 0  // frame contents verified zeroed
+const PF_F_HUGE_HEAD       = 1 << 1  // head frame of a compound 2 MiB / 1 GiB block
+const PF_F_KERN_RESERVE    = 1 << 2  // allocated from PMM_KERNEL_RESERVE
+const PF_F_QUARANTINED     = 1 << 3  // permanently quarantined (unquiesceable DMA)
+const PF_F_IN_MAG          = 1 << 4  // frame resides in per-CPU magazine cpu_mag (0..255)
+const PF_F_EXEC_SEALED     = 1 << 5  // immutable exec-sealed frame; HHDM alias downgraded to RO
+const PF_F_ATTR_NC         = 1 << 6  // non-coherent Normal-NC / WC frame; HHDM alias NC or unmapped
+
 struct PageFrame {
     link_next_or_owner: u64, // +0x00  FREE: next PageFrame*; ALLOC: VmObj*/Slab*/VmSpace*
     link_prev_or_meta:  u64, // +0x08  FREE: prev PageFrame*; VMO: byte offset; SLAB: freelist
@@ -157,17 +175,20 @@ struct PageFrame {
     state:              u8,  // +0x18  PF_STATE_*
     order:              u8,  // +0x19  buddy order 0..10 (2^order pages)
     numa_node:          u8,  // +0x1A  NUMA domain ID (0 on UMA)
-    cpu_mag:            u8,  // +0x1B  per-CPU magazine owner ID (0xFF = not in magazine)
-    flags:              u32, // +0x1C  zeroed, huge-head, kernel-reserve, quarantine bits
+    cpu_mag:            u8,  // +0x1B  logical CPU 0..255 (MAX_CPUS = 256); valid iff PF_F_IN_MAG set
+    flags:              u32, // +0x1C  PF_F_* per-frame state, W^X seal, and attribute bits
 }
 assert PageFrame.SIZE == 32  // exactly 2 PageFrame descriptors per 64 B cache line
 ```
 
-### `DmaBuf` Safety & Quarantine Rules
+### `DmaBuf` Safety, Alias Coherency & Quarantine Rules
 
-1. **Device-session lease & pinned budget:** A `DmaBuf` is a device-session-bound lease over an eligible `VmObj` range (`VMO_F_DMA_ELIGIBLE`). Pinning is billed against a separate `job.dma_pinned_limit` (`ERR_QUOTA` on exhaustion) so unprivileged jobs cannot exhaust physical memory with non-movable DMA pins.
-2. **Explicit CPU ↔ Device cache coherency:** Drivers and userspace device sessions invoke `dma_sync(lease, offset, len, dir)` using `DMA_TO_DEVICE`, `DMA_FROM_DEVICE`, or `DMA_BIDIR`. This is mandatory on non-coherent ARM64 SoCs (`dc cvac` / `dc ivac` / `dc civac` + `dsb sy`); on hardware-coherent buses (`DMA_F_COHERENT`), `dma_sync` collapses to an ordering barrier.
-3. **Death is not a DMA fence:** Killing a process, destroying a `VmSpace`, or closing a `VmObj` handle **never** frees pages with `pin_count > 0`. Backing frames stay pinned until (a) the device session quiesces the DMA engine or completes hardware FLR/reset **and** (b) IOMMU/SMMU/GPUVM TLB invalidation finishes synchronously. If a wedged device fails reset, the kernel transitions every pinned frame to `PF_STATE_QUARANTINED` (permanent leak, never reallocated), flags `VMO_F_QUARANTINED` / `DMA_F_QUARANTINED`, and offlines the offending device.
+1. **Device-session lease & pinned budget:** A `DmaBuf` is a device-session-bound lease over an eligible `VmObj` range (`VMO_F_DMA_ELIGIBLE`). Pinning is billed against a separate `job.dma_pinned_limit` (`ERR_QUOTA` on exhaustion) so unprivileged jobs cannot exhaust physical memory with non-movable DMA pins. Any `VmObj` with `VMO_F_EXEC_SEALED` rejects writable DMA leases (`DMA_FROM_DEVICE` / `DMA_BIDIR`) with `ERR_ACCESS`.
+2. **Per-frame cache-attribute alias safety (Non-Coherent DMA):** Before exposing backing frames for non-coherent `MEM_ATTR_WC` / `Normal-NC` DMA use, the kernel acquires the `VmObj` and `PageFrame` locks, splits/downgrades every backing frame's HHDM alias to matching `Normal-NC` (or unmaps the HHDM alias entirely), sets `PF_F_ATTR_NC`, and completes an all-online-CPU global TLB shootdown before device use — eliminating `Normal-WB` vs `Normal-NC` attribute aliasing on ARMv8. When a sealed (`PF_F_EXEC_SEALED`) or non-coherent (`PF_F_ATTR_NC`) frame is finally freed (`ref_count == 0` and `pin_count == 0`), the kernel restores its HHDM alias to `Normal-WB` `RW` with a global TLB shootdown before returning it to the PMM.
+3. **Explicit CPU ↔ Device cache coherency (`dmabuf_sync`):** Drivers and userspace device sessions invoke `dmabuf_sync(dmabuf, offset, len, dir_and_phase)`, specifying **both** the explicit ownership-transition phase (`DMA_PREPARE_DEVICE` [CPU→device] or `DMA_FINISH_DEVICE` [device→CPU]) and direction (`DMA_TO_DEVICE`, `DMA_FROM_DEVICE`, or `DMA_BIDIR`):
+   - On non-coherent ARM64 SoCs: `DMA_PREPARE_DEVICE | DMA_TO_DEVICE` cleans D-cache to PoC (`dc cvac` + `dsb sy`); `DMA_PREPARE_DEVICE | (DMA_FROM_DEVICE | DMA_BIDIR)` cleans and invalidates (`dc civac` + `dsb sy`) so dirty cache lines cannot evict over in-flight DMA writes; `DMA_FINISH_DEVICE | (DMA_FROM_DEVICE | DMA_BIDIR)` invalidates (`dc ivac` + `dsb sy`) to discard speculative CPU prefetches before CPU reads (`DMA_FINISH_DEVICE | DMA_TO_DEVICE` degrades to an ordering barrier). On hardware-coherent buses (`DMA_F_COHERENT`), `dmabuf_sync` collapses to an ordering barrier.
+   - **Cache-line alignment discipline:** Non-coherent DMA sub-ranges (`offset` and `len`) MUST be `64 B` cache-line-aligned (the largest architectural cache-line granule), or the kernel routes the transfer through an internal `64 B`-aligned bounce buffer on non-coherent ARM64 so invalidating a dirty partial line can never corrupt adjacent CPU data.
+4. **Death is not a DMA fence:** Killing a process, destroying a `VmSpace`, or closing a `VmObj` handle **never** frees pages with `pin_count > 0`. Backing frames stay pinned until (a) the device session quiesces the DMA engine or completes hardware FLR/reset **and** (b) IOMMU/SMMU/GPUVM TLB invalidation finishes synchronously. If a wedged device fails reset, the kernel transitions every pinned frame to `PF_STATE_QUARANTINED` (and sets `PF_F_QUARANTINED` — permanent leak, never reallocated), flags `VMO_F_QUARANTINED` / `DMA_F_QUARANTINED`, and offlines the offending device.
 
 ---
 
@@ -182,7 +203,7 @@ assert PageFrame.SIZE == 32  // exactly 2 PageFrame descriptors per 64 B cache l
 
 ### Active Hardware Defenses (Required from `M1`)
 
-- **`x86_64`**: `CR4.SMEP = 1`, `CR4.SMAP = 1`, `EFER.NXE = 1`, `CR0.WP = 1`, and `IA32_FMASK` clears `RFLAGS.AC` on syscall/trap entry so nested faults never inherit unlocked SMAP.
+- **`x86_64`**: `CR4.SMEP = 1`, `CR4.SMAP = 1`, `EFER.NXE = 1`, `CR0.WP = 1`. `IA32_FMASK` clears `RFLAGS.AC` (and `DF`) on `SYSCALL`, while IDT and emergency entry stubs explicitly execute `cld` + `clac` after saving the interrupted `RFLAGS` (`04-arch-hal-traps-and-scheduling.md`) so hardware interrupts or exceptions arriving inside the `stac`/`clac` copy window cannot leak `AC = 1` or `DF = 1` into kernel code.
 - **`aarch64`**: `PXN = 1` on all user and writable kernel PTEs, `UXN = 1` on all kernel and non-exec user PTEs, and `PSTATE.PAN = 1` (`SCTLR_EL1.SPAN = 0` enforces `PAN=1` on every exception entry).
 
 ### Audited User Copy & Static `ExFixupTable[]`
@@ -204,8 +225,12 @@ assert ExFixupEntry.SIZE == 16
 
 ### TLB Shootdown Protocol
 
-| Operation | `x86_64` (12-bit PCID + IPI) | `aarch64` (16-bit ASID + Broadcast `tlbi`) |
+- **`x86_64` PCID Generation & Stale-Retention Safety:** Every `VmSpace` maintains a monotonic `vmspace.tlb_gen: u64`, and each CPU tracks its retained PCID cache (`pcid_vmspace[slot]`, `pcid_gen[slot]`). Every user-space shootdown increments `vmspace.tlb_gen` and sends a `VEC_TLB_SHOOTDOWN` IPI to CPUs currently executing `vmspace` (synchronously awaiting every target's `ack` before PMM frame reuse). Any CPU later switching back to a retained PCID compares `pcid_gen[slot] != vmspace.tlb_gen` and flushes that PCID (`invpcid` single-context or `CR3` reload with bit 63 clear) before entering user mode, guaranteeing stale cached PCID translations on non-active CPUs can never survive.
+- **`aarch64` Detected ASID Width:** At boot, Groudon reads `ID_AA64MMFR0_EL1.ASIDBits` (`0b0000` → `8`-bit, `0b0010` → `16`-bit), programs `TCR_EL1.AS` (`0` for 8-bit, `1` for 16-bit) and `TCR_EL1.A1 = 0` (`TTBR0_EL1` carries the ASID) identically on BSP and every AP, and sizes the ASID allocator and generation rollover strictly against the detected width (never assuming 16-bit unconditionally).
+
+| Operation | `x86_64` (12-bit PCID + `tlb_gen` + IPI) | `aarch64` (Detected 8/16-bit ASID + Broadcast `tlbi`) |
 |---|---|---|
-| **Small unmap / prot downgrade** (`<= 32` pages) | Local `invlpg` per page + `VEC_TLB_SHOOTDOWN` IPI to `vmspace.active_cpu_mask`; await `ack` before PMM free | `dsb ishst` -> loop `tlbi vae1is, xN` (or `vale1is`) -> `dsb ish` -> `isb` (zero software IPIs) |
-| **Large unmap / `VmSpace` teardown** (`> 32` pages) | `invpcid` single-context (or `CR3` reload) + targeted IPI to `active_cpu_mask`; await `ack` | `dsb ishst` -> `tlbi aside1is, xN` -> `dsb ish` -> `isb` |
-| **PCID / ASID generation rollover** | Global `invpcid` all-contexts + broadcast IPI barrier | Single coordinated `tlbi vmalle1is` -> `dsb ish` -> `isb` |
+| **Small user unmap / prot downgrade** (`<= 32` pages) | Increment `vmspace.tlb_gen`; local `invlpg` per page + `VEC_TLB_SHOOTDOWN` IPI to CPUs currently running `vmspace`; await `ack` before PMM free (non-active CPUs catch up on switch via `pcid_gen != vmspace.tlb_gen`) | `dsb ishst` -> loop `tlbi vae1is, xN` (or `vale1is`) -> `dsb ish` -> `isb` (zero software IPIs) |
+| **Large user unmap / `VmSpace` teardown** (`> 32` pages) | Increment `vmspace.tlb_gen`; `invpcid` single-context (or `CR3` flush) + targeted IPI to CPUs running `vmspace`; await `ack` (non-active CPUs flush on next switch) | `dsb ishst` -> `tlbi aside1is, xN` -> `dsb ish` -> `isb` |
+| **Shared global kernel mapping** (`HHDM` alias split/downgrade, `vmalloc`) | Broadcast `VEC_TLB_SHOOTDOWN` IPI to **all online CPUs** executing global invalidation (`invpcid` type 2 all-contexts including globals, or `CR4.PGE` toggle); synchronously await **every** online CPU's `ack` before frame reuse or attribute/permission transition | `dsb ishst` -> `tlbi vaae1is` (or `tlbi vmalle1is`) -> `dsb ish` -> `isb` |
+| **PCID / ASID generation rollover** | Global `invpcid` type 2 (all contexts) + broadcast IPI barrier to all online CPUs | Single coordinated `tlbi vmalle1is` -> `dsb ish` -> `isb` against detected 8-bit or 16-bit ASID ceiling |
