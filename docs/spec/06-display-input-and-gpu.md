@@ -8,14 +8,18 @@
 
 Groudon splits display ownership into two orthogonal capabilities built strictly on the 12 public object types (`01-architecture-and-objects.md`):
 
-- **`DisplayLease`** (scoped display `Device` handle requiring `RIGHT_MODESET`): grants revocable ownership of physical connectors, CRTCs, planes, and scanout modes. Mode changes use an explicit two-phase atomic contract: `modeset_test` validates timings, formats, and plane constraints without touching hardware, and `modeset_commit` applies atomically or leaves active scanout untouched on error (`ERR_INVAL` / `ERR_UNSUPPORTED` / `ERR_BUSY`). A privileged recovery supervisor holding `RIGHT_CONTROL` on the display `Device` can revoke a wedged `DisplayLease` at any time — advancing the lease epoch (failing stale operations with `ERR_DEVICE_LOST`), quiescing scanout DMA (`03-memory-and-vmm.md`), and blanking or restoring a known-good fallback console mode.
+- **`DisplayLease`** (scoped display `Device` handle requiring `RIGHT_MODESET`): grants revocable ownership of physical connectors, CRTCs, planes, and scanout modes. Mode changes use an explicit two-phase atomic contract via `dev_control` (`05-syscall-abi-ports-and-ipc.md`): `dev_control(dev, DEV_OP_MODESET_TEST, ...)` validates timings, formats, and plane constraints without touching hardware, and `dev_control(dev, DEV_OP_MODESET_COMMIT, ...)` applies atomically or leaves active scanout untouched on error (`ERR_INVAL` / `ERR_UNSUPPORTED` / `ERR_BUSY`). A privileged recovery supervisor holding `RIGHT_CONTROL` on the display `Device` can revoke a wedged `DisplayLease` at any time via `dev_lease_revoke` — advancing the lease epoch (failing stale operations with `ERR_DEVICE_LOST`), quiescing scanout DMA (`03-memory-and-vmm.md`), and blanking or restoring a known-good fallback console mode.
 - **`PresentEndpoint`** (producer ABI): either a direct-scanout `Device` endpoint or a userspace-compositor `ChannelEnd` + `Port` endpoint speaking the **exact same** `Surface`, `PresentReq`, `PresentationFeedback`, `BufferRelease`, and `InputEvent` wire structs. Fullscreen bare-metal apps (Rotom, Regigigas) may hold both a `DisplayLease` and direct `PresentEndpoint`; on a desktop, the compositor holds the `DisplayLease` and issues `PresentEndpoint`s to clients with zero Wayland/X11 pixel protocol tax (any window control channel handles only placement, focus, and resize).
 
 ### 1.1 Wire Structures & Backing Import Contract
 
-`Surface.backing_id` is an endpoint-scoped numeric ID installed via an authorized `present_import_backing(endpoint, backing_handle, modifier_desc)` call accepting a `VmObj` (`RIGHT_READ`) or `DmaBuf` (`RIGHT_READ | RIGHT_DMA`). Non-linear/tiled format modifiers (e.g., linear, DCC, AFBC) are negotiated strictly on backing import and **never** encoded inside `stride_bytes`.
+`Surface.backing_id` is an endpoint-scoped numeric ID installed via `dev_control(endpoint, DEV_OP_PRESENT_IMPORT_BACKING, ...)` on direct-scanout `Device` endpoints (`05-syscall-abi-ports-and-ipc.md`) — or the matching backing-import control frame transferring the handle over `ChannelEnd` for a userspace compositor `PresentEndpoint` — accepting a `VmObj` (`RIGHT_READ`) or `DmaBuf` (`RIGHT_READ | RIGHT_DMA`). Non-linear/tiled format modifiers (e.g., linear, DCC, AFBC) are negotiated strictly on backing import and **never** encoded inside `stride_bytes`.
 
 ```kyogre
+// Display PortEvent.kind extensions (05-syscall-abi-ports-and-ipc.md)
+const PORT_EV_PRESENT_FB:     u16 = 6      // non-terminal PresentationFeedback (credit 1 of 2)
+const PORT_EV_BUF_RELEASE:    u16 = 7      // terminal BufferRelease (credit 2 of 2)
+
 // Surface.format values
 const FMT_ARGB8888_PREMUL: u16 = 1 // sRGB, 0xAARRGGBB word (B,G,R,A LE), R,G,B <= A
 const FMT_XRGB8888:        u16 = 2 // sRGB, opaque (alpha byte ignored)
@@ -47,8 +51,8 @@ assert Surface.SIZE == 32
 
 struct PresentReq {
     surface:        Surface, // +0x00 32-byte Surface descriptor
-    present_id:     u64,     // +0x20 caller-chosen monotonic present cookie
-    damage_ptr:     u64,     // +0x28 optional VA of RectU32[damage_count] hints (0 = full)
+    present_id:     u64,     // +0x20 monotonic present ID (== IoSubmitEntry.req_id for IO_OP_PRESENT)
+    damage_ptr:     u64,     // +0x28 direct: VA of RectU32[damage_count] (0=full); ChannelEnd: 0 (inline)
     damage_count:   u32,     // +0x30 count of damage hint rects (max 16)
     flags:          u32,     // +0x34 PRESENT_* flags
     target_time_ns: u64,     // +0x38 earliest desired latch time in monotonic ns (0 = ASAP)
@@ -74,10 +78,10 @@ assert BufferRelease.SIZE == 24
 ```
 
 - **Pixel & Plane Invariants:** `FMT_ARGB8888_PREMUL` is sRGB-encoded with premultiplied alpha (`R, G, B <= A`). On an opaque primary scanout plane, `FMT_XRGB8888` ignores the top byte and `FMT_ARGB8888_PREMUL` displays as composited over opaque black (`0xFF000000`) when hardware supports alpha-ignore, else returns `ERR_UNSUPPORTED`.
-- **Queueing & Damage Hints:** Default FIFO mode bounds outstanding presents per endpoint (default `3` for double/triple buffering, returning `ERR_AGAIN` when full). `PRESENT_MAILBOX` replaces the latest unlatched queued frame and immediately emits `PF_STATUS_DROPPED` + `BufferRelease` for the superseded frame. Damage rects (`RectU32 { x, y, w, h }`) are **optimization hints only**, never synchronization barriers: the backing must always contain a complete valid frame.
-- **Split Notifications & Buffer-Release Invariant:** Every `PresentReq` produces two distinct `Port` events (`05-syscall-abi-ports-and-ipc.md`):
-  1. **`PresentationFeedback`** reports whether the frame was `LATCHED`, `DROPPED`, or `FAILED`. Backends populate `latch_time_ns` and `refresh_seq` **only when genuinely known** — fabricating vblank timestamps on GOP or VirtIO is strictly forbidden.
-  2. **`BufferRelease`** signals that downstream has finished reading the backing. **Critical invariant:** if scanout is displaying buffer `A`, latching **`B`** releases **`A`** — never `B`. A compositor sampling `A` releases `A` when sampling finishes; promoting `A` to direct scanout retains `A` until scanout retires it upon latching a subsequent buffer.
+- **Queueing, Mailbox Release & Cross-Process Damage Marshaling:** Default FIFO mode bounds outstanding presents per endpoint (default `3` for double/triple buffering, returning `ERR_AGAIN` when full). `PRESENT_MAILBOX` replaces the latest unlatched queued frame and immediately emits `PF_STATUS_DROPPED` for the superseded frame, **and emits `BufferRelease` only after the last downstream reader finishes** — never prematurely if a copy, sample, or scanout read has already started, including during mailbox replacement or `DisplayLease` revocation. Damage rects (`RectU32 { x, y, w, h }`, count `0..16`) are **optimization hints only**, never synchronization barriers: the backing must always contain a complete valid frame. On direct-scanout `Device` endpoints, the kernel snapshots `RectU32[damage_count]` from `damage_ptr` at admission. For a userspace compositor `PresentEndpoint` over `ChannelEnd`, damage rects (`RectU32[0..16]`) are marshaled **inline inside the `ChannelEnd` message immediately following the 64-byte `PresentReq`** (with **`damage_ptr = 0` on the wire** so the compositor never dereferences a client VA), and the compositor replies with `PresentationFeedback` / `BufferRelease` frames over that `ChannelEnd` (signaling the client's bound `Port` via `PORT_EV_READY`).
+- **Two-Credit `Port` Contract & Buffer-Release Invariant:** Every direct-scanout `IO_OP_PRESENT` submission (`05-syscall-abi-ports-and-ipc.md`) binds `PresentReq.present_id == IoSubmitEntry.req_id` and **reserves two `Port` notification credits at admission** (returning `ERR_AGAIN` if fewer than 2 unreserved CQ slots remain):
+  1. **Non-terminal `PORT_EV_PRESENT_FB` (`kind = 6`)** carrying `PresentationFeedback`, reporting whether the frame was `LATCHED`, `DROPPED`, or `FAILED`. Backends populate `latch_time_ns` and `refresh_seq` **only when genuinely known** — fabricating vblank timestamps on GOP or VirtIO is strictly forbidden.
+  2. **Terminal `PORT_EV_BUF_RELEASE` (`kind = 7`)** carrying `BufferRelease`, signaling that the last downstream reader has finished accessing the backing. **Critical invariant:** if scanout is displaying buffer `A`, latching **`B`** releases **`A`** — never `B`. A compositor sampling `A` releases `A` only when sampling finishes; promoting `A` to direct scanout retains `A` until scanout retires it upon latching a subsequent buffer. During mailbox drop or `DisplayLease` revocation, `BufferRelease` is likewise withheld until every in-flight copy, sample, or scanout DMA reader has completed and quiesced.
 
 ### 1.2 Honest Backend Contract Matrix
 
@@ -124,13 +128,22 @@ struct InputEvent {
     mods:    u32, // +0x14 post-transition MOD_* bitmask
     kind:    u16, // +0x18 IN_* event kind
     flags:   u16, // +0x1A kind-specific flags (KEY_*, BTN_*, ABS/REL, FOCUS_*)
-    code:    u32, // +0x1C KEY: (hid_page << 16) | hid_usage / BTN: id / TEXT: count
-    a:       i32, // +0x20 KEY: UTF-32 or 0 / TEXT: scalar0 / MOVE: dx / WHEEL: dx_120 / RESIZE: w
-    b:       i32, // +0x24 TEXT: scalar1 / MOVE: dy / WHEEL: dy_120 / RESIZE: h
+    code:    u32, // +0x1C KEY: (hid_page << 16) | hid_usage / BTN: id / TEXT: count / OVERFLOW: btn_mask
+    a:       i32, // +0x20 KEY: UTF-32 or 0 / TEXT: scalar0 / MOVE: dx / WHEEL: dx_120 / RESIZE: w / OVERFLOW: epoch_lo
+    b:       i32, // +0x24 TEXT: scalar1 / MOVE: dy / WHEEL: dy_120 / RESIZE: h / OVERFLOW: epoch_hi
     c:       i32, // +0x28 TEXT: scalar2 / MOVE: abs_x / RESIZE: scale_milli
     d:       i32, // +0x2C TEXT: scalar3 / MOVE: abs_y / OVERFLOW: dropped_count
 }
 assert InputEvent.SIZE == 48
+
+struct InputOverflowSnapshot {
+    epoch:            u64,    // +0x00 monotonically incremented overflow epoch
+    dropped_count:    u32,    // +0x08 exact count of dropped non-coalesceable events
+    btn_mask:         u32,    // +0x0C currently depressed pointer button bitmask
+    mods:             u32,    // +0x10 current MOD_* modifier bitmask
+    key_bitmap_words: u32[7], // +0x14 224-bit depressed key bitmap (HID Keyboard usages 0..223)
+}
+assert InputOverflowSnapshot.SIZE == 48
 ```
 
 | `kind` | Payload Semantics & Invariants |
@@ -139,11 +152,11 @@ assert InputEvent.SIZE == 48
 | `IN_TEXT` | Committed IME or dead-key compose output (`code` = scalar count `1..4` packed in `a..d`). **Mutually distinct from `IN_KEY`:** whenever text commits via `IN_TEXT`, the originating `IN_KEY` sets `a = 0` so apps never double-insert text. |
 | `IN_POINTER_MOVE` / `BTN` / `WHEEL` | `MOVE` provides relative `(a=dx, b=dy)` and optional absolute `(c=abs_x, d=abs_y)`. `BTN` reports `code` + `DOWN/UP` + `(a=x, b=y)`. `WHEEL` uses 1/120th detent ticks `(a=dx_120, b=dy_120)` for smooth scrolling. |
 | `IN_RESIZE` / `IN_FOCUS` | `RESIZE` delivers `(a=width_px, b=height_px, c=scale_milli)`. `FOCUS` notifies gain/loss so clients clear local transient chords cleanly. |
-| `IN_OVERFLOW_RESET` | Emitted when non-coalesceable events overflow: carries exact `seq` gap (`d = dropped_count`), `code = depressed_buttons_mask`, followed immediately by a state snapshot of currently held keys/buttons. |
+| `IN_OVERFLOW_RESET` | Posted into the input ring's **reserved overflow-reset slot** on non-coalesceable overflow: carries exact `seq`, incremented 64-bit `epoch` (`(b << 32) \| (a as u32)`), `mods`, `code = btn_mask`, and `d = dropped_count`, pausing normal queueing until the client drains the ring and retrieves the 48-byte `InputOverflowSnapshot` via `dev_control(dev, DEV_OP_INPUT_SNAPSHOT, ...)` (acknowledging `epoch`; compositors deliver the same 48-byte `InputOverflowSnapshot` over `ChannelEnd`). |
 
 - **Single Repeat Owner:** Exactly **one** repeat owner exists per input route. For direct-scanout seats (bare-metal Rotom), the kernel boot console owns keymap translation and key repeat. On a desktop, the authorized seat owner (compositor/input daemon) takes exclusive layout, compose/IME, and repeat ownership while suppressing kernel repeat.
-- **Zero Lost Key-Ups & Secure Attention:** Pending `IN_POINTER_MOVE` packets coalesce in-place before any drop can occur. On queue saturation, the kernel emits `IN_OVERFLOW_RESET` with the full depressed-state snapshot — **never silently losing a key-up**. A kernel-reserved **Secure Attention Key (SAK)** chord is intercepted before seat routing to trigger trusted recovery and `DisplayLease` revocation even if userspace hangs.
-- **Immutable System Assets & Typed `sysinfo`:** Boot mounts read-only `Dir` trees at `/sys/fonts` (shipping a guaranteed monospace `.ttf`, e.g., `/sys/fonts/mono.ttf`, so Rotom opens it in one call with zero `fc-match` or directory crawls) and `/sys/keymaps` (compact binary tables). System/display metadata is exposed via capability-gated typed `sysinfo` queries (`05-syscall-abi-ports-and-ipc.md`) rather than exposing raw ACPI/SMBIOS tables or hardware identifiers to unprivileged processes.
+- **Zero Lost Key-Ups, Reserved Overflow Slot & Secure Attention:** Pending `IN_POINTER_MOVE` packets coalesce in-place before any drop can occur. Every input ring reserves **one dedicated overflow-reset slot** (never consumed by normal events): when normal capacity saturates, the kernel atomically posts `IN_OVERFLOW_RESET` with the incremented `epoch` into that reserved slot, pauses normal event queueing while continuing to track authoritative key/button state in-kernel, and resumes clean delivery only after the client drains the ring and invokes `dev_control(dev, DEV_OP_INPUT_SNAPSHOT, ...)` for `epoch` (or acknowledges `epoch` after reading the 48-byte `InputOverflowSnapshot`) — guaranteeing **zero lost key-ups even when the ring is 100% full**. A kernel-reserved **Secure Attention Key (SAK)** chord is intercepted before seat routing to trigger trusted recovery and `DisplayLease` revocation even if userspace hangs.
+- **Immutable System Assets & Capability-Gated `sysinfo`:** Boot mounts read-only `Dir` trees at `/sys/fonts` (shipping a guaranteed monospace `.ttf`, e.g., `/sys/fonts/mono.ttf`, so Rotom opens it in one call with zero `fc-match` or directory crawls) and `/sys/keymaps` (compact binary tables). System/display `sysinfo` metadata is invoked strictly via capability-gated `handle_inspect` / `dev_query` syscalls (`05-syscall-abi-ports-and-ipc.md`) rather than exposing raw ACPI/SMBIOS tables or hardware identifiers to unprivileged processes.
 
 ---
 
@@ -165,14 +178,16 @@ GPUVM/SMMU confines ordinary shader memory loads/stores routed through a context
 2. **Fixed Translation Identity:** hardware-enforced, kernel-bound VMID/PASID/ASID per context so userspace packets cannot retarget GPUVM domains.
 3. **Adversarial Fault & Reset Suite:** passing automated fault-containment tests (infinite loops, invalid GPUVA faults, malformed packets, illegal opcodes) proving deterministic hang recovery without peer corruption (`09-bringup-milestones-and-verification.md`).
 
-Until a target clears all three gates, the kernel exposes only a **small kernel-checked command subset** (typed compute dispatch / copy ops) or a trusted backend. Per `01-architecture-and-objects.md`, the kernel **snapshots all submission metadata** into kernel-private memory before validation (preventing TOCTOU races) and **never** treats userspace compiler output as a security boundary.
+Until a target clears all three gates, the kernel exposes only `GPU_SUB_CHECKED_SUBSET` (typed compute dispatch / copy ops) or a trusted backend. In `GPU_SUB_CHECKED_SUBSET` mode, the kernel **never** validates user bytes in a mutable `DmaBuf` and then lets the GPU fetch them later (which would create a TOCTOU race). Instead, per `01-architecture-and-objects.md`, the kernel **snapshots all submission metadata, copies the bounded checked command stream into kernel-private memory, validates every op and resource reference, and synthesizes hardware packets directly into kernel-owned immutable ring/IB storage** — binding validated `DmaBuf` residency and access permissions for the entire execution lifetime. The kernel **never** treats userspace compiler output as a security boundary.
 
 ### 3.2 Submission, Wait-Fence & Cancellation Contract
 
 ```kyogre
-// GpuSubmitDesc.flags bits
-const GPU_SUB_CHECKED_SUBSET: u32 = 1 << 0 // kernel-validated command subset
+// GpuSubmitDesc.flags bits & admission caps
+const GPU_SUB_CHECKED_SUBSET: u32 = 1 << 0 // kernel-validated command subset (synthesized into immutable kernel IB)
 const GPU_SUB_RAW_PACKETS:    u32 = 1 << 1 // gated raw packet stream (requires passing 3-gate proof)
+const GPU_MAX_USES:           u32 = 64     // hard cap on GpuSubmitDesc.uses_len
+const GPU_MAX_WAIT_FENCES:    u32 = 16     // hard cap on GpuSubmitDesc.wait_fences_len
 
 // GpuBufUse.access bits
 const GPU_USE_READ:  u32 = 1 << 0
@@ -191,18 +206,19 @@ struct GpuSubmitDesc {
     flags:           u32,    // +0x0C GPU_SUB_* flags
     cmd_buf_id:      u64,    // +0x10 imported DmaBuf ID holding command stream
     cmd_offset:      u32,    // +0x18 byte offset within cmd_buf_id
-    cmd_bytes:       u32,    // +0x1C command stream byte length
+    cmd_bytes:       u32,    // +0x1C bounded command stream byte length
     uses_ptr:        u64,    // +0x20 user VA of GpuBufUse[uses_len] residency/access list
     wait_fences_ptr: u64,    // +0x28 user VA of u64[wait_fences_len] prerequisite fence IDs
-    uses_len:        u32,    // +0x30 count of GpuBufUse entries
-    wait_fences_len: u32,    // +0x34 count of prerequisite wait fences
+    uses_len:        u32,    // +0x30 count of GpuBufUse entries (must be <= GPU_MAX_USES = 64)
+    wait_fences_len: u32,    // +0x34 count of prerequisite wait fences (must be <= GPU_MAX_WAIT_FENCES = 16)
     user_data:       u64,    // +0x38 opaque cookie echoed on Port fence completion
 }
 assert GpuSubmitDesc.SIZE == 64
 ```
 
+- **Admission Bounds & Checked-Subset Immutability:** Before copying either user array (`uses_ptr` / `wait_fences_ptr`) via `copy_from_user`, the kernel validates **`uses_len <= 64`** (`GPU_MAX_USES`) and **`wait_fences_len <= 16`** (`GPU_MAX_WAIT_FENCES`), failing synchronously with `ERR_INVAL` if exceeded. In `GPU_SUB_CHECKED_SUBSET` mode, the kernel copies the bounded checked command stream into kernel-private memory, validates every op and `GpuBufUse` reference, synthesizes hardware packets directly into **kernel-owned immutable ring/IB storage**, and binds validated `DmaBuf` residency and read/write permissions across the entire execution lifetime.
 - **Non-Blocking Wait Fences:** Submissions with unready `wait_fences` remain in kernel software dependency queues and **never** occupy or stall a hardware run queue. Hardware submission begins only after every prerequisite fence signals `OK` (if a prerequisite fails, dependent submissions fail immediately with `ERR_CANCELED` or `ERR_DEVICE_LOST`).
-- **Cancellation & Reset Semantics:** `gpu_cancel(ctx, fence_id)` cancels queued work immediately with `ERR_CANCELED` and requests hardware preemption or cooperative dispatch-boundary abort for in-flight work. On watchdog timeout or unrecoverable fault, the kernel resets the offending context/engine, posts `ERR_DEVICE_LOST` to all affected `Port` fences, and quarantines pinned `DmaBuf` pages if hardware fails to quiesce (`03-memory-and-vmm.md`).
+- **Cancellation & Reset Semantics:** Every admitted GPU submission binds `fence_id == IoSubmitEntry.req_id` at admission (`05-syscall-abi-ports-and-ipc.md`). Cancellation is invoked explicitly via `port_cancel(port, fence_id, 0)` or `dev_control(ctx, DEV_OP_GPU_CANCEL, ...)` carrying `fence_id`: queued work cancels immediately with `ERR_CANCELED`, and in-flight work requests hardware preemption or cooperative dispatch-boundary abort (emitting exactly one terminal `PortEvent` with `OK` or `ERR_CANCELED`). On watchdog timeout or unrecoverable fault, the kernel resets the offending context/engine, posts `ERR_DEVICE_LOST` to all affected `Port` fences, and quarantines pinned `DmaBuf` pages if hardware fails to quiesce (`03-memory-and-vmm.md`).
 
 ### 3.3 Phased GPU Bring-Up (`09-bringup-milestones-and-verification.md`)
 
@@ -210,5 +226,5 @@ assert GpuSubmitDesc.SIZE == 64
 | :--- | :--- | :--- |
 | **Phase 1 (QEMU / CI)** | VirtIO-GPU 2D + Kyogre CPU compute backend | Exercises the entire `PresentEndpoint`, `DmaBuf`, `GpuSubmitDesc`, `Port` fence, cancellation, and lifetime ABI with zero GPU silicon |
 | **Phase 2 (First Silicon)** | One fixed AMD RDNA2/RDNA3 compute engine + pinned firmware | Brings up GPUVM + kernel-checked compute dispatch for Regigigas; unlocks `GPU_SUB_RAW_PACKETS` only after passing the 3-part Security Gate |
-| **Phase 3 (Native Display)** | AMD DCN native display engine | Adds direct `DmaBuf` scanout, atomic `modeset_test`/`modeset_commit`, and genuine vblank `PresentationFeedback` |
+| **Phase 3 (Native Display)** | AMD DCN native display engine | Adds direct `DmaBuf` scanout, atomic `DEV_OP_MODESET_TEST`/`DEV_OP_MODESET_COMMIT`, and genuine vblank `PresentationFeedback` |
 | **Phase 4 (SoC Port)** | Qualcomm Adreno A7xx (`aarch64`) | Separate SoC port explicitly splitting **Adreno GPU rendering** from the **SoC display controller scanout** via shared `DmaBuf` + SMMU domains |
