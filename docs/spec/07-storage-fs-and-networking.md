@@ -202,5 +202,5 @@ Applications never touch `NetQueue` handles; they speak framed RPC requests over
 
 | Stage | Target Hardware / Env | Locked Deliverable & Verification Gate |
 | :--- | :--- | :--- |
-| **Stage 1 (`M5` Bring-Up)** | QEMU VirtIO-Net + 2-guest TAP | Static IPv4, ARP, ICMP, UDP, and TCP `listen`/`accept`/`connect` over `ByteStream`; 2-guest QEMU TAP throughput & `netd` crash-restart recovery test. |
-| **Stage 2 (`M6+` Hardening)** | VirtIO-Net + Intel I210 / e1000e / ixgbe | DHCPv4, IPv6/ND, congestion control, PMTU discovery, RSS worker sharding, and adversarial malformed-packet fuzzing against `netd` with bounded memory (`Job` quota). |
+| **Stage 1 (`M6` Bring-Up)** | QEMU VirtIO-Net + 2-guest TAP | Static IPv4, ARP, ICMP, UDP, and TCP `listen`/`accept`/`connect` over `ByteStream`; 2-guest QEMU TAP throughput & `netd` crash-restart recovery test. |
+| **Stage 2 (`M7`–`M8` Hardening)** | VirtIO-Net + Intel I210 / e1000e / ixgbe | DHCPv4, IPv6/ND, congestion control, PMTU discovery, RSS worker sharding, and adversarial malformed-packet fuzzing against `netd` with bounded memory (`Job` quota). |
