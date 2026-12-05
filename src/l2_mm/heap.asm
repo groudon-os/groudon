@@ -1,10 +1,10 @@
-// src/l2_mm/heap.asm — L2 MM: Kernel Arena (std/arena.asm) & Pin-Safe Fixed-Size Slab Pools
+// src/l2_mm/heap.asm — L2 MM: Kernel Arena (std/arena.asm) & Lock-Free Slab Pools (std/slab.asm)
 // Spec: docs/spec/03-memory-and-vmm.md §4, 08-kyogre-toolchain-and-gaps.md §4
-// Note: Reuses freestanding std/arena.asm directly; fixed-size slab pools avoid abi.s5 (r15 pin)
-//       pending sharkkhq/kyogre#38 for std/slab.asm.
+// Note: Emits ONLY slab.text + atom.text + arena.text (NEVER slab.linux).
 
 import "std/types.asm" as stypes
 import "std/arena.asm" as arena
+import "std/slab.asm" as slab
 import "l0/errors.asm" as err
 
 if_arch x86
@@ -13,19 +13,9 @@ end
 
 KSLAB_POOL_COUNT = 4                        // 0=64B, 1=256B, 2=1024B, 3=2048B
 
-struct KSlabPool, layout=c
-    base:      u64
-    endp:      u64
-    freelist:  u64
-    slot_size: u64
-    free_cnt:  u64
-    cap_cnt:   u64
-end
-assert KSlabPool.SIZE == 48
-
 region bss, nobits, align=16
     kern_arena_hdr: reserve u8[stypes.Arena.SIZE]
-    kern_slabs:     reserve u8[KSLAB_POOL_COUNT * KSlabPool.SIZE]
+    kern_slabs:     reserve u8[KSLAB_POOL_COUNT * slab.SlabPool.SIZE]
 end
 
 region text
@@ -90,68 +80,51 @@ end
             ret
         end
 
-    // kslab_init(arg0=pool_idx, arg1=slot_size, arg2=buf_va, arg3=buf_bytes) -> ret0=OK(0) or ERR_INVAL
+    // kslab_init(arg0=pool_idx, arg1=slot_size, arg2=slot_count, arg3=buf_va, arg4=buf_bytes) -> ret0=OK(0) or ERR_INVAL
     align 4
     contract kslab_init
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 128
         stack_net 0
     end
     kslab_init:
         do
-            let idx @ abi.arg0, ssz @ abi.arg1, buf @ abi.arg2, blen @ abi.arg3
-            let pool @ abi.arg4, cur @ abi.arg5, endp @ abi.t0, cnt @ abi.t1, r0 @ abi.ret0
+            let idx @ abi.arg0, ssz @ abi.arg1, scnt @ abi.arg2, buf @ abi.arg3, blen @ abi.arg4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let s_ssz @ abi.s0, s_cnt @ abi.s1, s_buf @ abi.s2, s_len @ abi.s3, s_pool @ abi.s4
+            let r0 @ abi.ret0, t0 @ abi.t0
 
             if idx >=u KSLAB_POOL_COUNT then
                 r0 = err.ERR_INVAL
                 ret
             end
-            if ssz <u 16 then
-                r0 = err.ERR_INVAL
-                ret
-            end
-            if buf == 0 then
-                r0 = err.ERR_INVAL
-                ret
-            end
-            if blen <u ssz then
-                r0 = err.ERR_INVAL
-                ret
-            end
 
-            // pool = &kern_slabs[idx]
-            addr @pool, kern_slabs
-            cnt = KSlabPool.SIZE
-            cnt *= idx
-            pool += cnt
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                s_ssz = ssz
+                s_cnt = scnt
+                s_buf = buf
+                s_len = blen
+                addr @s_pool, kern_slabs
+                t0 = slab.SlabPool.SIZE
+                t0 *= idx
+                s_pool += t0
 
-            endp = buf
-            endp += blen
-            mem64[pool + KSlabPool.base] = buf
-            mem64[pool + KSlabPool.endp] = endp
-            mem64[pool + KSlabPool.slot_size] = ssz
-
-            // Link intrusive freelist through all complete slots [buf .. endp)
-            cur = buf
-            cnt = 0
-            r0 = 0
-            while cur <u endp do
-                idx = cur
-                idx += ssz
-                if idx >u endp then
-                    break
+                // slab_init_buf(pool, buf, buf_len, slot_size, slot_count, flags=0)
+                a0 := s_pool
+                a1 := s_buf
+                a2 := s_len
+                a3 := s_ssz
+                a4 := s_cnt
+                a5 = 0
+                invoke slab.slab_init_buf
+                if r0 ~= slab.SLAB_OK then
+                    r0 = err.ERR_INVAL
+                else
+                    r0 = err.OK
                 end
-                mem64[cur] = r0                         // slot->next = prev_head
-                r0 := cur
-                cur := idx
-                cnt += 1
             end
-            mem64[pool + KSlabPool.freelist] = r0
-            mem64[pool + KSlabPool.free_cnt] = cnt
-            mem64[pool + KSlabPool.cap_cnt] = cnt
-            r0 = err.OK
             ret
         end
 
@@ -160,38 +133,31 @@ end
     contract kslab_alloc
         inputs    abi.arg0
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.ret1, abi.t0, flags
-        stack_max 0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 80
         stack_net 0
     end
     kslab_alloc:
         do
-            let idx @ abi.arg0, pool @ abi.arg1, head @ abi.arg2
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
-
+            let idx @ abi.arg0, pool @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
             if idx >=u KSLAB_POOL_COUNT then
                 r0 = 0
                 r1 = err.ERR_INVAL
                 ret
             end
-            addr @pool, kern_slabs
-            t0 = KSlabPool.SIZE
-            t0 *= idx
-            pool += t0
-
-            head = mem64[pool + KSlabPool.freelist]
-            if head == 0 then
-                r0 = 0
-                r1 = err.ERR_OOM
-                ret
+            frame save abi.lr, align 16
+                t0 = slab.SlabPool.SIZE
+                t0 *= idx
+                addr @pool, kern_slabs
+                pool += t0
+                invoke slab.slab_alloc
+                if r1 ~= slab.SLAB_OK then
+                    r0 = 0
+                    r1 = err.ERR_OOM
+                else
+                    r1 = err.OK
+                end
             end
-            t0 = mem64[head]
-            mem64[pool + KSlabPool.freelist] = t0
-            t0 = mem64[pool + KSlabPool.free_cnt]
-            t0 -= 1
-            mem64[pool + KSlabPool.free_cnt] = t0
-            r0 := head
-            r1 = err.OK
             ret
         end
 
@@ -200,53 +166,29 @@ end
     contract kslab_free
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
-        stack_max 0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 80
         stack_net 0
     end
     kslab_free:
         do
-            let idx @ abi.arg0, ptr @ abi.arg1, pool @ abi.arg2, base_v @ abi.arg3
-            let r0 @ abi.ret0, t0 @ abi.t0
-
+            let idx @ abi.arg0, ptr @ abi.arg1, pool @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0
             if idx >=u KSLAB_POOL_COUNT then
                 r0 = err.ERR_INVAL
                 ret
             end
-            addr @pool, kern_slabs
-            t0 = KSlabPool.SIZE
-            t0 *= idx
-            pool += t0
-
-            base_v = mem64[pool + KSlabPool.base]
-            if ptr <u base_v then
-                r0 = err.ERR_INVAL
-                ret
+            frame save abi.lr, align 16
+                t0 = slab.SlabPool.SIZE
+                t0 *= idx
+                addr @pool, kern_slabs
+                pool += t0
+                invoke slab.slab_free
+                if r0 ~= slab.SLAB_OK then
+                    r0 = err.ERR_INVAL
+                else
+                    r0 = err.OK
+                end
             end
-            t0 = mem64[pool + KSlabPool.endp]
-            if ptr >=u t0 then
-                r0 = err.ERR_INVAL
-                ret
-            end
-            // Verify natural power-of-2 slot alignment: ((ptr - base) & (slot_size - 1)) == 0
-            t0 = mem64[pool + KSlabPool.slot_size]
-            t0 -= 1
-            base_v = mem64[pool + KSlabPool.base]
-            r0 = ptr
-            r0 -= base_v
-            r0 &= t0
-            if r0 ~= 0 then
-                r0 = err.ERR_INVAL
-                ret
-            end
-
-            t0 = mem64[pool + KSlabPool.freelist]
-            mem64[ptr] = t0
-            mem64[pool + KSlabPool.freelist] = ptr
-            t0 = mem64[pool + KSlabPool.free_cnt]
-            t0 += 1
-            mem64[pool + KSlabPool.free_cnt] = t0
-            r0 = err.OK
             ret
         end
 end

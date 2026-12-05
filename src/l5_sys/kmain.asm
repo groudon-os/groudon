@@ -229,11 +229,13 @@ region text
                 if r1 ~= err.OK then
                     goto .mm_fail
                 end
-                movi @a2, typ.GROUDON_HHDM_BASE
-                a2 += r0
+                // 4096 B backing holds 56 x 64 B slots + 56 * 4 B next_table = 3808 B <= 4096 B
+                movi @a3, typ.GROUDON_HHDM_BASE
+                a3 += r0
                 a0 = 0
                 a1 = 64
-                a3 = typ.PAGE_SIZE
+                a2 = 56
+                a4 = typ.PAGE_SIZE
                 invoke heap.kslab_init
                 if r0 ~= err.OK then
                     goto .mm_fail

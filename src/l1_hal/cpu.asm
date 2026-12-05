@@ -327,8 +327,7 @@ end
         do
             if_arch x86
                 pushfq
-                mov rax, qword [rsp]
-                popfq
+                pop rax
                 shr rax, 18
                 and eax, 1
             elseif_arch aarch64

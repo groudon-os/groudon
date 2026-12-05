@@ -13,6 +13,8 @@ end
 pin cpu @ sysv_x64:r15, aapcs64:x28
 
 import "std/arena.asm" as std_arena
+import "std/atomic.asm" as std_atom
+import "std/slab.asm" as std_slab
 import "l0/types.asm" as typ
 import "l1/mmio.asm" as mmio
 import "l1/serial.asm" as serial
@@ -36,6 +38,27 @@ export _start
 region text, exec, align=16
 kernel_rx_start:
 // Architectural entry: calls contract-proven kmain_init, pivots SP onto VM_GUARD_BOTH slot 0, enters ktest_main.
+if_arch aarch64
+    contract _start
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
+        stack_max 640
+        stack_net 0
+        noreturn
+        raw_entry
+    end
+elseif_arch x86
+    contract _start
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
+        stack_max 640
+        stack_net 0
+        noreturn
+        raw_entry
+    end
+end
 _start:
 if_arch x86
     mov rbx, rdi                            // preserve boot_va
@@ -46,7 +69,7 @@ if_arch x86
     lea rcx, [rel kernel_ro_start]
     sub rdx, rcx                            // arg2 = ro_bytes
     call kmain_mod.kmain_init               // -> rax = boot_flags, rdx = bsp_kstack_top (0xfffff00000005000)
-    mov rsp, rdx                            // pivot onto 16 KiB VM_GUARD_BOTH kernel stack
+    mov rsp, rdx // advise:stack-reset
     mov rdi, rbx                            // arg0 = boot_va
     mov rsi, rax                            // arg1 = boot_flags
     call ktest_mod.ktest_main
@@ -63,7 +86,7 @@ elseif_arch aarch64
     add x3, x3, (kernel_ro_start & 0xfff)
     sub x2, x2, x3                          // arg2 = ro_bytes
     bl kmain_mod.kmain_init                 // -> x0 = boot_flags, x1 = bsp_kstack_top
-    mov sp, x1                              // pivot onto 16 KiB VM_GUARD_BOTH kernel stack
+    mov sp, x1 // advise:stack-reset
     mov x1, x0                              // arg1 = boot_flags
     mov x0, x19                             // arg0 = boot_va
     bl ktest_mod.ktest_main
@@ -75,6 +98,8 @@ emit pmm.text
 emit vmm.text
 emit heap.text
 emit std_arena.text
+emit std_atom.text
+emit std_slab.text
 emit serial.text
 emit plat.text
 emit bv.text
