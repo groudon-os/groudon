@@ -6,6 +6,7 @@ import "l0/boot_info.asm" as bi
 import "l1/serial.asm" as serial
 import "l1/platform.asm" as plat
 import "l1/boot_validate.asm" as bv
+import "l1/cpu.asm" as cpu_hal
 
 if_arch x86
     bits 64
@@ -32,7 +33,7 @@ region text
     align 4
     contract kmain_init
         inputs    abi.arg0
-        outputs   abi.ret0
+        outputs   abi.ret0, cpu
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
         stack_max 192
         stack_net 0
@@ -93,6 +94,12 @@ region text
                 if a0:32 ~= bi.UART_KIND_NONE then
                     invoke serial.init
                 end
+
+                // 5. Bring up BSP CpuLocal[0], higher-half GDT/TSS/IST1..3, pinned cpu reg, & G3 defenses
+                a0:32 = mem32[boot + bi.GroudonBootInfo.bsp_hw_id]
+                a1 = 0
+                invoke cpu_hal.cpu_init_bsp
+                invoke cpu_hal.cpu_enable_hardening
 
                 r0 := bflags
             end

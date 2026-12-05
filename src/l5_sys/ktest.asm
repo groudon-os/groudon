@@ -7,6 +7,7 @@ import "l0/boot_info.asm" as bi
 import "l0/trap_types.asm" as tt
 import "l1/serial.asm" as serial
 import "l1/platform.asm" as plat
+import "l1/cpu.asm" as cpu_hal
 
 if_arch x86
     bits 64
@@ -48,6 +49,8 @@ str_ktest_tok:
     byte "--ktest", 0
 name_boot_sanity:
     byte "boot_info_sanity", 0
+name_cpu_hardening:
+    byte "cpu_hardening_audit", 0
 end
 
 region text
@@ -212,7 +215,7 @@ region text
     // ktest_main(arg0=boot_va, arg1=boot_flags) -> noreturn
     align 4
     contract ktest_main
-        inputs    abi.arg0, abi.arg1
+        inputs    abi.arg0, abi.arg1, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, flags
         stack_max 320
@@ -286,6 +289,15 @@ region text
                 addr @a0, name_boot_sanity
                 a2 := sum_p
                 invoke run_one_case
+
+                // Case 2: cpu_hardening_audit (SMEP/SMAP/WP/NXE/AC=0 or SPAN=0/PAN + pinned CpuLocal)
+                if suite == tt.KTEST_SUITE_M1 then
+                    invoke cpu_hal.cpu_audit_hardening
+                    a1 := r0
+                    addr @a0, name_cpu_hardening
+                    a2 := sum_p
+                    invoke run_one_case
+                end
 
                 // Emit final [KTEST-RESULT] PASS|FAIL passed=N failed=M
                 t0:32 = mem32[sum_p + tt.KtestSummary.failed]

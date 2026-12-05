@@ -17,6 +17,7 @@ import "l1/mmio.asm" as mmio
 import "l1/serial.asm" as serial
 import "l1/platform.asm" as plat
 import "l1/boot_validate.asm" as bv
+import "l1/cpu.asm" as cpu_hal
 import "l5/kmain.asm" as kmain_mod
 import "l5/ktest.asm" as ktest_mod
 
@@ -28,7 +29,7 @@ region text, exec, align=16
     contract _start
         inputs    abi.arg0
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
         stack_max 384
         stack_net 0
         noreturn
@@ -51,6 +52,7 @@ emit ktest_mod.text
 emit serial.text
 emit plat.text
 emit bv.text
+emit cpu_hal.text
 emit mmio.text
 end
 
@@ -70,4 +72,5 @@ end
 region bss, write, nobits, align=16
 emit kmain_mod.bss
 emit serial.bss
+emit cpu_hal.bss
 end
