@@ -100,7 +100,7 @@ def main() -> int:
                 print("[QEMU FAIL] --image is required for direct boot", file=sys.stderr)
                 return 1
             if args.arch == "x86_64":
-                cpu = args.cpu or "qemu64,+smep,+smap,+nx,+pcid,+invpcid,+invtsc"
+                cpu = args.cpu or "qemu64,+smep,+smap,+nx"
                 cmd = [
                     "qemu-system-x86_64",
                     "-M", "q35",

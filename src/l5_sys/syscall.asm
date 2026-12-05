@@ -4,7 +4,7 @@
 import "l0/errors.asm" as err
 import "l0/syscalls.asm" as sc
 import "l0/trap_types.asm" as tt
-import "l0/sys_types.asm" as st
+import "l0/lock_types.asm" as lt
 import "l1/traps.asm" as traps
 import "l1/timer.asm" as timer
 import "l3/core.asm" as core
@@ -16,10 +16,10 @@ end
 region rodata
     align 8
 trap_callbacks_tbl:
-    qword syscall_dispatch          // advise:callback st.cb_syscall_fn
-    qword core.core_handle_user_fault // advise:callback st.cb_user_fault_fn
-    qword core.core_sched_resched   // advise:callback st.cb_sched_tick_fn
-    qword core.core_sched_resched   // advise:callback st.cb_sched_tick_fn
+    qword syscall_dispatch          // advise:callback lt.cb_syscall_fn
+    qword core.core_handle_user_fault // advise:callback lt.cb_user_fault_fn
+    qword core.core_sched_resched   // advise:callback lt.cb_sched_tick_fn
+    qword core.core_sched_resched   // advise:callback lt.cb_sched_tick_fn
 end
 
 region text
@@ -43,7 +43,7 @@ region text
         end
 
     // syscall_dispatch(arg0=sys_num, arg1=tf_ptr, cpu) -> (ret0=val, ret1=err)
-    // Matches st.cb_syscall_fn contract cleanly! Extracts wire args (rdi,rsi,rdx,r10,r8,r9 / x0..x5) from tf_ptr.
+    // Matches lt.cb_syscall_fn contract cleanly! Extracts wire args (rdi,rsi,rdx,r10,r8,r9 / x0..x5) from tf_ptr.
     align 4
 if_arch aarch64
     contract syscall_dispatch

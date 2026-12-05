@@ -63,3 +63,75 @@ assert TlbShootdownReq.pages == 0x18
 // ---- Per-CPU Page Magazine Constants (Spec 03 §2) ----
 PAGE_MAG_CAP   = 128
 PAGE_MAG_BATCH = 32
+
+// ---- Verified L1 -> L3/L5 Callback Contracts (zero unproven indirect calls under G0/G1!) ----
+// cb_syscall_fn(arg0=sys_num, arg1=tf_ptr, cpu) -> (ret0=val, ret1=err)
+if_arch aarch64
+contract cb_syscall_fn
+    callback
+    inputs    abi.arg0, abi.arg1, cpu
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+    stack_max 1536
+    stack_net 0
+end
+elseif_arch x86
+contract cb_syscall_fn
+    callback
+    inputs    abi.arg0, abi.arg1, cpu
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 1536
+    stack_net 0
+end
+end
+
+// cb_user_fault_fn(arg0=reason, arg1=fault_addr, arg2=pc, arg3=sp, arg4=arch_code, cpu) -> noreturn or returns
+if_arch aarch64
+contract cb_user_fault_fn
+    callback
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
+    outputs   none
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+    stack_max 512
+    stack_net 0
+end
+elseif_arch x86
+contract cb_user_fault_fn
+    callback
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
+    outputs   none
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 512
+    stack_net 0
+end
+end
+
+// cb_sched_tick_fn(cpu) — called from timer IRQ / need_resched exit to run Job-fair preemption
+if_arch aarch64
+contract cb_sched_tick_fn
+    callback
+    inputs    cpu
+    outputs   none
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+    stack_max 512
+    stack_net 0
+end
+elseif_arch x86
+contract cb_sched_tick_fn
+    callback
+    inputs    cpu
+    outputs   none
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 512
+    stack_net 0
+end
+end
+
+struct TrapCallbacks, layout=c
+    on_syscall:     u64  // advise:callback cb_syscall_fn
+    on_user_fault:  u64  // advise:callback cb_user_fault_fn
+    on_sched_tick:  u64  // advise:callback cb_sched_tick_fn
+    on_resched:     u64  // advise:callback cb_sched_tick_fn
+end
+assert TrapCallbacks.SIZE == 32

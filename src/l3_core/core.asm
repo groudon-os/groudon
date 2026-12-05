@@ -281,6 +281,7 @@ region text
                     mem32[p + st.ThreadObj.is_user] = t0:32
                     t0 = 1
                     mem32[p + st.ThreadObj.in_use] = t0:32
+                    mem32[p + st.ThreadObj.on_cpu] = t0:32
 
                     // Bind cpu_idle_tid[i] = i, cpu_cur_tid[i] = i
                     addr @t0, cpu_idle_tid
@@ -1412,10 +1413,10 @@ region text
         end
 
     // ---- Scheduler Core: Job-Fair Preemptive SMP Selection & Context Switch ----
-    // core_sched_finish_switch(cpu) — called immediately after sched_switch_ctx (on both resumed & fresh threads)
+    // core_sched_finish_switch(arg0=saved_irq, cpu) — releases sched_lock with caller's OWN saved IRQ state
     align 4
     contract core_sched_finish_switch
-        inputs    cpu
+        inputs    abi.arg0, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
         stack_max 64
@@ -1423,11 +1424,9 @@ region text
     end
     core_sched_finish_switch:
         do
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
+            let in_irq @ abi.arg0, a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
             frame save abi.lr, align 16
-                t0:32 = mem32[cpu + tt.CpuLocal.cpu_id]
-                addr @t1, cpu_sched_irq
-                a1 = mem64[t1 + t0 * 8]
+                a1 := in_irq
                 addr @a0, sched_lock
                 a2 = lt.LOCK_RANK_RUNQUEUE
                 invoke lck.lock_release
@@ -1459,7 +1458,8 @@ end
     core_user_thread_trampoline:
         do
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, t0 @ abi.t0, t1 @ abi.t1
-            // Release sched_lock held across sched_switch_ctx, then jump cleanly into Ring 3 / EL0!
+            // Release sched_lock held across sched_switch_ctx (IF=0 until enter_user_first iretq/eret!)
+            a0 = 0
             invoke core_sched_finish_switch
             t0:32 = mem32[cpu + tt.CpuLocal.cpu_id]
             addr @t1, cpu_cur_tid
@@ -1505,7 +1505,7 @@ end
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(prev_ptr: u64, next_ptr: u64, best_tvr: u64, cpu_bit: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(prev_ptr: u64, next_ptr: u64, best_tvr: u64, cpu_bit: u64, saved_irq: u64), align 16
 
                 // Skip if scheduler not yet started (during M1/M3 early boot)
                 addr @t0, core_sched_active
@@ -1520,9 +1520,8 @@ end
                 addr @a0, sched_lock
                 a1 = lt.LOCK_RANK_RUNQUEUE
                 invoke lck.lock_take
+                mem64[stack + frame.saved_irq] = r0
                 cid:32 = mem32[cpu + tt.CpuLocal.cpu_id]
-                addr @t0, cpu_sched_irq
-                mem64[t0 + cid * 8] = r0
 
                 t0 = 0
                 mem32[cpu + tt.CpuLocal.need_resched] = t0:32
@@ -1571,9 +1570,10 @@ end
                             movi @t1, st.BASE_WEIGHT
                             a3 *= t1
                             if_arch x86
+                                mov rcx, @a2
                                 mov rax, @a3
                                 xor edx, edx
-                                div @a2
+                                div rcx
                                 mov @a3, rax
                             elseif_arch aarch64
                                 udiv @a3, @a3, @a2
@@ -1654,6 +1654,13 @@ end
                     if t1:32 == 0 then
                         goto .next_scan
                     end
+                    // Never pick a thread still active on another CPU's stack!
+                    if a0 ~= prev_tid then
+                        t1:32 = mem32[t0 + st.ThreadObj.on_cpu]
+                        if t1:32 ~= 0 then
+                            goto .next_scan
+                        end
+                    end
                     // Check thread & job CPU affinity mask
                     a1 = mem64[t0 + st.ThreadObj.cpu_mask]
                     a2:32 = mem32[t0 + st.ThreadObj.job_idx]
@@ -1704,12 +1711,20 @@ end
 
                 // If same thread wins, just release sched_lock and return!
                 if next_tid == prev_tid then
+                    a0 = mem64[stack + frame.saved_irq]
                     invoke core_sched_finish_switch
                     goto .done
                 end
 
-                // 4. Eager FPU save (prev) -> VmSpace root switch -> Eager FPU restore (next) -> sched_switch_ctx
+                // 4. Mark prev off-CPU and next on-CPU under sched_lock (held across sched_switch_ctx!)
                 a1 = mem64[stack + frame.prev_ptr]
+                t0 = 0
+                mem32[a1 + st.ThreadObj.on_cpu] = t0:32
+                a2 = mem64[stack + frame.next_ptr]
+                t0 = 1
+                mem32[a2 + st.ThreadObj.on_cpu] = t0:32
+
+                // Eager FPU save (prev) -> VmSpace root switch -> Eager FPU restore (next) -> sched_switch_ctx
                 t0:32 = mem32[a1 + st.ThreadObj.is_user]
                 if t0:32 ~= 0 then
                     a0 = mem64[a1 + st.ThreadObj.fpu_va]
@@ -1756,6 +1771,7 @@ end
                     ldp x24, x25, [sp], 48
                 end
 
+                a0 = mem64[stack + frame.saved_irq]
                 invoke core_sched_finish_switch
             .done:
             end
@@ -1795,6 +1811,7 @@ end
                     goto .ap_sched_done
                 end
                 invoke core_sched_resched
+                invoke cpu_hal.irq_enable
                 invoke timer.timer_wait_irq
                 goto .ap_sched_loop
             .ap_sched_done:
@@ -1844,6 +1861,7 @@ end
                     goto .pid1_done
                 end
                 invoke core_sched_resched
+                invoke cpu_hal.irq_enable
                 invoke timer.timer_wait_irq
                 goto .bsp_loop
 
@@ -1969,8 +1987,8 @@ end
                     t1 = mem64[stack + frame.sp_s]
                     mem64[a0 + tt.FaultRecord.sp] = t1
                     t1 = tid
-                    movi @t0, st.ThreadObj.SIZE
-                    t1 *= t0
+                    movi @a1, st.ThreadObj.SIZE
+                    t1 *= a1
                     addr @a1, threads_pool
                     t1 += a1
                     t1 = mem64[t1 + st.ThreadObj.id]
@@ -2145,6 +2163,12 @@ end
                 a0 := ktop
                 addr @a1, core_user_thread_trampoline
                 invoke ctx_hal.sched_prepare_kstack
+                // Recompute t0 (clobbered by sched_prepare_kstack!)
+                t0 = tid
+                movi @t1, st.ThreadObj.SIZE
+                t0 *= t1
+                addr @t1, threads_pool
+                t0 += t1
                 mem64[t0 + st.ThreadObj.saved_sp] = r0
 
                 a0 = mem64[stack + frame.pc_s]
@@ -2182,6 +2206,8 @@ end
                 a0 = 1
                 mem32[t0 + st.ThreadObj.is_user] = a0:32
                 mem32[t0 + st.ThreadObj.in_use] = a0:32
+                a0 = 0
+                mem32[t0 + st.ThreadObj.on_cpu] = a0:32
 
                 a0 = mem64[stack + frame.run_s]
                 if a0 ~= 0 then
@@ -3903,7 +3929,7 @@ end
                 a2 = mem64[stack + frame.gbuf_len]
                 a3 = mem64[t0 + st.ProcSpawnDesc.entry_arg]
                 a4 = mem64[t0 + st.ProcSpawnDesc.stack_bytes]
-                a5:32 = mem32[t0 + st.ProcSpawnDesc.flags]
+                a5 = st.SPAWN_SUSPENDED                 // hold child suspended until HandleGrant[] finishes!
                 invoke core_spawn_from_gex_buf
                 child_p := r0
                 mem64[stack + frame.err_s] = r1
@@ -3976,6 +4002,27 @@ end
                 invoke core_handle_alloc_locked
                 mem64[stack + frame.out_h] = r0
                 mem64[stack + frame.err_s] = r1
+
+                // Publish child runnable ONLY AFTER all HandleGrant[] entries are installed!
+                addr @t0, spawn_desc_buf
+                t1:32 = mem32[t0 + st.ProcSpawnDesc.flags]
+                t1 &= st.SPAWN_SUSPENDED
+                if t1 == 0 then
+                    t0 = child_p
+                    movi @t1, st.ProcObj.SIZE
+                    t0 *= t1
+                    addr @t1, procs_pool
+                    t0 += t1
+                    t1 = st.PROC_ALIVE
+                    mem32[t0 + st.ProcObj.state] = t1:32
+                    t1:32 = mem32[t0 + st.ProcObj.main_tid]
+                    movi @t0, st.ThreadObj.SIZE
+                    t1 *= t0
+                    addr @t0, threads_pool
+                    t1 += t0
+                    t0 = st.THREAD_RUNNABLE
+                    mem32[t1 + st.ThreadObj.state] = t0:32
+                end
 
                 addr @a0, core_lock
                 a1 := saved

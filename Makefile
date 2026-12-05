@@ -16,14 +16,20 @@ UEFI_X64     := $(BUILD_DIR)/BOOTX64.EFI
 UEFI_ARM64   := $(BUILD_DIR)/BOOTAA64.EFI
 ESP_X64      := $(BUILD_DIR)/esp-x64
 ESP_ARM64    := $(BUILD_DIR)/esp-arm64
+KEEPER_X64   := $(BUILD_DIR)/x64/keeper.gex
+KEEPER_ARM64 := $(BUILD_DIR)/arm64/keeper.gex
+M4CHK_X64    := $(BUILD_DIR)/x64/m4_check.gex
+M4CHK_ARM64  := $(BUILD_DIR)/arm64/m4_check.gex
+INITRD_X64   := $(BUILD_DIR)/initrd-x64.img
+INITRD_ARM64 := $(BUILD_DIR)/initrd-arm64.img
 OVMF_CODE    ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS    ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 AAVMF_CODE   ?= /usr/share/AAVMF/AAVMF_CODE.fd
 AAVMF_VARS   ?= /usr/share/AAVMF/AAVMF_VARS.fd
 
-.PHONY: all kernel direct uefi check lint wx test-m0 test-m0-neg test-m1 test-m2 test-m3 clean
+.PHONY: all kernel direct uefi user initrd check lint wx test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 clean
 
-all: kernel direct uefi
+all: kernel direct uefi initrd
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -65,6 +71,37 @@ $(UEFI_X64): boot/uefi/x86_64.asm boot/uefi/uefi_common.asm boot/common/gex_load
 $(UEFI_ARM64): boot/uefi/aarch64.asm boot/uefi/uefi_common.asm boot/common/gex_load.asm boot/common/boot_pt.asm | $(BUILD_DIR)
 	$(KYOGRE) build --target aapcs64 --emit bin \
 		-o $@ -m $(BUILD_DIR)/BOOTAA64.map -d $(BUILD_DIR)/BOOTAA64.d $<
+
+# ---- Ring-3/EL0 PIC GEX1 Userspace Binaries & GRD1 Initrd Archives ----
+user: $(KEEPER_X64) $(KEEPER_ARM64) $(M4CHK_X64) $(M4CHK_ARM64)
+
+$(KEEPER_X64): user/keeper/keeper.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/x64
+	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+
+$(KEEPER_ARM64): user/keeper/keeper.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/arm64
+	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+
+$(M4CHK_X64): user/tests/m4_check.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/x64
+	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+
+$(M4CHK_ARM64): user/tests/m4_check.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/arm64
+	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+
+initrd: $(INITRD_X64) $(INITRD_ARM64)
+
+$(INITRD_X64): $(KEEPER_X64) $(M4CHK_X64) user/boot.plan tools/mkinitrd.py
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(KEEPER_X64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
+	$(PYTHON) tools/mkinitrd.py -o $@ keeper.gex=$(KEEPER_X64) m4_check.gex=$(M4CHK_X64) boot.plan=user/boot.plan
+
+$(INITRD_ARM64): $(KEEPER_ARM64) $(M4CHK_ARM64) user/boot.plan tools/mkinitrd.py
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(KEEPER_ARM64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
+	$(PYTHON) tools/mkinitrd.py -o $@ keeper.gex=$(KEEPER_ARM64) m4_check.gex=$(M4CHK_ARM64) boot.plan=user/boot.plan
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -135,6 +172,26 @@ test-m3: check direct
 			--append=--ktest=m3 --expect "[KTEST-RESULT] PASS passed=12 failed=0"; \
 	else \
 		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5 static & SMP contract proofs PASSED (runtime skipped)"; \
+	fi
+
+# ---- Milestone M4: Ring-3/EL0 PID 1 keeper, Job-Fair SMP Sched, Futex, SysPage & B3 FaultRecord ----
+test-m4: check direct uefi initrd
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --initrd $(INITRD_X64) --smp 4 --mem 256M --timeout 20 \
+		--append=--ktest=m4 --expect "[KTEST-RESULT] PASS passed=8 failed=0"
+	@rm -rf $(ESP_X64) && mkdir -p $(ESP_X64)/EFI/BOOT
+	@cp $(UEFI_X64) $(ESP_X64)/EFI/BOOT/BOOTX64.EFI
+	@cp $(KERNEL_X64) $(ESP_X64)/groudon.gex
+	@cp $(INITRD_X64) $(ESP_X64)/initrd.lz4
+	@printf '%s\n' '--ktest=m4' > $(ESP_X64)/cmdline.txt
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --uefi --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) \
+		--esp $(ESP_X64) --smp 4 --mem 256M --timeout 25 --expect "[KTEST-RESULT] PASS passed=8 failed=0"
+	@if command -v $(QEMU_ARM64) >/dev/null 2>&1; then \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --initrd $(INITRD_ARM64) --cpu max --smp 4 --mem 256M --timeout 20 \
+			--append=--ktest=m4 --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --initrd $(INITRD_ARM64) --cpu cortex-a72 --smp 4 --mem 256M --timeout 20 \
+			--append=--ktest=m4 --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
+	else \
+		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5, keeper.gex, m4_check.gex & initrd-arm64.img proofs PASSED (runtime skipped)"; \
 	fi
 
 clean:

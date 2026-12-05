@@ -334,15 +334,15 @@ end
                         addr @tbl, trap_cb_ptr
                         tbl = mem64[tbl]
                         if tbl ~= 0 then
-                            t0 = mem64[tbl + st.TrapCallbacks.on_sched_tick]
+                            t0 = mem64[tbl + lt.TrapCallbacks.on_sched_tick]
                             if t0 ~= 0 then
                                 if_arch x86
                                     push rbp
-                                    call @t0 // advise:contract st.cb_sched_tick_fn
+                                    call @t0 // advise:contract lt.cb_sched_tick_fn
                                     pop rbp
                                 elseif_arch aarch64
                                     stp x29, x30, [sp, -16]!
-                                    blr @t0 // advise:contract st.cb_sched_tick_fn
+                                    blr @t0 // advise:contract lt.cb_sched_tick_fn
                                     ldp x29, x30, [sp], 16
                                 end
                             end
@@ -372,7 +372,7 @@ end
                 addr @tbl, trap_cb_ptr
                 tbl = mem64[tbl]
                 if tbl ~= 0 then
-                    t1 = mem64[tbl + st.TrapCallbacks.on_user_fault]
+                    t1 = mem64[tbl + lt.TrapCallbacks.on_user_fault]
                     if t1 ~= 0 then
                         if_arch x86
                             // Translate x86_64 vector -> FaultRecord.reason
@@ -411,7 +411,7 @@ end
                             shl r8, 32
                             or r8, qword [r9 + tt.TrapFrameX64.err_code]
                             push rbp
-                            call @t1 // advise:contract st.cb_user_fault_fn
+                            call @t1 // advise:contract lt.cb_user_fault_fn
                             pop rbp
                             ret
                         elseif_arch aarch64
@@ -448,7 +448,7 @@ end
                             ldr x2, [x5, tt.TrapFrameArm64.elr_el1]
                             ldr x3, [x5, tt.TrapFrameArm64.sp_el0]
                             stp x29, x30, [sp, -16]!
-                            blr @t1 // advise:contract st.cb_user_fault_fn
+                            blr @t1 // advise:contract lt.cb_user_fault_fn
                             ldp x29, x30, [sp], 16
                             ret
                         end
@@ -650,12 +650,12 @@ if_arch x86
         mov r11, qword [r11]
         test r11, r11
         jz .x64_sys_nosys
-        mov r11, qword [r11 + st.TrapCallbacks.on_syscall]
+        mov r11, qword [r11 + lt.TrapCallbacks.on_syscall]
         test r11, r11
         jz .x64_sys_nosys
         mov rdi, qword [rsp + tt.TrapFrameX64.rax]
         mov rsi, rsp
-        call r11 // advise:contract st.cb_syscall_fn
+        call r11 // advise:contract lt.cb_syscall_fn
         mov qword [rsp + tt.TrapFrameX64.rax], rax
         mov qword [rsp + tt.TrapFrameX64.rdx], rdx
         jmp .x64_sys_exit
@@ -675,10 +675,10 @@ if_arch x86
         mov r11, qword [r11]
         test r11, r11
         jz .x64_sys_canon
-        mov r11, qword [r11 + st.TrapCallbacks.on_resched]
+        mov r11, qword [r11 + lt.TrapCallbacks.on_resched]
         test r11, r11
         jz .x64_sys_canon
-        call r11 // advise:contract st.cb_sched_tick_fn
+        call r11 // advise:contract lt.cb_sched_tick_fn
         cli
 
     .x64_sys_canon:
@@ -726,7 +726,7 @@ if_arch x86
         mov r11, qword [r11]
         test r11, r11
         jz .x64_sys_halt
-        mov r11, qword [r11 + st.TrapCallbacks.on_user_fault]
+        mov r11, qword [r11 + lt.TrapCallbacks.on_user_fault]
         test r11, r11
         jz .x64_sys_halt
         mov edi, tt.FAULT_GENERAL
@@ -734,7 +734,7 @@ if_arch x86
         mov rdx, qword [rsp + tt.TrapFrameX64.rip]
         mov rcx, qword [rsp + tt.TrapFrameX64.rsp]
         xor r8d, r8d
-        call r11 // advise:contract st.cb_user_fault_fn
+        call r11 // advise:contract lt.cb_user_fault_fn
     .x64_sys_halt:
         hlt
         jmp .x64_sys_halt
@@ -994,11 +994,11 @@ end
         add x9, x9, (trap_cb_ptr & 0xfff)
         ldr x9, [x9]
         cbz x9, .a64_sys_nosys
-        ldr x9, [x9, st.TrapCallbacks.on_syscall]
+        ldr x9, [x9, lt.TrapCallbacks.on_syscall]
         cbz x9, .a64_sys_nosys
         ldr x0, [sp, 64]                                // x8 = sys_num
         mov x1, sp                                      // tf_ptr
-        blr x9 // advise:contract st.cb_syscall_fn
+        blr x9 // advise:contract lt.cb_syscall_fn
         stp x0, x1, [sp, 0]                             // return tuple (ret0=x0, ret1=x1)
         b .a64_el0_ret
 
@@ -1024,9 +1024,9 @@ end
         add x9, x9, (trap_cb_ptr & 0xfff)
         ldr x9, [x9]
         cbz x9, a64_trap_ret
-        ldr x9, [x9, st.TrapCallbacks.on_resched]
+        ldr x9, [x9, lt.TrapCallbacks.on_resched]
         cbz x9, a64_trap_ret
-        blr x9 // advise:contract st.cb_sched_tick_fn
+        blr x9 // advise:contract lt.cb_sched_tick_fn
         msr daifset, 0xf
         b a64_trap_ret
 

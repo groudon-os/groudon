@@ -464,9 +464,9 @@ end
                     t0 = mem64[t0]
                     if t0 ~= 0 then
                         if_arch x86
-                            call @t0 // advise:contract st.cb_sched_tick_fn
+                            call @t0 // advise:contract lt.cb_sched_tick_fn
                         elseif_arch aarch64
-                            blr @t0 // advise:contract st.cb_sched_tick_fn
+                            blr @t0 // advise:contract lt.cb_sched_tick_fn
                         end
                     end
                 end
