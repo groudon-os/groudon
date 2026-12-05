@@ -2260,6 +2260,12 @@ end
                 flg = in_f
                 invoke core.core_cur_proc_job_idx
                 pidx := r0
+                // Confinement: only PID 1 (overseer) may open raw hardware devices directly!
+                if pidx ~= 1 then
+                    r0 = 0
+                    r1 = err.ERR_ACCESS
+                    goto .done
+                end
 
                 addr @a0, dev_lock
                 a1 = lt.LOCK_RANK_PROC

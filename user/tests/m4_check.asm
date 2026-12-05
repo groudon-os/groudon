@@ -140,14 +140,20 @@ _start:
             invoke usys.u_syscall5
         end
 
-        // Mode 12: M6 B5 permanent-wedge DMA child (Slot 4 = Control ChannelEnd)
-        // Opens DEV_KIND_BLK, pins 8 KiB DmaBuf, sets FI_WEDGE=2 permanent, sends "rdy", yields until proc_kill!
+        // Mode 12: M6 B5 permanent-wedge DMA child (Slot 4 = Control ChannelEnd, Slot 5 = granted BLK Device!)
+        // First verifies confinement (direct SYS_DEV_OPEN -> ERR_ACCESS), then pins 8 KiB DmaBuf on Slot 5, sets FI_WEDGE=2!
         if mode == 12 then
             a0 = sc.SYS_DEV_OPEN
             a1 = devt.DEV_KIND_BLK
             a2 = 0
             invoke usys.u_syscall5
-            shm := r0                                   // blk_h
+            t1 = err.ERR_ACCESS
+            if r1 ~= t1 then
+                a0 = sc.SYS_PROC_EXIT
+                a1 = 99
+                invoke usys.u_syscall5
+            end
+            movi @shm, ((1 << 16) | 5)                  // Slot 5 = granted BLK Device!
 
             a0 = sc.SYS_VMOBJ_CREATE
             movi @a1, H_SELF_JOB

@@ -3544,6 +3544,12 @@ _start:
                 // -------------------------------------------------------------
                 // M6 TEST 7/7: B5 Permanent Wedge Quarantine on proc_kill!
                 // -------------------------------------------------------------
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_BLK
+                a2 = 0
+                invoke usys.u_syscall5
+                r_d := r0                               // blk_h -> granted to Mode 12 in Slot 5!
+
                 a0 = sc.SYS_CHAN_CREATE
                 movi @a1, H_ROOT_JOB
                 a2 = 4
@@ -3565,10 +3571,21 @@ _start:
                 t1 = 0
                 mem32[t0 + st.HandleGrant.pad] = t1:32
 
+                t0 += st.HandleGrant.SIZE
+                mem64[t0 + st.HandleGrant.src_handle] = r_d
+                t1 = 5
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
                 addr @t0, desc_buf
                 addr @t1, grants_buf
                 mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
-                t1 = 1
+                t1 = 2
                 mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
                 t1 = 0
                 mem32[t0 + st.ProcSpawnDesc.flags] = t1:32

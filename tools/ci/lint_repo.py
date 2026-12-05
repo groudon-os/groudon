@@ -35,10 +35,10 @@ LOC_BUDGETS = {
     "boot": 2700,
     "src/l0_abi": 1200,
     "src/l1_hal": 4800,
-    "src/l2_mm": 3500,
-    "src/l3_core": 9550,
-    "src/l4_dev": 6350,
-    "src/l5_sys+spine": 1900,
+    "src/l2_mm": 3400,
+    "src/l3_core": 9730,
+    "src/l4_dev": 6320,
+    "src/l5_sys+spine": 1850,
 }
 TOTAL_LOC_BUDGET = 30000
 

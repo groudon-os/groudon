@@ -286,8 +286,10 @@ run: direct initrd
 		-device virtio-blk-pci,drive=gfs0,disable-legacy=on \
 		-object rng-random,id=rng0,filename=/dev/urandom \
 		-device virtio-rng-pci,rng=rng0,disable-legacy=on \
+		-netdev user,id=net0 \
+		-device virtio-net-pci,netdev=net0,disable-legacy=on \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-		-serial mon:stdio -display none -no-reboot
+		-echr 0x1e -serial mon:stdio -display none -no-reboot
 
 clean:
 	rm -rf $(BUILD_DIR)

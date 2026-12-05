@@ -1000,9 +1000,13 @@ end
                     goto .done
                 end
 
-                // Pre-wire PID 1 grants: Slot 3 = m4_check.gex sealed VmObj, Slot 4 = Console Stream
+                // Pre-wire PID 1 grants: Slot 3 = sealed child GEX, Slot 4 = Console Stream, Slot 5 = RO initrd VmObj!
                 a0 := cva
                 a1 := clen
+                a2 = mem64[boot + bi.GroudonBootInfo.initrd_phys]
+                movi @a3, typ.GROUDON_HHDM_BASE
+                a2 += a3
+                a3 = mem64[boot + bi.GroudonBootInfo.initrd_size]
                 invoke core.core_grant_pid1_boot_handles
                 if r0 ~= err.OK then
                     goto .done
