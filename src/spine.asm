@@ -12,6 +12,7 @@ end
 // Image-wide CpuLocal register pin (statically enforced across whole image & native arms)
 pin cpu @ sysv_x64:r15, aapcs64:x28
 
+import "std/arena.asm" as std_arena
 import "l0/types.asm" as typ
 import "l1/mmio.asm" as mmio
 import "l1/serial.asm" as serial
@@ -23,6 +24,7 @@ import "l1/traps.asm" as traps
 import "l1/tlb.asm" as tlb
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
+import "l2/heap.asm" as heap
 import "l5/kmain.asm" as kmain_mod
 import "l5/ktest.asm" as ktest_mod
 
@@ -70,6 +72,8 @@ emit kmain_mod.text
 emit ktest_mod.text
 emit pmm.text
 emit vmm.text
+emit heap.text
+emit std_arena.text
 emit serial.text
 emit plat.text
 emit bv.text
@@ -103,4 +107,5 @@ emit cpu_hal.bss
 emit traps.bss
 emit pmm.bss
 emit vmm.bss
+emit heap.bss
 end

@@ -13,6 +13,7 @@ import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
+import "l2/heap.asm" as heap
 
 if_arch x86
     bits 64
@@ -62,6 +63,8 @@ name_pmm_buddy:
     byte "pmm_buddy_coalesce_and_errors", 0
 name_vmm_audit:
     byte "vmm_wx_hhdm_and_guard_both", 0
+name_heap_slab:
+    byte "heap_slab_and_arena", 0
 end
 
 region text
@@ -463,6 +466,117 @@ region text
             ret
         end
 
+    // test_heap_slab_and_arena() -> ret0=OK(0) or ERR_INVAL
+    align 4
+if_arch aarch64
+    contract test_heap_slab_and_arena
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, flags
+        stack_max 96
+        stack_net 0
+    end
+elseif_arch x86
+    contract test_heap_slab_and_arena
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, flags
+        stack_max 96
+        stack_net 0
+    end
+end
+    test_heap_slab_and_arena:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1
+            let p0 @ abi.s0, p1 @ abi.s1, res @ abi.s2, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                res = err.ERR_INVAL
+
+                // 1. Arena allocation (128 bytes, 64-byte aligned) + write/readback
+                a0 = 128
+                a1 = 64
+                invoke heap.karena_alloc
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                t0 = r0
+                t0 &= 63
+                if t0 ~= 0 then
+                    goto .done
+                end
+                movi @t0, 0x1122334455667788
+                mem64[r0] = t0
+                a0 = mem64[r0]
+                if a0 ~= t0 then
+                    goto .done
+                end
+
+                // 2. Slab 64 B pool: allocate 2 distinct slots, write/readback, reject misaligned free, free & reuse
+                a0 = 0
+                invoke heap.kslab_alloc
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                p0 := r0
+                a0 = 0
+                invoke heap.kslab_alloc
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                p1 := r0
+                if p0 == p1 then
+                    goto .done
+                end
+                movi @t0, 0xdeadbeefcafebabe
+                mem64[p0] = t0
+                mem64[p1] = t0
+
+                // Misaligned free MUST return ERR_INVAL
+                a0 = 0
+                a1 = p0
+                a1 += 8
+                invoke heap.kslab_free
+                a1 = err.ERR_INVAL
+                if r0 ~= a1 then
+                    goto .done
+                end
+
+                // Valid frees + reuse
+                a0 = 0
+                a1 := p0
+                invoke heap.kslab_free
+                if r0 ~= err.OK then
+                    goto .done
+                end
+                a0 = 0
+                a1 := p1
+                invoke heap.kslab_free
+                if r0 ~= err.OK then
+                    goto .done
+                end
+                a0 = 0
+                invoke heap.kslab_alloc
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                if r0 ~= p1 then
+                    goto .done
+                end
+                a0 = 0
+                a1 := r0
+                invoke heap.kslab_free
+                if r0 ~= err.OK then
+                    goto .done
+                end
+
+                res = err.OK
+            .done:
+                r0 := res
+            end
+            ret
+        end
+
     // run_one_case(arg0=name_cstr, arg1=err_code, arg2=summary_ptr)
     // Logs structured `[KTEST] PASS|FAIL <name> err=<i32> us=0` and updates KtestSummary.
     align 4
@@ -518,6 +632,16 @@ region text
 
     // ktest_main(arg0=boot_va, arg1=boot_flags) -> noreturn
     align 4
+if_arch aarch64
+    contract ktest_main
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, flags
+        stack_max 512
+        stack_net 0
+        noreturn
+    end
+elseif_arch x86
     contract ktest_main
         inputs    abi.arg0, abi.arg1, cpu
         outputs   none
@@ -526,6 +650,7 @@ region text
         stack_net 0
         noreturn
     end
+end
     ktest_main:
         do
             let in_boot @ abi.arg0, in_flags @ abi.arg1
@@ -621,6 +746,13 @@ region text
                     invoke test_vmm_audit
                     a1 := r0
                     addr @a0, name_vmm_audit
+                    a2 := sum_p
+                    invoke run_one_case
+
+                    // Case 6: heap_slab_and_arena (std/arena.asm + pin-safe fixed slab pools)
+                    invoke test_heap_slab_and_arena
+                    a1 := r0
+                    addr @a0, name_heap_slab
                     a2 := sum_p
                     invoke run_one_case
                 end

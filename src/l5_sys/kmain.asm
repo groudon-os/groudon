@@ -12,6 +12,7 @@ import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
+import "l2/heap.asm" as heap
 
 if_arch x86
     bits 64
@@ -203,6 +204,34 @@ region text
                 bbase := r0                             // bsp_kstack_top = 0xfffff00000005000
                 a0 := bbase
                 invoke cpu_hal.cpu_set_kstack_top
+
+                // 11. Initialize kernel scratch arena (std/arena.asm) & 64 B slab pool over HHDM PMM pages
+                a0 = 0
+                a1 = 1
+                invoke pmm.pmm_alloc_order
+                if r1 ~= err.OK then
+                    goto .mm_fail
+                end
+                movi @a0, typ.GROUDON_HHDM_BASE
+                a0 += r0
+                a1 = typ.PAGE_SIZE
+                invoke heap.karena_init
+
+                a0 = 0
+                a1 = 1
+                invoke pmm.pmm_alloc_order
+                if r1 ~= err.OK then
+                    goto .mm_fail
+                end
+                movi @a2, typ.GROUDON_HHDM_BASE
+                a2 += r0
+                a0 = 0
+                a1 = 64
+                a3 = typ.PAGE_SIZE
+                invoke heap.kslab_init
+                if r0 ~= err.OK then
+                    goto .mm_fail
+                end
 
                 r0 := bflags
                 r1 := bbase
