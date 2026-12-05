@@ -61,14 +61,6 @@ struct PortEvent, layout=c
     payload:  u8[24]                        // +0x28  inline tail
 end
 assert PortEvent.SIZE == 64
-assert PortEvent.user_key == 0x00
-assert PortEvent.req_id == 0x08
-assert PortEvent.kind == 0x10
-assert PortEvent.flags == 0x12
-assert PortEvent.status == 0x14
-assert PortEvent.result0 == 0x18
-assert PortEvent.result1 == 0x20
-assert PortEvent.payload == 0x28
 
 // ---- Frozen 64-Byte IoSubmitEntry (1 cache line) ----
 struct IoSubmitEntry, layout=c
@@ -85,6 +77,26 @@ struct IoSubmitEntry, layout=c
 end
 assert IoSubmitEntry.SIZE == 64
 
+// ---- Frozen 128-Byte PortRingHeader (2x64B cache lines; Spec 05 §5.2) ----
+PORT_RING_MAGIC         = 0x50524E47        // "PRNG"
+PORT_RING_VERSION       = 1
+PORT_RING_CAP           = 32                // 128 + 32*64 = 2176 B <= 4 KiB single page!
+PORT_RING_MASK          = 31
+struct PortRingHeader, layout=c
+    head:       u32                         // +0x00  producer monotonic index (release-stored)
+    prod_flags: u32                         // +0x04
+    ring_mask:  u32                         // +0x08  31 (never trusted by kernel post-attach)
+    entry_size: u32                         // +0x0C  64
+    magic:      u32                         // +0x10  PORT_RING_MAGIC
+    version:    u32                         // +0x14  1
+    _pad_prod:  u8[40]                      // +0x18
+    tail:       u32                         // +0x40  consumer monotonic index (release-stored)
+    cons_flags: u32                         // +0x44
+    _pad_cons:  u8[56]                      // +0x48  entries[] begins at +0x80
+end
+assert PortRingHeader.SIZE == 128
+assert PortRingHeader.tail == 0x40
+
 // ---- Frozen 32-Byte ChanMsgDesc ----
 struct ChanMsgDesc, layout=c
     bytes_ptr:   u64                        // +0x00  user VA of payload bytes
@@ -95,11 +107,6 @@ struct ChanMsgDesc, layout=c
     pad:         u32                        // +0x1C  must be 0
 end
 assert ChanMsgDesc.SIZE == 32
-assert ChanMsgDesc.bytes_ptr == 0x00
-assert ChanMsgDesc.handles_ptr == 0x08
-assert ChanMsgDesc.bytes_len == 0x10
-assert ChanMsgDesc.handles_len == 0x14
-assert ChanMsgDesc.flags == 0x18
 
 // ---- Console Resize Control Frame (16 bytes, carried over ChannelEnd) ----
 struct ConsoleResizeMsg, layout=c

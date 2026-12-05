@@ -2,6 +2,7 @@
 # Zero external linker or bootloader dependencies — 100% Kyogre (--emit gex / --emit bin)
 
 KYOGRE      ?= $(HOME)/projects/kyogre/kyogre
+HYDRO       ?= $(HOME)/projects/kyogre/hydro
 PYTHON      ?= python3
 QEMU_X64    ?= qemu-system-x86_64
 QEMU_ARM64  ?= qemu-system-aarch64
@@ -36,8 +37,12 @@ all: kernel direct uefi initrd
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
+# ---- Hydro Pilot Module (compiled to portable Kyogre .asm) ----
+src/l2_mm/port_ring_math.asm: src/l2_mm/port_ring_math.hydro
+	$(HYDRO) compile -t portable $< -o $@
+
 # ---- Kernel Higher-Half W^X GEX1 Images (L0..L5 via src/spine.asm) ----
-kernel: $(KERNEL_X64) $(KERNEL_ARM64)
+kernel: src/l2_mm/port_ring_math.asm $(KERNEL_X64) $(KERNEL_ARM64)
 
 $(AP_TRAMP_X64): boot/common/ap_tramp16_x64.asm | $(BUILD_DIR)
 	$(KYOGRE) build --target sysv_x64 --emit bin -o $@ $<

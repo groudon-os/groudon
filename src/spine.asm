@@ -35,6 +35,7 @@ import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
 import "l2/syspage.asm" as sysp
+import "l2/port_ring_math.asm" as rmath
 import "l3/smp_stress.asm" as smp_core
 import "l3/core.asm" as core_mod
 import "l4/initrd.asm" as initrd_mod
@@ -119,6 +120,7 @@ emit pmm.text
 emit vmm.text
 emit heap.text
 emit sysp.text
+emit rmath.text
 emit std_arena.text
 emit std_atom.text
 emit std_slab.text

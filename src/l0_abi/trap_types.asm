@@ -192,6 +192,7 @@ KTEST_SUITE_M5         = 5
 KTEST_SUITE_M6         = 6
 KTEST_SUITE_M6A        = 7
 KTEST_SUITE_M6B        = 8
+KTEST_SUITE_M7         = 9
 
 struct KtestCase, layout=c
     name_ptr:   u64

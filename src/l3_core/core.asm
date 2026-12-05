@@ -24,6 +24,7 @@ import "l1/serial.asm" as serial
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/syspage.asm" as sysp
+import "l2/port_ring_math.asm" as rmath
 
 if_arch x86
     bits 64
@@ -44,6 +45,26 @@ USER_DEFAULT_STACK = 65536
 USER_NEXT_VA_INIT  = 0x0000000040000000
 CORE_MAX_CPUS      = 32
 CONSOLE_STREAM_IDX = 1
+
+// Kernel-private attached SPSC ring state (64B, parallel to ports_pool[MAX_PORTS])
+struct PortRingState, layout=c
+    attached:         u32                   // +0x00  0=copy mode, 1=mapped SPSC ring attached
+    sq_busy:          u32                   // +0x04  1 while SQ doorbell is draining
+    sq_owner_proc_id: u64                   // +0x08  monotonic ProcObj.id (immune to slot reuse!)
+    sq_cap:           u16                   // +0x10  32
+    sq_mask:          u16                   // +0x12  31
+    cq_cap:           u16                   // +0x14  32
+    cq_mask:          u16                   // +0x16  31
+    sq_tail:          u32                   // +0x18  kernel shadow SQ tail
+    seen_sq_head:     u32                   // +0x1C  last validated monotonic SQ user head
+    cq_head:          u32                   // +0x20  kernel shadow CQ head
+    seen_cq_tail:     u32                   // +0x24  last validated monotonic CQ user tail
+    sq_vmo_idx:       u32                   // +0x28  pinned SQ VmObj index
+    cq_vmo_idx:       u32                   // +0x2C  pinned CQ VmObj index
+    sq_page0_va:      u64                   // +0x30  HHDM VA of SQ page 0
+    cq_page0_va:      u64                   // +0x38  HHDM VA of CQ page 0
+end
+assert PortRingState.SIZE == 64
 
 region bss, nobits, align=16
     core_lock:          reserve u8[lt.SpinLock.SIZE]
@@ -77,6 +98,7 @@ region bss, nobits, align=16
     vmas_pool:          reserve u8[st.MAX_VMSPACES * st.MAX_VMAS_PER_SPACE * st.VmaNode.SIZE]
     handles_pool:       reserve u8[st.MAX_PROCS * st.MAX_HANDLES_PER_PROC * st.HandleEntry.SIZE]
     ports_pool:         reserve u8[ipc.MAX_PORTS * ipc.PortObj.SIZE]
+    port_rings_pool:    reserve u8[ipc.MAX_PORTS * PortRingState.SIZE]
     binds_pool:         reserve u8[ipc.MAX_PORT_BINDS * ipc.PortBindRec.SIZE]
     timers_pool:        reserve u8[ipc.MAX_PORT_TIMERS * ipc.PortTimerRec.SIZE]
     chans_pool:         reserve u8[ipc.MAX_CHAN_PAIRS * 2 * ipc.ChanEndRec.SIZE]
@@ -5052,6 +5074,50 @@ end
             sv_cr := cresv                              // preserve consume_resv across x86 div rdx clobber!
             p = pidx
             p <<= 6
+            addr @t0, port_rings_pool
+            dst = p
+            dst += t0                                   // dst = &port_rings_pool[pidx]
+            t0:32 = mem32[dst + PortRingState.attached]
+            if t0:32 ~= 0 then
+                // Mapped SPSC CQ ring mode: write 64B event at cq_page0_va + 128 + ((cq_head & mask) << 6)!
+                t0:32 = mem32[dst + PortRingState.cq_head]
+                t1 = mem16[dst + PortRingState.cq_mask]
+                r0 = t0
+                r0 &= t1
+                r0 <<= 6
+                r0 += ipc.PortRingHeader.SIZE
+                t1 = mem64[dst + PortRingState.cq_page0_va]
+                t1 += r0                                // target slot VA
+                r0 = 0
+                while r0 <u ipc.PortEvent.SIZE do
+                    p = mem64[src + r0]
+                    mem64[t1 + r0] = p
+                    r0 += 8
+                end
+                t0:32 += 1
+                mem32[dst + PortRingState.cq_head] = t0:32
+                if_arch aarch64
+                    dmb ish
+                elseif_arch x86
+                    sfence
+                end
+                t1 = mem64[dst + PortRingState.cq_page0_va]
+                mem32[t1 + ipc.PortRingHeader.head] = t0:32
+                p = pidx
+                p <<= 6
+                addr @t1, ports_pool
+                p += t1
+                if sv_cr ~= 0 then
+                    t1:32 = mem32[p + ipc.PortObj.cq_reserved]
+                    if t1:32 ~= 0 then
+                        t1:32 -= 1
+                        mem32[p + ipc.PortObj.cq_reserved] = t1:32
+                    end
+                end
+                r0 := t0
+                ret
+            end
+
             addr @t0, ports_pool
             p += t0
 
@@ -5092,6 +5158,69 @@ end
                 end
             end
             r0 := t0
+            ret
+        end
+
+    // core_port_cq_check_ipc_locked(arg0=port_idx, arg1=need) -> ret0=OK, ERR_AGAIN, or ERR_INVAL
+    // Unified CQ headroom check calling Hydro pilot `rmath.ring_validate_cq_tail` & `rmath.ring_cq_can_reserve`!
+    align 4
+    contract core_port_cq_check_ipc_locked
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.volatile_gp, flags
+        stack_max 160
+        stack_net 0
+    end
+    core_port_cq_check_ipc_locked:
+        do
+            let p @ abi.s0, pr @ abi.s1, need @ abi.s2, ut @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                need = a1
+                p = a0
+                p <<= 6
+                pr = p
+                addr @t0, ports_pool
+                p += t0
+                addr @t0, port_rings_pool
+                pr += t0
+
+                t0:32 = mem32[pr + PortRingState.attached]
+                if t0:32 ~= 0 then
+                    t1 = mem64[pr + PortRingState.cq_page0_va]
+                    ut:32 = mem32[t1 + ipc.PortRingHeader.tail]
+                    if_arch aarch64
+                        dmb ishld
+                    elseif_arch x86
+                        lfence
+                    end
+                    a0 := ut
+                    a1:32 = mem32[pr + PortRingState.seen_cq_tail]
+                    a2:32 = mem32[pr + PortRingState.cq_head]
+                    invoke rmath.ring_validate_cq_tail
+                    if r1 ~= err.OK then
+                        r0 := r1
+                        goto .done
+                    end
+                    mem32[pr + PortRingState.seen_cq_tail] = ut:32
+                    a0 := r0                            // in_flight
+                    a1:32 = mem32[p + ipc.PortObj.cq_reserved]
+                    a2 := need
+                    a3 = mem16[pr + PortRingState.cq_cap]
+                    invoke rmath.ring_cq_can_reserve
+                    goto .done
+                end
+
+                // Copy-mode Port CQ headroom via Hydro `rmath.ring_cq_can_reserve`!
+                a0:32 = mem32[p + ipc.PortObj.cq_head]
+                a1:32 = mem32[p + ipc.PortObj.cq_tail]
+                a0:32 -= a1:32
+                a1:32 = mem32[p + ipc.PortObj.cq_reserved]
+                a2 := need
+                a3:32 = mem32[p + ipc.PortObj.cq_cap]
+                invoke rmath.ring_cq_can_reserve
+            .done:
+            end
             ret
         end
 
@@ -5329,7 +5458,9 @@ end
 
             if in_k ~= typ.OBJ_CHANNEL_END then
                 if in_k ~= typ.OBJ_BYTE_STREAM then
-                    ret
+                    if in_k ~= typ.OBJ_PORT then
+                        ret
+                    end
                 end
             end
             frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
@@ -5350,6 +5481,14 @@ end
                     t1:32 = mem32[t0 + ipc.ChanEndRec.ref_count]
                     t1:32 += 1
                     mem32[t0 + ipc.ChanEndRec.ref_count] = t1:32
+                elseif ok == typ.OBJ_PORT then
+                    t0 = oidx
+                    t0 <<= 6
+                    addr @t1, ports_pool
+                    t0 += t1
+                    t1:32 = mem32[t0 + ipc.PortObj.ref_count]
+                    t1:32 += 1
+                    mem32[t0 + ipc.PortObj.ref_count] = t1:32
                 elseif oidx >=u 2 then
                     t0 = oidx
                     movi @t1, ipc.StreamEndRec.SIZE
@@ -5387,20 +5526,100 @@ end
 
             if in_k ~= typ.OBJ_CHANNEL_END then
                 if in_k ~= typ.OBJ_BYTE_STREAM then
-                    ret
+                    if in_k ~= typ.OBJ_PORT then
+                        ret
+                    end
                 end
             end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(p_free: u64, cq_pa: u64, j_i: u64, sv_i: u64, cv_i: u64), align 16
                 ok = in_k
                 oidx = in_idx
                 ab = in_ab
+                t0 = 0
+                mem64[stack + frame.p_free] = t0
+                mem64[stack + frame.sv_i] = t0
+                mem64[stack + frame.cv_i] = t0
 
                 addr @a0, ipc_lock
                 a1 = lt.LOCK_RANK_PORT
                 invoke lck.lock_take
                 saved := r0
 
-                if ok == typ.OBJ_CHANNEL_END then
+                if ok == typ.OBJ_PORT then
+                    t0 = oidx
+                    t0 <<= 6
+                    addr @t1, ports_pool
+                    t0 += t1
+                    t1:32 = mem32[t0 + ipc.PortObj.ref_count]
+                    if t1:32 ~= 0 then
+                        t1:32 -= 1
+                        mem32[t0 + ipc.PortObj.ref_count] = t1:32
+                        if t1:32 == 0 then
+                            t1 = 0
+                            mem32[t0 + ipc.PortObj.in_use] = t1:32
+                            a0:32 = mem32[t0 + ipc.PortObj.owner_job_idx]
+                            mem64[stack + frame.j_i] = a0
+                            a0 = mem64[t0 + ipc.PortObj.cq_va]
+                            movi @t1, typ.GROUDON_HHDM_BASE
+                            a0 -= t1
+                            mem64[stack + frame.cq_pa] = a0
+                            t1 = 1
+                            mem64[stack + frame.p_free] = t1
+                            // Clear any PortBindRec & PortTimerRec belonging to this dying Port!
+                            a0 = 0
+                            t1 = 0
+                            while a0 <u ipc.MAX_PORT_BINDS do
+                                a1 = a0
+                                movi @a2, ipc.PortBindRec.SIZE
+                                a1 *= a2
+                                addr @a2, binds_pool
+                                a1 += a2
+                                a2:32 = mem32[a1 + ipc.PortBindRec.in_use]
+                                if a2:32 ~= 0 then
+                                    a2:32 = mem32[a1 + ipc.PortBindRec.port_idx]
+                                    if a2:32 == oidx:32 then
+                                        mem32[a1 + ipc.PortBindRec.in_use] = t1:32
+                                    end
+                                end
+                                a0 += 1
+                            end
+                            a0 = 0
+                            while a0 <u ipc.MAX_PORT_TIMERS do
+                                a1 = a0
+                                movi @a2, ipc.PortTimerRec.SIZE
+                                a1 *= a2
+                                addr @a2, timers_pool
+                                a1 += a2
+                                a2:32 = mem32[a1 + ipc.PortTimerRec.in_use]
+                                if a2:32 ~= 0 then
+                                    a2:32 = mem32[a1 + ipc.PortTimerRec.port_idx]
+                                    if a2:32 == oidx:32 then
+                                        mem32[a1 + ipc.PortTimerRec.in_use] = t1:32
+                                    end
+                                end
+                                a0 += 1
+                            end
+                            // Detach attached rings if present
+                            t0 = oidx
+                            t0 <<= 6
+                            addr @t1, port_rings_pool
+                            t0 += t1
+                            t1:32 = mem32[t0 + PortRingState.attached]
+                            if t1:32 ~= 0 then
+                                a0:32 = mem32[t0 + PortRingState.sq_vmo_idx]
+                                mem64[stack + frame.sv_i] = a0
+                                a0:32 = mem32[t0 + PortRingState.cq_vmo_idx]
+                                mem64[stack + frame.cv_i] = a0
+                                a0 = 0
+                                t1 = 0
+                                while a0 <u PortRingState.SIZE do
+                                    mem64[t0 + a0] = t1
+                                    a0 += 8
+                                end
+                            end
+                        end
+                    end
+                elseif ok == typ.OBJ_CHANNEL_END then
                     t0 = oidx
                     movi @t1, ipc.ChanEndRec.SIZE
                     t0 *= t1
@@ -5470,6 +5689,44 @@ end
                 a1 := saved
                 a2 = lt.LOCK_RANK_PORT
                 invoke lck.lock_release
+
+                // Complete Port teardown outside ipc_lock (still under core_lock(1)!): unpin ring VmObjs & free CQ page!
+                t0 = mem64[stack + frame.p_free]
+                if t0 ~= 0 then
+                    a1 = 0
+                    while a1 <u 2 do
+                        if a1 == 0 then
+                            t0 = mem64[stack + frame.sv_i]
+                        else
+                            t0 = mem64[stack + frame.cv_i]
+                        end
+                        if t0 ~= 0 then
+                            t0 <<= 6
+                            addr @t1, vmobjs_pool
+                            t0 += t1
+                            a0 = mem16[t0 + st.VmObjRec.flags]
+                            a0 &= ~mm.VMO_F_RING_PINNED
+                            mem16[t0 + st.VmObjRec.flags] = a0
+                            a0:32 = mem32[t0 + st.VmObjRec.write_maps]
+                            if a0:32 ~= 0 then
+                                a0:32 -= 1
+                                mem32[t0 + st.VmObjRec.write_maps] = a0:32
+                            end
+                            a0:32 = mem32[t0 + st.VmObjRec.ref_count]
+                            if a0:32 ~= 0 then
+                                a0:32 -= 1
+                                mem32[t0 + st.VmObjRec.ref_count] = a0:32
+                            end
+                        end
+                        a1 += 1
+                    end
+                    a0 = mem64[stack + frame.cq_pa]
+                    a1 = 0
+                    invoke pmm.pmm_free_order
+                    a0 = mem64[stack + frame.j_i]
+                    a1 = typ.PAGE_SIZE
+                    invoke core_job_uncharge_locked
+                end
             end
             ret
         end
@@ -5641,6 +5898,17 @@ end
                 a2 = 1
                 mem64[t0 + ipc.PortObj.next_req_id] = a2
                 mem32[t0 + ipc.PortObj.ref_count] = a2:32
+                // Zero parallel PortRingState[pt_i]
+                a2 = mem64[stack + frame.pt_i]
+                a2 <<= 6
+                addr @a3, port_rings_pool
+                a2 += a3
+                a3 = 0
+                t0 = 0
+                while a3 <u PortRingState.SIZE do
+                    mem64[a2 + a3] = t0
+                    a3 += 8
+                end
 
                 addr @a0, ipc_lock
                 a1 := t1
@@ -5672,7 +5940,7 @@ end
     contract core_sys_port_bind
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 448
         stack_net 0
     end
@@ -5742,22 +6010,18 @@ end
                 invoke lck.lock_take
                 mem64[stack + frame.ipc_s] = r0
 
-                // Reserve 1 CQ credit upfront (B4 #3: zero-drop admission!)
+                // Reserve 1 CQ credit upfront (B4 #3: zero-drop admission; ring-aware!)
+                a0 := pt_i
+                a1 = 1
+                invoke core_port_cq_check_ipc_locked
+                if r0 ~= err.OK then
+                    mem64[stack + frame.res] = r0
+                    goto .rel_ipc
+                end
                 t0 = pt_i
                 t0 <<= 6
                 addr @t1, ports_pool
                 t0 += t1
-                a0:32 = mem32[t0 + ipc.PortObj.cq_head]
-                a1:32 = mem32[t0 + ipc.PortObj.cq_tail]
-                a0 -= a1                                // queued
-                a1:32 = mem32[t0 + ipc.PortObj.cq_reserved]
-                a0 += a1                                // queued + reserved
-                a1:32 = mem32[t0 + ipc.PortObj.cq_cap]
-                if a0 >=u a1 then
-                    t0 = err.ERR_AGAIN
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc
-                end
 
                 // Find free PortBindRec slot
                 a2 = 0
@@ -5920,8 +6184,8 @@ end
     contract core_sys_port_timer
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 352
+        clobbers  abi.volatile_gp, flags
+        stack_max 448
         stack_net 0
     end
     core_sys_port_timer:
@@ -5983,21 +6247,17 @@ end
                 invoke lck.lock_take
                 saved := r0
 
+                a0 := pt_i
+                a1 = 1
+                invoke core_port_cq_check_ipc_locked
+                if r0 ~= err.OK then
+                    mem64[stack + frame.res] = r0
+                    goto .rel_ipc
+                end
                 t0 = pt_i
                 t0 <<= 6
                 addr @t1, ports_pool
                 t0 += t1
-                a0:32 = mem32[t0 + ipc.PortObj.cq_head]
-                a1:32 = mem32[t0 + ipc.PortObj.cq_tail]
-                a0 -= a1
-                a1:32 = mem32[t0 + ipc.PortObj.cq_reserved]
-                a0 += a1
-                a1:32 = mem32[t0 + ipc.PortObj.cq_cap]
-                if a0 >=u a1 then
-                    t0 = err.ERR_AGAIN
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc
-                end
 
                 // Allocate unique nonzero req_id on this Port
                 a2 = mem64[t0 + ipc.PortObj.next_req_id]
@@ -6204,62 +6464,278 @@ end
             ret
         end
 
-    // core_sys_port_submit_batch(arg0=port_h, arg1=entries_ptr, arg2=count, arg3=flags, cpu) -> (ret0=0, ret1=err)
-    // Validates handle & count; M6 wires real block/net/display I/O backends (zero events emitted on refusal!).
+    // core_sys_port_ring_attach(arg0=port_h, arg1=sq_vmo_h, arg2=cq_vmo_h, arg3=flags, cpu) -> (ret0=0, ret1=err)
+    // Spec 05 §5.2: Attaches hardened 1-page (32-entry) SPSC SQ/CQ VmObj rings to Port; snapshots geometry privately!
     align 4
-    contract core_sys_port_submit_batch
+    contract core_sys_port_ring_attach
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 128
+        clobbers  abi.volatile_gp, flags
+        stack_max 320
         stack_net 0
     end
-    core_sys_port_submit_batch:
+    core_sys_port_ring_attach:
         do
-            let in_ph @ abi.arg0, in_ptr @ abi.arg1, in_cnt @ abi.arg2, in_flg @ abi.arg3
-            let ph @ abi.s0, cnt @ abi.s1, saved @ abi.s2, res @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1
+            let in_ph @ abi.arg0, in_sqh @ abi.arg1, in_cqh @ abi.arg2, in_flg @ abi.arg3
+            let pidx @ abi.s0, pt_i @ abi.s1, sq_i @ abi.s2, cq_i @ abi.s3, res @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
             if in_flg ~= 0 then
                 r0 = 0
                 r1 = err.ERR_INVAL
                 ret
             end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
-                ph = in_ph
-                cnt = in_cnt
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ph: u64, sqh: u64, cqh: u64, c_irq: u64, i_irq: u64, sq_va: u64, cq_va: u64), align 16
+                mem64[stack + frame.ph] = in_ph
+                mem64[stack + frame.sqh] = in_sqh
+                mem64[stack + frame.cqh] = in_cqh
 
                 addr @a0, core_lock
                 a1 = lt.LOCK_RANK_JOB
                 invoke lck.lock_take
-                saved := r0
+                mem64[stack + frame.c_irq] = r0
 
                 invoke core_cur_proc_idx
-                a0 := r0
-                a1 := ph
-                a2 = typ.OBJ_PORT
-                a3 = typ.RIGHT_WRITE
-                invoke core_handle_resolve_locked
-                res := r1
+                pidx := r0
 
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
+                // 1. Resolve port_h (RIGHT_CONTROL), sq_vmo_h (R|W), cq_vmo_h (R|W)
+                a0 := pidx
+                a1 = mem64[stack + frame.ph]
+                a2 = typ.OBJ_PORT
+                movi @a3, typ.RIGHT_CONTROL
+                invoke core_handle_resolve_locked
+                pt_i := r0
+                res := r1
+                if res ~= err.OK then
+                    goto .rel_core
+                end
+                a0 := pidx
+                a1 = mem64[stack + frame.sqh]
+                a2 = typ.OBJ_VMOBJ
+                a3 = typ.RIGHT_READ | typ.RIGHT_WRITE
+                invoke core_handle_resolve_locked
+                sq_i := r0
+                res := r1
+                if res ~= err.OK then
+                    goto .rel_core
+                end
+                a0 := pidx
+                a1 = mem64[stack + frame.cqh]
+                a2 = typ.OBJ_VMOBJ
+                a3 = typ.RIGHT_READ | typ.RIGHT_WRITE
+                invoke core_handle_resolve_locked
+                cq_i := r0
+                res := r1
+                if res ~= err.OK then
+                    goto .rel_core
+                end
+                if sq_i == cq_i then
+                    res = err.ERR_INVAL
+                    goto .rel_core
+                end
+
+                // 2. Validate both VmObjs: anon, >= 4096 B, unsealed, not already ring-pinned!
+                a0 = 0
+                while a0 <u 2 do
+                    if a0 == 0 then
+                        t0 = sq_i
+                    else
+                        t0 = cq_i
+                    end
+                    t0 <<= 6
+                    addr @t1, vmobjs_pool
+                    t0 += t1
+                    a1 = mem16[t0 + st.VmObjRec.kind]
+                    if a1 ~= mm.VMO_KIND_ANON then
+                        res = err.ERR_INVAL
+                        goto .rel_core
+                    end
+                    a1 = mem64[t0 + st.VmObjRec.page_count]
+                    if a1 == 0 then
+                        res = err.ERR_INVAL
+                        goto .rel_core
+                    end
+                    a1 = mem16[t0 + st.VmObjRec.flags]
+                    a2 = a1
+                    a2 &= mm.VMO_F_SEALED_EXEC
+                    if a2 ~= 0 then
+                        res = err.ERR_INVAL
+                        goto .rel_core
+                    end
+                    a2 = a1
+                    a2 &= mm.VMO_F_RING_PINNED
+                    if a2 ~= 0 then
+                        res = err.ERR_BUSY
+                        goto .rel_core
+                    end
+                    a1 = mem64[t0 + st.VmObjRec.pages_pa_va]
+                    a1 = mem64[a1]                      // page 0 PA
+                    movi @t1, typ.GROUDON_HHDM_BASE
+                    a1 += t1
+                    if a0 == 0 then
+                        mem64[stack + frame.sq_va] = a1
+                    else
+                        mem64[stack + frame.cq_va] = a1
+                    end
+                    a0 += 1
+                end
+
+                // 3. Acquire ipc_lock(5): check Port clean (unattached, cap==32, empty CQ, 0 reserved, 0 binds, 0 waiters)
+                addr @a0, ipc_lock
+                a1 = lt.LOCK_RANK_PORT
+                invoke lck.lock_take
+                mem64[stack + frame.i_irq] = r0
+
+                t0 = pt_i
+                t0 <<= 6
+                addr @t1, port_rings_pool
+                a3 = t0
+                a3 += t1                                // a3 = &port_rings_pool[pt_i]
+                addr @t1, ports_pool
+                t0 += t1                                // t0 = &ports_pool[pt_i]
+
+                a0:32 = mem32[a3 + PortRingState.attached]
+                if a0:32 ~= 0 then
+                    res = err.ERR_BUSY
+                    goto .rel_ipc
+                end
+                a0:32 = mem32[t0 + ipc.PortObj.cq_cap]
+                if a0:32 ~= ipc.PORT_RING_CAP then
+                    res = err.ERR_INVAL
+                    goto .rel_ipc
+                end
+                a0:32 = mem32[t0 + ipc.PortObj.cq_head]
+                a1:32 = mem32[t0 + ipc.PortObj.cq_tail]
+                if a0:32 ~= a1:32 then
+                    res = err.ERR_BUSY
+                    goto .rel_ipc
+                end
+                a0:32 = mem32[t0 + ipc.PortObj.cq_reserved]
+                if a0:32 ~= 0 then
+                    res = err.ERR_BUSY
+                    goto .rel_ipc
+                end
+                // Reject if any active PortBindRec targets this Port
+                a0 = 0
+                while a0 <u ipc.MAX_PORT_BINDS do
+                    a1 = a0
+                    movi @a2, ipc.PortBindRec.SIZE
+                    a1 *= a2
+                    addr @a2, binds_pool
+                    a1 += a2
+                    a2:32 = mem32[a1 + ipc.PortBindRec.in_use]
+                    if a2:32 ~= 0 then
+                        a2:32 = mem32[a1 + ipc.PortBindRec.port_idx]
+                        if a2:32 == pt_i:32 then
+                            res = err.ERR_BUSY
+                            goto .rel_ipc
+                        end
+                    end
+                    a0 += 1
+                end
+                // Reject if any thread is parked on this Port
+                a0 = 1
+                a2 = pt_i
+                a2 += 1
+                while a0 <u st.MAX_THREADS do
+                    a1 = a0
+                    movi @t1, st.ThreadObj.SIZE
+                    a1 *= t1
+                    addr @t1, threads_pool
+                    a1 += t1
+                    t1:32 = mem32[a1 + st.ThreadObj.port_wait_idx]
+                    if t1:32 == a2:32 then
+                        res = err.ERR_BUSY
+                        goto .rel_ipc
+                    end
+                    a0 += 1
+                end
+
+                // 4. Commit: pin both VmObjs (kernel-writer lease blocks vmobj_seal_exec & double-attach!)
+                a0 = 0
+                while a0 <u 2 do
+                    if a0 == 0 then
+                        t0 = sq_i
+                        a1 = mem64[stack + frame.sq_va]
+                    else
+                        t0 = cq_i
+                        a1 = mem64[stack + frame.cq_va]
+                    end
+                    t0 <<= 6
+                    addr @t1, vmobjs_pool
+                    t0 += t1
+                    a2 = mem16[t0 + st.VmObjRec.flags]
+                    a2 |= mm.VMO_F_RING_PINNED
+                    mem16[t0 + st.VmObjRec.flags] = a2
+                    a2:32 = mem32[t0 + st.VmObjRec.write_maps]
+                    a2:32 += 1
+                    mem32[t0 + st.VmObjRec.write_maps] = a2:32
+                    a2:32 = mem32[t0 + st.VmObjRec.ref_count]
+                    a2:32 += 1
+                    mem32[t0 + st.VmObjRec.ref_count] = a2:32
+
+                    // Zero & initialize 128-byte PortRingHeader in page 0
+                    a2 = 0
+                    t1 = 0
+                    while a2 <u ipc.PortRingHeader.SIZE do
+                        mem64[a1 + a2] = t1
+                        a2 += 8
+                    end
+                    t1 = ipc.PORT_RING_MASK
+                    mem32[a1 + ipc.PortRingHeader.ring_mask] = t1:32
+                    t1 = 64
+                    mem32[a1 + ipc.PortRingHeader.entry_size] = t1:32
+                    movi @t1, ipc.PORT_RING_MAGIC
+                    mem32[a1 + ipc.PortRingHeader.magic] = t1:32
+                    t1 = ipc.PORT_RING_VERSION
+                    mem32[a1 + ipc.PortRingHeader.version] = t1:32
+                    a0 += 1
+                end
+
+                // Snapshot immutable geometry & monotonic ProcObj.id into kernel-private PortRingState!
+                a0 = 0
+                t1 = 0
+                while a0 <u PortRingState.SIZE do
+                    mem64[a3 + a0] = t1
+                    a0 += 8
+                end
+                t1 = 1
+                mem32[a3 + PortRingState.attached] = t1:32
+                t0 = pidx
+                movi @t1, st.ProcObj.SIZE
+                t0 *= t1
+                addr @t1, procs_pool
+                t0 += t1
+                t1 = mem64[t0 + st.ProcObj.id]
+                mem64[a3 + PortRingState.sq_owner_proc_id] = t1
+                t1 = ipc.PORT_RING_CAP
+                mem16[a3 + PortRingState.sq_cap] = t1
+                mem16[a3 + PortRingState.cq_cap] = t1
+                t1 = ipc.PORT_RING_MASK
+                mem16[a3 + PortRingState.sq_mask] = t1
+                mem16[a3 + PortRingState.cq_mask] = t1
+                mem32[a3 + PortRingState.sq_vmo_idx] = sq_i:32
+                mem32[a3 + PortRingState.cq_vmo_idx] = cq_i:32
+                t1 = mem64[stack + frame.sq_va]
+                mem64[a3 + PortRingState.sq_page0_va] = t1
+                t1 = mem64[stack + frame.cq_va]
+                mem64[a3 + PortRingState.cq_page0_va] = t1
+                res = err.OK
+
+            .rel_ipc:
+                addr @a0, ipc_lock
+                a1 = mem64[stack + frame.i_irq]
+                a2 = lt.LOCK_RANK_PORT
                 invoke lck.lock_release
 
-                if res ~= err.OK then
-                    r0 = 0
-                    r1 := res
-                    goto .done
-                end
-                if cnt == 0 then
-                    r0 = 0
-                    r1 = err.OK
-                    goto .done
-                end
+            .rel_core:
+                addr @a0, core_lock
+                a1 = mem64[stack + frame.c_irq]
+                a2 = lt.LOCK_RANK_JOB
+                invoke lck.lock_release
                 r0 = 0
-                r1 = err.ERR_UNSUPPORTED
-            .done:
+                r1 := res
             end
             ret
         end
@@ -6271,16 +6747,16 @@ if_arch aarch64
     contract core_sys_port_wait
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
-        stack_max 704
+        clobbers  abi.volatile_gp, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        stack_max 768
         stack_net 0
     end
 elseif_arch x86
     contract core_sys_port_wait
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 704
+        clobbers  abi.volatile_gp, flags
+        stack_max 768
         stack_net 0
     end
 end
@@ -6290,17 +6766,6 @@ end
             let out_va @ abi.s0, max_ev @ abi.s1, dline @ abi.s2, pt_i @ abi.s3, drained @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-
-            if in_out == 0 then
-                r0 = 0
-                r1 = err.ERR_INVAL
-                ret
-            end
-            if in_max == 0 then
-                r0 = 0
-                r1 = err.ERR_INVAL
-                ret
-            end
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ph_s: u64, saved: u64, s_irq: u64, res: u64, slot_s: u64, ev: u8[64]), align 16
                 mem64[stack + frame.ph_s] = in_ph
@@ -6349,6 +6814,72 @@ end
                 a1 = lt.LOCK_RANK_PORT
                 invoke lck.lock_take
                 mem64[stack + frame.saved] = r0
+
+                // Single Active Drain Mode check (Spec 05 §5.2): attached CQ ring vs copy-mode!
+                t0 = pt_i
+                t0 <<= 6
+                addr @t1, port_rings_pool
+                t0 += t1
+                a0:32 = mem32[t0 + PortRingState.attached]
+                if a0:32 ~= 0 then
+                    if out_va ~= 0 then
+                        t0 = err.ERR_BUSY
+                        goto .pw_err_rel
+                    end
+                    if max_ev ~= 0 then
+                        t0 = err.ERR_INVAL
+                        goto .pw_err_rel
+                    end
+                    t1 = mem64[t0 + PortRingState.cq_page0_va]
+                    a0:32 = mem32[t1 + ipc.PortRingHeader.tail]
+                    if_arch aarch64
+                        dmb ishld
+                    elseif_arch x86
+                        lfence
+                    end
+                    mem64[stack + frame.slot_s] = a0    // save user_cq_tail
+                    a1:32 = mem32[t0 + PortRingState.seen_cq_tail]
+                    a2:32 = mem32[t0 + PortRingState.cq_head]
+                    invoke rmath.ring_validate_cq_tail
+                    if r1 ~= err.OK then
+                        t0 = err.ERR_INVAL
+                        goto .pw_err_rel
+                    end
+                    mem64[stack + frame.res] = r0       // save avail BEFORE overwriting a0 (x0 on arm64!)
+                    t0 = pt_i
+                    t0 <<= 6
+                    addr @t1, port_rings_pool
+                    t0 += t1
+                    a0 = mem64[stack + frame.slot_s]
+                    mem32[t0 + PortRingState.seen_cq_tail] = a0:32
+                    t0 = mem64[stack + frame.res]
+                    if t0 ~= 0 then
+                        addr @a0, ipc_lock
+                        a1 = mem64[stack + frame.saved]
+                        a2 = lt.LOCK_RANK_PORT
+                        invoke lck.lock_release
+                        r0 = mem64[stack + frame.res]
+                        r1 = err.OK
+                        goto .done
+                    end
+                    goto .pw_empty_check
+                end
+                if out_va == 0 then
+                    t0 = err.ERR_INVAL
+                    goto .pw_err_rel
+                end
+                if max_ev == 0 then
+                    t0 = err.ERR_INVAL
+                .pw_err_rel:
+                    mem64[stack + frame.res] = t0
+                    addr @a0, ipc_lock
+                    a1 = mem64[stack + frame.saved]
+                    a2 = lt.LOCK_RANK_PORT
+                    invoke lck.lock_release
+                    r0 = 0
+                    r1 = mem64[stack + frame.res]
+                    goto .done
+                end
 
                 t0 = pt_i
                 t0 <<= 6
@@ -6471,6 +7002,7 @@ end
                 end
 
                 // CQ empty: if we already drained >= 1 event, return immediately!
+            .pw_empty_check:
                 if drained ~= 0 then
                     addr @a0, ipc_lock
                     a1 = mem64[stack + frame.saved]
@@ -8444,13 +8976,13 @@ end
         end
 
     // core_port_reserve_credits(arg0=port_idx, arg1=credits, arg2=caller_req_id, cpu) -> (ret0=req_id, ret1=err)
-    // Atomically checks (cq_head - cq_tail + cq_reserved + credits <= cq_cap) under ipc_lock!
+    // Atomically validates CQ headroom (copy-mode or mapped SPSC ring!) & reserves credits under ipc_lock!
     align 4
     contract core_port_reserve_credits
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 160
+        clobbers  abi.volatile_gp, flags
+        stack_max 256
         stack_net 0
     end
     core_port_reserve_credits:
@@ -8462,28 +8994,24 @@ end
                 pidx = in_p
                 cr = in_cr
                 rid = in_rid
-                res = err.OK
 
                 addr @a0, ipc_lock
                 a1 = lt.LOCK_RANK_PORT
                 invoke lck.lock_take
                 saved := r0
 
-                t0 = pidx
-                t0 <<= 6
-                addr @t1, ports_pool
-                t0 += t1
-                a0:32 = mem32[t0 + ipc.PortObj.cq_head]
-                a1:32 = mem32[t0 + ipc.PortObj.cq_tail]
-                a0:32 -= a1:32
-                a1:32 = mem32[t0 + ipc.PortObj.cq_reserved]
-                a0:32 += a1:32
-                a0:32 += cr:32
-                a2:32 = mem32[t0 + ipc.PortObj.cq_cap]
-                if a0:32 >u a2:32 then
-                    res = err.ERR_AGAIN
+                a0 := pidx
+                a1 := cr
+                invoke core_port_cq_check_ipc_locked
+                res := r0
+                if res ~= err.OK then
                     rid = 0
                 else
+                    t0 = pidx
+                    t0 <<= 6
+                    addr @t1, ports_pool
+                    t0 += t1
+                    a1:32 = mem32[t0 + ipc.PortObj.cq_reserved]
                     a1:32 += cr:32
                     mem32[t0 + ipc.PortObj.cq_reserved] = a1:32
                     if rid == 0 then
@@ -8499,6 +9027,146 @@ end
                 invoke lck.lock_release
                 r0 := rid
                 r1 := res
+            end
+            ret
+        end
+
+    // core_port_sq_begin(arg0=port_idx, arg1=out_u64x3, cpu) -> (ret0=pending, ret1=err)
+    // Validates ownership (ProcObj.id), serializes same-Proc kickers (sq_busy), validates monotonic sq.head via Hydro!
+    // On OK, writes out_u64x3[0]=sq_page0_va, [1]=sq_tail, [2]=sq_mask.
+    align 4
+    contract core_port_sq_begin
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.volatile_gp, flags
+        stack_max 256
+        stack_net 0
+    end
+    core_port_sq_begin:
+        do
+            let pidx @ abi.s0, outp @ abi.s1, saved @ abi.s2, pend @ abi.s3, res @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(uhead: u64, cur_pid: u64), align 16
+                pidx = a0
+                outp = a1
+                pend = 0
+                invoke core_cur_proc_idx
+                movi @t1, st.ProcObj.SIZE
+                r0 *= t1
+                addr @t1, procs_pool
+                r0 += t1
+                t0 = mem64[r0 + st.ProcObj.id]
+                mem64[stack + frame.cur_pid] = t0
+
+                addr @a0, ipc_lock
+                a1 = lt.LOCK_RANK_PORT
+                invoke lck.lock_take
+                saved := r0
+
+                t0 = pidx
+                t0 <<= 6
+                addr @t1, port_rings_pool
+                t0 += t1
+                a0:32 = mem32[t0 + PortRingState.attached]
+                if a0:32 == 0 then
+                    res = err.ERR_INVAL
+                    goto .rel
+                end
+                a0 = mem64[t0 + PortRingState.sq_owner_proc_id]
+                t1 = mem64[stack + frame.cur_pid]
+                if a0 ~= t1 then
+                    res = err.ERR_ACCESS
+                    goto .rel
+                end
+                a0:32 = mem32[t0 + PortRingState.sq_busy]
+                if a0:32 ~= 0 then
+                    res = err.ERR_BUSY
+                    goto .rel
+                end
+                t1 = mem64[t0 + PortRingState.sq_page0_va]
+                a0:32 = mem32[t1 + ipc.PortRingHeader.head]
+                if_arch aarch64
+                    dmb ishld
+                elseif_arch x86
+                    lfence
+                end
+                mem64[stack + frame.uhead] = a0
+                a1:32 = mem32[t0 + PortRingState.seen_sq_head]
+                a2:32 = mem32[t0 + PortRingState.sq_tail]
+                a3 = mem16[t0 + PortRingState.sq_cap]
+                invoke rmath.ring_validate_sq_head
+                pend := r0
+                res := r1
+                if res == err.OK then
+                    t0 = pidx
+                    t0 <<= 6
+                    addr @t1, port_rings_pool
+                    t0 += t1
+                    t1 = mem64[stack + frame.uhead]
+                    mem32[t0 + PortRingState.seen_sq_head] = t1:32
+                    if pend ~= 0 then
+                        t1 = 1
+                        mem32[t0 + PortRingState.sq_busy] = t1:32
+                        t1 = mem64[t0 + PortRingState.sq_page0_va]
+                        mem64[outp + 0] = t1
+                        t1:32 = mem32[t0 + PortRingState.sq_tail]
+                        mem64[outp + 8] = t1
+                        t1 = mem16[t0 + PortRingState.sq_mask]
+                        mem64[outp + 16] = t1
+                    end
+                end
+            .rel:
+                addr @a0, ipc_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PORT
+                invoke lck.lock_release
+                r0 := pend
+                r1 := res
+            end
+            ret
+        end
+
+    // core_port_sq_end(arg0=port_idx, arg1=new_sq_tail, cpu)
+    // Publishes consumer sq.tail with full release ordering (dmb ish on aarch64!) and clears sq_busy.
+    align 4
+    contract core_port_sq_end
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    core_port_sq_end:
+        do
+            let pidx @ abi.s0, ntail @ abi.s1, saved @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                pidx = a0
+                ntail = a1
+                addr @a0, ipc_lock
+                a1 = lt.LOCK_RANK_PORT
+                invoke lck.lock_take
+                saved := r0
+
+                t0 = pidx
+                t0 <<= 6
+                addr @t1, port_rings_pool
+                t0 += t1
+                mem32[t0 + PortRingState.sq_tail] = ntail:32
+                if_arch aarch64
+                    dmb ish                             // Load(entry) -> Store(sq.tail) release!
+                elseif_arch x86
+                    sfence
+                end
+                t1 = mem64[t0 + PortRingState.sq_page0_va]
+                mem32[t1 + ipc.PortRingHeader.tail] = ntail:32
+                t1 = 0
+                mem32[t0 + PortRingState.sq_busy] = t1:32
+
+                addr @a0, ipc_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PORT
+                invoke lck.lock_release
             end
             ret
         end
