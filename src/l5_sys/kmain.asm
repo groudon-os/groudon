@@ -7,6 +7,8 @@ import "l1/serial.asm" as serial
 import "l1/platform.asm" as plat
 import "l1/boot_validate.asm" as bv
 import "l1/cpu.asm" as cpu_hal
+import "l1/uaccess.asm" as uacc
+import "l1/traps.asm" as traps
 
 if_arch x86
     bits 64
@@ -42,7 +44,7 @@ region text
         do
             let boot_in @ abi.arg0
             let boot @ abi.s0, bflags @ abi.s1, errc @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 boot = boot_in
@@ -100,6 +102,12 @@ region text
                 a1 = 0
                 invoke cpu_hal.cpu_init_bsp
                 invoke cpu_hal.cpu_enable_hardening
+
+                // 6. Install IDT / VBAR_EL1 with static sorted ExFixupTable[] (IRQs remain masked)
+                invoke uacc.uaccess_fixup_info
+                a0 := r0
+                a1 := r1
+                invoke traps.traps_init_bsp
 
                 r0 := bflags
             end

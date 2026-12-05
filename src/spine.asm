@@ -18,6 +18,9 @@ import "l1/serial.asm" as serial
 import "l1/platform.asm" as plat
 import "l1/boot_validate.asm" as bv
 import "l1/cpu.asm" as cpu_hal
+import "l1/uaccess.asm" as uacc
+import "l1/traps.asm" as traps
+import "l1/tlb.asm" as tlb
 import "l5/kmain.asm" as kmain_mod
 import "l5/ktest.asm" as ktest_mod
 
@@ -53,6 +56,9 @@ emit serial.text
 emit plat.text
 emit bv.text
 emit cpu_hal.text
+emit uacc.text
+emit traps.text
+emit tlb.text
 emit mmio.text
 end
 
@@ -61,6 +67,7 @@ region rodata, alloc, align=16
 emit kmain_mod.rodata
 emit ktest_mod.rodata
 emit serial.rodata
+emit uacc.rodata
 end
 
 // ---- Segment 2 (SEG_RW): Initialized .data + zero-file-cost nobits .bss ----
@@ -73,4 +80,5 @@ region bss, write, nobits, align=16
 emit kmain_mod.bss
 emit serial.bss
 emit cpu_hal.bss
+emit traps.bss
 end

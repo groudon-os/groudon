@@ -8,6 +8,8 @@ import "l0/trap_types.asm" as tt
 import "l1/serial.asm" as serial
 import "l1/platform.asm" as plat
 import "l1/cpu.asm" as cpu_hal
+import "l1/uaccess.asm" as uacc
+import "l1/traps.asm" as traps
 
 if_arch x86
     bits 64
@@ -51,6 +53,8 @@ name_boot_sanity:
     byte "boot_info_sanity", 0
 name_cpu_hardening:
     byte "cpu_hardening_audit", 0
+name_uaccess_fault:
+    byte "uaccess_fault_inject_and_ac0", 0
 end
 
 region text
@@ -156,6 +160,101 @@ region text
                 ret
             end
             r0 = err.OK
+            ret
+        end
+
+    // test_uaccess_fault_inject() -> ret0=OK(0) or ERR_INVAL
+    // Verifies bounds checks, real #PF/Data Abort ExFixupTable[] redirects for cfu & ctu, and RFLAGS.AC == 0.
+    align 4
+    contract test_uaccess_fault_inject
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, flags
+        stack_max 96
+        stack_net 0
+    end
+    test_uaccess_fault_inject:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1
+            let base_hits @ abi.s0, expect @ abi.s1, res @ abi.s2
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(buf: u8[16]), align 16
+                res = err.ERR_INVAL
+                invoke traps.traps_get_fixup_hits
+                base_hits := r0
+
+                // 1. Null-guard bounds check -> ERR_FAULT without triggering fixup
+                addr_stack @a0, frame.buf
+                a1 = 0x100
+                a2 = 8
+                invoke uacc.copy_from_user
+                a3 = err.ERR_FAULT
+                if r0 ~= a3 then
+                    goto .done
+                end
+
+                // 2. Write to read-only SysPage rejected by bounds check -> ERR_FAULT
+                movi @a0, typ.SYSPAGE_VA
+                addr_stack @a1, frame.buf
+                a2 = 8
+                invoke uacc.copy_to_user
+                a3 = err.ERR_FAULT
+                if r0 ~= a3 then
+                    goto .done
+                end
+
+                // 3. Real hardware #PF/Data Abort on in-bounds unmapped user read (0x400000)
+                addr_stack @a0, frame.buf
+                movi @a1, 0x00400000
+                a2 = 8
+                invoke uacc.copy_from_user
+                a3 = err.ERR_FAULT
+                if r0 ~= a3 then
+                    goto .done
+                end
+                invoke cpu_hal.cpu_read_ac_flag
+                if r0 ~= 0 then
+                    goto .done
+                end
+                invoke traps.traps_get_fixup_hits
+                expect = base_hits
+                expect += 1
+                if r0 ~= expect then
+                    goto .done
+                end
+                movi @a0, 0x00400000
+                if r1 ~= a0 then
+                    goto .done
+                end
+
+                // 4. Real hardware #PF/Data Abort on in-bounds unmapped user write (0x401000)
+                movi @a0, 0x00401000
+                addr_stack @a1, frame.buf
+                a2 = 8
+                invoke uacc.copy_to_user
+                a3 = err.ERR_FAULT
+                if r0 ~= a3 then
+                    goto .done
+                end
+                invoke cpu_hal.cpu_read_ac_flag
+                if r0 ~= 0 then
+                    goto .done
+                end
+                invoke traps.traps_get_fixup_hits
+                expect = base_hits
+                expect += 2
+                if r0 ~= expect then
+                    goto .done
+                end
+                movi @a0, 0x00401000
+                if r1 ~= a0 then
+                    goto .done
+                end
+
+                res = err.OK
+            .done:
+                r0 := res
+            end
             ret
         end
 
@@ -295,6 +394,13 @@ region text
                     invoke cpu_hal.cpu_audit_hardening
                     a1 := r0
                     addr @a0, name_cpu_hardening
+                    a2 := sum_p
+                    invoke run_one_case
+
+                    // Case 3: uaccess_fault_inject_and_ac0 (ExFixupTable[] + RFLAGS.AC == 0)
+                    invoke test_uaccess_fault_inject
+                    a1 := r0
+                    addr @a0, name_uaccess_fault
                     a2 := sum_p
                     invoke run_one_case
                 end

@@ -1,0 +1,117 @@
+// src/l1_hal/tlb.asm — L1 HAL: TLB invalidation, kernel root switch & trampoline teardown
+// Spec: docs/spec/02-boot-and-platform.md §5, 03-memory-and-vmm.md §5
+
+if_arch x86
+    bits 64
+end
+
+region text
+    // tlb_flush_page(arg0=va)
+    align 4
+    contract tlb_flush_page
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0
+        stack_max 0
+        stack_net 0
+    end
+    tlb_flush_page:
+        do
+            let va @ abi.arg0
+            if_arch x86
+                invlpg [@va]
+            elseif_arch aarch64
+                dsb ishst
+                lsr @va, @va, 12
+                tlbi vaae1is, @va
+                dsb ish
+                isb
+            end
+            ret
+        end
+
+    // tlb_flush_all() — full global + non-global TLB invalidation
+    align 4
+    contract tlb_flush_all
+        inputs    none
+        outputs   none
+        clobbers  abi.ret0, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    tlb_flush_all:
+        do
+            if_arch x86
+                // Toggle CR4.PGE (bit 7) to flush global entries as well
+                mov rax, cr4
+                mov r10, rax
+                and rax, ~0x80
+                mov cr4, rax
+                mov cr4, r10
+            elseif_arch aarch64
+                dsb ishst
+                tlbi vmalle1is
+                dsb ish
+                isb
+            end
+            ret
+        end
+
+    // tlb_switch_kernel_root(arg0=new_root_pa)
+    // Activates canonical kernel page tables AND tears down boot 1-page identity trampoline.
+    // On aarch64: sets TCR_EL1.EPD0 = 1 before flushing so TTBR0 never walks PA 0!
+    align 4
+    contract tlb_switch_kernel_root
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.ret0, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    tlb_switch_kernel_root:
+        do
+            let root @ abi.arg0
+            if_arch x86
+                mov cr3, @root
+                // Toggle CR4.PGE to purge stale global boot-PT entries
+                mov rax, cr4
+                mov r10, rax
+                and rax, ~0x80
+                mov cr4, rax
+                mov cr4, r10
+            elseif_arch aarch64
+                dsb ishst
+                msr ttbr1_el1, @root
+                mrs x9, tcr_el1
+                orr x9, x9, (1 << 7)                    // TCR_EL1.EPD0 = 1 (disable TTBR0 walks)
+                msr tcr_el1, x9
+                isb
+                tlbi vmalle1
+                dsb ish
+                isb
+            end
+            ret
+        end
+
+    // tlb_read_kernel_root() -> ret0=active CR3 / TTBR1_EL1 physical root address
+    align 4
+    contract tlb_read_kernel_root
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.ret0, flags
+        stack_max 0
+        stack_net 0
+    end
+    tlb_read_kernel_root:
+        do
+            if_arch x86
+                mov rax, cr3
+                mov r10, 0x000ffffffffff000
+                and rax, r10
+            elseif_arch aarch64
+                mrs x0, ttbr1_el1
+                and x0, x0, 0x0000fffffffff000
+            end
+            ret
+        end
+end
