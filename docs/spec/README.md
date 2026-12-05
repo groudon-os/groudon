@@ -20,6 +20,7 @@ This specification suite defines **Groudon**, a from-scratch, bare-metal monolit
 | **08** | [Kyogre Toolchain Strategy, `std/` Audit & Gap Matrix](08-kyogre-toolchain-and-gaps.md) | Single-image `--emit bin` W^X ELF64/PE32+, `L0`–`L5` acyclic DAG, Kyogre `.asm` vs Hydro policy, freestanding `std/` audit, `GAP-K1`..`GAP-K8` |
 | **09** | [Hardware Bring-Up Ladder, Milestones & Verification Gates](09-bringup-milestones-and-verification.md) | 5-rung hardware ladder, `M0`–`M8` measurable exit gates, `G0`–`G5`, `B1`–`B5` behavioral suites, `ktest` & Defogger CI |
 | **10** | [Simplicity, Complexity Budget & Production Hardening](10-simplicity-and-complexity-budget.md) | Eliminated Linux/POSIX complexity, `<= 30,000 LOC` kernel budget, explicit v1 refusal ledger, P0/P1 hardening contracts |
+| **11** | [GEX (Groudon Executable) Binary Format Specification (v1)](11-gex-executable-format.md) | Simplified general-purpose W^X executable wrapper (`64 B` hdr, `<= 8` page-aligned segments, `<= 8` bounded extensions, `GEXF` envelope, Kyogre `--emit gex`) |
 
 ---
 
