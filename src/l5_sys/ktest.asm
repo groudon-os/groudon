@@ -86,6 +86,8 @@ name_pin_torture:
     byte "pin_clobber_under_irq_4cpu", 0
 name_m4_keeper_b3:
     byte "m4_ring3_keeper_sched_futex_and_b3", 0
+name_m5_ipc_b4:
+    byte "m5_ports_ipc_console_and_b4_races", 0
 str_keeper_gex:
     byte "keeper.gex", 0
 str_m4check_gex:
@@ -172,6 +174,10 @@ region text
                             end
                             if c2:32 == '4' then
                                 r0 = tt.KTEST_SUITE_M4
+                                ret
+                            end
+                            if c2:32 == '5' then
+                                r0 = tt.KTEST_SUITE_M5
                                 ret
                             end
                         end
@@ -886,12 +892,12 @@ end
             ret
         end
 
-    // test_m4_ring3_keeper(arg0=boot_va, cpu) -> ret0=OK(0) or error
+    // test_m4_ring3_keeper(arg0=boot_va, arg1=keeper_mode [1=M4, 2=M5], cpu) -> ret0=OK(0) or error
     // Attaches GRD1 initrd, boots Ring-3/EL0 PID 1 (keeper.gex) across all 4 SMP cores, awaits exit code 0!
     align 4
 if_arch aarch64
     contract test_m4_ring3_keeper
-        inputs    abi.arg0, cpu
+        inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
         stack_max 1408
@@ -899,7 +905,7 @@ if_arch aarch64
     end
 elseif_arch x86
     contract test_m4_ring3_keeper
-        inputs    abi.arg0, cpu
+        inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 1408
@@ -908,13 +914,14 @@ elseif_arch x86
 end
     test_m4_ring3_keeper:
         do
-            let in_boot @ abi.arg0
+            let in_boot @ abi.arg0, in_mode @ abi.arg1
             let boot @ abi.s0, kva @ abi.s1, klen @ abi.s2, cva @ abi.s3, clen @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(mode_s: u64), align 16
                 boot = in_boot
+                mem64[stack + frame.mode_s] = in_mode
                 a0 = mem64[boot + bi.GroudonBootInfo.initrd_phys]
                 a1 = mem64[boot + bi.GroudonBootInfo.initrd_size]
                 invoke initrd.initrd_attach
@@ -940,11 +947,11 @@ end
                 a0 := r0
                 invoke core.core_init
 
-                // Spawn PID 1 (keeper.gex) with entry_arg = 1 (--ktest=m4 mode)
+                // Spawn PID 1 (keeper.gex) with entry_arg = mode_s (1=M4, 2=M5)
                 a0 = 0
                 a1 := kva
                 a2 := klen
-                a3 = 1
+                a3 = mem64[stack + frame.mode_s]
                 movi @a4, 65536
                 a5 = 0
                 invoke core.core_spawn_from_gex_buf
@@ -1158,9 +1165,18 @@ end
                     invoke run_one_case
                 elseif suite == tt.KTEST_SUITE_M4 then
                     a0 := boot
+                    a1 = 1
                     invoke test_m4_ring3_keeper
                     a1 := r0
                     addr @a0, name_m4_keeper_b3
+                    a2 := sum_p
+                    invoke run_one_case
+                elseif suite == tt.KTEST_SUITE_M5 then
+                    a0 := boot
+                    a1 = 2
+                    invoke test_m4_ring3_keeper
+                    a1 := r0
+                    addr @a0, name_m5_ipc_b4
                     a2 := sum_p
                     invoke run_one_case
                 end

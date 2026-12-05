@@ -10,6 +10,7 @@ import "l0/mm_types.asm" as mm
 import "l0/trap_types.asm" as tt
 import "l0/syspage.asm" as spg
 import "l0/sys_types.asm" as st
+import "l0/ipc_types.asm" as ipc
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "user/lib/groudon_sys.asm" as usys
@@ -42,6 +43,13 @@ msg_t4_ok:      byte "[KEEPER] PASS 4/6 job_fair_smp_sched_8vs1\n", 0
 msg_t5_ok:      byte "[KEEPER] PASS 5/6 cross_va_futex_timeout_and_unmap\n", 0
 msg_t6_ok:      byte "[KEEPER] PASS 6/6 b3_guard_page_and_immutable_fault_record\n", 0
 msg_all_ok:     byte "[KEEPER] ALL M4 + B3 USERSPACE CHECKS PASSED!\n", 0
+msg_m5_1:       byte "[KEEPER] PASS M5 1/6 b4_exit_before_bind_and_coalesce\n", 0
+msg_m5_2:       byte "[KEEPER] PASS M5 2/6 b4_port_cancel_vs_timer_smp_race\n", 0
+msg_m5_3:       byte "[KEEPER] PASS M5 3/6 b4_cq_saturation_and_fault_preserve\n", 0
+msg_m5_4:       byte "[KEEPER] PASS M5 4/6 channel_move_on_enqueue_and_drain\n", 0
+msg_m5_5:       byte "[KEEPER] PASS M5 5/6 bytestream_duplex_flood_and_abort\n", 0
+msg_m5_6:       byte "[KEEPER] PASS M5 6/6 keeper_single_port_and_console\n", 0
+msg_m5_all:     byte "[KEEPER] ALL M5 + B4 + CONSOLE CHECKS PASSED!\n", 0
 msg_fail:       byte "[KEEPER] FAIL step=", 0
 msg_nl:         byte "\n", 0
 end
@@ -60,6 +68,23 @@ region bss, write, nobits, align=16
     fpu_bad:    reserve u64
     fpu_done:   reserve u64
     fpu_stk:    reserve u8[4096]
+    // M5 + B4 scratch & worker stacks
+    m5_ev_buf:  reserve u8[8 * ipc.PortEvent.SIZE]
+    m5_ends:    reserve u64[2]
+    m5_desc:    reserve u8[ipc.ChanMsgDesc.SIZE]
+    m5_grants:  reserve u8[2 * st.HandleGrant.SIZE]
+    m5_rx_h:    reserve u64[8]
+    m5_tx_buf:  reserve u8[1024]
+    m5_rx_buf:  reserve u8[1024]
+    m5_race_pt: reserve u64
+    m5_race_id: reserve u64
+    m5_race_go: reserve u64
+    m5_race_rc: reserve u64
+    m5_race_dn: reserve u64
+    m5_race_sk: reserve u8[4096]
+    m5_wr_h:    reserve u64
+    m5_wr_dn:   reserve u64
+    m5_wr_sk:   reserve u8[4096]
 end
 
 region text, exec, align=16
@@ -209,8 +234,17 @@ _start:
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
         let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
+        r_a = a0                                // preserve entry_arg (1=M4, 2=M5)
         addr @a0, msg_boot
         invoke log_cstr
+
+        // If entry_arg == 2 (--ktest=m5), jump to full M5 + B4 + Console suite!
+        if r_a == 2 then
+            invoke run_m5_suite
+            a0 = sc.SYS_PROC_EXIT
+            a1 = 0
+            invoke usys.u_syscall5
+        end
 
         // =====================================================================
         // TEST 1: GroudonSysPage RO Mapping + SeqLock Clock Monotonicity
@@ -1021,6 +1055,1052 @@ _start:
         a1 = 0
         invoke usys.u_syscall5
     end
+
+    // ---- M5 Helper Thread 1: Cross-CPU port_cancel Racer (B4 Matrix #2) ----
+    align 4
+    m5_cancel_racer_thread:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+        .rc_wait:
+            addr @t0, m5_race_go
+            t1 = mem64[t0]
+            if t1 == 0 then
+                a0 = sc.SYS_THREAD_YIELD
+                invoke usys.u_syscall5
+                goto .rc_wait
+            end
+            if t1 == 2 then
+                a0 = sc.SYS_THREAD_EXIT
+                invoke usys.u_syscall5
+            end
+            // Reset trigger and race port_cancel(m5_race_pt, m5_race_id, 0) against live timer expiry!
+            t1 = 0
+            mem64[t0] = t1
+            a0 = sc.SYS_PORT_CANCEL
+            addr @t0, m5_race_pt
+            a1 = mem64[t0]
+            addr @t0, m5_race_id
+            a2 = mem64[t0]
+            a3 = 0
+            invoke usys.u_syscall5
+            addr @t0, m5_race_rc
+            mem64[t0] = r1
+            addr @t0, m5_race_dn
+            t1 = 1
+            mem64[t0] = t1
+            goto .rc_wait
+        end
+
+    // ---- M5 Helper Thread 2: Full-Duplex 32 KiB ByteStream Flood Writer ----
+    align 4
+    m5_stream_writer_thread:
+        do
+            let sent @ abi.s0, sh @ abi.s1, i @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            addr @t0, m5_wr_h
+            sh = mem64[t0]
+            // Fill 1024 B deterministic pattern buffer
+            addr @t0, m5_tx_buf
+            i = 0
+            while i <u 1024 do
+                t1 = i
+                t1 &= 0xff
+                if_arch x86
+                    xor @t1, 0xa5
+                elseif_arch aarch64
+                    mov x9, 0xa5
+                    eor @t1, @t1, x9
+                end
+                mem8[t0 + i] = t1
+                i += 1
+            end
+            sent = 0
+            movi @t1, 32768
+            while sent <u t1 do
+                i = sent
+                i &= 1023
+                a0 = sc.SYS_STREAM_WRITE
+                a1 := sh
+                addr @a2, m5_tx_buf
+                a2 += i
+                a3 = 1024
+                a3 -= i
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    sent += r0
+                else
+                    a0 = sc.SYS_THREAD_YIELD
+                    invoke usys.u_syscall5
+                end
+                movi @t1, 32768
+            end
+            // Half-close WR side so reader observes clean (0, OK) EOF after draining all 32 KiB!
+            a0 = sc.SYS_STREAM_HALF_CLOSE
+            a1 := sh
+            a2 = ipc.STREAM_SHUT_WR
+            invoke usys.u_syscall5
+            addr @t0, m5_wr_dn
+            t1 = 1
+            mem64[t0] = t1
+            a0 = sc.SYS_THREAD_EXIT
+            invoke usys.u_syscall5
+        end
+
+    // =========================================================================
+    // run_m5_suite() — Complete M5 + B4 + Console + Single-Port keeper Suite!
+    // =========================================================================
+    align 4
+    run_m5_suite:
+        do
+            let r_a @ abi.s0, r_b @ abi.s1, r_c @ abi.s2, r_d @ abi.s3, r_e @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                // -------------------------------------------------------------
+                // M5 TEST 1/6: B4 Matrix #1 — port_bind on Already-Exited Proc
+                //              + Exit Status Preservation + Channel Coalescing!
+                // -------------------------------------------------------------
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 16
+                a3 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                r_a := r0                               // port_h
+
+                // Spawn Mode 11 child (exits immediately with exit_status = 42!)
+                addr @t0, desc_buf
+                t1 = 0
+                mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                t1 = 11
+                mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                movi @t1, 16384
+                mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+                a0 = sc.SYS_PROC_SPAWN
+                movi @a1, H_ROOT_JOB
+                movi @a2, H_CHECK_IMG
+                addr @a3, desc_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                r_b := r0                               // exited_child_h
+
+                // Wait until child ALREADY exited, verify reason==FAULT_NONE & exit_status==42!
+                a0 := r_b
+                addr @a1, frec1_buf
+                invoke wait_proc_done
+                if r0 ~= err.OK then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                addr @t0, frec1_buf
+                t1:32 = mem32[t0 + tt.FaultRecord.reason]
+                if t1:32 ~= tt.FAULT_NONE then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                t1:32 = mem32[t0 + tt.FaultRecord.exit_status]
+                if t1:32 ~= 42 then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+
+                // Now call port_bind AFTER exit -> MUST immediately emit PORT_EV_READY!
+                a0 = sc.SYS_PORT_BIND
+                a1 := r_a
+                a2 := r_b
+                a3 = ipc.SIG_PROC_TERMINATED
+                movi @a4, 0x11112222
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_a
+                addr @a2, m5_ev_buf
+                a3 = 4
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                if r0 ~= 1 then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                addr @t0, m5_ev_buf
+                t1 = mem64[t0 + ipc.PortEvent.user_key]
+                movi @a0, 0x11112222
+                if t1 ~= a0 then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                t1 = mem16[t0 + ipc.PortEvent.kind]
+                if t1 ~= ipc.PORT_EV_READY then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                t1 = mem64[t0 + ipc.PortEvent.result0]
+                if t1 ~= ipc.SIG_PROC_TERMINATED then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_b
+                invoke usys.u_syscall5
+
+                // Also verify data-before-bind + EV_F_COALESCED on ChannelEnd!
+                a0 = sc.SYS_CHAN_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 8
+                a3 = 0
+                addr @a4, m5_ends
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                addr @t0, m5_ends
+                r_b = mem64[t0 + 0]                     // end0
+                r_c = mem64[t0 + 8]                     // end1
+                // Send 1 msg BEFORE port_bind
+                addr @t0, m5_desc
+                addr @t1, m5_tx_buf
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
+                t1 = 0
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                t1 = 4
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                t1 = 0
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
+                a0 = sc.SYS_CHAN_SEND
+                a1 := r_b
+                addr @a2, m5_desc
+                invoke usys.u_syscall5
+                // Bind end1 -> immediately queues PORT_EV_READY!
+                a0 = sc.SYS_PORT_BIND
+                a1 := r_a
+                a2 := r_c
+                a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
+                movi @a4, 0x22223333
+                a5 = 0
+                invoke usys.u_syscall5
+                // Send 2nd msg BEFORE draining -> coalesces into same slot with EV_F_COALESCED!
+                a0 = sc.SYS_CHAN_SEND
+                a1 := r_b
+                addr @a2, m5_desc
+                invoke usys.u_syscall5
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_a
+                addr @a2, m5_ev_buf
+                a3 = 4
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 1 then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                addr @t0, m5_ev_buf
+                t1 = mem16[t0 + ipc.PortEvent.flags]
+                t1 &= ipc.EV_F_COALESCED
+                if t1 == 0 then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_b
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_c
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_a
+                invoke usys.u_syscall5
+                addr @a0, msg_m5_1
+                invoke log_cstr
+
+                // -------------------------------------------------------------
+                // M5 TEST 2/6: B4 Matrix #2 — port_cancel Racing Live port_timer
+                //              on -smp 4 (100 iterations, strictly 1 terminal event!)
+                // -------------------------------------------------------------
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 16
+                a3 = 0
+                invoke usys.u_syscall5
+                r_a := r0
+                addr @t0, m5_race_pt
+                mem64[t0] = r_a
+                t1 = 0
+                addr @t0, m5_race_go
+                mem64[t0] = t1
+                addr @t0, m5_race_dn
+                mem64[t0] = t1
+
+                a0 = sc.SYS_THREAD_CREATE
+                movi @a1, H_SELF_PROC
+                addr @a2, m5_cancel_racer_thread
+                addr @a3, m5_race_sk
+                movi @t0, 4080
+                a3 += t0
+                a4 = 0
+                invoke usys.u_syscall5
+
+                r_b = 0                                 // iteration counter (0..99)
+                while r_b <u 100 do
+                    a0 = sc.SYS_CLOCK_MONOTONIC
+                    invoke usys.u_syscall5
+                    // Vary deadline between +0 ns (already expired!) and +2 ms (cancel wins!)
+                    t0 = r_b
+                    t0 &= 3
+                    if t0 == 0 then
+                        a2 := r0                        // immediate expiry
+                    elseif t0 == 1 then
+                        movi @t1, 100000                // +100 us
+                        a2 = r0
+                        a2 += t1
+                    else
+                        movi @t1, 5000000               // +5 ms
+                        a2 = r0
+                        a2 += t1
+                    end
+                    a0 = sc.SYS_PORT_TIMER
+                    a1 := r_a
+                    a3 := r_b                           // user_key = iter
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        a0 = 'B'
+                        invoke fail_step
+                    end
+                    r_c := r0                           // req_id
+
+                    // Release racer thread on another CPU to race port_cancel!
+                    addr @t0, m5_race_id
+                    mem64[t0] = r_c
+                    addr @t0, m5_race_dn
+                    t1 = 0
+                    mem64[t0] = t1
+                    addr @t0, m5_race_go
+                    t1 = 1
+                    mem64[t0] = t1
+
+                    // Wait for racer to finish port_cancel
+                    addr @t0, m5_race_dn
+                    t1 = mem64[t0]
+                    while t1 == 0 do
+                        a0 = sc.SYS_THREAD_YIELD
+                        invoke usys.u_syscall5
+                        addr @t0, m5_race_dn
+                        t1 = mem64[t0]
+                    end
+
+                    // Drain strictly ONE terminal event for req_id!
+                    a0 = sc.SYS_PORT_WAIT
+                    a1 := r_a
+                    addr @a2, m5_ev_buf
+                    a3 = 4
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    if r0 ~= 1 then
+                        a0 = 'B'
+                        invoke fail_step
+                    end
+                    addr @t0, m5_ev_buf
+                    t1 = mem64[t0 + ipc.PortEvent.req_id]
+                    if t1 ~= r_c then
+                        a0 = 'B'
+                        invoke fail_step
+                    end
+                    // Cross-check return code vs event status: cancel==OK <-> ERR_CANCELED, cancel==ERR_NOT_FOUND <-> OK!
+                    addr @a0, m5_race_rc
+                    a1 = mem64[a0]
+                    t1:32 = mem32[t0 + ipc.PortEvent.status]
+                    if a1 == err.OK then
+                        a2 = err.ERR_CANCELED
+                        if t1:32 ~= a2:32 then
+                            a0 = 'B'
+                            invoke fail_step
+                        end
+                    else
+                        if t1:32 ~= err.OK then
+                            a0 = 'B'
+                            invoke fail_step
+                        end
+                    end
+                    r_b += 1
+                end
+                // Stop racer thread & close port
+                addr @t0, m5_race_go
+                t1 = 2
+                mem64[t0] = t1
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_a
+                invoke usys.u_syscall5
+                addr @a0, msg_m5_2
+                invoke log_cstr
+
+                // -------------------------------------------------------------
+                // M5 TEST 3/6: B4 Matrix #3 — CQ Saturation (ERR_AGAIN, 0 drops)
+                //              & port_wait ERR_FAULT Event Preservation!
+                // -------------------------------------------------------------
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 8                                  // exact cap = 8
+                a3 = 0
+                invoke usys.u_syscall5
+                r_a := r0
+
+                // Arm 8 immediately-expiring timers -> fills all 8 CQ slots!
+                r_b = 0
+                while r_b <u 8 do
+                    a0 = sc.SYS_PORT_TIMER
+                    a1 := r_a
+                    a2 = 1                              // already elapsed
+                    a3 := r_b
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        a0 = 'C'
+                        invoke fail_step
+                    end
+                    r_b += 1
+                end
+                // 9th timer MUST fail synchronously with ERR_AGAIN!
+                a0 = sc.SYS_PORT_TIMER
+                a1 := r_a
+                a2 = 1
+                a3 = 99
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_AGAIN
+                if r1 ~= t1 then
+                    a0 = 'C'
+                    invoke fail_step
+                end
+                // Calling port_wait with invalid user buffer -> ERR_FAULT with ZERO lost events!
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_a
+                a2 = 0x100                              // unmapped null-guard address!
+                a3 = 8
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_FAULT
+                if r1 ~= t1 then
+                    a0 = 'C'
+                    invoke fail_step
+                end
+                // Now drain all 8 preserved events cleanly!
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_a
+                addr @a2, m5_ev_buf
+                a3 = 8
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 8 then
+                    a0 = 'C'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_a
+                invoke usys.u_syscall5
+                addr @a0, msg_m5_3
+                invoke log_cstr
+
+                // -------------------------------------------------------------
+                // M5 TEST 4/6: ChannelEnd Atomic Move-on-Enqueue, ERR_RANGE,
+                //              ERR_AGAIN Preservation & Drain-Before-PEER_CLOSED!
+                // -------------------------------------------------------------
+                a0 = sc.SYS_CHAN_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 2                                  // depth = 2
+                a3 = 0
+                addr @a4, m5_ends
+                invoke usys.u_syscall5
+                addr @t0, m5_ends
+                r_a = mem64[t0 + 0]                     // tx_end
+                r_b = mem64[t0 + 8]                     // rx_end
+
+                // Create a VmObj handle to move across the channel!
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = typ.PAGE_SIZE
+                a3 = 0
+                invoke usys.u_syscall5
+                r_c := r0                               // vmo_h1
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = typ.PAGE_SIZE
+                a3 = 0
+                invoke usys.u_syscall5
+                r_d := r0                               // vmo_h2 (for full-queue preservation test!)
+
+                // Attempt send with flags == 0 (missing GRANT_MOVE) -> ERR_INVAL!
+                addr @t0, m5_grants
+                mem64[t0 + st.HandleGrant.src_handle] = r_c
+                t1 = 0
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = 0                                  // missing GRANT_MOVE!
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                addr @t0, m5_desc
+                addr @t1, m5_tx_buf
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
+                addr @t1, m5_grants
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                t1 = 8
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                t1 = 1
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                t1 = 0
+                mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
+
+                a0 = sc.SYS_CHAN_SEND
+                a1 := r_a
+                addr @a2, m5_desc
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+
+                // Valid GRANT_MOVE send #1 (8 bytes + moved vmo_h1)
+                addr @t0, m5_tx_buf
+                movi @t1, 0x1122334455667788
+                mem64[t0] = t1
+                addr @t0, m5_grants
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                a0 = sc.SYS_CHAN_SEND
+                a1 := r_a
+                addr @a2, m5_desc
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                // Verify vmo_h1 was atomically removed from sender table (-> ERR_BAD_HANDLE)!
+                a0 = sc.SYS_HANDLE_INSPECT
+                a1 := r_c
+                invoke usys.u_syscall5
+                t1 = err.ERR_BAD_HANDLE
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+
+                // Send #2 (0 handles, 8 bytes) -> fills depth=2 queue!
+                addr @t0, m5_desc
+                t1 = 0
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                a0 = sc.SYS_CHAN_SEND
+                a1 := r_a
+                addr @a2, m5_desc
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+
+                // Send #3 with vmo_h2 on FULL queue -> ERR_AGAIN leaving vmo_h2 100% INTACT!
+                addr @t0, m5_grants
+                mem64[t0 + st.HandleGrant.src_handle] = r_d
+                addr @t0, m5_desc
+                t1 = 1
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                a0 = sc.SYS_CHAN_SEND
+                a1 := r_a
+                addr @a2, m5_desc
+                invoke usys.u_syscall5
+                t1 = err.ERR_AGAIN
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_INSPECT
+                a1 := r_d
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+
+                // Close tx_end BEFORE receiving -> receiver MUST drain both queued msgs before ERR_PEER_CLOSED!
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_a
+                invoke usys.u_syscall5
+
+                // Undersized recv buffer (bytes_len = 4 < 8) -> ERR_RANGE leaving msg #1 queued!
+                addr @t0, m5_desc
+                addr @t1, m5_rx_buf
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
+                addr @t1, m5_rx_h
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                t1 = 4
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                t1 = 8
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                a0 = sc.SYS_CHAN_RECV
+                a1 := r_b
+                addr @a2, m5_desc
+                invoke usys.u_syscall5
+                t1 = err.ERR_RANGE
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+
+                // Full recv #1 -> receives 8 bytes + 1 moved VmObj handle!
+                addr @t0, m5_desc
+                t1 = 64
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                a0 = sc.SYS_CHAN_RECV
+                a1 := r_b
+                addr @a2, m5_desc
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                // Verify packed (8 | (1 << 32)) + payload + received handle inspectable!
+                t0 = r0
+                movi @t1, 0xffffffff
+                t0 &= t1
+                if t0 ~= 8 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                t0 = r0
+                t0 >>= 32
+                if t0 ~= 1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                addr @t0, m5_rx_h
+                a1 = mem64[t0]
+                a0 = sc.SYS_HANDLE_INSPECT
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                // Drain msg #2, then 3rd recv MUST return ERR_PEER_CLOSED!
+                a0 = sc.SYS_CHAN_RECV
+                a1 := r_b
+                addr @a2, m5_desc
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_CHAN_RECV
+                a1 := r_b
+                addr @a2, m5_desc
+                invoke usys.u_syscall5
+                t1 = err.ERR_PEER_CLOSED
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_b
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_d
+                invoke usys.u_syscall5
+                addr @a0, msg_m5_4
+                invoke log_cstr
+
+                // -------------------------------------------------------------
+                // M5 TEST 5/6: ByteStream 32 KiB Flood Through 4 KiB Ring +
+                //              STREAM_SHUT_WR Clean EOF + STREAM_ABORT + SHUT_RD!
+                // -------------------------------------------------------------
+                a0 = sc.SYS_STREAM_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = typ.PAGE_SIZE                      // 4 KiB ring!
+                a3 = 0
+                addr @a4, m5_ends
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'E'
+                    invoke fail_step
+                end
+                addr @t0, m5_ends
+                r_a = mem64[t0 + 0]                     // writer end
+                r_b = mem64[t0 + 8]                     // reader end
+
+                addr @t0, m5_wr_h
+                mem64[t0] = r_a
+                addr @t0, m5_wr_dn
+                t1 = 0
+                mem64[t0] = t1
+
+                a0 = sc.SYS_THREAD_CREATE
+                movi @a1, H_SELF_PROC
+                addr @a2, m5_stream_writer_thread
+                addr @a3, m5_wr_sk
+                movi @t0, 4080
+                a3 += t0
+                a4 = 0
+                invoke usys.u_syscall5
+
+                // Drain all 32 KiB, verify EVERY byte matches (idx & 0xFF) ^ 0xA5, then observe clean (0, OK) EOF!
+                r_c = 0                                 // total bytes verified
+            .st_drain:
+                a0 = sc.SYS_STREAM_READ
+                a1 := r_b
+                addr @a2, m5_rx_buf
+                a3 = 1024
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    if r0 == 0 then
+                        goto .st_eof
+                    end
+                    // Verify every received byte
+                    r_d = 0
+                    addr @a2, m5_rx_buf
+                    while r_d <u r0 do
+                        t0 = mem8[a2 + r_d]
+                        t1 = r_c
+                        t1 &= 0xff
+                        if_arch x86
+                            xor @t1, 0xa5
+                        elseif_arch aarch64
+                            mov x9, 0xa5
+                            eor @t1, @t1, x9
+                        end
+                        if t0 ~= t1 then
+                            a0 = 'E'
+                            invoke fail_step
+                        end
+                        r_c += 1
+                        r_d += 1
+                    end
+                    goto .st_drain
+                end
+                t1 = err.ERR_AGAIN
+                if r1 == t1 then
+                    a0 = sc.SYS_THREAD_YIELD
+                    invoke usys.u_syscall5
+                    goto .st_drain
+                end
+                a0 = 'E'
+                invoke fail_step
+            .st_eof:
+                movi @t1, 32768
+                if r_c ~= t1 then
+                    a0 = 'E'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_a
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_b
+                invoke usys.u_syscall5
+
+                // Verify STREAM_ABORT overrides buffered bytes -> immediate ERR_PEER_CLOSED!
+                a0 = sc.SYS_STREAM_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = typ.PAGE_SIZE
+                a3 = 0
+                addr @a4, m5_ends
+                invoke usys.u_syscall5
+                addr @t0, m5_ends
+                r_a = mem64[t0 + 0]
+                r_b = mem64[t0 + 8]
+                a0 = sc.SYS_STREAM_WRITE
+                a1 := r_a
+                addr @a2, m5_tx_buf
+                a3 = 64
+                invoke usys.u_syscall5
+                a0 = sc.SYS_STREAM_HALF_CLOSE
+                a1 := r_a
+                a2 = ipc.STREAM_ABORT
+                invoke usys.u_syscall5
+                a0 = sc.SYS_STREAM_READ
+                a1 := r_b
+                addr @a2, m5_rx_buf
+                a3 = 64
+                invoke usys.u_syscall5
+                t1 = err.ERR_PEER_CLOSED
+                if r1 ~= t1 then
+                    a0 = 'E'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_a
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_b
+                invoke usys.u_syscall5
+                addr @a0, msg_m5_5
+                invoke log_cstr
+
+                // -------------------------------------------------------------
+                // M5 TEST 6/6: keeper Single-Port Supervision + Console Pairing
+                //              (ByteStream 8 KiB flood + ChannelEnd CON_RESIZE)
+                // -------------------------------------------------------------
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 16
+                a3 = 0
+                invoke usys.u_syscall5
+                r_a := r0                               // keeper's ONE Port!
+
+                // Create Console ByteStream [con_k, con_c] and Control ChannelEnd [ctl_k, ctl_c]
+                a0 = sc.SYS_STREAM_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = typ.PAGE_SIZE
+                a3 = 0
+                addr @a4, m5_ends
+                invoke usys.u_syscall5
+                addr @t0, m5_ends
+                r_b = mem64[t0 + 0]                     // con_k (keeper)
+                r_c = mem64[t0 + 8]                     // con_c (moved to child Slot 3!)
+
+                a0 = sc.SYS_CHAN_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 8
+                a3 = 0
+                addr @a4, m5_ends
+                invoke usys.u_syscall5
+                addr @t0, m5_ends
+                r_d = mem64[t0 + 0]                     // ctl_k (keeper)
+                r_e = mem64[t0 + 8]                     // ctl_c (moved to child Slot 4!)
+
+                // Pre-wire HandleGrant[0..1] with GRANT_MOVE!
+                addr @t0, grants_buf
+                mem64[t0 + st.HandleGrant.src_handle] = r_c
+                t1 = 3
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                t0 += st.HandleGrant.SIZE
+                mem64[t0 + st.HandleGrant.src_handle] = r_e
+                t1 = 4
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                addr @t0, desc_buf
+                addr @t1, grants_buf
+                mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                t1 = 2
+                mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                t1 = 0
+                mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                t1 = 10                                 // Mode 10: Console child!
+                mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                movi @t1, 16384
+                mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+
+                a0 = sc.SYS_PROC_SPAWN
+                movi @a1, H_ROOT_JOB
+                movi @a2, H_CHECK_IMG
+                addr @a3, desc_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'F'
+                    invoke fail_step
+                end
+                r_c := r0                               // child_proc_h (con_c was moved!)
+
+                // Bind con_k (key=1), ctl_k (key=2), child_proc_h (key=3) to keeper's single Port!
+                a0 = sc.SYS_PORT_BIND
+                a1 := r_a
+                a2 := r_b
+                a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
+                a4 = 1
+                a5 = 0
+                invoke usys.u_syscall5
+
+                a0 = sc.SYS_PORT_BIND
+                a1 := r_a
+                a2 := r_d
+                a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
+                a4 = 2
+                a5 = 0
+                invoke usys.u_syscall5
+
+                a0 = sc.SYS_PORT_BIND
+                a1 := r_a
+                a2 := r_c
+                a3 = ipc.SIG_PROC_TERMINATED
+                a4 = 3
+                a5 = 0
+                invoke usys.u_syscall5
+
+                // Single-Port Event Loop: wait for "ready", send CON_RESIZE, drain 8 KiB, send "stop", observe exit=7!
+                r_e = 0                                 // console bytes drained (target 8192)
+            .k_loop:
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_a
+                addr @a2, m5_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'F'
+                    invoke fail_step
+                end
+                addr @t0, m5_ev_buf
+                t1 = mem64[t0 + ipc.PortEvent.user_key]
+                if t1 == 2 then
+                    // Control channel readable -> read "ready" and send CON_RESIZE(120x40)!
+                    addr @a2, m5_desc
+                    addr @t0, m5_rx_buf
+                    mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                    t1 = 0
+                    mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
+                    t1 = 64
+                    mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                    t1 = 0
+                    mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+                    a0 = sc.SYS_CHAN_RECV
+                    a1 := r_d
+                    invoke usys.u_syscall5
+                    if r1 == err.OK then
+                        // Send ConsoleResizeMsg (120 x 40)
+                        addr @t0, m5_tx_buf
+                        t1 = ipc.CON_RESIZE
+                        mem32[t0 + ipc.ConsoleResizeMsg.kind] = t1:32
+                        t1 = 120
+                        mem16[t0 + ipc.ConsoleResizeMsg.cols] = t1
+                        t1 = 40
+                        mem16[t0 + ipc.ConsoleResizeMsg.rows] = t1
+                        movi @t1, 960
+                        mem32[t0 + ipc.ConsoleResizeMsg.px_w] = t1:32
+                        movi @t1, 640
+                        mem32[t0 + ipc.ConsoleResizeMsg.px_h] = t1:32
+                        addr @a2, m5_desc
+                        mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                        t1 = ipc.ConsoleResizeMsg.SIZE
+                        mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                        t1 = 0
+                        mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+                        a0 = sc.SYS_CHAN_SEND
+                        a1 := r_d
+                        invoke usys.u_syscall5
+                    end
+                    goto .k_loop
+                elseif t1 == 1 then
+                    // Console ByteStream readable -> drain until EAGAIN!
+                .con_drain:
+                    a0 = sc.SYS_STREAM_READ
+                    a1 := r_b
+                    addr @a2, m5_rx_buf
+                    a3 = 1024
+                    invoke usys.u_syscall5
+                    if r1 == err.OK then
+                        if r0 ~= 0 then
+                            r_e += r0
+                            movi @t1, 8192
+                            if r_e == t1 then
+                                // All 8 KiB console output drained -> send "stop" on ctl_k!
+                                addr @t0, m5_tx_buf
+                                t1 = 's'
+                                mem8[t0 + 0] = t1
+                                t1 = 't'
+                                mem8[t0 + 1] = t1
+                                t1 = 'o'
+                                mem8[t0 + 2] = t1
+                                t1 = 'p'
+                                mem8[t0 + 3] = t1
+                                addr @a2, m5_desc
+                                mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                                t1 = 4
+                                mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                                t1 = 0
+                                mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+                                a0 = sc.SYS_CHAN_SEND
+                                a1 := r_d
+                                invoke usys.u_syscall5
+                            end
+                            goto .con_drain
+                        end
+                    end
+                    goto .k_loop
+                elseif t1 == 3 then
+                    // Child terminated! Verify 8 KiB received + FaultRecord (FAULT_NONE, exit_status == 7)!
+                    movi @t1, 8192
+                    if r_e ~= t1 then
+                        a0 = 'F'
+                        invoke fail_step
+                    end
+                    a0 = sc.SYS_PROC_FAULT_INFO
+                    a1 := r_c
+                    addr @a2, frec1_buf
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        a0 = 'F'
+                        invoke fail_step
+                    end
+                    addr @t0, frec1_buf
+                    t1:32 = mem32[t0 + tt.FaultRecord.reason]
+                    if t1:32 ~= tt.FAULT_NONE then
+                        a0 = 'F'
+                        invoke fail_step
+                    end
+                    t1:32 = mem32[t0 + tt.FaultRecord.exit_status]
+                    if t1:32 ~= 7 then
+                        a0 = 'F'
+                        invoke fail_step
+                    end
+                    // Because child's ctl_c was GRANT_MOVEd and closed on exit, ctl_k MUST see ERR_PEER_CLOSED!
+                    addr @a2, m5_desc
+                    addr @t0, m5_rx_buf
+                    mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                    t1 = 64
+                    mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                    t1 = 0
+                    mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+                    a0 = sc.SYS_CHAN_RECV
+                    a1 := r_d
+                    invoke usys.u_syscall5
+                    t1 = err.ERR_PEER_CLOSED
+                    if r1 ~= t1 then
+                        a0 = 'F'
+                        invoke fail_step
+                    end
+                    goto .m5_done
+                end
+                goto .k_loop
+
+            .m5_done:
+                addr @a0, msg_m5_6
+                invoke log_cstr
+                addr @a0, msg_m5_all
+                invoke log_cstr
+            end
+            ret
+        end
 
 emit usys.text
 end

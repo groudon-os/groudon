@@ -4993,8 +4993,8 @@ end
             // slot = cq_head % cq_cap
             if_arch x86
                 mov eax, @t0:32
-                xor edx, edx
                 mov r9d, @t1:32
+                xor edx, edx
                 div r9d
                 mov @t0:32, edx
             elseif_arch aarch64
@@ -6285,8 +6285,8 @@ end
                     a2:32 = mem32[t0 + ipc.PortObj.cq_cap]
                     if_arch x86
                         mov eax, @a1:32
-                        xor edx, edx
                         mov r9d, @a2:32
+                        xor edx, edx
                         div r9d
                         mov @a1:32, edx
                     elseif_arch aarch64
@@ -6955,8 +6955,8 @@ end
                 a0:32 = mem32[t0 + ipc.ChanEndRec.head]
                 if_arch x86
                     mov eax, @a0:32
-                    xor edx, edx
                     mov r9d, @a2:32
+                    xor edx, edx
                     div r9d
                     mov @a0:32, edx
                 elseif_arch aarch64
@@ -7127,8 +7127,8 @@ end
                 a2:32 = mem32[t0 + ipc.ChanEndRec.max_msgs]
                 if_arch x86
                     mov eax, @a1:32
-                    xor edx, edx
                     mov r9d, @a2:32
+                    xor edx, edx
                     div r9d
                     mov @a1:32, edx
                 elseif_arch aarch64

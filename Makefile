@@ -27,7 +27,7 @@ OVMF_VARS    ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 AAVMF_CODE   ?= /usr/share/AAVMF/AAVMF_CODE.fd
 AAVMF_VARS   ?= /usr/share/AAVMF/AAVMF_VARS.fd
 
-.PHONY: all kernel direct uefi user initrd check lint wx test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 clean
+.PHONY: all kernel direct uefi user initrd check lint wx test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 clean
 
 all: kernel direct uefi initrd
 
@@ -190,6 +190,26 @@ test-m4: check direct uefi initrd
 			--append=--ktest=m4 --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
 		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --initrd $(INITRD_ARM64) --cpu cortex-a72 --smp 4 --mem 256M --timeout 20 \
 			--append=--ktest=m4 --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
+	else \
+		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5, keeper.gex, m4_check.gex & initrd-arm64.img proofs PASSED (runtime skipped)"; \
+	fi
+
+# ---- Milestone M5: Ports, Timers/Cancel, ChannelEnd, ByteStream, Console Pairing & B4 Races ----
+test-m5: check direct uefi initrd
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --initrd $(INITRD_X64) --smp 4 --mem 256M --timeout 20 \
+		--append=--ktest=m5 --expect "[KTEST-RESULT] PASS passed=8 failed=0"
+	@rm -rf $(ESP_X64) && mkdir -p $(ESP_X64)/EFI/BOOT
+	@cp $(UEFI_X64) $(ESP_X64)/EFI/BOOT/BOOTX64.EFI
+	@cp $(KERNEL_X64) $(ESP_X64)/groudon.gex
+	@cp $(INITRD_X64) $(ESP_X64)/initrd.lz4
+	@printf '%s\n' '--ktest=m5' > $(ESP_X64)/cmdline.txt
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --uefi --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) \
+		--esp $(ESP_X64) --smp 4 --mem 256M --timeout 25 --expect "[KTEST-RESULT] PASS passed=8 failed=0"
+	@if command -v $(QEMU_ARM64) >/dev/null 2>&1; then \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --initrd $(INITRD_ARM64) --cpu max --smp 4 --mem 256M --timeout 20 \
+			--append=--ktest=m5 --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --initrd $(INITRD_ARM64) --cpu cortex-a72 --smp 4 --mem 256M --timeout 20 \
+			--append=--ktest=m5 --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
 	else \
 		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5, keeper.gex, m4_check.gex & initrd-arm64.img proofs PASSED (runtime skipped)"; \
 	fi

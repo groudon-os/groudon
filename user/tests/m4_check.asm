@@ -11,6 +11,7 @@
 
 import "l0/types.asm" as typ
 import "l0/mm_types.asm" as mm
+import "l0/ipc_types.asm" as ipc
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "user/lib/groudon_sys.asm" as usys
@@ -32,6 +33,14 @@ H_SELF_PROC     = (1 << 16) | 0
 H_SELF_SPACE    = (1 << 16) | 1
 H_SELF_JOB      = (1 << 16) | 2
 H_SHARED_VMO    = (1 << 16) | 3
+H_CON_STREAM    = (1 << 16) | 3
+H_CTL_CHAN      = (1 << 16) | 4
+
+region bss, write, nobits, align=16
+    m5_desc:   reserve u8[ipc.ChanMsgDesc.SIZE]
+    m5_msg:    reserve u8[64]
+    m5_flood:  reserve u8[1024]
+end
 
 region text, exec, align=16
 _start:
@@ -41,6 +50,137 @@ _start:
         let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
         mode = a0
+
+        // Mode 11: M5 B4 Matrix 1 fast clean exit with exit_status = 42
+        if mode == 11 then
+            a0 = sc.SYS_PROC_EXIT
+            a1 = 42
+            invoke usys.u_syscall5
+        end
+
+        // Mode 10: M5 Console supervised child (Slot 3 = ByteStream, Slot 4 = Control ChannelEnd)
+        // Sends "ready", waits for CON_RESIZE (120x40), floods 8 KiB on ByteStream, waits for "stop", exits with code 7!
+        if mode == 10 then
+            // 1. Send "ready" (5 bytes) on Slot 4 control ChannelEnd
+            addr @t0, m5_msg
+            t1 = 'r'
+            mem8[t0 + 0] = t1
+            t1 = 'e'
+            mem8[t0 + 1] = t1
+            t1 = 'a'
+            mem8[t0 + 2] = t1
+            t1 = 'd'
+            mem8[t0 + 3] = t1
+            t1 = 'y'
+            mem8[t0 + 4] = t1
+            addr @a2, m5_desc
+            mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+            t1 = 0
+            mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
+            t1 = 5
+            mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+            t1 = 0
+            mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+            mem32[a2 + ipc.ChanMsgDesc.flags] = t1:32
+            mem32[a2 + ipc.ChanMsgDesc.pad] = t1:32
+            a0 = sc.SYS_CHAN_SEND
+            movi @a1, H_CTL_CHAN
+            invoke usys.u_syscall5
+
+            // 2. Receive CON_RESIZE (16 bytes) from keeper on Slot 4
+        .wait_rsz:
+            addr @a2, m5_desc
+            addr @t0, m5_msg
+            mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+            t1 = 0
+            mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
+            t1 = 64
+            mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+            t1 = 0
+            mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+            a0 = sc.SYS_CHAN_RECV
+            movi @a1, H_CTL_CHAN
+            invoke usys.u_syscall5
+            t1 = err.ERR_AGAIN
+            if r1 == t1 then
+                a0 = sc.SYS_THREAD_YIELD
+                invoke usys.u_syscall5
+                goto .wait_rsz
+            end
+            addr @t0, m5_msg
+            t1:32 = mem32[t0 + ipc.ConsoleResizeMsg.kind]
+            if t1:32 ~= ipc.CON_RESIZE then
+                a0 = sc.SYS_PROC_EXIT
+                a1 = 91
+                invoke usys.u_syscall5
+            end
+            t1 = mem16[t0 + ipc.ConsoleResizeMsg.cols]
+            if t1 ~= 120 then
+                a0 = sc.SYS_PROC_EXIT
+                a1 = 92
+                invoke usys.u_syscall5
+            end
+
+            // 3. Fill 1024 B pattern buffer and flood 8 KiB (8 x 1024 B) on ByteStream Slot 3!
+            addr @t0, m5_flood
+            i = 0
+            while i <u 1024 do
+                t1 = i
+                t1 &= 0xff
+                if_arch x86
+                    xor @t1, 0x5a
+                elseif_arch aarch64
+                    mov x9, 0x5a
+                    eor @t1, @t1, x9
+                end
+                mem8[t0 + i] = t1
+                i += 1
+            end
+            shm = 0                                     // total bytes sent (target 8192)
+            movi @t1, 8192
+            while shm <u t1 do
+                i = shm
+                i &= 1023
+                a0 = sc.SYS_STREAM_WRITE
+                movi @a1, H_CON_STREAM
+                addr @a2, m5_flood
+                a2 += i
+                a3 = 1024
+                a3 -= i
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    shm += r0
+                else
+                    a0 = sc.SYS_THREAD_YIELD
+                    invoke usys.u_syscall5
+                end
+                movi @t1, 8192
+            end
+
+            // 4. Wait for "stop" on Slot 4, then exit cleanly with code 7!
+        .wait_stp:
+            addr @a2, m5_desc
+            addr @t0, m5_msg
+            mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+            t1 = 0
+            mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
+            t1 = 64
+            mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+            t1 = 0
+            mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+            a0 = sc.SYS_CHAN_RECV
+            movi @a1, H_CTL_CHAN
+            invoke usys.u_syscall5
+            t1 = err.ERR_AGAIN
+            if r1 == t1 then
+                a0 = sc.SYS_THREAD_YIELD
+                invoke usys.u_syscall5
+                goto .wait_stp
+            end
+            a0 = sc.SYS_PROC_EXIT
+            a1 = 7
+            invoke usys.u_syscall5
+        end
 
         // Mode 5: unrelated canary (proves unaffected Jobs continue progressing cleanly)
         if mode == 5 then
