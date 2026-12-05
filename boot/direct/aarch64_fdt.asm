@@ -479,6 +479,7 @@ a64_main:
             a4 := cnt
             invoke bpt.boot_finalize_info
 
+            addr.near @a0, boot_info
             movi @t0, typ.GROUDON_HHDM_BASE
             a1 = a0
             a1 += t0

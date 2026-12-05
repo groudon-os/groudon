@@ -566,8 +566,8 @@ end
                 if r0 ~= p1 then
                     goto .done
                 end
-                a0 = 0
                 a1 := r0
+                a0 = 0
                 invoke heap.kslab_free
                 if r0 ~= err.OK then
                     goto .done

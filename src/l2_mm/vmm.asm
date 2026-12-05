@@ -25,8 +25,8 @@ elseif_arch aarch64
     VMM_UC_LEAF     = 3 | (2 << 2) | (0 << 6) | (1 << 10) | (1 << 53) | (1 << 54)
     VMM_WC_LEAF     = 3 | (1 << 2) | (0 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54)
     L4_KERN_START   = 0
-    L4_HHDM_START   = 16
-    L4_HHDM_END     = 144
+    L4_HHDM_START   = 272
+    L4_HHDM_END     = 400
 end
 
 VMM_ADDR_MASK       = 0x0000fffffffff000
@@ -56,7 +56,7 @@ region text
     end
     vmm_alloc_pt_page:
         do
-            let p @ abi.arg0, n @ abi.arg1, va @ abi.arg2, end_va @ abi.arg3
+            let p @ abi.arg1, n @ abi.arg2, va @ abi.arg3, end_va @ abi.arg0
             let pa @ abi.ret0, t0 @ abi.t0
 
             addr @p, vmm_pt_cache_len
@@ -70,15 +70,15 @@ region text
                 addr @p, vmm_bump_cur
                 pa = mem64[p]
                 addr @va, vmm_bump_end
-                end_va = mem64[va]
-                if pa >=u end_va then
+                n = mem64[va]
+                if pa >=u n then
                     pa = 0
                     ret
                 end
                 t0 = typ.PAGE_SIZE
                 va = pa
                 va += t0
-                if va >u end_va then
+                if va >u n then
                     pa = 0
                     ret
                 end
@@ -89,10 +89,10 @@ region text
             movi @va, typ.GROUDON_HHDM_BASE
             va += pa
             t0 = typ.PAGE_SIZE
-            end_va = va
-            end_va += t0
+            n = va
+            n += t0
             t0 = 0
-            while va <u end_va do
+            while va <u n do
                 mem64[va] = t0
                 va += 8
             end
@@ -104,21 +104,21 @@ region text
     contract vmm_supply_pt_page
         inputs    abi.arg0
         outputs   abi.ret0
-        clobbers  abi.arg1, abi.arg2, abi.ret0, flags
+        clobbers  abi.arg1, abi.arg2, abi.ret0, abi.t0, flags
         stack_max 0
         stack_net 0
     end
     vmm_supply_pt_page:
         do
-            let pa @ abi.arg0, p @ abi.arg1, n @ abi.arg2, r0 @ abi.ret0
+            let pa @ abi.arg0, p @ abi.arg1, n @ abi.arg2, r0 @ abi.ret0, tbl @ abi.t0
             addr @p, vmm_pt_cache_len
             n = mem64[p]
             if n >=u VMM_PT_CACHE_CAP then
                 r0 = err.ERR_AGAIN
                 ret
             end
-            addr @r0, vmm_pt_cache
-            mem64[r0 + n * 8] = pa
+            addr @tbl, vmm_pt_cache
+            mem64[tbl + n * 8] = pa
             n += 1
             mem64[p] = n
             r0 = err.OK
@@ -137,15 +137,16 @@ region text
     vmm_ensure_table:
         do
             let tbl_pa @ abi.arg0, idx @ abi.arg1
-            let s_tbl @ abi.s0, s_idx @ abi.s1, va @ abi.arg2, ent @ abi.ret0, m @ abi.t0
+            let s_tbl @ abi.s0, s_idx @ abi.s1, va @ abi.arg2, ent @ abi.ret0, m @ abi.t0, raw @ abi.arg3
 
             movi @va, typ.GROUDON_HHDM_BASE
             va += tbl_pa
-            ent = mem64[va + idx * 8]
-            m = ent
+            raw = mem64[va + idx * 8]
+            m = raw
             m &= 1
             if m ~= 0 then
                 movi @m, VMM_ADDR_MASK
+                ent = raw
                 ent &= m
                 ret
             end
@@ -177,7 +178,7 @@ region text
         do
             let in_root @ abi.arg0, in_va @ abi.arg1, in_pa @ abi.arg2, in_len @ abi.arg3, in_flg @ abi.arg4
             let root @ abi.s0, va @ abi.s1, pa @ abi.s2, rem @ abi.s3, flg @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, tbl_va @ abi.arg2, r0 @ abi.ret0, m @ abi.t0, ent @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, tbl_va @ abi.arg2, l2_pa @ abi.arg3, r0 @ abi.ret0, m @ abi.t0, ent @ abi.t1
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
                 root = in_root
@@ -206,6 +207,7 @@ region text
                         r0 = err.ERR_OOM
                         goto .done
                     end
+                    l2_pa := r0
 
                     // Try 2 MiB leaf when aligned & rem >= 2 MiB & slot empty
                     a1 = va
@@ -219,7 +221,7 @@ region text
                         movi @m, 0x200000
                         if rem >=u m then
                             movi @tbl_va, typ.GROUDON_HHDM_BASE
-                            tbl_va += r0
+                            tbl_va += l2_pa
                             ent = mem64[tbl_va + a1 * 8]
                             ent &= 1
                             if ent == 0 then
@@ -240,7 +242,7 @@ region text
                     end
 
                     // Descend L2 -> L1 & install 4 KiB leaf
-                    a0 := r0
+                    a0 := l2_pa
                     invoke vmm_ensure_table
                     if r0 == 0 then
                         r0 = err.ERR_OOM
@@ -297,9 +299,9 @@ region text
             if r0 == 0 then
                 ret
             end
-            movi @r0, VMM_ADDR_MASK
+            movi @idx, VMM_ADDR_MASK
             tbl = ent
-            tbl &= r0
+            tbl &= idx
             tbl += hhdm
             // L3
             idx = va
@@ -311,9 +313,9 @@ region text
             if r0 == 0 then
                 ret
             end
-            movi @r0, VMM_ADDR_MASK
+            movi @idx, VMM_ADDR_MASK
             tbl = ent
-            tbl &= r0
+            tbl &= idx
             tbl += hhdm
             // L2
             idx = va
@@ -339,9 +341,9 @@ region text
                 ret
             .not_2m:
             end
-            movi @r0, VMM_ADDR_MASK
+            movi @idx, VMM_ADDR_MASK
             tbl = ent
-            tbl &= r0
+            tbl &= idx
             tbl += hhdm
             // L1
             idx = va
@@ -914,25 +916,27 @@ region text
             ret
         end
 
-    // vmm_check_ram_pa(arg0=boot_va, arg1=pa) -> ret0=1 if pa lies inside Direct-Mappable Normal RAM else 0
+    // vmm_check_ram_range(arg0=boot_va, arg1=pa, arg2=len) -> ret0=1 if ENTIRE [pa, pa+len) is covered by Direct-Mappable RAM else 0
     align 4
     contract vmm_check_ram_pa
-        inputs    abi.arg0, abi.arg1
+        inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, flags
         stack_max 0
         stack_net 0
     end
     vmm_check_ram_pa:
         do
-            let boot @ abi.arg0, pa @ abi.arg1, cur @ abi.arg2, cnt @ abi.arg3
-            let ebase @ abi.arg4, r0 @ abi.ret0, t0 @ abi.t0
+            let boot @ abi.arg0, pa @ abi.arg1, end_pa @ abi.arg2, cur @ abi.arg3
+            let cnt @ abi.arg4, ebase @ abi.arg5, r0 @ abi.ret0, t0 @ abi.t0
 
+            end_pa += pa
             cur = mem64[boot + bi.GroudonBootInfo.mmap_phys]
             movi @t0, typ.GROUDON_HHDM_BASE
             cur += t0
             cnt:32 = mem32[boot + bi.GroudonBootInfo.mmap_count]
 
+            // Sorted mmap: advance pa across contiguous Direct-Mappable RAM entries until pa >= end_pa
             while cnt ~= 0 do
                 t0:32 = mem32[cur + bi.GroudonMemRegion.kind]
                 if t0:32 == bi.MEM_REGION_USABLE then
@@ -955,8 +959,11 @@ region text
                 t0 &= r0
                 if pa >=u ebase then
                     if pa <u t0 then
-                        r0 = 1
-                        ret
+                        pa = t0
+                        if pa >=u end_pa then
+                            r0 = 1
+                            ret
+                        end
                     end
                 end
             .next:
@@ -1093,12 +1100,13 @@ region text
                                     b .done_raw
                                 .wx2m_ok:
                                 end
-                                // If inside HHDM (L4_HHDM_START..L4_HHDM_END), verify PA is Direct-Mappable RAM
+                                // If inside HHDM (L4_HHDM_START..L4_HHDM_END), verify ENTIRE 2 MiB leaf is Direct-Mappable RAM
                                 if i4 >=u L4_HHDM_START then
                                     if i4 <u L4_HHDM_END then
                                         movi @t1, VMM_ADDR_MASK
                                         a1 = ent
                                         a1 &= t1
+                                        movi @ent, 0x200000
                                         a0 := boot
                                         invoke vmm_check_ram_pa
                                         if r0 == 0 then
@@ -1170,6 +1178,7 @@ region text
                                                 end
                                             end
                                         end
+                                        ent = typ.PAGE_SIZE
                                         a0 := boot
                                         invoke vmm_check_ram_pa
                                         if r0 == 0 then

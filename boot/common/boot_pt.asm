@@ -47,12 +47,11 @@ region text
                 p = 0
                 ret
             end
-            p := cur
             psz = typ.PAGE_SIZE
-            cur += psz
-            mem64[pool + PtPool.cur] = cur
             endp = cur
-            cur = p
+            endp += psz
+            mem64[pool + PtPool.cur] = endp
+            p := cur
             z = 0
             while cur <u endp do
                 mem64[cur] = z
@@ -73,12 +72,13 @@ region text
     pt_ensure_table:
         do
             let pool @ abi.arg0, tbl @ abi.arg1, idx @ abi.arg2
-            let s_tbl @ abi.s0, s_idx @ abi.s1, ent @ abi.ret0, m @ abi.t0
-            ent = mem64[tbl + idx * 8]
-            m = ent
+            let s_tbl @ abi.s0, s_idx @ abi.s1, ent @ abi.ret0, m @ abi.t0, tmp @ abi.arg3
+            tmp = mem64[tbl + idx * 8]
+            m = tmp
             m &= 1
             if m ~= 0 then
                 movi @m, PT_ADDR_MASK
+                ent = tmp
                 ent &= m
                 ret
             end
@@ -131,8 +131,8 @@ region text
                     if r0 == 0 then
                         goto .done
                     end
-                    a0 := pool
                     a1 := r0
+                    a0 := pool
                     a2 = va
                     a2 >>= 30
                     a2 &= 0x1ff
@@ -140,6 +140,7 @@ region text
                     if r0 == 0 then
                         goto .done
                     end
+                    a1 := r0
 
                     // Try 2 MiB leaf at L2 if aligned, rem >= 2 MiB, and L2 slot is empty
                     a2 = va
@@ -152,7 +153,7 @@ region text
                     if a0 == 0 then
                         movi @m, 0x200000
                         if rem >=u m then
-                            ent = mem64[r0 + a2 * 8]
+                            ent = mem64[a1 + a2 * 8]
                             ent &= 1
                             if ent == 0 then
                                 ent = mem64[stack + frame.flg]
@@ -162,7 +163,7 @@ region text
                                     and @ent, @ent, -3
                                 end
                                 ent |= pa
-                                mem64[r0 + a2 * 8] = ent
+                                mem64[a1 + a2 * 8] = ent
                                 va += m
                                 pa += m
                                 rem -= m
@@ -171,9 +172,8 @@ region text
                         end
                     end
 
-                    // Descend L2 -> L1 and install 4 KiB leaf
+                    // Descend L2 -> L1 and install 4 KiB leaf (a1 already holds L2 table PA)
                     a0 := pool
-                    a1 := r0
                     invoke pt_ensure_table
                     if r0 == 0 then
                         goto .done
@@ -371,7 +371,6 @@ region text
         do
             let info @ abi.arg0, bva @ abi.arg1, mmap @ abi.arg2, fid @ abi.arg3
             let r0 @ abi.ret0, t0 @ abi.t0
-            r0 := bva
             if fid == 1 then
                 movi @t0, 0xdeadbeef
                 mem64[info + bi.GroudonBootInfo.magic] = t0
@@ -394,7 +393,9 @@ region text
                 mem64[info + bi.GroudonBootInfo.dtb_phys] = t0
             elseif fid == 6 then
                 r0 = 0x1000
+                ret
             end
+            r0 := bva
             ret
         end
 end

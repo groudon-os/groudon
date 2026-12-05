@@ -62,11 +62,12 @@ region text
 
             addr @cur, pmm_bump_base
             mem64[cur] = best_base
-            r1 = best_base
-            r1 += best_len
+            base_v = best_base
+            base_v += best_len
             addr @cur, pmm_bump_end
-            mem64[cur] = r1
+            mem64[cur] = base_v
             r0 := best_base
+            r1 := base_v
             ret
         end
 

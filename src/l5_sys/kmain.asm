@@ -134,9 +134,9 @@ region text
                     goto .mm_fail
                 end
                 bbase := r0
+                a2 := r1
                 a0 := boot
                 a1 := bbase
-                a2 := r1
                 a3 = mem64[stack + frame.rx_sz]
                 a4 = mem64[stack + frame.ro_sz]
                 invoke vmm.vmm_init_kernel
@@ -218,8 +218,9 @@ region text
                 if r1 ~= err.OK then
                     goto .mm_fail
                 end
+                a2 = r0
                 movi @a0, typ.GROUDON_HHDM_BASE
-                a0 += r0
+                a0 += a2
                 a1 = typ.PAGE_SIZE
                 invoke heap.karena_init
 
