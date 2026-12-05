@@ -188,6 +188,7 @@ KTEST_SUITE_M1         = 1
 KTEST_SUITE_M2         = 2
 KTEST_SUITE_M3         = 3
 KTEST_SUITE_M4         = 4
+KTEST_SUITE_M5         = 5
 
 struct KtestCase, layout=c
     name_ptr:   u64

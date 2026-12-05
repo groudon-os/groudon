@@ -147,9 +147,35 @@ end
                 elseif num == sc.SYS_VM_UNMAP then
                     invoke core.core_sys_vm_unmap
 
-                // Early Console Stream (0x44)
+                // Ports & Async I/O (0x30..0x35)
+                elseif num == sc.SYS_PORT_CREATE then
+                    invoke core.core_sys_port_create
+                elseif num == sc.SYS_PORT_BIND then
+                    invoke core.core_sys_port_bind
+                elseif num == sc.SYS_PORT_TIMER then
+                    invoke core.core_sys_port_timer
+                elseif num == sc.SYS_PORT_SUBMIT_BATCH then
+                    invoke core.core_sys_port_submit_batch
+                elseif num == sc.SYS_PORT_CANCEL then
+                    invoke core.core_sys_port_cancel
+                elseif num == sc.SYS_PORT_WAIT then
+                    invoke core.core_sys_port_wait
+
+                // IPC: ChannelEnd & ByteStream (0x40..0x46)
+                elseif num == sc.SYS_CHAN_CREATE then
+                    invoke core.core_sys_chan_create
+                elseif num == sc.SYS_CHAN_SEND then
+                    invoke core.core_sys_chan_send
+                elseif num == sc.SYS_CHAN_RECV then
+                    invoke core.core_sys_chan_recv
+                elseif num == sc.SYS_STREAM_CREATE then
+                    invoke core.core_sys_stream_create
                 elseif num == sc.SYS_STREAM_WRITE then
                     invoke core.core_sys_stream_write
+                elseif num == sc.SYS_STREAM_READ then
+                    invoke core.core_sys_stream_read
+                elseif num == sc.SYS_STREAM_HALF_CLOSE then
+                    invoke core.core_sys_stream_half_close
                 else
                     r0 = 0
                     r1 = err.ERR_UNSUPPORTED

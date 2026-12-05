@@ -290,12 +290,12 @@ _start:
             invoke fail_step
         end
         r_a := r0                                // dup'd attenuated handle
-        // Attempt rights escalation -> must fail with ERR_ACCESS!
+        // Attempt rights escalation -> must fail with ERR_INVAL (per M5 error matrix)!
         a0 = sc.SYS_HANDLE_DUP
         a1 := r_a
         a2 = typ.RIGHT_INSPECT | typ.RIGHT_CONTROL
         invoke usys.u_syscall5
-        t1 = err.ERR_ACCESS
+        t1 = err.ERR_INVAL
         if r1 ~= t1 then
             a0 = '2'
             invoke fail_step

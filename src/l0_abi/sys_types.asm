@@ -189,7 +189,7 @@ struct ThreadObj, layout=c
     is_user:        u32                     // +0xA0  1=user thread, 0=kernel/idle thread
     in_use:         u32                     // +0xA4
     on_cpu:         u32                     // +0xA8  1 while thread stack is active on a CPU (prevents SMP double-run!)
-    pad1:           u32                     // +0xAC
+    port_wait_idx:  u32                     // +0xAC  port_idx + 1 while parked in port_wait (0 = not parked on Port)
     reserved:       u8[16]                  // +0xB0
 end
 assert ThreadObj.SIZE == 192
