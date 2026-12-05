@@ -11,6 +11,7 @@ import "l0/trap_types.asm" as tt
 import "l0/lock_types.asm" as lt
 import "l0/sys_types.asm" as st
 import "l0/ipc_types.asm" as ipc
+import "l0/dev_types.asm" as devt
 import "l1/cpu.asm" as cpu_hal
 import "l1/traps.asm" as traps
 import "l1/timer.asm" as timer
@@ -58,6 +59,8 @@ region bss, nobits, align=16
     core_next_asid:     reserve u64
     core_sched_active:  reserve u32
     core_pid1_exit:     reserve u64
+    dev_cb_ptr:         reserve u64
+    dev_teardown_mask:  reserve u64
 
     cpu_idle_tid:       reserve u32[CORE_MAX_CPUS]
     cpu_cur_tid:        reserve u32[CORE_MAX_CPUS]
@@ -608,7 +611,7 @@ region text
             let jidx @ abi.s0, npages @ abi.s1, vidx @ abi.s2, arr_pa @ abi.s3, alloc_i @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            // Validate size: nonzero, page-aligned, <= 512 pages (2 MiB single-page PA table)
+            // Validate size: nonzero, page-aligned, <= 1024 pages (4 MiB: order-0/1 PA table)
             if in_sz == 0 then
                 r0 = 0
                 r1 = err.ERR_INVAL
@@ -623,7 +626,7 @@ region text
             end
             t0 = in_sz
             t0 >>= typ.PAGE_SHIFT
-            if t0 >u 512 then
+            if t0 >u 1024 then
                 r0 = 0
                 r1 = err.ERR_OOM
                 ret
@@ -664,9 +667,15 @@ region text
                     goto .done
                 end
 
-                // Gate 2a: Allocate 4 KiB PA array page (allow_reserve = resv_s; 0 for user!)
-                a0 = mem64[stack + frame.resv_s]
-                invoke pmm.pmm_alloc_zero_page
+                // Gate 2a: Allocate PA array (order 0 if <=512 pages, order 1 if 513..1024 pages)
+                if npages >u 512 then
+                    a0 = 1
+                    a1 = mem64[stack + frame.resv_s]
+                    invoke pmm.pmm_alloc_order
+                else
+                    a0 = mem64[stack + frame.resv_s]
+                    invoke pmm.pmm_alloc_zero_page
+                end
                 if r1 ~= err.OK then
                     a0 := jidx
                     a1 = npages
@@ -735,7 +744,11 @@ region text
                     invoke pmm.pmm_free_order
                 end
                 a0 := arr_pa
-                a1 = 0
+                if npages >u 512 then
+                    a1 = 1
+                else
+                    a1 = 0
+                end
                 invoke pmm.pmm_free_order
                 a0 := jidx
                 a1 = npages
@@ -2039,11 +2052,23 @@ end
                 end
 
                 a0 := pidx
+                a1 = 1                                  // abrupt fault -> STREAM_ABORT on open streams
                 invoke core_proc_close_all_handles_locked
                 a0 = typ.OBJ_PROC
                 a1 := pidx
                 a2 = ipc.SIG_PROC_TERMINATED
                 invoke core_ipc_notify_locked
+                addr @t0, dev_teardown_mask
+                a0 = 1
+                if_arch x86
+                    mov ecx, @pidx:32
+                    shl @a0, cl
+                elseif_arch aarch64
+                    lsl @a0, @a0, @pidx
+                end
+                t1 = mem64[t0]
+                t1 |= a0
+                mem64[t0] = t1
 
                 addr @a0, core_lock
                 a1 := saved
@@ -2715,6 +2740,7 @@ end
                     t0:32 += 1
                     mem32[a2 + st.HandleEntry.gen] = t0:32
                 end
+                a2 = 0                                  // normal close
                 invoke core_obj_ref_dec_locked
                 res = err.OK
             .rel:
@@ -3080,7 +3106,7 @@ end
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 160
+        stack_max 576
         stack_net 0
     end
     core_sys_job_kill:
@@ -3119,7 +3145,7 @@ end
                 t1 = 2                                  // killed
                 mem32[t0 + st.JobObj.in_use] = t1:32
 
-                // Kill all procs & threads belonging to this Job
+                // Kill all procs & threads belonging to this Job (and close handles abruptly!)
                 a0 = 1
                 while a0 <u st.MAX_PROCS do
                     t0 = a0
@@ -3131,8 +3157,28 @@ end
                     if t1:32 == st.PROC_ALIVE then
                         t1:32 = mem32[t0 + st.ProcObj.job_idx]
                         if t1:32 == jidx:32 then
-                            t1 = st.PROC_EXITED
+                            t1 = st.PROC_FAULTED
                             mem32[t0 + st.ProcObj.state] = t1:32
+                            // Record teardown bit & close handles with abrupt=1
+                            addr @t0, dev_teardown_mask
+                            t1 = 1
+                            if_arch x86
+                                mov ecx, @a0:32
+                                shl @t1, cl
+                            elseif_arch aarch64
+                                lsl @t1, @t1, @a0
+                            end
+                            a1 = mem64[t0]
+                            a1 |= t1
+                            mem64[t0] = a1
+                            a1 = 1
+                            res := a0
+                            invoke core_proc_close_all_handles_locked
+                            a0 = typ.OBJ_PROC
+                            a1 := res
+                            a2 = ipc.SIG_PROC_TERMINATED
+                            invoke core_ipc_notify_locked
+                            a0 := res
                         end
                     end
                     a0 += 1
@@ -3160,6 +3206,9 @@ end
                 a1 := saved
                 a2 = lt.LOCK_RANK_JOB
                 invoke lck.lock_release
+                if res == err.OK then
+                    invoke core_drain_dev_teardowns
+                end
                 a0 = CORE_PROCHALT_VEC
                 invoke timer.timer_send_ipi_all_others
                 r0 = 0
@@ -4333,6 +4382,7 @@ end
 
                 // Close all open handles (notifying IPC peers!) & notify Ports bound to this Proc!
                 a0 := pidx
+                a1 = 0                                  // clean exit
                 invoke core_proc_close_all_handles_locked
                 a0 = typ.OBJ_PROC
                 a1 := pidx
@@ -4343,6 +4393,9 @@ end
                 a1 := saved
                 a2 = lt.LOCK_RANK_JOB
                 invoke lck.lock_release
+
+                a0 := pidx
+                invoke core_call_dev_teardown
 
                 a0 = CORE_PROCHALT_VEC
                 invoke timer.timer_send_ipi_all_others
@@ -4359,7 +4412,7 @@ end
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 448
+        stack_max 512
         stack_net 0
     end
     core_sys_proc_kill:
@@ -4425,6 +4478,7 @@ end
                     a0 += 1
                 end
                 a0 := target
+                a1 = 1                                  // abrupt proc_kill -> STREAM_ABORT!
                 invoke core_proc_close_all_handles_locked
                 a0 = typ.OBJ_PROC
                 a1 := target
@@ -4437,6 +4491,8 @@ end
                 a2 = lt.LOCK_RANK_JOB
                 invoke lck.lock_release
                 if res == err.OK then
+                    a0 := target
+                    invoke core_call_dev_teardown
                     a0 = CORE_PROCHALT_VEC
                     invoke timer.timer_send_ipi_all_others
                 end
@@ -4981,8 +5037,9 @@ end
     core_port_push_ev_ipc_locked:
         do
             let pidx @ abi.arg0, src @ abi.arg1, cresv @ abi.arg2
-            let p @ abi.arg3, dst @ abi.arg4, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let p @ abi.arg3, dst @ abi.arg4, sv_cr @ abi.arg5, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
+            sv_cr := cresv                              // preserve consume_resv across x86 div rdx clobber!
             p = pidx
             p <<= 6
             addr @t0, ports_pool
@@ -4998,8 +5055,8 @@ end
                 div r9d
                 mov @t0:32, edx
             elseif_arch aarch64
-                udiv w9, @t0:32, @t1:32
-                msub @t0:32, w9, @t1:32, @t0:32
+                udiv w0, @t0:32, @t1:32
+                msub @t0:32, w0, @t1:32, @t0:32
             end
             // Copy 64B PortEvent into cq_va + slot*64
             dst = t0
@@ -5017,7 +5074,7 @@ end
             t1:32 += 1
             mem32[p + ipc.PortObj.cq_head] = t1:32
 
-            if cresv ~= 0 then
+            if sv_cr ~= 0 then
                 t1:32 = mem32[p + ipc.PortObj.cq_reserved]
                 if t1:32 ~= 0 then
                     t1:32 -= 1
@@ -5302,20 +5359,20 @@ end
             ret
         end
 
-    // core_obj_ref_dec_locked(arg0=obj_kind, arg1=obj_idx, cpu) — caller holds core_lock(1)
-    // On last handle drop for ChannelEnd / ByteStream, sets peer.peer_closed = 1 and fires SIG_PEER_CLOSED!
+    // core_obj_ref_dec_locked(arg0=obj_kind, arg1=obj_idx, arg2=abrupt, cpu) — caller holds core_lock(1)
+    // On last handle drop for ChannelEnd / ByteStream, sets peer.peer_closed = 1 (and aborted = 1 if abrupt!)
     align 4
     contract core_obj_ref_dec_locked
-        inputs    abi.arg0, abi.arg1, cpu
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 288
+        stack_max 320
         stack_net 0
     end
     core_obj_ref_dec_locked:
         do
-            let in_k @ abi.arg0, in_idx @ abi.arg1
-            let ok @ abi.s0, oidx @ abi.s1, saved @ abi.s2
+            let in_k @ abi.arg0, in_idx @ abi.arg1, in_ab @ abi.arg2
+            let ok @ abi.s0, oidx @ abi.s1, saved @ abi.s2, ab @ abi.s3
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
             if in_k ~= typ.OBJ_CHANNEL_END then
@@ -5323,9 +5380,10 @@ end
                     ret
                 end
             end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
                 ok = in_k
                 oidx = in_idx
+                ab = in_ab
 
                 addr @a0, ipc_lock
                 a1 = lt.LOCK_RANK_PORT
@@ -5386,6 +5444,11 @@ end
                             t0 += t1
                             t1 = 1
                             mem32[t0 + ipc.StreamEndRec.peer_closed] = t1:32
+                            if ab ~= 0 then
+                                t1:32 = mem32[t0 + ipc.StreamEndRec.shut_flags]
+                                t1:32 |= ipc.STREAM_ABORT
+                                mem32[t0 + ipc.StreamEndRec.shut_flags] = t1:32
+                            end
                             a0 = typ.OBJ_BYTE_STREAM
                             a2 = ipc.SIG_PEER_CLOSED | ipc.SIG_READABLE | ipc.SIG_WRITABLE
                             invoke core_port_notify_ipc_locked
@@ -5401,23 +5464,24 @@ end
             ret
         end
 
-    // core_proc_close_all_handles_locked(arg0=proc_idx, cpu) — caller holds core_lock(1)
+    // core_proc_close_all_handles_locked(arg0=proc_idx, arg1=abrupt, cpu) — caller holds core_lock(1)
     align 4
     contract core_proc_close_all_handles_locked
-        inputs    abi.arg0, cpu
+        inputs    abi.arg0, abi.arg1, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 352
+        stack_max 384
         stack_net 0
     end
     core_proc_close_all_handles_locked:
         do
-            let in_p @ abi.arg0
-            let pidx @ abi.s0, slot @ abi.s1
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let in_p @ abi.arg0, in_ab @ abi.arg1
+            let pidx @ abi.s0, slot @ abi.s1, ab @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 pidx = in_p
+                ab = in_ab
                 slot = 0
                 while slot <u st.MAX_HANDLES_PER_PROC do
                     a0 := pidx
@@ -5429,6 +5493,7 @@ end
                         a1 = mem16[t1 + st.HandleEntry.obj_idx]
                         t0 = 0
                         mem16[t1 + st.HandleEntry.obj_kind] = t0
+                        a2 := ab
                         invoke core_obj_ref_dec_locked
                     end
                     slot += 1
@@ -6197,7 +6262,7 @@ if_arch aarch64
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
-        stack_max 576
+        stack_max 704
         stack_net 0
     end
 elseif_arch x86
@@ -6205,7 +6270,7 @@ elseif_arch x86
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 576
+        stack_max 704
         stack_net 0
     end
 end
@@ -6264,10 +6329,11 @@ end
                 end
 
             .pw_loop:
-                // Poll any elapsed timers before checking CQ!
+                // Poll any elapsed timers & device RX queues before checking CQ!
                 invoke timer.timer_now_ns
                 a0 := r0
                 invoke core_ipc_poll_timers
+                invoke core_call_dev_poll
 
                 addr @a0, ipc_lock
                 a1 = lt.LOCK_RANK_PORT
@@ -8060,6 +8126,427 @@ end
             addr @t0, jobs_pool
             r0 += t0
             r0 = mem64[r0 + st.JobObj.cpu_ns_total]
+            ret
+        end
+
+    // ---- L3 -> L4 Thin Bridge Primitives & Verified Device Callback Dispatch ----
+
+    // core_set_dev_callbacks(arg0=tbl_ptr) — L5 registers [teardown_fn, poll_fn] table at boot
+    align 4
+    contract core_set_dev_callbacks
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.t0
+        stack_max 0
+        stack_net 0
+    end
+    core_set_dev_callbacks:
+        do
+            let ptr @ abi.arg0, t0 @ abi.t0
+            addr @t0, dev_cb_ptr
+            mem64[t0] = ptr
+            ret
+        end
+
+    // core_call_dev_teardown(arg0=proc_idx, cpu) — invoke registered L4 teardown callback (outside core_lock!)
+    align 4
+    contract core_call_dev_teardown
+        inputs    abi.arg0, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 416
+        stack_net 0
+    end
+    core_call_dev_teardown:
+        do
+            let pidx @ abi.arg0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, align 16
+                addr @t0, dev_cb_ptr
+                t1 = mem64[t0]
+                if t1 ~= 0 then
+                    t0 = mem64[t1 + 0]
+                    if t0 ~= 0 then
+                        if_arch x86
+                            call @t0            // advise:contract lt.cb_dev_teardown_fn
+                        elseif_arch aarch64
+                            blr @t0             // advise:contract lt.cb_dev_teardown_fn
+                        end
+                    end
+                end
+            end
+            ret
+        end
+
+    // core_drain_dev_teardowns(cpu) — invoke L4 teardown for every pending bit in dev_teardown_mask
+    align 4
+    contract core_drain_dev_teardowns
+        inputs    cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 464
+        stack_net 0
+    end
+    core_drain_dev_teardowns:
+        do
+            let mask @ abi.s0, i @ abi.s1
+            let a0 @ abi.arg0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                addr @t0, dev_teardown_mask
+                mask = mem64[t0]
+                if mask ~= 0 then
+                    t1 = 0
+                    mem64[t0] = t1
+                    i = 0
+                    while i <u st.MAX_PROCS do
+                        t0 = mask
+                        t0 &= 1
+                        if t0 ~= 0 then
+                            a0 := i
+                            invoke core_call_dev_teardown
+                        end
+                        mask >>= 1
+                        i += 1
+                    end
+                end
+            end
+            ret
+        end
+
+    // core_call_dev_poll(cpu) — drain pending teardowns + invoke registered L4 device poll callback
+    align 4
+    contract core_call_dev_poll
+        inputs    cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 496
+        stack_net 0
+    end
+    core_call_dev_poll:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, align 16
+                invoke core_drain_dev_teardowns
+                addr @t0, dev_cb_ptr
+                t1 = mem64[t0]
+                if t1 ~= 0 then
+                    t0 = mem64[t1 + 8]
+                    if t0 ~= 0 then
+                        if_arch x86
+                            call @t0            // advise:contract lt.cb_dev_poll_fn
+                        elseif_arch aarch64
+                            blr @t0             // advise:contract lt.cb_dev_poll_fn
+                        end
+                    end
+                end
+            end
+            ret
+        end
+
+    // core_cur_proc_job_idx(cpu) -> (ret0=proc_idx, ret1=job_idx)
+    align 4
+    contract core_cur_proc_job_idx
+        inputs    cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 32
+        stack_net 0
+    end
+    core_cur_proc_job_idx:
+        do
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, align 16
+                invoke core_cur_proc_idx
+                t0 = r0
+                movi @t1, st.ProcObj.SIZE
+                t0 *= t1
+                addr @t1, procs_pool
+                t0 += t1
+                r1:32 = mem32[t0 + st.ProcObj.job_idx]
+            end
+            ret
+        end
+
+    // core_handle_resolve_cur(arg0=h, arg1=req_kind, arg2=req_rights, cpu) -> (ret0=obj_idx, ret1=err)
+    align 4
+    contract core_handle_resolve_cur
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 192
+        stack_net 0
+    end
+    core_handle_resolve_cur:
+        do
+            let in_h @ abi.arg0, in_k @ abi.arg1, in_r @ abi.arg2
+            let h @ abi.s0, rk @ abi.s1, rr @ abi.s2, saved @ abi.s3, oidx @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(err_s: u64), align 16
+                h = in_h
+                rk = in_k
+                rr = in_r
+                addr @a0, core_lock
+                a1 = lt.LOCK_RANK_JOB
+                invoke lck.lock_take
+                saved := r0
+
+                invoke core_cur_proc_idx
+                a0 := r0
+                a1 := h
+                a2 := rk
+                a3 := rr
+                invoke core_handle_resolve_locked
+                oidx := r0
+                mem64[stack + frame.err_s] = r1
+
+                addr @a0, core_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_JOB
+                invoke lck.lock_release
+                r0 := oidx
+                r1 = mem64[stack + frame.err_s]
+            end
+            ret
+        end
+
+    // core_handle_alloc_cur(arg0=obj_kind, arg1=obj_idx, arg2=rights, cpu) -> (ret0=handle, ret1=err)
+    align 4
+    contract core_handle_alloc_cur
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 192
+        stack_net 0
+    end
+    core_handle_alloc_cur:
+        do
+            let in_k @ abi.arg0, in_i @ abi.arg1, in_r @ abi.arg2
+            let ok @ abi.s0, oi @ abi.s1, rt @ abi.s2, saved @ abi.s3, out_h @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(err_s: u64), align 16
+                ok = in_k
+                oi = in_i
+                rt = in_r
+                addr @a0, core_lock
+                a1 = lt.LOCK_RANK_JOB
+                invoke lck.lock_take
+                saved := r0
+
+                invoke core_cur_proc_idx
+                a0 := r0
+                a1 := ok
+                a2 := oi
+                a3 := rt
+                invoke core_handle_alloc_locked
+                out_h := r0
+                mem64[stack + frame.err_s] = r1
+
+                addr @a0, core_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_JOB
+                invoke lck.lock_release
+                r0 := out_h
+                r1 = mem64[stack + frame.err_s]
+            end
+            ret
+        end
+
+    // core_vmo_inspect(arg0=vmo_idx) -> (ret0=pages_pa_va, ret1=page_count)
+    align 4
+    contract core_vmo_inspect
+        inputs    abi.arg0
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.ret0, abi.ret1, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    core_vmo_inspect:
+        do
+            let vidx @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            if vidx >=u st.MAX_VMOBJS then
+                r0 = 0
+                r1 = 0
+                ret
+            end
+            t0 = vidx
+            t0 <<= 6
+            addr @r0, vmobjs_pool
+            t0 += r0
+            r0 = mem64[t0 + st.VmObjRec.pages_pa_va]
+            r1 = mem64[t0 + st.VmObjRec.page_count]
+            ret
+        end
+
+    // core_vmo_create_file_ro(arg0=job_idx, arg1=src_pa_va, arg2=npages, cpu) -> (ret0=vmo_idx, ret1=err)
+    // Allocates a sealed read-only VMO_KIND_FILE_RO populated with page copies (for GFS file_as_vmo).
+    align 4
+    contract core_vmo_create_file_ro
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 352
+        stack_net 0
+    end
+    core_vmo_create_file_ro:
+        do
+            let in_j @ abi.arg0, in_src @ abi.arg1, in_np @ abi.arg2
+            let jidx @ abi.s0, src @ abi.s1, np @ abi.s2, saved @ abi.s3, vidx @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(err_s: u64), align 16
+                jidx = in_j
+                src = in_src
+                np = in_np
+                addr @a0, core_lock
+                a1 = lt.LOCK_RANK_JOB
+                invoke lck.lock_take
+                saved := r0
+
+                a0 := jidx
+                a1 = np
+                a1 <<= typ.PAGE_SHIFT
+                a2 = 0
+                invoke core_vmo_create_locked
+                vidx := r0
+                mem64[stack + frame.err_s] = r1
+                if r1 == err.OK then
+                    // Copy bytes from src (np * 4096) into VmObj backing frames & mark VMO_KIND_FILE_RO!
+                    a0 := vidx
+                    a1 = 0
+                    a2 := src
+                    a3 = np
+                    a3 <<= typ.PAGE_SHIFT
+                    invoke core_vmo_write_bytes_locked
+                    t0 = vidx
+                    t0 <<= 6
+                    addr @t1, vmobjs_pool
+                    t0 += t1
+                    t1 = mm.VMO_KIND_FILE_RO
+                    mem16[t0 + st.VmObjRec.kind] = t1
+                end
+
+                addr @a0, core_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_JOB
+                invoke lck.lock_release
+                r0 := vidx
+                r1 = mem64[stack + frame.err_s]
+            end
+            ret
+        end
+
+    // core_port_reserve_credits(arg0=port_idx, arg1=credits, arg2=caller_req_id, cpu) -> (ret0=req_id, ret1=err)
+    // Atomically checks (cq_head - cq_tail + cq_reserved + credits <= cq_cap) under ipc_lock!
+    align 4
+    contract core_port_reserve_credits
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 160
+        stack_net 0
+    end
+    core_port_reserve_credits:
+        do
+            let in_p @ abi.arg0, in_cr @ abi.arg1, in_rid @ abi.arg2
+            let pidx @ abi.s0, cr @ abi.s1, rid @ abi.s2, saved @ abi.s3, res @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                pidx = in_p
+                cr = in_cr
+                rid = in_rid
+                res = err.OK
+
+                addr @a0, ipc_lock
+                a1 = lt.LOCK_RANK_PORT
+                invoke lck.lock_take
+                saved := r0
+
+                t0 = pidx
+                t0 <<= 6
+                addr @t1, ports_pool
+                t0 += t1
+                a0:32 = mem32[t0 + ipc.PortObj.cq_head]
+                a1:32 = mem32[t0 + ipc.PortObj.cq_tail]
+                a0:32 -= a1:32
+                a1:32 = mem32[t0 + ipc.PortObj.cq_reserved]
+                a0:32 += a1:32
+                a0:32 += cr:32
+                a2:32 = mem32[t0 + ipc.PortObj.cq_cap]
+                if a0:32 >u a2:32 then
+                    res = err.ERR_AGAIN
+                    rid = 0
+                else
+                    a1:32 += cr:32
+                    mem32[t0 + ipc.PortObj.cq_reserved] = a1:32
+                    if rid == 0 then
+                        rid = mem64[t0 + ipc.PortObj.next_req_id]
+                        rid += 1
+                        mem64[t0 + ipc.PortObj.next_req_id] = rid
+                    end
+                end
+
+                addr @a0, ipc_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PORT
+                invoke lck.lock_release
+                r0 := rid
+                r1 := res
+            end
+            ret
+        end
+
+    // core_port_post_reserved_ev(arg0=port_idx, arg1=ev_ptr, arg2=consume_resv, cpu)
+    // Posts a 64B PortEvent into port_idx under ipc_lock, consumes 1 credit if consume_resv!=0, wakes waiters!
+    align 4
+    contract core_port_post_reserved_ev
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 192
+        stack_net 0
+    end
+    core_port_post_reserved_ev:
+        do
+            let in_p @ abi.arg0, in_ev @ abi.arg1, in_cr @ abi.arg2
+            let pidx @ abi.s0, evp @ abi.s1, cr @ abi.s2, saved @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                pidx = in_p
+                evp = in_ev
+                cr = in_cr
+
+                addr @a0, ipc_lock
+                a1 = lt.LOCK_RANK_PORT
+                invoke lck.lock_take
+                saved := r0
+
+                a0 := pidx
+                a1 := evp
+                a2 := cr
+                invoke core_port_push_ev_ipc_locked
+                a0 := pidx
+                invoke core_port_wake_waiters_ipc_locked
+
+                addr @a0, ipc_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PORT
+                invoke lck.lock_release
+            end
+            ret
+        end
+
+    // core_port_notify_dev(arg0=obj_kind, arg1=obj_idx, arg2=sig_mask, cpu) — L4 device readiness signal
+    align 4
+    contract core_port_notify_dev
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 256
+        stack_net 0
+    end
+    core_port_notify_dev:
+        do
+            frame save abi.lr, align 16
+                invoke core_ipc_notify_locked
+            end
             ret
         end
 end

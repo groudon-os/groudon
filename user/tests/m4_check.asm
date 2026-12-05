@@ -12,6 +12,7 @@
 import "l0/types.asm" as typ
 import "l0/mm_types.asm" as mm
 import "l0/ipc_types.asm" as ipc
+import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "user/lib/groudon_sys.asm" as usys
@@ -56,6 +57,66 @@ _start:
             a0 = sc.SYS_PROC_EXIT
             a1 = 42
             invoke usys.u_syscall5
+        end
+
+        // Mode 12: M6 B5 permanent-wedge DMA child (Slot 4 = Control ChannelEnd)
+        // Opens DEV_KIND_BLK, pins 8 KiB DmaBuf, sets FI_WEDGE=2 permanent, sends "rdy", yields until proc_kill!
+        if mode == 12 then
+            a0 = sc.SYS_DEV_OPEN
+            a1 = devt.DEV_KIND_BLK
+            a2 = 0
+            invoke usys.u_syscall5
+            shm := r0                                   // blk_h
+
+            a0 = sc.SYS_VMOBJ_CREATE
+            movi @a1, H_SELF_JOB
+            movi @a2, 8192
+            a3 = 0
+            invoke usys.u_syscall5
+            i := r0                                     // vmo_h
+
+            a0 = sc.SYS_DMABUF_CREATE
+            a1 := i
+            a2 = 0
+            movi @a3, 8192
+            a4 = devt.DMA_DIR_BIDIR
+            a5 := shm
+            invoke usys.u_syscall5
+
+            // Inject permanent B5 wedge (mode = 2)!
+            a0 = sc.SYS_DEV_CONTROL
+            a1 := shm
+            a2 = devt.DEV_OP_FI_WEDGE
+            a3 = 2
+            a4 = 0
+            invoke usys.u_syscall5
+
+            // Signal keeper "rdy" on Slot 4!
+            addr @t0, m5_msg
+            t1 = 'r'
+            mem8[t0 + 0] = t1
+            t1 = 'd'
+            mem8[t0 + 1] = t1
+            t1 = 'y'
+            mem8[t0 + 2] = t1
+            addr @a2, m5_desc
+            mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+            t1 = 0
+            mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
+            t1 = 3
+            mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+            t1 = 0
+            mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+            mem32[a2 + ipc.ChanMsgDesc.flags] = t1:32
+            mem32[a2 + ipc.ChanMsgDesc.pad] = t1:32
+            a0 = sc.SYS_CHAN_SEND
+            movi @a1, H_CTL_CHAN
+            invoke usys.u_syscall5
+
+        .b5_spin:
+            a0 = sc.SYS_THREAD_YIELD
+            invoke usys.u_syscall5
+            goto .b5_spin
         end
 
         // Mode 10: M5 Console supervised child (Slot 3 = ByteStream, Slot 4 = Control ChannelEnd)

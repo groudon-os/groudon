@@ -64,6 +64,24 @@ assert TlbShootdownReq.pages == 0x18
 PAGE_MAG_CAP   = 128
 PAGE_MAG_BATCH = 32
 
+// ---- Verified L3 -> L4 Device Callback Contracts ----
+contract cb_dev_teardown_fn
+    callback
+    inputs    abi.arg0, cpu
+    outputs   none
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 384
+    stack_net 0
+end
+contract cb_dev_poll_fn
+    callback
+    inputs    cpu
+    outputs   none
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 384
+    stack_net 0
+end
+
 // ---- Verified L1 -> L3/L5 Callback Contracts (zero unproven indirect calls under G0/G1!) ----
 // cb_syscall_fn(arg0=sys_num, arg1=tf_ptr, cpu) -> (ret0=val, ret1=err)
 if_arch aarch64

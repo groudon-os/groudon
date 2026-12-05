@@ -19,6 +19,7 @@ import "l2/heap.asm" as heap
 import "l3/smp_stress.asm" as smp_core
 import "l3/core.asm" as core
 import "l4/initrd.asm" as initrd
+import "l4/devices.asm" as dev
 
 if_arch x86
     bits 64
@@ -88,6 +89,10 @@ name_m4_keeper_b3:
     byte "m4_ring3_keeper_sched_futex_and_b3", 0
 name_m5_ipc_b4:
     byte "m5_ports_ipc_console_and_b4_races", 0
+name_m6_dev:
+    byte "m6_virtio_dmabuf_gfs_disp_net_and_b1_b2_b5", 0
+name_m6_b5_pmm:
+    byte "m6_b5_pmm_quarantine_audit", 0
 str_keeper_gex:
     byte "keeper.gex", 0
 str_m4check_gex:
@@ -178,6 +183,10 @@ region text
                             end
                             if c2:32 == '5' then
                                 r0 = tt.KTEST_SUITE_M5
+                                ret
+                            end
+                            if c2:32 == '6' then
+                                r0 = tt.KTEST_SUITE_M6
                                 ret
                             end
                         end
@@ -1177,6 +1186,43 @@ end
                     invoke test_m4_ring3_keeper
                     a1 := r0
                     addr @a0, name_m5_ipc_b4
+                    a2 := sum_p
+                    invoke run_one_case
+                elseif suite == tt.KTEST_SUITE_M6 then
+                    a0 := boot
+                    invoke dev.dev_init
+                    a0 := boot
+                    a1 = 3
+                    invoke test_m4_ring3_keeper
+                    a1 := r0
+                    addr @a0, name_m6_dev
+                    a2 := sum_p
+                    invoke run_one_case
+
+                    // Verify B5 PMM quarantine: quarantined_pages >= 1 & pmm_free_order rejects quarantined PFN!
+                    invoke pmm.pmm_get_quarantined_pages
+                    if r0 == 0 then
+                        a1 = err.ERR_INVAL
+                    else
+                        invoke dev.dev_get_last_quarantined_pa
+                        a0 := r0
+                        invoke pmm.pmm_get_frame_state
+                        if r0 ~= mm.PF_STATE_QUARANTINED then
+                            a1 = err.ERR_INVAL
+                        else
+                            invoke dev.dev_get_last_quarantined_pa
+                            a0 := r0
+                            a1 = 0
+                            invoke pmm.pmm_free_order
+                            t0 = err.ERR_INVAL
+                            if r0 == t0 then
+                                a1 = err.OK
+                            else
+                                a1 = err.ERR_BUSY
+                            end
+                        end
+                    end
+                    addr @a0, name_m6_b5_pmm
                     a2 := sum_p
                     invoke run_one_case
                 end

@@ -34,6 +34,12 @@ def main() -> int:
     ap.add_argument("--smp", type=int, default=1)
     ap.add_argument("--mem", default=None)
     ap.add_argument("--timeout", type=float, default=None)
+    ap.add_argument("--disk", type=Path, default=None)
+    ap.add_argument("--rng", action="store_true")
+    ap.add_argument("--gpu", action="store_true")
+    ap.add_argument("--net-listen", default=None)
+    ap.add_argument("--net-connect", default=None)
+    ap.add_argument("--mac", default="52:54:00:06:00:01")
     args = ap.parse_args()
 
     mem = args.mem or ("256M" if args.uefi else "128M")
@@ -130,6 +136,29 @@ def main() -> int:
                 cmd += ["-initrd", str(args.initrd)]
             if args.append:
                 cmd += ["-append", args.append]
+
+        if args.disk:
+            cmd += [
+                "-drive", f"if=none,id=gfs0,format=raw,file={args.disk},cache=writeback",
+                "-device", "virtio-blk-pci,drive=gfs0,disable-legacy=on,serial=GFS-M6",
+            ]
+        if args.rng:
+            cmd += [
+                "-object", "rng-random,id=rng0,filename=/dev/urandom",
+                "-device", "virtio-rng-pci,rng=rng0,disable-legacy=on",
+            ]
+        if args.gpu:
+            cmd += ["-device", "virtio-gpu-pci,disable-legacy=on"]
+        if args.net_listen:
+            cmd += [
+                "-netdev", f"socket,id=n0,listen={args.net_listen}",
+                "-device", f"virtio-net-pci,netdev=n0,disable-legacy=on,mac={args.mac}",
+            ]
+        elif args.net_connect:
+            cmd += [
+                "-netdev", f"socket,id=n0,connect={args.net_connect}",
+                "-device", f"virtio-net-pci,netdev=n0,disable-legacy=on,mac={args.mac}",
+            ]
 
         t0 = time.monotonic()
         try:

@@ -11,6 +11,7 @@ import "l0/trap_types.asm" as tt
 import "l0/syspage.asm" as spg
 import "l0/sys_types.asm" as st
 import "l0/ipc_types.asm" as ipc
+import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "user/lib/groudon_sys.asm" as usys
@@ -50,6 +51,10 @@ msg_m5_4:       byte "[KEEPER] PASS M5 4/6 channel_move_on_enqueue_and_drain\n",
 msg_m5_5:       byte "[KEEPER] PASS M5 5/6 bytestream_duplex_flood_and_abort\n", 0
 msg_m5_6:       byte "[KEEPER] PASS M5 6/6 keeper_single_port_and_console\n", 0
 msg_m5_all:     byte "[KEEPER] ALL M5 + B4 + CONSOLE CHECKS PASSED!\n", 0
+msg_m6_1:       byte "[KEEPER] PASS M6 1/3 virtio_rng_and_dev_query\n", 0
+msg_m6_2:       byte "[KEEPER] PASS M6 2/3 dmabuf_sg_virtio_blk_and_lease\n", 0
+msg_m6_3:       byte "[KEEPER] PASS M6 3/3 b5_wedge_quarantine_on_proc_kill\n", 0
+msg_m6_all:     byte "[KEEPER] ALL M6 COMMIT 1 CHECKS PASSED!\n", 0
 msg_fail:       byte "[KEEPER] FAIL step=", 0
 msg_nl:         byte "\n", 0
 end
@@ -85,6 +90,10 @@ region bss, write, nobits, align=16
     m5_wr_h:    reserve u64
     m5_wr_dn:   reserve u64
     m5_wr_sk:   reserve u8[4096]
+    // M6 device scratch
+    m6_info:    reserve u8[devt.DevInfo.SIZE]
+    m6_io_sq:   reserve u8[4 * ipc.IoSubmitEntry.SIZE]
+    m6_rng:     reserve u8[64]
 end
 
 region text, exec, align=16
@@ -241,6 +250,13 @@ _start:
         // If entry_arg == 2 (--ktest=m5), jump to full M5 + B4 + Console suite!
         if r_a == 2 then
             invoke run_m5_suite
+            a0 = sc.SYS_PROC_EXIT
+            a1 = 0
+            invoke usys.u_syscall5
+        end
+        // If entry_arg == 3 (--ktest=m6), jump to M6 VirtIO + DmaBuf + GFS + Display + Net suite!
+        if r_a == 3 then
+            invoke run_m6_suite
             a0 = sc.SYS_PROC_EXIT
             a1 = 0
             invoke usys.u_syscall5
@@ -2097,6 +2113,460 @@ _start:
                 addr @a0, msg_m5_6
                 invoke log_cstr
                 addr @a0, msg_m5_all
+                invoke log_cstr
+            end
+            ret
+        end
+
+    // =========================================================================
+    // run_m6_suite() — M6 Commit 1: Modern VirtIO-Rng/Blk, DmaBuf SG, Lease & B5!
+    // =========================================================================
+    align 4
+    run_m6_suite:
+        do
+            let r_a @ abi.s0, r_b @ abi.s1, r_c @ abi.s2, r_d @ abi.s3, r_e @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                // -------------------------------------------------------------
+                // M6 TEST 1/3: Modern VirtIO-Rng entropy + VirtIO-Blk dev_query!
+                // -------------------------------------------------------------
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_RNG
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '1'
+                    invoke fail_step
+                end
+                r_a := r0                               // rng_h
+
+                // Zero m6_rng[0..32) and read 32 bytes from real VirtIO-Rng!
+                addr @t0, m6_rng
+                t1 = 0
+                mem64[t0 + 0] = t1
+                mem64[t0 + 8] = t1
+                mem64[t0 + 16] = t1
+                mem64[t0 + 24] = t1
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_RNG_READ
+                addr @a3, m6_rng
+                a4 = 32
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '1'
+                    invoke fail_step
+                end
+                if r0 ~= 32 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+                addr @t0, m6_rng
+                t1 = mem64[t0 + 0]
+                a0 = mem64[t0 + 8]
+                t1 |= a0
+                a0 = mem64[t0 + 16]
+                t1 |= a0
+                a0 = mem64[t0 + 24]
+                t1 |= a0
+                if t1 == 0 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_a
+                invoke usys.u_syscall5
+
+                // Open DEV_KIND_BLK and inspect DevInfo!
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_BLK
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '1'
+                    invoke fail_step
+                end
+                r_a := r0                               // blk_h
+                a0 = sc.SYS_DEV_QUERY
+                a1 := r_a
+                addr @a2, m6_info
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '1'
+                    invoke fail_step
+                end
+                addr @t0, m6_info
+                t1:32 = mem32[t0 + devt.DevInfo.block_bytes]
+                if t1:32 ~= 512 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+                t1 = mem64[t0 + devt.DevInfo.cap_bytes]
+                movi @a0, 0x400000                      // 4 MiB test disk!
+                if t1 ~= a0 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+                addr @a0, msg_m6_1
+                invoke log_cstr
+
+                // -------------------------------------------------------------
+                // M6 TEST 2/3: Multi-Page DmaBuf SG Write(FUA)+Flush+Readback + Lease Revoke!
+                // -------------------------------------------------------------
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 16
+                a3 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                r_b := r0                               // port_h
+
+                // Allocate 8 KiB VmObj (2 disjoint physical pages!), map RW, fill pattern!
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_ROOT_JOB
+                movi @a2, 8192
+                a3 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                r_c := r0                               // vmo_h
+
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                a2 := r_c
+                a3 = 0
+                movi @a4, 8192
+                a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                r_d := r0                               // mapped user VA of 8 KiB VMO
+
+                // Write 8 KiB deterministic pattern (spans 2 disjoint PMM pages!)
+                t0 = 0
+                movi @a1, 8192
+                while t0 <u a1 do
+                    t1 = t0
+                    t1 &= 0xff
+                    if_arch x86
+                        xor @t1, 0x5c
+                    elseif_arch aarch64
+                        mov x9, 0x5c
+                        eor @t1, @t1, x9
+                    end
+                    mem8[r_d + t0] = t1
+                    t0 += 1
+                    movi @a1, 8192
+                end
+
+                // Create DmaBuf (DMA_DIR_BIDIR) pinning both pages!
+                a0 = sc.SYS_DMABUF_CREATE
+                a1 := r_c
+                a2 = 0
+                movi @a3, 8192
+                a4 = devt.DMA_DIR_BIDIR
+                a5 := r_a
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                r_e := r0                               // dma_h
+
+                a0 = sc.SYS_DMABUF_SYNC
+                a1 := r_e
+                a2 = 0
+                movi @a3, 8192
+                a4 = devt.DMA_SYNC_FOR_DEV
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+
+                // Batch-submit 2 ops: [0] IO_OP_WRITE (8 KiB @ LBA 16 = 8192B, FUA), [1] IO_OP_FLUSH!
+                addr @t0, m6_io_sq
+                t1 = 0x101
+                mem64[t0 + ipc.IoSubmitEntry.user_key] = t1
+                mem64[t0 + ipc.IoSubmitEntry.target] = r_a
+                mem64[t0 + ipc.IoSubmitEntry.buf_handle] = r_e
+                t1 = ipc.IO_OP_WRITE
+                mem16[t0 + ipc.IoSubmitEntry.opcode] = t1
+                t1 = devt.BLOCK_F_FUA
+                mem16[t0 + ipc.IoSubmitEntry.flags] = t1
+                t1 = 0
+                mem32[t0 + ipc.IoSubmitEntry.aux32] = t1:32
+                movi @t1, 8192
+                mem64[t0 + ipc.IoSubmitEntry.target_off] = t1
+                t1 = 0
+                mem64[t0 + ipc.IoSubmitEntry.buf_off] = t1
+                movi @t1, 8192
+                mem64[t0 + ipc.IoSubmitEntry.len] = t1
+                t1 = 0
+                mem64[t0 + ipc.IoSubmitEntry.req_id] = t1
+
+                t0 += ipc.IoSubmitEntry.SIZE
+                t1 = 0x102
+                mem64[t0 + ipc.IoSubmitEntry.user_key] = t1
+                mem64[t0 + ipc.IoSubmitEntry.target] = r_a
+                t1 = 0
+                mem64[t0 + ipc.IoSubmitEntry.buf_handle] = t1
+                t1 = ipc.IO_OP_FLUSH
+                mem16[t0 + ipc.IoSubmitEntry.opcode] = t1
+                t1 = 0
+                mem16[t0 + ipc.IoSubmitEntry.flags] = t1
+                mem32[t0 + ipc.IoSubmitEntry.aux32] = t1:32
+                mem64[t0 + ipc.IoSubmitEntry.target_off] = t1
+                mem64[t0 + ipc.IoSubmitEntry.buf_off] = t1
+                mem64[t0 + ipc.IoSubmitEntry.len] = t1
+                mem64[t0 + ipc.IoSubmitEntry.req_id] = t1
+
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := r_b
+                addr @a2, m6_io_sq
+                a3 = 2
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                if r0 ~= 2 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+
+                // Wait for both completions and verify OK + BLOCK_CQ_MEDIA!
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_b
+                addr @a2, m5_ev_buf
+                a3 = 2
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 2 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                addr @t0, m5_ev_buf
+                t1:32 = mem32[t0 + ipc.PortEvent.status]
+                if t1:32 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                t1 = mem64[t0 + ipc.PortEvent.result1]
+                if t1 ~= devt.BLOCK_CQ_MEDIA then
+                    a0 = '2'
+                    invoke fail_step
+                end
+
+                // Zero user VMO completely, then IO_OP_READ 8 KiB back from VirtIO-Blk!
+                t0 = 0
+                t1 = 0
+                movi @a1, 8192
+                while t0 <u a1 do
+                    mem64[r_d + t0] = t1
+                    t0 += 8
+                end
+
+                addr @t0, m6_io_sq
+                t1 = 0x103
+                mem64[t0 + ipc.IoSubmitEntry.user_key] = t1
+                t1 = ipc.IO_OP_READ
+                mem16[t0 + ipc.IoSubmitEntry.opcode] = t1
+                t1 = 0
+                mem16[t0 + ipc.IoSubmitEntry.flags] = t1
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := r_b
+                addr @a2, m6_io_sq
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 1 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_b
+                addr @a2, m5_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 1 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                addr @t0, m5_ev_buf
+                t1:32 = mem32[t0 + ipc.PortEvent.status]
+                if t1:32 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+
+                // Sync FOR_CPU & verify EVERY byte across both disjoint SG pages!
+                a0 = sc.SYS_DMABUF_SYNC
+                a1 := r_e
+                a2 = 0
+                movi @a3, 8192
+                a4 = devt.DMA_SYNC_FOR_CPU
+                invoke usys.u_syscall5
+                t0 = 0
+                movi @a1, 8192
+                while t0 <u a1 do
+                    a2 = mem8[r_d + t0]
+                    t1 = t0
+                    t1 &= 0xff
+                    if_arch x86
+                        xor @t1, 0x5c
+                    elseif_arch aarch64
+                        mov x9, 0x5c
+                        eor @t1, @t1, x9
+                    end
+                    if a2 ~= t1 then
+                        a0 = '2'
+                        invoke fail_step
+                    end
+                    t0 += 1
+                    movi @a1, 8192
+                end
+
+                // Acquire lease on blk_h, revoke it, verify stale blk_h fails with ERR_DEVICE_LOST!
+                a0 = sc.SYS_DEV_LEASE_ACQUIRE
+                a1 := r_a
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_DEV_LEASE_REVOKE
+                a1 := r_a
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_DEV_QUERY
+                a1 := r_a
+                addr @a2, m6_info
+                invoke usys.u_syscall5
+                t1 = err.ERR_DEVICE_LOST
+                if r1 ~= t1 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_a
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_b
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_e
+                invoke usys.u_syscall5
+                addr @a0, msg_m6_2
+                invoke log_cstr
+
+                // -------------------------------------------------------------
+                // M6 TEST 3/3: B5 Permanent Wedge Quarantine on proc_kill!
+                // -------------------------------------------------------------
+                a0 = sc.SYS_CHAN_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 4
+                a3 = 0
+                addr @a4, m5_ends
+                invoke usys.u_syscall5
+                addr @t0, m5_ends
+                r_a = mem64[t0 + 0]                     // ctl_k
+                r_b = mem64[t0 + 8]                     // ctl_c -> moved to child Slot 4!
+
+                addr @t0, grants_buf
+                mem64[t0 + st.HandleGrant.src_handle] = r_b
+                t1 = 4
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                addr @t0, desc_buf
+                addr @t1, grants_buf
+                mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                t1 = 1
+                mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                t1 = 0
+                mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                t1 = 12                                 // Mode 12: B5 permanent wedge child!
+                mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                movi @t1, 16384
+                mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+
+                a0 = sc.SYS_PROC_SPAWN
+                movi @a1, H_ROOT_JOB
+                movi @a2, H_CHECK_IMG
+                addr @a3, desc_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '3'
+                    invoke fail_step
+                end
+                r_c := r0                               // child_h
+
+                // Wait for child's "rdy" msg (means DmaBuf is pinned & FI_WEDGE=2 is armed!)
+            .b5_wait_rdy:
+                addr @a2, m5_desc
+                addr @t0, m5_rx_buf
+                mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                t1 = 0
+                mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
+                t1 = 64
+                mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                t1 = 0
+                mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+                a0 = sc.SYS_CHAN_RECV
+                a1 := r_a
+                invoke usys.u_syscall5
+                t1 = err.ERR_AGAIN
+                if r1 == t1 then
+                    a0 = sc.SYS_THREAD_YIELD
+                    invoke usys.u_syscall5
+                    goto .b5_wait_rdy
+                end
+
+                // Kill child -> triggers dev_on_proc_teardown -> offlines BLK & quarantines 2 PFNs!
+                a0 = sc.SYS_PROC_KILL
+                a1 := r_c
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '3'
+                    invoke fail_step
+                end
+
+                // Verify subsequent dev_open(DEV_KIND_BLK) returns ERR_DEVICE_LOST!
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_BLK
+                a2 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_DEVICE_LOST
+                if r1 ~= t1 then
+                    a0 = '3'
+                    invoke fail_step
+                end
+
+                addr @a0, msg_m6_3
+                invoke log_cstr
+                addr @a0, msg_m6_all
                 invoke log_cstr
             end
             ret

@@ -214,6 +214,21 @@ test-m5: check direct uefi initrd
 		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5, keeper.gex, m4_check.gex & initrd-arm64.img proofs PASSED (runtime skipped)"; \
 	fi
 
+# ---- Milestone M6: Modern VirtIO 1.x PCI, DmaBuf/B5, GFS/B2, Display/B1 & netd ----
+test-m6: check direct uefi initrd
+	@truncate -s 4M $(BUILD_DIR)/m6_disk.img
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --initrd $(INITRD_X64) --smp 4 --mem 256M --timeout 20 \
+		--disk $(BUILD_DIR)/m6_disk.img --rng --append=--ktest=m6 --expect "[KTEST-RESULT] PASS passed=9 failed=0"
+	@rm -rf $(ESP_X64) && mkdir -p $(ESP_X64)/EFI/BOOT
+	@cp $(UEFI_X64) $(ESP_X64)/EFI/BOOT/BOOTX64.EFI
+	@cp $(KERNEL_X64) $(ESP_X64)/groudon.gex
+	@cp $(INITRD_X64) $(ESP_X64)/initrd.lz4
+	@printf '%s\n' '--ktest=m6' > $(ESP_X64)/cmdline.txt
+	@truncate -s 4M $(BUILD_DIR)/m6_disk.img
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --uefi --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) \
+		--esp $(ESP_X64) --disk $(BUILD_DIR)/m6_disk.img --rng --smp 4 --mem 256M --timeout 25 \
+		--expect "[KTEST-RESULT] PASS passed=9 failed=0"
+
 clean:
 	rm -rf $(BUILD_DIR)
 

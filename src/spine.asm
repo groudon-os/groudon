@@ -38,6 +38,7 @@ import "l2/syspage.asm" as sysp
 import "l3/smp_stress.asm" as smp_core
 import "l3/core.asm" as core_mod
 import "l4/initrd.asm" as initrd_mod
+import "l4/devices.asm" as devices_mod
 import "l5/kmain.asm" as kmain_mod
 import "l5/ktest.asm" as ktest_mod
 import "l5/syscall.asm" as sys_mod
@@ -111,6 +112,7 @@ emit kmain_mod.text
 emit ktest_mod.text
 emit sys_mod.text
 emit initrd_mod.text
+emit devices_mod.text
 emit smp_core.text
 emit core_mod.text
 emit pmm.text
@@ -144,6 +146,7 @@ kernel_ro_start:
 emit kmain_mod.rodata
 emit ktest_mod.rodata
 emit sys_mod.rodata
+emit devices_mod.rodata
 emit std_crc.rodata
 emit serial.rodata
 emit uacc.rodata
@@ -171,4 +174,5 @@ emit heap.bss
 emit smp_core.bss
 emit core_mod.bss
 emit initrd_mod.bss
+emit devices_mod.bss
 end

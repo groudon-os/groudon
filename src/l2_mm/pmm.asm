@@ -31,6 +31,7 @@ region bss, nobits, align=64
     pmm_bump_base:      reserve u64
     pmm_bump_end:       reserve u64
     pmm_bump_used_end:  reserve u64
+    pmm_quarantined_pages: reserve u64
 end
 
 region text
@@ -1149,6 +1150,208 @@ region text
                 a2 = lt.LOCK_RANK_PHYS_ALLOC
                 invoke lck.lock_release
             end
+            ret
+        end
+
+    // pmm_pin_frame(arg0=pa, cpu) -> ret0=err (pins an allocated frame for active DMA)
+    align 4
+    contract pmm_pin_frame
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 128
+        stack_net 0
+    end
+    pmm_pin_frame:
+        do
+            let in_pa @ abi.arg0
+            let pa @ abi.s0, saved @ abi.s1, res @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                pa = in_pa
+                res = err.OK
+                addr @a0, pmm_lock
+                a1 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_take
+                saved := r0
+
+                t0 = pa
+                t0 >>= typ.PAGE_SHIFT
+                addr @t1, pmm_max_pfn
+                t1 = mem64[t1]
+                if t0 >=u t1 then
+                    res = err.ERR_RANGE
+                else
+                    t0 <<= 5
+                    movi @t1, typ.GROUDON_PAGEFRAME_BASE
+                    t0 += t1
+                    t1 = mem8[t0 + mm.PageFrame.state]
+                    if t1 == mm.PF_STATE_QUARANTINED then
+                        res = err.ERR_DEVICE_LOST
+                    elseif t1 ~= mm.PF_STATE_ALLOC_KERN then
+                        res = err.ERR_INVAL
+                    else
+                        t1:32 = mem32[t0 + mm.PageFrame.pin_count]
+                        t1:32 += 1
+                        mem32[t0 + mm.PageFrame.pin_count] = t1:32
+                    end
+                end
+
+                addr @a0, pmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_release
+                r0 := res
+            end
+            ret
+        end
+
+    // pmm_unpin_frame(arg0=pa, cpu) -> ret0=err
+    align 4
+    contract pmm_unpin_frame
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 128
+        stack_net 0
+    end
+    pmm_unpin_frame:
+        do
+            let in_pa @ abi.arg0
+            let pa @ abi.s0, saved @ abi.s1, res @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                pa = in_pa
+                res = err.OK
+                addr @a0, pmm_lock
+                a1 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_take
+                saved := r0
+
+                t0 = pa
+                t0 >>= typ.PAGE_SHIFT
+                addr @t1, pmm_max_pfn
+                t1 = mem64[t1]
+                if t0 >=u t1 then
+                    res = err.ERR_RANGE
+                else
+                    t0 <<= 5
+                    movi @t1, typ.GROUDON_PAGEFRAME_BASE
+                    t0 += t1
+                    t1:32 = mem32[t0 + mm.PageFrame.pin_count]
+                    if t1:32 ~= 0 then
+                        t1:32 -= 1
+                        mem32[t0 + mm.PageFrame.pin_count] = t1:32
+                    end
+                end
+
+                addr @a0, pmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_release
+                r0 := res
+            end
+            ret
+        end
+
+    // pmm_quarantine_frame(arg0=pa, cpu) -> ret0=err (B5: permanently remove frame from allocation)
+    align 4
+    contract pmm_quarantine_frame
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 128
+        stack_net 0
+    end
+    pmm_quarantine_frame:
+        do
+            let in_pa @ abi.arg0
+            let pa @ abi.s0, saved @ abi.s1, res @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                pa = in_pa
+                res = err.OK
+                addr @a0, pmm_lock
+                a1 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_take
+                saved := r0
+
+                t0 = pa
+                t0 >>= typ.PAGE_SHIFT
+                addr @t1, pmm_max_pfn
+                t1 = mem64[t1]
+                if t0 >=u t1 then
+                    res = err.ERR_RANGE
+                else
+                    t0 <<= 5
+                    movi @t1, typ.GROUDON_PAGEFRAME_BASE
+                    t0 += t1
+                    t1 = mem8[t0 + mm.PageFrame.state]
+                    if t1 ~= mm.PF_STATE_QUARANTINED then
+                        t1 = mm.PF_STATE_QUARANTINED
+                        mem8[t0 + mm.PageFrame.state] = t1
+                        t1:32 = mem32[t0 + mm.PageFrame.flags]
+                        t1:32 |= mm.PF_F_QUARANTINED
+                        mem32[t0 + mm.PageFrame.flags] = t1:32
+                        addr @t0, pmm_quarantined_pages
+                        t1 = mem64[t0]
+                        t1 += 1
+                        mem64[t0] = t1
+                    end
+                end
+
+                addr @a0, pmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_release
+                r0 := res
+            end
+            ret
+        end
+
+    // pmm_get_quarantined_pages() -> ret0=count
+    align 4
+    contract pmm_get_quarantined_pages
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.ret0
+        stack_max 0
+        stack_net 0
+    end
+    pmm_get_quarantined_pages:
+        do
+            let r0 @ abi.ret0
+            addr @r0, pmm_quarantined_pages
+            r0 = mem64[r0]
+            ret
+        end
+
+    // pmm_get_frame_state(arg0=pa) -> (ret0=state, ret1=pin_count)
+    align 4
+    contract pmm_get_frame_state
+        inputs    abi.arg0
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.ret0, abi.ret1, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    pmm_get_frame_state:
+        do
+            let pa @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            t0 = pa
+            t0 >>= typ.PAGE_SHIFT
+            addr @r1, pmm_max_pfn
+            r1 = mem64[r1]
+            if t0 >=u r1 then
+                r0 = mm.PF_STATE_RESERVED
+                r1 = 0
+                ret
+            end
+            t0 <<= 5
+            movi @r1, typ.GROUDON_PAGEFRAME_BASE
+            t0 += r1
+            r0 = mem8[t0 + mm.PageFrame.state]
+            r1:32 = mem32[t0 + mm.PageFrame.pin_count]
             ret
         end
 end

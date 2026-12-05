@@ -270,7 +270,10 @@ end
                 elseif_arch aarch64
                     ldr @t0:32, [@tf, tt.TrapFrameArm64.irq_id]
                     cmp @t0:32, 1020
-                    b.hs .a64_irq_done                  // spurious INTID >= 1020
+                    b.lo .a64_valid_irq
+                    cmp @t0:32, 1024
+                    b.lo .a64_irq_done                  // spurious INTID 1020..1023 only (preserve LPIs >= 8192)
+                .a64_valid_irq:
                     cmp @t0:32, tt.PPI_VTIMER_A64
                     b.ne .a64_chk_tlb
                     ldr @t1, [@cpu, tt.CpuLocal.tick_count]

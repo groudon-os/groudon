@@ -19,6 +19,7 @@ VM_POPULATE             = 0x0080
 
 // ---- VmObj Kinds & Flags ----
 VMO_KIND_ANON           = 1
+VMO_KIND_FILE_RO        = 2
 VMO_F_SEALED_EXEC       = 1 << 0
 
 // ---- Guarded Kernel Stack Slot Geometry (64 KiB slot) ----

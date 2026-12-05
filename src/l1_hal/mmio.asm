@@ -157,4 +157,79 @@ region text
             mem64[va] = val
             ret
         end
+
+    // pio_read32(arg0=port) -> ret0=u32 (x86_64 PCI config 0xCF8/0xCFC; 0xFFFFFFFF on aarch64)
+    align 4
+    contract pio_read32
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.arg2, flags
+        stack_max 0
+        stack_net 0
+    end
+    pio_read32:
+        do
+            if_arch x86
+                mov edx, edi
+                in eax, dx
+            elseif_arch aarch64
+                mov x0, 0xffffffff
+            end
+            ret
+        end
+
+    // pio_write32(arg0=port, arg1=val) — x86_64 32-bit port out (no-op on aarch64)
+    align 4
+    contract pio_write32
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.ret0, abi.arg2, flags
+        stack_max 0
+        stack_net 0
+    end
+    pio_write32:
+        do
+            if_arch x86
+                mov edx, edi
+                mov eax, esi
+                out dx, eax
+            elseif_arch aarch64
+            end
+            ret
+        end
+
+    // dma_cache_sync(arg0=va, arg1=len, arg2=dir) — clean/invalidate cache lines + full DMA barrier
+    // dir: bit0 = FOR_DEV (clean to PoC), bit1 = FOR_CPU (clean+invalidate to PoC)
+    align 4
+    contract dma_cache_sync
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    dma_cache_sync:
+        do
+            if_arch x86
+                mfence
+            elseif_arch aarch64
+                add x9, x0, x1
+                bic x0, x0, 63
+            .a64_dma_loop:
+                cmp x0, x9
+                b.hs .a64_dma_done
+                cmp x2, 1
+                b.ne .a64_dma_civac
+                dc cvac, x0
+                b .a64_dma_next
+            .a64_dma_civac:
+                dc civac, x0
+            .a64_dma_next:
+                add x0, x0, 64
+                b .a64_dma_loop
+            .a64_dma_done:
+                dsb sy
+            end
+            ret
+        end
 end
