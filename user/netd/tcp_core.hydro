@@ -1,0 +1,747 @@
+// user/netd/tcp_core.hydro — RFC-Compliant IPv4 + ARP + TCP + UDP (DNS/SNTP) Packet Engine
+// Compiled by `hydro compile -t portable user/netd/tcp_core.hydro -o user/netd/tcp_core.asm`
+// 100% freestanding, endian-safe, alignment-safe on both sysv_x64 and aapcs64!
+
+// ---- Static QEMU SLIRP Network Defaults (Network Byte Order as LE u32) ----
+const GUEST_IP_NBO: u32    = 0x0F02000A   // 10.0.2.15
+const SUBNET_MASK_NBO: u32 = 0x00FFFFFF   // 255.255.255.0
+const GATEWAY_IP_NBO: u32  = 0x0202000A   // 10.0.2.2
+const DNS_IP_NBO: u32      = 0x0302000A   // 10.0.2.3
+
+// ---- Protocol Constants ----
+const IP_PROTO_TCP: u8     = 6
+const IP_PROTO_UDP: u8     = 17
+
+const ARP_CAP: u32         = 4
+const TCP_MAX_SOCKS: u32   = 4
+const TCP_MSS: u32         = 1400
+const TCP_RETX_MAX: u32    = 5
+
+// ---- TCP Socket States ----
+const TCP_CLOSED: u32      = 0
+const TCP_ARP_WAIT: u32    = 1
+const TCP_SYN_SENT: u32    = 2
+const TCP_ESTABLISHED: u32 = 3
+const TCP_FIN_WAIT: u32    = 4
+const TCP_CLOSE_WAIT: u32  = 5
+
+// ---- TCP Flags ----
+const TCP_FIN: u8          = 0x01
+const TCP_SYN: u8          = 0x02
+const TCP_RST: u8          = 0x04
+const TCP_PSH: u8          = 0x08
+const TCP_ACK: u8          = 0x10
+
+// ---- tcp_sock_on_rx Action Bitmask ----
+const ACT_SEND_ACK: u32     = 1 << 0
+const ACT_CONNECTED: u32    = 1 << 1
+const ACT_DELIVER_DATA: u32 = 1 << 2
+const ACT_PEER_FIN: u32     = 1 << 3
+const ACT_PEER_RST: u32     = 1 << 4
+const ACT_TX_FREED: u32     = 1 << 5
+const ACT_SOCK_CLOSED: u32  = 1 << 6
+
+// ---- DNS / SNTP Constants ----
+const DNS_TYPE_A: u16       = 1
+const DNS_CLASS_IN: u16     = 1
+const NTP_EPOCH_DIFF: u32   = 2208988800  // 1970 - 1900 in seconds (0x83AA7E80)
+
+// ---- Data Structures (layout=c, naturally aligned) ----
+struct ArpEntry
+    ip_nbo: u32
+    valid:  u32
+    mac:    [6]u8
+    pad0:   u8
+    pad1:   u8
+end
+const assert(sizeof(ArpEntry) == 16)
+
+struct TcpSock
+    state:       u32
+    local_port:  u16
+    remote_port: u16
+    remote_ip:   u32
+    next_hop:    u32
+    snd_una:     u32
+    snd_nxt:     u32
+    rcv_nxt:     u32
+    rcv_wnd:     u32
+    retx_count:  u32
+    retx_len:    u32
+    retx_flags:  u32
+    retx_seq:    u32
+    fin_sent:    u32
+    peer_fin:    u32
+    stream_h:    u64
+    client_h:    u64
+    deadline_ns: u64
+    peer_mac:    [6]u8
+    mac_valid:   u8
+    pad0:        u8
+end
+const assert(sizeof(TcpSock) == 88)
+
+struct TcpBuildArgs
+    my_mac:  *const u8
+    dst_mac: *const u8
+    payload: *const u8
+    my_ip:   u32
+    dst_ip:  u32
+    seq:     u32
+    ack:     u32
+    plen:    u32
+    sport:   u16
+    dport:   u16
+    wnd:     u16
+    ip_id:   u16
+    flags:   u8
+    pad0:    u8
+    pad1:    u16
+end
+const assert(sizeof(TcpBuildArgs) == 56)
+
+struct TcpParsed
+    src_ip:  u32
+    dst_ip:  u32
+    seq:     u32
+    ack:     u32
+    pay_off: u32
+    pay_len: u32
+    sport:   u16
+    dport:   u16
+    wnd:     u16
+    flags:   u8
+    pad0:    u8
+end
+const assert(sizeof(TcpParsed) == 32)
+
+struct UdpBuildArgs
+    my_mac:  *const u8
+    dst_mac: *const u8
+    payload: *const u8
+    my_ip:   u32
+    dst_ip:  u32
+    plen:    u32
+    sport:   u16
+    dport:   u16
+    ip_id:   u16
+    pad0:    u16
+end
+const assert(sizeof(UdpBuildArgs) == 48)
+
+struct UdpParsed
+    src_ip:  u32
+    dst_ip:  u32
+    pay_off: u32
+    pay_len: u32
+    sport:   u16
+    dport:   u16
+end
+const assert(sizeof(UdpParsed) == 20)
+
+region text
+    // ---- Endian-Safe & Alignment-Safe Byte Helpers ----
+    function rd_be16(p: *const u8): u16
+        local hi: u16 = (p[0] as u16) << 8
+        local lo: u16 = p[1] as u16
+        return hi | lo
+    end
+
+    function wr_be16(p: *u8, v: u16)
+        p[0] = ((v >> 8) & 0xFF) as u8
+        p[1] = (v & 0xFF) as u8
+    end
+
+    function rd_be32(p: *const u8): u32
+        local b0: u32 = (p[0] as u32) << 24
+        local b1: u32 = (p[1] as u32) << 16
+        local b2: u32 = (p[2] as u32) << 8
+        local b3: u32 = p[3] as u32
+        return b0 | b1 | b2 | b3
+    end
+
+    function wr_be32(p: *u8, v: u32)
+        p[0] = ((v >> 24) & 0xFF) as u8
+        p[1] = ((v >> 16) & 0xFF) as u8
+        p[2] = ((v >> 8) & 0xFF) as u8
+        p[3] = (v & 0xFF) as u8
+    end
+
+    function rd_ip_nbo(p: *const u8): u32
+        local b0: u32 = p[0] as u32
+        local b1: u32 = (p[1] as u32) << 8
+        local b2: u32 = (p[2] as u32) << 16
+        local b3: u32 = (p[3] as u32) << 24
+        return b0 | b1 | b2 | b3
+    end
+
+    function wr_ip_nbo(p: *u8, ip_nbo: u32)
+        p[0] = (ip_nbo & 0xFF) as u8
+        p[1] = ((ip_nbo >> 8) & 0xFF) as u8
+        p[2] = ((ip_nbo >> 16) & 0xFF) as u8
+        p[3] = ((ip_nbo >> 24) & 0xFF) as u8
+    end
+
+    function copy_bytes(dst: *u8, src: *const u8, n: u32)
+        local i: u32 = 0
+        while i < n do
+            dst[i] = src[i]
+            i += 1
+        end
+    end
+
+    function zero_bytes(dst: *u8, n: u32)
+        local i: u32 = 0
+        while i < n do
+            dst[i] = 0
+            i += 1
+        end
+    end
+
+    // ---- Routing Helper ----
+    function next_hop_ip(dst_ip_nbo: u32): u32
+        if (dst_ip_nbo & SUBNET_MASK_NBO) == (GUEST_IP_NBO & SUBNET_MASK_NBO) then
+            return dst_ip_nbo
+        end
+        return GATEWAY_IP_NBO
+    end
+
+    // ---- RFC 1071 16-bit One's-Complement Checksums ----
+    function csum_add(acc: u32, buf: *const u8, len: u32): u32
+        local sum: u32 = acc
+        local i: u32 = 0
+        while (i + 1) < len do
+            local hi: u32 = (buf[i] as u32) << 8
+            local lo: u32 = buf[i + 1] as u32
+            sum += (hi | lo)
+            i += 2
+        end
+        if i < len then
+            sum += ((buf[i] as u32) << 8)
+        end
+        return sum
+    end
+
+    function csum_fold(sum: u32): u16
+        local s: u32 = sum
+        while (s >> 16) ~= 0 do
+            s = (s & 0xFFFF) + (s >> 16)
+        end
+        return ((~s) & 0xFFFF) as u16
+    end
+
+    function ipv4_checksum(hdr: *const u8, hdr_len: u32): u16
+        return csum_fold(csum_add(0, hdr, hdr_len))
+    end
+
+    function tcp_udp_checksum(src_ip_nbo: u32, dst_ip_nbo: u32, proto: u8, seg: *const u8, seg_len: u32): u16
+        local sum: u32 = 0
+        // Pseudo-header: src_ip (2 big-endian 16-bit words)
+        local s0: u32 = ((src_ip_nbo & 0xFF) << 8) | ((src_ip_nbo >> 8) & 0xFF)
+        local s1: u32 = (((src_ip_nbo >> 16) & 0xFF) << 8) | ((src_ip_nbo >> 24) & 0xFF)
+        // dst_ip (2 big-endian 16-bit words)
+        local d0: u32 = ((dst_ip_nbo & 0xFF) << 8) | ((dst_ip_nbo >> 8) & 0xFF)
+        local d1: u32 = (((dst_ip_nbo >> 16) & 0xFF) << 8) | ((dst_ip_nbo >> 24) & 0xFF)
+        sum = s0 + s1 + d0 + d1 + (proto as u32) + seg_len
+        sum = csum_add(sum, seg, seg_len)
+        return csum_fold(sum)
+    end
+
+    // ---- ARP Table (4 Entries) & Packet Codec ----
+    function arp_lookup(tbl: *ArpEntry, ip_nbo: u32, mac_out: *u8): u32
+        local i: u32 = 0
+        while i < ARP_CAP do
+            if (tbl[i].valid ~= 0) and (tbl[i].ip_nbo == ip_nbo) then
+                copy_bytes(mac_out, &tbl[i].mac[0], 6)
+                return 1
+            end
+            i += 1
+        end
+        return 0
+    end
+
+    function arp_insert(tbl: *ArpEntry, ip_nbo: u32, mac_in: *const u8)
+        if ip_nbo == 0 then
+            return
+        end
+        local i: u32 = 0
+        local free_slot: u32 = ARP_CAP
+        while i < ARP_CAP do
+            if (tbl[i].valid ~= 0) and (tbl[i].ip_nbo == ip_nbo) then
+                copy_bytes(&tbl[i].mac[0], mac_in, 6)
+                return
+            end
+            if (tbl[i].valid == 0) and (free_slot == ARP_CAP) then
+                free_slot = i
+            end
+            i += 1
+        end
+        local slot: u32 = free_slot
+        if slot >= ARP_CAP then
+            slot = 0
+        end
+        tbl[slot].ip_nbo = ip_nbo
+        tbl[slot].valid = 1
+        copy_bytes(&tbl[slot].mac[0], mac_in, 6)
+    end
+
+    function arp_build_request(tx: *u8, my_mac: *const u8, my_ip_nbo: u32, target_ip_nbo: u32): u32
+        local i: u32 = 0
+        while i < 6 do
+            tx[i] = 0xFF
+            i += 1
+        end
+        copy_bytes(&tx[6], my_mac, 6)
+        tx[12] = 0x08
+        tx[13] = 0x06
+        // HTYPE=1, PTYPE=0x0800, HLEN=6, PLEN=4, OP=1 (Request)
+        wr_be16(&tx[14], 1)
+        wr_be16(&tx[16], 0x0800)
+        tx[18] = 6
+        tx[19] = 4
+        wr_be16(&tx[20], 1)
+        copy_bytes(&tx[22], my_mac, 6)
+        wr_ip_nbo(&tx[28], my_ip_nbo)
+        zero_bytes(&tx[32], 6)
+        wr_ip_nbo(&tx[38], target_ip_nbo)
+        return 42
+    end
+
+    function arp_build_reply(tx: *u8, my_mac: *const u8, my_ip_nbo: u32, dst_mac: *const u8, dst_ip_nbo: u32): u32
+        copy_bytes(&tx[0], dst_mac, 6)
+        copy_bytes(&tx[6], my_mac, 6)
+        tx[12] = 0x08
+        tx[13] = 0x06
+        wr_be16(&tx[14], 1)
+        wr_be16(&tx[16], 0x0800)
+        tx[18] = 6
+        tx[19] = 4
+        wr_be16(&tx[20], 2)
+        copy_bytes(&tx[22], my_mac, 6)
+        wr_ip_nbo(&tx[28], my_ip_nbo)
+        copy_bytes(&tx[32], dst_mac, 6)
+        wr_ip_nbo(&tx[38], dst_ip_nbo)
+        return 42
+    end
+
+    function arp_handle_rx(tbl: *ArpEntry, rx: *const u8, rx_len: u32, tx: *u8, my_mac: *const u8, my_ip_nbo: u32): u32
+        if rx_len < 42 then
+            return 0
+        end
+        if (rx[12] ~= 0x08) or (rx[13] ~= 0x06) then
+            return 0
+        end
+        if rd_be16(&rx[14]) ~= 1 then
+            return 0
+        end
+        if rd_be16(&rx[16]) ~= 0x0800 then
+            return 0
+        end
+        if (rx[18] ~= 6) or (rx[19] ~= 4) then
+            return 0
+        end
+        local op: u16 = rd_be16(&rx[20])
+        local spa: u32 = rd_ip_nbo(&rx[28])
+        local tpa: u32 = rd_ip_nbo(&rx[38])
+        arp_insert(tbl, spa, &rx[22])
+        if (op == 1) and (tpa == my_ip_nbo) then
+            return arp_build_reply(tx, my_mac, my_ip_nbo, &rx[22], spa)
+        end
+        return 0
+    end
+
+    // ---- TCP Frame Builder & Parser ----
+    function tcp_build_frame(tx: *u8, args: *const TcpBuildArgs): u32
+        // Ethernet header [0..14)
+        copy_bytes(&tx[0], args.dst_mac, 6)
+        copy_bytes(&tx[6], args.my_mac, 6)
+        tx[12] = 0x08
+        tx[13] = 0x00
+
+        // IPv4 header [14..34)
+        zero_bytes(&tx[14], 20)
+        tx[14] = 0x45
+        local ip_tot: u16 = (40 + args.plen) as u16
+        wr_be16(&tx[16], ip_tot)
+        wr_be16(&tx[18], args.ip_id)
+        wr_be16(&tx[20], 0x4000)   // DF
+        tx[22] = 64                // TTL
+        tx[23] = IP_PROTO_TCP
+        wr_ip_nbo(&tx[26], args.my_ip)
+        wr_ip_nbo(&tx[30], args.dst_ip)
+        local ip_cs: u16 = ipv4_checksum(&tx[14], 20)
+        wr_be16(&tx[24], ip_cs)
+
+        // TCP header [34..54)
+        zero_bytes(&tx[34], 20)
+        wr_be16(&tx[34], args.sport)
+        wr_be16(&tx[36], args.dport)
+        wr_be32(&tx[38], args.seq)
+        wr_be32(&tx[42], args.ack)
+        tx[46] = 0x50              // data_off = 5 << 4
+        tx[47] = args.flags
+        wr_be16(&tx[48], args.wnd)
+        // Payload [54..54+plen)
+        if args.plen > 0 then
+            copy_bytes(&tx[54], args.payload, args.plen)
+        end
+        local tcp_cs: u16 = tcp_udp_checksum(args.my_ip, args.dst_ip, IP_PROTO_TCP, &tx[34], 20 + args.plen)
+        wr_be16(&tx[50], tcp_cs)
+        return 54 + args.plen
+    end
+
+    function tcp_parse_frame(rx: *const u8, rx_len: u32, my_ip_nbo: u32, out: *TcpParsed): u32
+        if rx_len < 54 then
+            return 0
+        end
+        if (rx[12] ~= 0x08) or (rx[13] ~= 0x00) then
+            return 0
+        end
+        local ver: u8 = rx[14] >> 4
+        if ver ~= 4 then
+            return 0
+        end
+        local ihl: u32 = ((rx[14] & 0x0F) as u32) << 2
+        if (ihl < 20) or ((14 + ihl) > rx_len) then
+            return 0
+        end
+        if ipv4_checksum(&rx[14], ihl) ~= 0 then
+            return 0
+        end
+        local ip_tot: u32 = rd_be16(&rx[16]) as u32
+        if (ip_tot < (ihl + 20)) or ((14 + ip_tot) > rx_len) then
+            return 0
+        end
+        if rx[23] ~= IP_PROTO_TCP then
+            return 0
+        end
+        local dst_ip: u32 = rd_ip_nbo(&rx[30])
+        if dst_ip ~= my_ip_nbo then
+            return 0
+        end
+        local src_ip: u32 = rd_ip_nbo(&rx[26])
+        local tcp_off: u32 = 14 + ihl
+        local tcp_len: u32 = ip_tot - ihl
+        if tcp_udp_checksum(src_ip, dst_ip, IP_PROTO_TCP, &rx[tcp_off], tcp_len) ~= 0 then
+            return 0
+        end
+        local doff: u32 = (((rx[tcp_off + 12] >> 4) & 0x0F) as u32) << 2
+        if (doff < 20) or (doff > tcp_len) then
+            return 0
+        end
+        out.src_ip = src_ip
+        out.dst_ip = dst_ip
+        out.sport = rd_be16(&rx[tcp_off])
+        out.dport = rd_be16(&rx[tcp_off + 2])
+        out.seq = rd_be32(&rx[tcp_off + 4])
+        out.ack = rd_be32(&rx[tcp_off + 8])
+        out.flags = rx[tcp_off + 13]
+        out.wnd = rd_be16(&rx[tcp_off + 14])
+        out.pay_off = tcp_off + doff
+        out.pay_len = tcp_len - doff
+        return 1
+    end
+
+    // ---- TCP Client Socket State Transitions ----
+    function tcp_sock_on_rx(sock: *TcpSock, pkt: *const TcpParsed): u32
+        if sock.state == TCP_CLOSED then
+            return 0
+        end
+        if (pkt.flags & TCP_RST) ~= 0 then
+            sock.state = TCP_CLOSED
+            sock.retx_len = 0
+            sock.deadline_ns = 0
+            return ACT_PEER_RST | ACT_SOCK_CLOSED
+        end
+
+        if sock.state == TCP_SYN_SENT then
+            if ((pkt.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)) and (pkt.ack == sock.snd_nxt) then
+                sock.snd_una = pkt.ack
+                sock.rcv_nxt = pkt.seq + 1
+                sock.state = TCP_ESTABLISHED
+                sock.retx_len = 0
+                sock.retx_count = 0
+                sock.deadline_ns = 0
+                return ACT_SEND_ACK | ACT_CONNECTED
+            end
+            return 0
+        end
+
+        local actions: u32 = 0
+        if (pkt.flags & TCP_ACK) ~= 0 then
+            local in_flight: u32 = sock.snd_nxt - sock.snd_una
+            local acked: u32 = pkt.ack - sock.snd_una
+            if (acked > 0) and (acked <= in_flight) then
+                sock.snd_una = pkt.ack
+                if sock.snd_una == sock.snd_nxt then
+                    sock.retx_len = 0
+                    sock.retx_count = 0
+                    sock.deadline_ns = 0
+                    actions |= ACT_TX_FREED
+                    if (sock.state == TCP_FIN_WAIT) and (sock.peer_fin ~= 0) then
+                        sock.state = TCP_CLOSED
+                        actions |= ACT_SOCK_CLOSED
+                    end
+                end
+            end
+        end
+
+        if pkt.pay_len > 0 then
+            if pkt.seq == sock.rcv_nxt then
+                sock.rcv_nxt += pkt.pay_len
+                actions |= (ACT_DELIVER_DATA | ACT_SEND_ACK)
+            else
+                actions |= ACT_SEND_ACK
+            end
+        end
+
+        if (pkt.flags & TCP_FIN) ~= 0 then
+            local fin_seq: u32 = pkt.seq + pkt.pay_len
+            if fin_seq == sock.rcv_nxt then
+                if sock.peer_fin == 0 then
+                    sock.peer_fin = 1
+                    sock.rcv_nxt += 1
+                    actions |= (ACT_PEER_FIN | ACT_SEND_ACK)
+                    if sock.state == TCP_ESTABLISHED then
+                        sock.state = TCP_CLOSE_WAIT
+                    elseif sock.state == TCP_FIN_WAIT then
+                        if sock.snd_una == sock.snd_nxt then
+                            sock.state = TCP_CLOSED
+                            actions |= ACT_SOCK_CLOSED
+                        end
+                    end
+                else
+                    actions |= ACT_SEND_ACK
+                end
+            end
+        end
+
+        return actions
+    end
+
+    // ---- UDP Frame Builder & Parser ----
+    function udp_build_frame(tx: *u8, args: *const UdpBuildArgs): u32
+        copy_bytes(&tx[0], args.dst_mac, 6)
+        copy_bytes(&tx[6], args.my_mac, 6)
+        tx[12] = 0x08
+        tx[13] = 0x00
+
+        zero_bytes(&tx[14], 20)
+        tx[14] = 0x45
+        local ip_tot: u16 = (28 + args.plen) as u16
+        wr_be16(&tx[16], ip_tot)
+        wr_be16(&tx[18], args.ip_id)
+        wr_be16(&tx[20], 0x4000)
+        tx[22] = 64
+        tx[23] = IP_PROTO_UDP
+        wr_ip_nbo(&tx[26], args.my_ip)
+        wr_ip_nbo(&tx[30], args.dst_ip)
+        local ip_cs: u16 = ipv4_checksum(&tx[14], 20)
+        wr_be16(&tx[24], ip_cs)
+
+        local udp_len: u16 = (8 + args.plen) as u16
+        wr_be16(&tx[34], args.sport)
+        wr_be16(&tx[36], args.dport)
+        wr_be16(&tx[38], udp_len)
+        wr_be16(&tx[40], 0)
+        if args.plen > 0 then
+            copy_bytes(&tx[42], args.payload, args.plen)
+        end
+        local ucs: u16 = tcp_udp_checksum(args.my_ip, args.dst_ip, IP_PROTO_UDP, &tx[34], 8 + args.plen)
+        if ucs == 0 then
+            ucs = 0xFFFF
+        end
+        wr_be16(&tx[40], ucs)
+        return 42 + args.plen
+    end
+
+    function udp_parse_frame(rx: *const u8, rx_len: u32, my_ip_nbo: u32, out: *UdpParsed): u32
+        if rx_len < 42 then
+            return 0
+        end
+        if (rx[12] ~= 0x08) or (rx[13] ~= 0x00) then
+            return 0
+        end
+        if (rx[14] >> 4) ~= 4 then
+            return 0
+        end
+        local ihl: u32 = ((rx[14] & 0x0F) as u32) << 2
+        if (ihl < 20) or ((14 + ihl) > rx_len) then
+            return 0
+        end
+        if ipv4_checksum(&rx[14], ihl) ~= 0 then
+            return 0
+        end
+        local ip_tot: u32 = rd_be16(&rx[16]) as u32
+        if (ip_tot < (ihl + 8)) or ((14 + ip_tot) > rx_len) then
+            return 0
+        end
+        if rx[23] ~= IP_PROTO_UDP then
+            return 0
+        end
+        local dst_ip: u32 = rd_ip_nbo(&rx[30])
+        if dst_ip ~= my_ip_nbo then
+            return 0
+        end
+        local src_ip: u32 = rd_ip_nbo(&rx[26])
+        local uoff: u32 = 14 + ihl
+        local ulen: u32 = rd_be16(&rx[uoff + 4]) as u32
+        if (ulen < 8) or ((uoff + ulen) > rx_len) then
+            return 0
+        end
+        local rx_cs: u16 = rd_be16(&rx[uoff + 6])
+        if rx_cs ~= 0 then
+            if tcp_udp_checksum(src_ip, dst_ip, IP_PROTO_UDP, &rx[uoff], ulen) ~= 0 then
+                return 0
+            end
+        end
+        out.src_ip = src_ip
+        out.dst_ip = dst_ip
+        out.sport = rd_be16(&rx[uoff])
+        out.dport = rd_be16(&rx[uoff + 2])
+        out.pay_off = uoff + 8
+        out.pay_len = ulen - 8
+        return 1
+    end
+
+    // ---- RFC 1035 DNS A-Record Codec ----
+    function dns_build_query_a(out: *u8, cap: u32, txid: u16, host: *const u8, host_len: u32): u32
+        if (cap < 20) or (host_len == 0) then
+            return 0
+        end
+        zero_bytes(out, 12)
+        wr_be16(&out[0], txid)
+        wr_be16(&out[2], 0x0100)   // RD = 1
+        wr_be16(&out[4], 1)        // QDCOUNT = 1
+
+        local out_pos: u32 = 12
+        local in_pos: u32 = 0
+        while in_pos < host_len do
+            local ch0: u8 = host[in_pos]
+            if ch0 == 0 then
+                break
+            end
+            local len_pos: u32 = out_pos
+            out_pos += 1
+            local lbl_len: u32 = 0
+            while in_pos < host_len do
+                local ch: u8 = host[in_pos]
+                if ch == 0 then
+                    break
+                end
+                if ch == 46 then   // '.'
+                    in_pos += 1
+                    break
+                end
+                if (lbl_len >= 63) or ((out_pos + 6) > cap) then
+                    return 0
+                end
+                out[out_pos] = ch
+                out_pos += 1
+                in_pos += 1
+                lbl_len += 1
+            end
+            if lbl_len == 0 then
+                return 0
+            end
+            out[len_pos] = lbl_len as u8
+        end
+        if (out_pos + 5) > cap then
+            return 0
+        end
+        out[out_pos] = 0           // root label
+        wr_be16(&out[out_pos + 1], DNS_TYPE_A)
+        wr_be16(&out[out_pos + 3], DNS_CLASS_IN)
+        return out_pos + 5
+    end
+
+    function dns_skip_name(pkt: *const u8, pkt_len: u32, pos: u32): u32
+        local p: u32 = pos
+        while p < pkt_len do
+            local b: u8 = pkt[p]
+            if b == 0 then
+                return p + 1
+            end
+            if (b & 0xC0) == 0xC0 then
+                if (p + 2) > pkt_len then
+                    return 0
+                end
+                return p + 2
+            end
+            p = p + 1 + (b as u32)
+        end
+        return 0
+    end
+
+    function dns_parse_response_a(pkt: *const u8, pkt_len: u32, expected_txid: u16): u32
+        if pkt_len < 12 then
+            return 0
+        end
+        if rd_be16(&pkt[0]) ~= expected_txid then
+            return 0
+        end
+        if (pkt[2] & 0x80) == 0 then
+            return 0
+        end
+        if (pkt[3] & 0x0F) ~= 0 then
+            return 0
+        end
+        local qdcount: u32 = rd_be16(&pkt[4]) as u32
+        local ancount: u32 = rd_be16(&pkt[6]) as u32
+        if ancount == 0 then
+            return 0
+        end
+        local pos: u32 = 12
+        local qi: u32 = 0
+        while qi < qdcount do
+            pos = dns_skip_name(pkt, pkt_len, pos)
+            if (pos == 0) or ((pos + 4) > pkt_len) then
+                return 0
+            end
+            pos += 4
+            qi += 1
+        end
+        local ai: u32 = 0
+        while ai < ancount do
+            pos = dns_skip_name(pkt, pkt_len, pos)
+            if (pos == 0) or ((pos + 10) > pkt_len) then
+                return 0
+            end
+            local rtype: u16 = rd_be16(&pkt[pos])
+            local rclass: u16 = rd_be16(&pkt[pos + 2])
+            local rdlen: u32 = rd_be16(&pkt[pos + 8]) as u32
+            pos += 10
+            if (pos + rdlen) > pkt_len then
+                return 0
+            end
+            if (rtype == DNS_TYPE_A) and (rclass == DNS_CLASS_IN) and (rdlen == 4) then
+                return rd_ip_nbo(&pkt[pos])
+            end
+            pos += rdlen
+            ai += 1
+        end
+        return 0
+    end
+
+    // ---- SNTP v4 Client Codec ----
+    function sntp_build_request(out: *u8): u32
+        zero_bytes(out, 48)
+        out[0] = 0x23              // LI=0, VN=4, Mode=3 (Client)
+        return 48
+    end
+
+    function sntp_parse_response(pkt: *const u8, pkt_len: u32): u64
+        if pkt_len < 48 then
+            return 0
+        end
+        local mode: u8 = pkt[0] & 0x07
+        if (mode ~= 4) and (mode ~= 5) then
+            return 0
+        end
+        local ntp_sec: u32 = rd_be32(&pkt[40])
+        if ntp_sec < NTP_EPOCH_DIFF then
+            return 0
+        end
+        return (ntp_sec - NTP_EPOCH_DIFF) as u64
+    end
+end

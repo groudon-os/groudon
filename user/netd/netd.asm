@@ -2,18 +2,23 @@
 // Spec: docs/spec/07-storage-fs-and-networking.md §3
 // Pre-wired handles from overseer:
 //   Slot 0 = Self Proc, Slot 1 = Self VmSpace, Slot 2 = Owning Job,
-//   Slot 3 = DEV_KIND_NET (NetQueue), Slot 4 = App ByteStream
+//   Slot 3 = DEV_KIND_NET (NetQueue), Slot 4 = App ByteStream (roles 1/2) OR H_NETD_CTL ChannelEnd (role 0)
 // Entry arg (arg0):
-//   1 = Guest A Server (IP 10.0.2.1): ARP responder + UDP/TCP echo + forwards payloads to Slot 4 ByteStream
-//   2 = Guest B Client (IP 10.0.2.2): ARP resolves 10.0.2.1, completes Round-Trip #1 (UDP) & Round-Trip #2 (TCP after Guest A netd crash-restart!)
+//   0 = Production Client Service (QEMU SLIRP IP 10.0.2.15, GW 10.0.2.2, DNS 10.0.2.3):
+//       RFC 1071 IPv4/TCP/UDP + ARP + 4-socket Client TCP + UDP DNS-A & SNTP over proto_netd.asm!
+//   1 = Guest A Server (IP 10.0.2.1): ARP responder + UDP/TCP echo + forwards payloads to Slot 4 ByteStream (M6)
+//   2 = Guest B Client (IP 10.0.2.2): ARP resolves 10.0.2.1, Round-Trip #1 (UDP) & Round-Trip #2 (TCP) (M6)
 
 import "l0/types.asm" as typ
 import "l0/mm_types.asm" as mm
+import "l0/sys_types.asm" as st
 import "l0/ipc_types.asm" as ipc
 import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "user/lib/groudon_sys.asm" as usys
+import "user/lib/proto_netd.asm" as pnet
+import "user/netd/tcp_core.asm" as tcp
 
 if_arch x86
     bits 64
@@ -26,10 +31,21 @@ H_SELF_SPACE = (1 << 16) | 1
 H_SELF_JOB   = (1 << 16) | 2
 H_NET_DEV    = (1 << 16) | 3
 H_APP_STREAM = (1 << 16) | 4
+H_NETD_CTL   = (1 << 16) | 4
 
-// Network byte-order IPv4 constants: 10.0.2.1 = 0x0102000a (LE), 10.0.2.2 = 0x0202000a (LE)
+// M6 test IPv4 constants: 10.0.2.1 = 0x0102000a (LE), 10.0.2.2 = 0x0202000a (LE)
 IP_GUEST_A_LE = 0x0102000a
 IP_GUEST_B_LE = 0x0202000a
+
+// Role 0 Port event keys & timing constants
+KEY_RX          = 100
+KEY_TX          = 200
+KEY_CTL         = 400
+KEY_TICK        = 500
+KEY_SOCK_BASE   = 600
+RTO_NS          = 250000000                 // 250 ms RTO
+TICK_NS         = 50000000                  // 50 ms tick timer
+RETX_BUF_STRIDE = 1536                      // >= TCP_MSS (1400)
 
 region rodata, alloc, align=8
     msg_pkt1: byte "GROUDON-NETD-1!", 0
@@ -37,17 +53,47 @@ region rodata, alloc, align=8
 end
 
 region bss, write, nobits, align=16
-    my_mac:     reserve u8[8]
-    peer_mac:   reserve u8[8]
-    sq_buf:     reserve u8[ipc.IoSubmitEntry.SIZE]
-    ev_buf:     reserve u8[ipc.PortEvent.SIZE]
-    port_h:     reserve u64
-    dma_h:      reserve u64
-    pkt_va:     reserve u64                 // [0..4096) = RX page, [4096..8192) = TX page
+    my_mac:      reserve u8[8]
+    peer_mac:    reserve u8[8]
+    sq_buf:      reserve u8[ipc.IoSubmitEntry.SIZE]
+    ev_buf:      reserve u8[ipc.PortEvent.SIZE]
+    port_h:      reserve u64
+    dma_h:       reserve u64
+    pkt_va:      reserve u64                // [0..4096) = RX page, [4096..8192) = TX page
+
+    // Role 0 TCP/UDP/ARP/Control state
+    arp_tbl:     reserve u8[tcp.ArpEntry.SIZE * 4]
+    tcp_socks:   reserve u8[tcp.TcpSock.SIZE * 4]
+    retx_bufs:   reserve u8[RETX_BUF_STRIDE * 4]
+    ctl_rx_buf:  reserve u8[512]
+    ctl_tx_buf:  reserve u8[32]
+    chan_desc:   reserve u8[ipc.ChanMsgDesc.SIZE]
+    grant_one:   reserve u8[st.HandleGrant.SIZE]
+    stream_ends: reserve u64[2]
+    tcp_bargs:   reserve u8[tcp.TcpBuildArgs.SIZE]
+    tcp_parsed:  reserve u8[tcp.TcpParsed.SIZE]
+    udp_bargs:   reserve u8[tcp.UdpBuildArgs.SIZE]
+    udp_parsed:  reserve u8[tcp.UdpParsed.SIZE]
+    udp_pay_buf: reserve u8[512]
+    tmp_mac:     reserve u8[8]
+    udp_op:      reserve u32                // 0=idle, 1=DNS_A, 2=SNTP
+    udp_dst_ip:  reserve u32
+    udp_nh_ip:   reserve u32
+    udp_sport:   reserve u16
+    udp_dport:   reserve u16
+    udp_txid:    reserve u16
+    udp_pad:     reserve u16
+    udp_pay_len: reserve u32
+    udp_retx:    reserve u32
+    udp_deadline: reserve u64
+    ip_id_ctr:   reserve u32
+    ephem_port:  reserve u32
+    isn_ctr:     reserve u32
+    timer_armed: reserve u32
 end
 
 region text, exec, align=16
-    // helper: post_rx() — posts async 2048 B IO_OP_NET_RX into pkt_va[0..2048) with user_key = 100
+    // helper: post_rx() — posts async 1600 B IO_OP_NET_RX into pkt_va[0..1600) with user_key = 100
     align 4
     post_rx:
         do
@@ -55,7 +101,7 @@ region text, exec, align=16
             let t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, align 16
                 addr @t0, sq_buf
-                t1 = 100
+                t1 = KEY_RX
                 mem64[t0 + ipc.IoSubmitEntry.user_key] = t1
                 movi @t1, H_NET_DEV
                 mem64[t0 + ipc.IoSubmitEntry.target] = t1
@@ -85,7 +131,7 @@ region text, exec, align=16
             ret
         end
 
-    // helper: send_tx(arg0=len) — transmits pkt_va[4096..4096+len) via IO_OP_NET_TX & drains TX completion
+    // helper: send_tx(arg0=len) — transmits pkt_va[4096..4096+len) via IO_OP_NET_TX
     align 4
     send_tx:
         do
@@ -95,7 +141,7 @@ region text, exec, align=16
             frame save abi.lr, abi.s0, align 16
                 nlen = a0
                 addr @t0, sq_buf
-                t1 = 200
+                t1 = KEY_TX
                 mem64[t0 + ipc.IoSubmitEntry.user_key] = t1
                 movi @t1, H_NET_DEV
                 mem64[t0 + ipc.IoSubmitEntry.target] = t1
@@ -140,7 +186,7 @@ region text, exec, align=16
         end
 
     // helper: build_ipv4_pkt(arg0=proto(17=UDP,6=TCP), arg1=payload_ptr, arg2=payload_len) -> ret0=frame_len
-    // Writes complete Ethernet+IPv4(20B)+L4(8B)+payload frame at pkt_va + 4096!
+    // (Used by M6 role == 2 Guest B Client — preserved 100% intact!)
     align 4
     build_ipv4_pkt:
         do
@@ -181,14 +227,14 @@ region text, exec, align=16
                 mem8[tx + 14] = t0
                 t0 = 28
                 t0 += plen
-                mem8[tx + 17] = t0                      // total length low byte (<256)
+                mem8[tx + 17] = t0
                 t0 = 64
-                mem8[tx + 22] = t0                      // TTL
-                mem8[tx + 23] = proto                   // 17=UDP or 6=TCP
+                mem8[tx + 22] = t0
+                mem8[tx + 23] = proto
                 movi @t0, IP_GUEST_B_LE
-                mem32[tx + 26] = t0:32                  // src IP 10.0.2.2
+                mem32[tx + 26] = t0:32
                 movi @t0, IP_GUEST_A_LE
-                mem32[tx + 30] = t0:32                  // dst IP 10.0.2.1
+                mem32[tx + 30] = t0:32
 
                 // L4 ports [34..42): sport=9000 (0x2328), dport=9001 (0x2329)
                 t0 = 0x23
@@ -201,7 +247,7 @@ region text, exec, align=16
                 mem8[tx + 37] = t0
                 t0 = 8
                 t0 += plen
-                mem8[tx + 39] = t0                      // UDP len low
+                mem8[tx + 39] = t0
 
                 // Payload [42..42+plen)
                 t0 = 0
@@ -218,13 +264,1161 @@ region text, exec, align=16
             ret
         end
 
+    // =========================================================================
+    // Role 0 Production Network Service Helpers
+    // =========================================================================
+
+    // sock_ptr(arg0=idx) -> ret0=&tcp_socks[idx]  (TcpSock.SIZE == 88 = 64 + 16 + 8)
+    align 4
+    sock_ptr:
+        do
+            let idx @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            t0 := idx
+            t0 <<= 6
+            t1 := idx
+            t1 <<= 4
+            t0 += t1
+            t1 := idx
+            t1 <<= 3
+            t0 += t1
+            addr @r0, tcp_socks
+            r0 += t0
+            ret
+        end
+
+    // retx_ptr(arg0=idx) -> ret0=&retx_bufs[idx]  (RETX_BUF_STRIDE == 1536 = 1024 + 512)
+    align 4
+    retx_ptr:
+        do
+            let idx @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            t0 := idx
+            t0 <<= 10
+            t1 := idx
+            t1 <<= 9
+            t0 += t1
+            addr @r0, retx_bufs
+            r0 += t0
+            ret
+        end
+
+    // next_ip_id() -> ret0=u16
+    align 4
+    next_ip_id:
+        do
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            addr @t0, ip_id_ctr
+            t1:32 = mem32[t0]
+            t1 += 1
+            mem32[t0] = t1:32
+            r0 = t1
+            movi @t0, 0xffff
+            r0 &= t0
+            ret
+        end
+
+    // next_ephem_port() -> ret0=u16 (49152..65000)
+    align 4
+    next_ephem_port:
+        do
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            addr @t0, ephem_port
+            r0:32 = mem32[t0]
+            r0 += 1
+            movi @t1, 65000
+            if r0 >=u t1 then
+                movi @r0, 49152
+            end
+            mem32[t0] = r0:32
+            ret
+        end
+
+    // arm_tick_if_needed() — arms 50 ms Port timer (KEY_TICK) if not already armed
+    align 4
+    arm_tick_if_needed:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, align 16
+                addr @t0, timer_armed
+                t1:32 = mem32[t0]
+                if t1:32 == 0 then
+                    t1 = 1
+                    mem32[t0] = t1:32
+                    a0 = sc.SYS_CLOCK_MONOTONIC
+                    invoke usys.u_syscall5
+                    movi @t0, TICK_NS
+                    a2 = r0
+                    a2 += t0
+                    a0 = sc.SYS_PORT_TIMER
+                    addr @t0, port_h
+                    a1 = mem64[t0]
+                    movi @a3, KEY_TICK
+                    a4 = 0
+                    invoke usys.u_syscall5
+                end
+            end
+            ret
+        end
+
+    // ctl_send_resp(arg0=status_i32, arg1=aux0_u64, arg2=move_handle_or_0)
+    align 4
+    ctl_send_resp:
+        do
+            let st_v @ abi.s0, aux_v @ abi.s1, mh @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                st_v = a0
+                aux_v = a1
+                mh = a2
+                addr @t0, ctl_tx_buf
+                movi @t1, pnet.NETD_PROTO_MAGIC
+                mem32[t0 + pnet.NetRespHdr.magic] = t1:32
+                mem32[t0 + pnet.NetRespHdr.status] = st_v:32
+                mem64[t0 + pnet.NetRespHdr.aux0] = aux_v
+
+                addr @a2, chan_desc
+                mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                t1 = pnet.NetRespHdr.SIZE
+                mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                t1 = 0
+                mem32[a2 + ipc.ChanMsgDesc.flags] = t1:32
+                mem32[a2 + ipc.ChanMsgDesc.pad] = t1:32
+
+                if mh ~= 0 then
+                    addr @t0, grant_one
+                    mem64[t0 + st.HandleGrant.src_handle] = mh
+                    mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                    movi @t1, typ.RIGHT_ALL
+                    mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                    t1 = st.GRANT_MOVE
+                    mem32[t0 + st.HandleGrant.flags] = t1:32
+                    t1 = 0
+                    mem32[t0 + st.HandleGrant.pad] = t1:32
+                    mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t0
+                    t1 = 1
+                    mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+                else
+                    mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
+                    mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+                end
+
+                a0 = sc.SYS_CHAN_SEND
+                movi @a1, H_NETD_CTL
+                invoke usys.u_syscall5
+            end
+            ret
+        end
+
+    // sock_send_seg(arg0=sock_ptr, arg1=seq, arg2=flags, arg3=pay_ptr, arg4=pay_len)
+    align 4
+    sock_send_seg:
+        do
+            let sk @ abi.s0, seq_v @ abi.s1, flg_v @ abi.s2, pay_p @ abi.s3, pay_n @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                sk = a0
+                seq_v = a1
+                flg_v = a2
+                pay_p = a3
+                pay_n = a4
+
+                invoke next_ip_id
+                addr @t0, tcp_bargs
+                mem16[t0 + tcp.TcpBuildArgs.ip_id] = r0
+
+                addr @t1, my_mac
+                mem64[t0 + tcp.TcpBuildArgs.my_mac] = t1
+                t1 = sk
+                t1 += tcp.TcpSock.peer_mac
+                mem64[t0 + tcp.TcpBuildArgs.dst_mac] = t1
+                mem64[t0 + tcp.TcpBuildArgs.payload] = pay_p
+                movi @t1, tcp.GUEST_IP_NBO
+                mem32[t0 + tcp.TcpBuildArgs.my_ip] = t1:32
+                t1:32 = mem32[sk + tcp.TcpSock.remote_ip]
+                mem32[t0 + tcp.TcpBuildArgs.dst_ip] = t1:32
+                mem32[t0 + tcp.TcpBuildArgs.seq] = seq_v:32
+                t1:32 = mem32[sk + tcp.TcpSock.rcv_nxt]
+                mem32[t0 + tcp.TcpBuildArgs.ack] = t1:32
+                mem32[t0 + tcp.TcpBuildArgs.plen] = pay_n:32
+                t1 = mem16[sk + tcp.TcpSock.local_port]
+                mem16[t0 + tcp.TcpBuildArgs.sport] = t1
+                t1 = mem16[sk + tcp.TcpSock.remote_port]
+                mem16[t0 + tcp.TcpBuildArgs.dport] = t1
+                t1:32 = mem32[sk + tcp.TcpSock.rcv_wnd]
+                mem16[t0 + tcp.TcpBuildArgs.wnd] = t1
+                mem8[t0 + tcp.TcpBuildArgs.flags] = flg_v
+
+                addr @t1, pkt_va
+                a0 = mem64[t1]
+                movi @t1, 4096
+                a0 += t1
+                addr @a1, tcp_bargs
+                invoke tcp.tcp_build_frame
+                a0 := r0
+                invoke send_tx
+            end
+            ret
+        end
+
+    // sock_pump_tx(arg0=idx) — reads next chunk from ByteStream & transmits PSH|ACK or FIN|ACK
+    align 4
+    sock_pump_tx:
+        do
+            let idx @ abi.s0, sk @ abi.s1, rb @ abi.s2, nread @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                idx = a0
+                invoke sock_ptr
+                sk := r0
+                t0:32 = mem32[sk + tcp.TcpSock.state]
+                if t0:32 ~= tcp.TCP_ESTABLISHED then
+                    if t0:32 ~= tcp.TCP_CLOSE_WAIT then
+                        goto .pump_done
+                    end
+                end
+                t0:32 = mem32[sk + tcp.TcpSock.snd_una]
+                t1:32 = mem32[sk + tcp.TcpSock.snd_nxt]
+                if t0:32 ~= t1:32 then
+                    goto .pump_done
+                end
+                t0:32 = mem32[sk + tcp.TcpSock.fin_sent]
+                if t0:32 ~= 0 then
+                    goto .pump_done
+                end
+
+                a0 := idx
+                invoke retx_ptr
+                rb := r0
+
+                a0 = sc.SYS_STREAM_READ
+                a1 = mem64[sk + tcp.TcpSock.stream_h]
+                a2 := rb
+                movi @a3, tcp.TCP_MSS
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    if r0 >u 0 then
+                        nread := r0
+                        t0:32 = mem32[sk + tcp.TcpSock.snd_nxt]
+                        mem32[sk + tcp.TcpSock.retx_seq] = t0:32
+                        mem32[sk + tcp.TcpSock.retx_len] = nread:32
+                        t1 = tcp.TCP_PSH | tcp.TCP_ACK
+                        mem32[sk + tcp.TcpSock.retx_flags] = t1:32
+                        t1 = 0
+                        mem32[sk + tcp.TcpSock.retx_count] = t1:32
+                        t1 = t0
+                        t1 += nread
+                        mem32[sk + tcp.TcpSock.snd_nxt] = t1:32
+
+                        a0 = sc.SYS_CLOCK_MONOTONIC
+                        invoke usys.u_syscall5
+                        movi @t0, RTO_NS
+                        r0 += t0
+                        mem64[sk + tcp.TcpSock.deadline_ns] = r0
+                        invoke arm_tick_if_needed
+
+                        a0 := sk
+                        a1:32 = mem32[sk + tcp.TcpSock.retx_seq]
+                        a2 = tcp.TCP_PSH | tcp.TCP_ACK
+                        a3 := rb
+                        a4 := nread
+                        invoke sock_send_seg
+                        goto .pump_done
+                    end
+                    // r0 == 0 -> clean EOF from client! Send FIN|ACK
+                    goto .pump_fin
+                end
+                t0 = err.ERR_PEER_CLOSED
+                if r1 == t0 then
+                .pump_fin:
+                    t1 = 1
+                    mem32[sk + tcp.TcpSock.fin_sent] = t1:32
+                    t1 = 0
+                    mem32[sk + tcp.TcpSock.retx_len] = t1:32
+                    mem32[sk + tcp.TcpSock.retx_count] = t1:32
+                    t0:32 = mem32[sk + tcp.TcpSock.snd_nxt]
+                    mem32[sk + tcp.TcpSock.retx_seq] = t0:32
+                    t1 = tcp.TCP_FIN | tcp.TCP_ACK
+                    mem32[sk + tcp.TcpSock.retx_flags] = t1:32
+                    t1 = t0
+                    t1 += 1
+                    mem32[sk + tcp.TcpSock.snd_nxt] = t1:32
+                    t1 = tcp.TCP_FIN_WAIT
+                    mem32[sk + tcp.TcpSock.state] = t1:32
+
+                    a0 = sc.SYS_CLOCK_MONOTONIC
+                    invoke usys.u_syscall5
+                    movi @t0, RTO_NS
+                    r0 += t0
+                    mem64[sk + tcp.TcpSock.deadline_ns] = r0
+                    invoke arm_tick_if_needed
+
+                    a0 := sk
+                    a1:32 = mem32[sk + tcp.TcpSock.retx_seq]
+                    a2 = tcp.TCP_FIN | tcp.TCP_ACK
+                    a3 = 0
+                    a4 = 0
+                    invoke sock_send_seg
+                end
+            .pump_done:
+            end
+            ret
+        end
+
+    // udp_send_now() — sends pending UDP packet using tmp_mac (already resolved!)
+    align 4
+    udp_send_now:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, align 16
+                invoke next_ip_id
+                addr @t0, udp_bargs
+                mem16[t0 + tcp.UdpBuildArgs.ip_id] = r0
+                addr @t1, my_mac
+                mem64[t0 + tcp.UdpBuildArgs.my_mac] = t1
+                addr @t1, tmp_mac
+                mem64[t0 + tcp.UdpBuildArgs.dst_mac] = t1
+                addr @t1, udp_pay_buf
+                mem64[t0 + tcp.UdpBuildArgs.payload] = t1
+                movi @t1, tcp.GUEST_IP_NBO
+                mem32[t0 + tcp.UdpBuildArgs.my_ip] = t1:32
+                addr @t1, udp_dst_ip
+                t1:32 = mem32[t1]
+                mem32[t0 + tcp.UdpBuildArgs.dst_ip] = t1:32
+                addr @t1, udp_pay_len
+                t1:32 = mem32[t1]
+                mem32[t0 + tcp.UdpBuildArgs.plen] = t1:32
+                addr @t1, udp_sport
+                t1 = mem16[t1]
+                mem16[t0 + tcp.UdpBuildArgs.sport] = t1
+                addr @t1, udp_dport
+                t1 = mem16[t1]
+                mem16[t0 + tcp.UdpBuildArgs.dport] = t1
+
+                addr @t1, pkt_va
+                a0 = mem64[t1]
+                movi @t1, 4096
+                a0 += t1
+                addr @a1, udp_bargs
+                invoke tcp.udp_build_frame
+                a0 := r0
+                invoke send_tx
+            end
+            ret
+        end
+
+    // udp_try_send() — sends UDP packet if next-hop MAC is cached, else sends ARP Request
+    align 4
+    udp_try_send:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, align 16
+                addr @a0, arp_tbl
+                addr @t0, udp_nh_ip
+                a1:32 = mem32[t0]
+                addr @a2, tmp_mac
+                invoke tcp.arp_lookup
+                if r0 ~= 0 then
+                    invoke udp_send_now
+                else
+                    addr @t1, pkt_va
+                    a0 = mem64[t1]
+                    movi @t1, 4096
+                    a0 += t1
+                    addr @a1, my_mac
+                    movi @a2, tcp.GUEST_IP_NBO
+                    addr @t0, udp_nh_ip
+                    a3:32 = mem32[t0]
+                    invoke tcp.arp_build_request
+                    a0 := r0
+                    invoke send_tx
+                end
+            end
+            ret
+        end
+
+    // on_arp_updated() — wakes any TCP_ARP_WAIT sockets & pending UDP op whose MAC is now cached
+    align 4
+    on_arp_updated:
+        do
+            let idx @ abi.s0, sk @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                idx = 0
+                while idx <u tcp.TCP_MAX_SOCKS do
+                    a0 := idx
+                    invoke sock_ptr
+                    sk := r0
+                    t0:32 = mem32[sk + tcp.TcpSock.state]
+                    if t0:32 == tcp.TCP_ARP_WAIT then
+                        addr @a0, arp_tbl
+                        a1:32 = mem32[sk + tcp.TcpSock.next_hop]
+                        a2 = sk
+                        a2 += tcp.TcpSock.peer_mac
+                        invoke tcp.arp_lookup
+                        if r0 ~= 0 then
+                            t1 = 1
+                            mem8[sk + tcp.TcpSock.mac_valid] = t1
+                            t1 = tcp.TCP_SYN_SENT
+                            mem32[sk + tcp.TcpSock.state] = t1:32
+                            t1 = 0
+                            mem32[sk + tcp.TcpSock.retx_count] = t1:32
+
+                            a0 = sc.SYS_CLOCK_MONOTONIC
+                            invoke usys.u_syscall5
+                            movi @t0, RTO_NS
+                            r0 += t0
+                            mem64[sk + tcp.TcpSock.deadline_ns] = r0
+                            invoke arm_tick_if_needed
+
+                            a0 := sk
+                            a1:32 = mem32[sk + tcp.TcpSock.retx_seq]
+                            a2 = tcp.TCP_SYN
+                            a3 = 0
+                            a4 = 0
+                            invoke sock_send_seg
+                        end
+                    end
+                    idx += 1
+                end
+
+                addr @t0, udp_op
+                t1:32 = mem32[t0]
+                if t1:32 ~= 0 then
+                    addr @a0, arp_tbl
+                    addr @t0, udp_nh_ip
+                    a1:32 = mem32[t0]
+                    addr @a2, tmp_mac
+                    invoke tcp.arp_lookup
+                    if r0 ~= 0 then
+                        invoke udp_send_now
+                    end
+                end
+            end
+            ret
+        end
+
+    // role0_service() — Production Client IPv4 + ARP + TCP + UDP (DNS/SNTP) Daemon!
+    align 4
+    role0_service:
+        do
+            let rx @ abi.s0, tx @ abi.s1, idx @ abi.s2, sk @ abi.s3, acts @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                addr @t0, pkt_va
+                rx = mem64[t0]
+                tx = rx
+                movi @t0, 4096
+                tx += t0
+
+                // Init counters (mix clock into ISN)
+                addr @t0, ip_id_ctr
+                t1 = 1
+                mem32[t0] = t1:32
+                addr @t0, ephem_port
+                movi @t1, 49152
+                mem32[t0] = t1:32
+                a0 = sc.SYS_CLOCK_MONOTONIC
+                invoke usys.u_syscall5
+                addr @t0, isn_ctr
+                movi @t1, 0x12345678
+                r0 += t1
+                mem32[t0] = r0:32
+
+                // Bind H_NETD_CTL to port_h (KEY_CTL)
+                a0 = sc.SYS_PORT_BIND
+                addr @t0, port_h
+                a1 = mem64[t0]
+                movi @a2, H_NETD_CTL
+                a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
+                movi @a4, KEY_CTL
+                a5 = 0
+                invoke usys.u_syscall5
+
+                invoke post_rx
+
+            .r0_loop:
+                a0 = sc.SYS_PORT_WAIT
+                addr @t0, port_h
+                a1 = mem64[t0]
+                addr @a2, ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+
+                addr @t0, ev_buf
+                t1 = mem64[t0 + ipc.PortEvent.user_key]
+
+                // ---- Event 1: VirtIO-Net RX completion (KEY_RX == 100) ----
+                if t1 == KEY_RX then
+                    acts = mem64[t0 + ipc.PortEvent.result0]    // rx_len
+                    if acts >=u 14 then
+                        t0 = mem8[rx + 12]
+                        t1 = mem8[rx + 13]
+                        if t0 == 0x08 then
+                            if t1 == 0x06 then
+                                // ARP frame!
+                                addr @a0, arp_tbl
+                                a1 := rx
+                                a2 := acts
+                                a3 := tx
+                                addr @a4, my_mac
+                                movi @a5, tcp.GUEST_IP_NBO
+                                invoke tcp.arp_handle_rx
+                                if r0 >u 0 then
+                                    a0 := r0
+                                    invoke send_tx
+                                end
+                                invoke on_arp_updated
+                            elseif t1 == 0x00 then
+                                // IPv4 frame! Check protocol at rx[23]
+                                if acts >=u 34 then
+                                    t0 = mem8[rx + 23]
+                                    if t0 == tcp.IP_PROTO_TCP then
+                                        a0 := rx
+                                        a1 := acts
+                                        movi @a2, tcp.GUEST_IP_NBO
+                                        addr @a3, tcp_parsed
+                                        invoke tcp.tcp_parse_frame
+                                        if r0 ~= 0 then
+                                            // Find matching TcpSock
+                                            idx = 0
+                                            while idx <u tcp.TCP_MAX_SOCKS do
+                                                a0 := idx
+                                                invoke sock_ptr
+                                                sk := r0
+                                                t0:32 = mem32[sk + tcp.TcpSock.state]
+                                                if t0:32 ~= tcp.TCP_CLOSED then
+                                                    addr @t0, tcp_parsed
+                                                    t1 = mem16[t0 + tcp.TcpParsed.dport]
+                                                    a0 = mem16[sk + tcp.TcpSock.local_port]
+                                                    if t1 == a0 then
+                                                        t1:32 = mem32[t0 + tcp.TcpParsed.src_ip]
+                                                        a0:32 = mem32[sk + tcp.TcpSock.remote_ip]
+                                                        if t1:32 == a0:32 then
+                                                            t1 = mem16[t0 + tcp.TcpParsed.sport]
+                                                            a0 = mem16[sk + tcp.TcpSock.remote_port]
+                                                            if t1 == a0 then
+                                                                a0 := sk
+                                                                addr @a1, tcp_parsed
+                                                                invoke tcp.tcp_sock_on_rx
+                                                                acts := r0
+                                                                // 1) Deliver in-order payload to ByteStream
+                                                                t0 = acts
+                                                                t0 &= tcp.ACT_DELIVER_DATA
+                                                                if t0 ~= 0 then
+                                                                    addr @t0, tcp_parsed
+                                                                    a2:32 = mem32[t0 + tcp.TcpParsed.pay_off]
+                                                                    a2 += rx
+                                                                    a3:32 = mem32[t0 + tcp.TcpParsed.pay_len]
+                                                                    a0 = sc.SYS_STREAM_WRITE
+                                                                    a1 = mem64[sk + tcp.TcpSock.stream_h]
+                                                                    invoke usys.u_syscall5
+                                                                end
+                                                                // 2) Peer FIN -> STREAM_SHUT_WR
+                                                                t0 = acts
+                                                                t0 &= tcp.ACT_PEER_FIN
+                                                                if t0 ~= 0 then
+                                                                    a0 = sc.SYS_STREAM_HALF_CLOSE
+                                                                    a1 = mem64[sk + tcp.TcpSock.stream_h]
+                                                                    a2 = ipc.STREAM_SHUT_WR
+                                                                    invoke usys.u_syscall5
+                                                                end
+                                                                // 3) Send ACK
+                                                                t0 = acts
+                                                                t0 &= tcp.ACT_SEND_ACK
+                                                                if t0 ~= 0 then
+                                                                    a0 := sk
+                                                                    a1:32 = mem32[sk + tcp.TcpSock.snd_nxt]
+                                                                    a2 = tcp.TCP_ACK
+                                                                    a3 = 0
+                                                                    a4 = 0
+                                                                    invoke sock_send_seg
+                                                                end
+                                                                // 4) Connected (SYN-ACK accepted)! Bind stream_h & reply GRANT_MOVE client_h!
+                                                                t0 = acts
+                                                                t0 &= tcp.ACT_CONNECTED
+                                                                if t0 ~= 0 then
+                                                                    a0 = sc.SYS_PORT_BIND
+                                                                    addr @t0, port_h
+                                                                    a1 = mem64[t0]
+                                                                    a2 = mem64[sk + tcp.TcpSock.stream_h]
+                                                                    a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
+                                                                    movi @a4, KEY_SOCK_BASE
+                                                                    a4 += idx
+                                                                    a5 = 0
+                                                                    invoke usys.u_syscall5
+
+                                                                    a0 = err.OK
+                                                                    a1 := idx
+                                                                    a2 = mem64[sk + tcp.TcpSock.client_h]
+                                                                    t1 = 0
+                                                                    mem64[sk + tcp.TcpSock.client_h] = t1
+                                                                    invoke ctl_send_resp
+                                                                end
+                                                                // 5) Peer RST
+                                                                t0 = acts
+                                                                t0 &= tcp.ACT_PEER_RST
+                                                                if t0 ~= 0 then
+                                                                    t1 = mem64[sk + tcp.TcpSock.client_h]
+                                                                    if t1 ~= 0 then
+                                                                        a0 = sc.SYS_HANDLE_CLOSE
+                                                                        a1 := t1
+                                                                        invoke usys.u_syscall5
+                                                                        t1 = 0
+                                                                        mem64[sk + tcp.TcpSock.client_h] = t1
+                                                                        a0 = err.ERR_PEER_CLOSED
+                                                                        a1 = 0
+                                                                        a2 = 0
+                                                                        invoke ctl_send_resp
+                                                                    else
+                                                                        t1 = mem64[sk + tcp.TcpSock.stream_h]
+                                                                        if t1 ~= 0 then
+                                                                            a0 = sc.SYS_STREAM_HALF_CLOSE
+                                                                            a1 := t1
+                                                                            a2 = ipc.STREAM_ABORT
+                                                                            invoke usys.u_syscall5
+                                                                        end
+                                                                    end
+                                                                end
+                                                                // 6) Socket closed -> close stream_h
+                                                                t0 = acts
+                                                                t0 &= tcp.ACT_SOCK_CLOSED
+                                                                if t0 ~= 0 then
+                                                                    t1 = mem64[sk + tcp.TcpSock.stream_h]
+                                                                    if t1 ~= 0 then
+                                                                        a0 = sc.SYS_HANDLE_CLOSE
+                                                                        a1 := t1
+                                                                        invoke usys.u_syscall5
+                                                                        t1 = 0
+                                                                        mem64[sk + tcp.TcpSock.stream_h] = t1
+                                                                    end
+                                                                end
+                                                                // 7) TX freed -> pump next chunk from ByteStream!
+                                                                t0 = acts
+                                                                t0 &= tcp.ACT_TX_FREED
+                                                                if t0 ~= 0 then
+                                                                    a0 := idx
+                                                                    invoke sock_pump_tx
+                                                                end
+                                                                break
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                                idx += 1
+                                            end
+                                        end
+                                    elseif t0 == tcp.IP_PROTO_UDP then
+                                        a0 := rx
+                                        a1 := acts
+                                        movi @a2, tcp.GUEST_IP_NBO
+                                        addr @a3, udp_parsed
+                                        invoke tcp.udp_parse_frame
+                                        if r0 ~= 0 then
+                                            addr @t0, udp_op
+                                            t1:32 = mem32[t0]
+                                            if t1:32 ~= 0 then
+                                                addr @t0, udp_parsed
+                                                a0 = mem16[t0 + tcp.UdpParsed.dport]
+                                                addr @a1, udp_sport
+                                                a1 = mem16[a1]
+                                                if a0 == a1 then
+                                                    if t1:32 == 1 then
+                                                        // DNS A-record response!
+                                                        a0:32 = mem32[t0 + tcp.UdpParsed.pay_off]
+                                                        a0 += rx
+                                                        a1:32 = mem32[t0 + tcp.UdpParsed.pay_len]
+                                                        addr @a2, udp_txid
+                                                        a2 = mem16[a2]
+                                                        invoke tcp.dns_parse_response_a
+                                                        if r0 ~= 0 then
+                                                            a1 := r0
+                                                            addr @t0, udp_op
+                                                            t1 = 0
+                                                            mem32[t0] = t1:32
+                                                            addr @t0, udp_deadline
+                                                            mem64[t0] = t1
+                                                            a0 = err.OK
+                                                            a2 = 0
+                                                            invoke ctl_send_resp
+                                                        end
+                                                    elseif t1:32 == 2 then
+                                                        // SNTP v4 response!
+                                                        a0:32 = mem32[t0 + tcp.UdpParsed.pay_off]
+                                                        a0 += rx
+                                                        a1:32 = mem32[t0 + tcp.UdpParsed.pay_len]
+                                                        invoke tcp.sntp_parse_response
+                                                        if r0 ~= 0 then
+                                                            a1 := r0
+                                                            addr @t0, udp_op
+                                                            t1 = 0
+                                                            mem32[t0] = t1:32
+                                                            addr @t0, udp_deadline
+                                                            mem64[t0] = t1
+                                                            a0 = err.OK
+                                                            a2 = 0
+                                                            invoke ctl_send_resp
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    invoke post_rx
+                    goto .r0_loop
+                end
+
+                // ---- Event 2: Control Channel H_NETD_CTL readable (KEY_CTL == 400) ----
+                movi @t0, KEY_CTL
+                if t1 == t0 then
+                    addr @a2, chan_desc
+                    addr @t0, ctl_rx_buf
+                    mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                    t1 = 0
+                    mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
+                    movi @t1, 512
+                    mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                    t1 = 0
+                    mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+                    mem32[a2 + ipc.ChanMsgDesc.flags] = t1:32
+                    mem32[a2 + ipc.ChanMsgDesc.pad] = t1:32
+                    a0 = sc.SYS_CHAN_RECV
+                    movi @a1, H_NETD_CTL
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        goto .r0_loop
+                    end
+                    if r0 <u pnet.NetReqHdr.SIZE then
+                        a0 = err.ERR_INVAL
+                        a1 = 0
+                        a2 = 0
+                        invoke ctl_send_resp
+                        goto .r0_loop
+                    end
+                    acts := r0                                  // total msg bytes
+                    addr @t0, ctl_rx_buf
+                    t1:32 = mem32[t0 + pnet.NetReqHdr.magic]
+                    movi @a0, pnet.NETD_PROTO_MAGIC
+                    if t1:32 ~= a0:32 then
+                        a0 = err.ERR_INVAL
+                        a1 = 0
+                        a2 = 0
+                        invoke ctl_send_resp
+                        goto .r0_loop
+                    end
+                    t1 = mem16[t0 + pnet.NetReqHdr.op]
+
+                    // -- OP 4: NETD_OP_STATUS -> aux0 = mac_u64 --
+                    if t1 == pnet.NETD_OP_STATUS then
+                        addr @t0, my_mac
+                        a1 = mem64[t0]
+                        a0 = err.OK
+                        a2 = 0
+                        invoke ctl_send_resp
+                        goto .r0_loop
+                    end
+
+                    // -- OP 1: NETD_OP_CONNECT(ipv4_be, port) --
+                    if t1 == pnet.NETD_OP_CONNECT then
+                        // Find free TcpSock slot
+                        idx = 0
+                        while idx <u tcp.TCP_MAX_SOCKS do
+                            a0 := idx
+                            invoke sock_ptr
+                            sk := r0
+                            t0:32 = mem32[sk + tcp.TcpSock.state]
+                            if t0:32 == tcp.TCP_CLOSED then
+                                break
+                            end
+                            idx += 1
+                        end
+                        if idx >=u tcp.TCP_MAX_SOCKS then
+                            a0 = err.ERR_BUSY
+                            a1 = 0
+                            a2 = 0
+                            invoke ctl_send_resp
+                            goto .r0_loop
+                        end
+
+                        // Create 16 KiB ByteStream pair
+                        a0 = sc.SYS_STREAM_CREATE
+                        movi @a1, H_SELF_JOB
+                        movi @a2, 16384
+                        a3 = 0
+                        addr @a4, stream_ends
+                        invoke usys.u_syscall5
+                        if r1 ~= err.OK then
+                            a0 := r1
+                            a1 = 0
+                            a2 = 0
+                            invoke ctl_send_resp
+                            goto .r0_loop
+                        end
+
+                        // Zero TcpSock slot
+                        a0 := sk
+                        a1 = tcp.TcpSock.SIZE
+                        invoke tcp.zero_bytes
+
+                        addr @t0, stream_ends
+                        t1 = mem64[t0 + 0]
+                        mem64[sk + tcp.TcpSock.stream_h] = t1
+                        t1 = mem64[t0 + 8]
+                        mem64[sk + tcp.TcpSock.client_h] = t1
+
+                        invoke next_ephem_port
+                        mem16[sk + tcp.TcpSock.local_port] = r0
+
+                        addr @t0, ctl_rx_buf
+                        t1 = mem16[t0 + pnet.NetReqHdr.port]
+                        mem16[sk + tcp.TcpSock.remote_port] = t1
+                        a0:32 = mem32[t0 + pnet.NetReqHdr.ipv4_be]
+                        mem32[sk + tcp.TcpSock.remote_ip] = a0:32
+                        invoke tcp.next_hop_ip
+                        mem32[sk + tcp.TcpSock.next_hop] = r0:32
+
+                        // Assign monotonic ISN
+                        addr @t0, isn_ctr
+                        t1:32 = mem32[t0]
+                        movi @a0, 64000
+                        t1 += a0
+                        mem32[t0] = t1:32
+                        mem32[sk + tcp.TcpSock.snd_una] = t1:32
+                        mem32[sk + tcp.TcpSock.retx_seq] = t1:32
+                        t1 += 1
+                        mem32[sk + tcp.TcpSock.snd_nxt] = t1:32
+                        movi @t1, 16384
+                        mem32[sk + tcp.TcpSock.rcv_wnd] = t1:32
+                        t1 = tcp.TCP_SYN
+                        mem32[sk + tcp.TcpSock.retx_flags] = t1:32
+
+                        // Set initial RTO deadline
+                        a0 = sc.SYS_CLOCK_MONOTONIC
+                        invoke usys.u_syscall5
+                        movi @t0, RTO_NS
+                        r0 += t0
+                        mem64[sk + tcp.TcpSock.deadline_ns] = r0
+                        invoke arm_tick_if_needed
+
+                        // ARP lookup for next_hop
+                        addr @a0, arp_tbl
+                        a1:32 = mem32[sk + tcp.TcpSock.next_hop]
+                        a2 = sk
+                        a2 += tcp.TcpSock.peer_mac
+                        invoke tcp.arp_lookup
+                        if r0 ~= 0 then
+                            t1 = 1
+                            mem8[sk + tcp.TcpSock.mac_valid] = t1
+                            t1 = tcp.TCP_SYN_SENT
+                            mem32[sk + tcp.TcpSock.state] = t1:32
+                            a0 := sk
+                            a1:32 = mem32[sk + tcp.TcpSock.retx_seq]
+                            a2 = tcp.TCP_SYN
+                            a3 = 0
+                            a4 = 0
+                            invoke sock_send_seg
+                        else
+                            t1 = tcp.TCP_ARP_WAIT
+                            mem32[sk + tcp.TcpSock.state] = t1:32
+                            a0 := tx
+                            addr @a1, my_mac
+                            movi @a2, tcp.GUEST_IP_NBO
+                            a3:32 = mem32[sk + tcp.TcpSock.next_hop]
+                            invoke tcp.arp_build_request
+                            a0 := r0
+                            invoke send_tx
+                        end
+                        goto .r0_loop
+                    end
+
+                    // -- OP 2: NETD_OP_DNS_A(hostname payload) --
+                    if t1 == pnet.NETD_OP_DNS_A then
+                        if acts <=u pnet.NetReqHdr.SIZE then
+                            a0 = err.ERR_INVAL
+                            a1 = 0
+                            a2 = 0
+                            invoke ctl_send_resp
+                            goto .r0_loop
+                        end
+                        invoke next_ip_id
+                        a2 := r0
+                        addr @t0, udp_txid
+                        mem16[t0] = a2
+                        addr @a0, udp_pay_buf
+                        movi @a1, 512
+                        addr @a3, ctl_rx_buf
+                        a3 += pnet.NetReqHdr.SIZE
+                        a4 = acts
+                        a4 -= pnet.NetReqHdr.SIZE
+                        invoke tcp.dns_build_query_a
+                        if r0 == 0 then
+                            a0 = err.ERR_INVAL
+                            a1 = 0
+                            a2 = 0
+                            invoke ctl_send_resp
+                            goto .r0_loop
+                        end
+                        addr @t0, udp_pay_len
+                        mem32[t0] = r0:32
+                        invoke next_ephem_port
+                        addr @t0, udp_sport
+                        mem16[t0] = r0
+                        addr @t0, udp_dport
+                        t1 = 53
+                        mem16[t0] = t1
+                        movi @t1, tcp.DNS_IP_NBO
+                        addr @t0, udp_dst_ip
+                        mem32[t0] = t1:32
+                        a0 := t1
+                        invoke tcp.next_hop_ip
+                        addr @t0, udp_nh_ip
+                        mem32[t0] = r0:32
+                        addr @t0, udp_retx
+                        t1 = 0
+                        mem32[t0] = t1:32
+                        addr @t0, udp_op
+                        t1 = 1
+                        mem32[t0] = t1:32
+
+                        a0 = sc.SYS_CLOCK_MONOTONIC
+                        invoke usys.u_syscall5
+                        movi @t0, RTO_NS
+                        r0 += t0
+                        addr @t0, udp_deadline
+                        mem64[t0] = r0
+                        invoke arm_tick_if_needed
+                        invoke udp_try_send
+                        goto .r0_loop
+                    end
+
+                    // -- OP 3: NETD_OP_SNTP_TIME --
+                    if t1 == pnet.NETD_OP_SNTP_TIME then
+                        addr @a0, udp_pay_buf
+                        invoke tcp.sntp_build_request
+                        addr @t0, udp_pay_len
+                        mem32[t0] = r0:32
+                        invoke next_ephem_port
+                        addr @t0, udp_sport
+                        mem16[t0] = r0
+
+                        addr @t0, ctl_rx_buf
+                        t1 = mem16[t0 + pnet.NetReqHdr.port]
+                        if t1 == 0 then
+                            t1 = 123
+                        end
+                        addr @a0, udp_dport
+                        mem16[a0] = t1
+                        a0:32 = mem32[t0 + pnet.NetReqHdr.ipv4_be]
+                        if a0:32 == 0 then
+                            movi @a0, tcp.GATEWAY_IP_NBO
+                        end
+                        addr @t0, udp_dst_ip
+                        mem32[t0] = a0:32
+                        invoke tcp.next_hop_ip
+                        addr @t0, udp_nh_ip
+                        mem32[t0] = r0:32
+                        addr @t0, udp_retx
+                        t1 = 0
+                        mem32[t0] = t1:32
+                        addr @t0, udp_op
+                        t1 = 2
+                        mem32[t0] = t1:32
+
+                        a0 = sc.SYS_CLOCK_MONOTONIC
+                        invoke usys.u_syscall5
+                        movi @t0, RTO_NS
+                        r0 += t0
+                        addr @t0, udp_deadline
+                        mem64[t0] = r0
+                        invoke arm_tick_if_needed
+                        invoke udp_try_send
+                        goto .r0_loop
+                    end
+
+                    // Unknown op
+                    a0 = err.ERR_UNSUPPORTED
+                    a1 = 0
+                    a2 = 0
+                    invoke ctl_send_resp
+                    goto .r0_loop
+                end
+
+                // ---- Event 3: Socket ByteStream readable / peer closed (KEY_SOCK_BASE..+3) ----
+                movi @t0, KEY_SOCK_BASE
+                if t1 >=u t0 then
+                    idx = t1
+                    idx -= t0
+                    if idx <u tcp.TCP_MAX_SOCKS then
+                        a0 := idx
+                        invoke sock_pump_tx
+                    end
+                    goto .r0_loop
+                end
+
+                // ---- Event 4: 50 ms RTO / ARP Tick Timer (KEY_TICK == 500) ----
+                movi @t0, KEY_TICK
+                if t1 == t0 then
+                    addr @t0, timer_armed
+                    t1 = 0
+                    mem32[t0] = t1:32
+
+                    a0 = sc.SYS_CLOCK_MONOTONIC
+                    invoke usys.u_syscall5
+                    acts := r0                                  // now_ns
+
+                    // Check all 4 TCP sockets for RTO expiry
+                    idx = 0
+                    while idx <u tcp.TCP_MAX_SOCKS do
+                        a0 := idx
+                        invoke sock_ptr
+                        sk := r0
+                        t0:32 = mem32[sk + tcp.TcpSock.state]
+                        if t0:32 ~= tcp.TCP_CLOSED then
+                            t1 = mem64[sk + tcp.TcpSock.deadline_ns]
+                            if t1 ~= 0 then
+                                if acts >=u t1 then
+                                    t0:32 = mem32[sk + tcp.TcpSock.retx_count]
+                                    t0 += 1
+                                    mem32[sk + tcp.TcpSock.retx_count] = t0:32
+                                    if t0:32 >u tcp.TCP_RETX_MAX then
+                                        // Max retries exceeded -> timeout!
+                                        t1 = tcp.TCP_CLOSED
+                                        mem32[sk + tcp.TcpSock.state] = t1:32
+                                        t1 = 0
+                                        mem64[sk + tcp.TcpSock.deadline_ns] = t1
+                                        t1 = mem64[sk + tcp.TcpSock.client_h]
+                                        if t1 ~= 0 then
+                                            a0 = sc.SYS_HANDLE_CLOSE
+                                            a1 := t1
+                                            invoke usys.u_syscall5
+                                            t1 = 0
+                                            mem64[sk + tcp.TcpSock.client_h] = t1
+                                            a0 = err.ERR_TIMED_OUT
+                                            a1 = 0
+                                            a2 = 0
+                                            invoke ctl_send_resp
+                                        else
+                                            t1 = mem64[sk + tcp.TcpSock.stream_h]
+                                            if t1 ~= 0 then
+                                                a0 = sc.SYS_STREAM_HALF_CLOSE
+                                                a1 := t1
+                                                a2 = ipc.STREAM_ABORT
+                                                invoke usys.u_syscall5
+                                            end
+                                        end
+                                        t1 = mem64[sk + tcp.TcpSock.stream_h]
+                                        if t1 ~= 0 then
+                                            a0 = sc.SYS_HANDLE_CLOSE
+                                            a1 := t1
+                                            invoke usys.u_syscall5
+                                            t1 = 0
+                                            mem64[sk + tcp.TcpSock.stream_h] = t1
+                                        end
+                                    else
+                                        movi @t0, RTO_NS
+                                        t1 = acts
+                                        t1 += t0
+                                        mem64[sk + tcp.TcpSock.deadline_ns] = t1
+                                        t0:32 = mem32[sk + tcp.TcpSock.state]
+                                        if t0:32 == tcp.TCP_ARP_WAIT then
+                                            a0 := tx
+                                            addr @a1, my_mac
+                                            movi @a2, tcp.GUEST_IP_NBO
+                                            a3:32 = mem32[sk + tcp.TcpSock.next_hop]
+                                            invoke tcp.arp_build_request
+                                            a0 := r0
+                                            invoke send_tx
+                                        else
+                                            a0 := idx
+                                            invoke retx_ptr
+                                            a3 := r0
+                                            a0 := sk
+                                            a1:32 = mem32[sk + tcp.TcpSock.retx_seq]
+                                            a2:32 = mem32[sk + tcp.TcpSock.retx_flags]
+                                            a4:32 = mem32[sk + tcp.TcpSock.retx_len]
+                                            invoke sock_send_seg
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        idx += 1
+                    end
+
+                    // Check pending UDP (DNS/SNTP) op for RTO expiry
+                    addr @t0, udp_op
+                    t1:32 = mem32[t0]
+                    if t1:32 ~= 0 then
+                        addr @t0, udp_deadline
+                        t1 = mem64[t0]
+                        if t1 ~= 0 then
+                            if acts >=u t1 then
+                                addr @t0, udp_retx
+                                t1:32 = mem32[t0]
+                                t1 += 1
+                                mem32[t0] = t1:32
+                                if t1:32 >u tcp.TCP_RETX_MAX then
+                                    addr @t0, udp_op
+                                    t1 = 0
+                                    mem32[t0] = t1:32
+                                    addr @t0, udp_deadline
+                                    mem64[t0] = t1
+                                    a0 = err.ERR_TIMED_OUT
+                                    a1 = 0
+                                    a2 = 0
+                                    invoke ctl_send_resp
+                                else
+                                    movi @t0, RTO_NS
+                                    t1 = acts
+                                    t1 += t0
+                                    addr @t0, udp_deadline
+                                    mem64[t0] = t1
+                                    invoke udp_try_send
+                                end
+                            end
+                        end
+                    end
+
+                    // Re-arm tick timer if any socket or UDP op still has an active deadline!
+                    idx = 0
+                    while idx <u tcp.TCP_MAX_SOCKS do
+                        a0 := idx
+                        invoke sock_ptr
+                        t0 = mem64[r0 + tcp.TcpSock.deadline_ns]
+                        if t0 ~= 0 then
+                            invoke arm_tick_if_needed
+                            break
+                        end
+                        idx += 1
+                    end
+                    addr @t0, udp_deadline
+                    t1 = mem64[t0]
+                    if t1 ~= 0 then
+                        invoke arm_tick_if_needed
+                    end
+                end
+
+                goto .r0_loop
+            end
+            ret
+        end
+
 _start:
     do
         let role @ abi.s0, rx @ abi.s1, tx @ abi.s2, stage @ abi.s3, retries @ abi.s4
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
         let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-        role = a0                                       // 1 = Guest A Server, 2 = Guest B Client
+        role = a0                                       // 0 = Prod Client Service, 1 = Guest A Server, 2 = Guest B Client
 
         // 1. Read real VirtIO-Net MAC address via DEV_OP_NET_MAC
         a0 = sc.SYS_DEV_CONTROL
@@ -236,10 +1430,10 @@ _start:
         addr @t0, my_mac
         mem64[t0] = r0
 
-        // 2. Create Port + 8 KiB VmObj + RW map + DmaBuf packet pool!
+        // 2. Create Port (capacity 32) + 8 KiB VmObj + RW map + DmaBuf packet pool!
         a0 = sc.SYS_PORT_CREATE
         movi @a1, H_SELF_JOB
-        a2 = 16
+        a2 = 32
         a3 = 0
         invoke usys.u_syscall5
         addr @t0, port_h
@@ -276,9 +1470,17 @@ _start:
         addr @t0, dma_h
         mem64[t0] = r0
 
+        // Role 0: Production Client Service (IPv4 + ARP + TCP + UDP DNS/SNTP)
+        if role == 0 then
+            invoke role0_service
+            a0 = sc.SYS_PROC_EXIT
+            a1 = 0
+            invoke usys.u_syscall5
+        end
+
         if role == 1 then
             // =================================================================
-            // GUEST A SERVER (IP 10.0.2.1): ARP Responder + UDP/TCP Echo + ByteStream
+            // GUEST A SERVER (IP 10.0.2.1): ARP Responder + UDP/TCP Echo + ByteStream (M6)
             // =================================================================
             invoke post_rx
         .srv_loop:
@@ -405,7 +1607,7 @@ _start:
         end
 
         // =====================================================================
-        // GUEST B CLIENT (IP 10.0.2.2): ARP -> Round-Trip #1 (UDP) -> Round-Trip #2 (TCP post-restart!)
+        // GUEST B CLIENT (IP 10.0.2.2): ARP -> Round-Trip #1 (UDP) -> Round-Trip #2 (TCP post-restart!) (M6)
         // =====================================================================
         // Phase 1: Broadcast ARP Request for 10.0.2.1 until ARP Reply arrives!
         invoke post_rx
@@ -658,5 +1860,6 @@ _start:
         goto .cli_rt2_wait
     end
 
+emit tcp.text
 emit usys.text
 end
