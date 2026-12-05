@@ -3,6 +3,7 @@
 
 import "l0/types.asm" as typ
 import "l0/trap_types.asm" as tt
+import "l0/lock_types.asm" as lt
 
 if_arch x86
     bits 64
@@ -15,6 +16,7 @@ region bss, nobits, align=16
     last_fault_addr: reserve u64
     last_fault_pc:   reserve u64
     timer_eoi_va:    reserve u64
+    tlb_req_ptr:     reserve u64
 if_arch x86
     idt_table:       reserve u8[256 * 16]
     idtr_kern:       reserve u8[16]
@@ -36,6 +38,46 @@ region text
             let va @ abi.arg0, p @ abi.arg1
             addr @p, timer_eoi_va
             mem64[p] = va
+            ret
+        end
+
+    // traps_set_tlb_req(arg0=tlb_req_ptr) — register shared TlbShootdownReq mailbox pointer
+    align 4
+    contract traps_set_tlb_req
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg1
+        stack_max 0
+        stack_net 0
+    end
+    traps_set_tlb_req:
+        do
+            let ptr @ abi.arg0, p @ abi.arg1
+            addr @p, tlb_req_ptr
+            mem64[p] = ptr
+            ret
+        end
+
+    // traps_load_ap() — load already-initialized shared IDT / VBAR_EL1 on secondary AP
+    align 4
+    contract traps_load_ap
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0
+        stack_max 0
+        stack_net 0
+    end
+    traps_load_ap:
+        do
+            if_arch x86
+                lea rdi, [rel idtr_kern]
+                lidt [rdi]
+            elseif_arch aarch64
+                adrp x0, a64_vbar_table
+                add x0, x0, (a64_vbar_table & 0xfff)
+                msr vbar_el1, x0
+                isb
+            end
             ret
         end
 
@@ -91,8 +133,55 @@ region text
                 if_arch x86
                     mov @t0, qword [@tf + tt.TrapFrameX64.vector]
                     cmp @t0, tt.VEC_TIMER_X64
-                    jne .x64_irq_eoi
+                    jne .x64_chk_tlb
                     inc qword [@cpu + tt.CpuLocal.tick_count]
+                    jmp .x64_irq_eoi
+                .x64_chk_tlb:
+                    cmp @t0, tt.VEC_TLB_SHOOTDOWN_X64
+                    jne .x64_chk_resched
+                    lea @tbl, [rel tlb_req_ptr]
+                    mov @tbl, qword [@tbl]
+                    test @tbl, @tbl
+                    jz .x64_irq_eoi
+                    mov @lo, qword [@tbl + lt.TlbShootdownReq.gen]
+                    mov @hi, qword [@tbl + lt.TlbShootdownReq.op]
+                    cmp @hi, lt.TLB_OP_PAGE
+                    jne .x64_tlb_all
+                    mov @pc, qword [@tbl + lt.TlbShootdownReq.va]
+                    mov @mid, qword [@tbl + lt.TlbShootdownReq.pages]
+                .x64_tlb_pg:
+                    test @mid, @mid
+                    jz .x64_tlb_ack
+                    invlpg [@pc]
+                    add @pc, typ.PAGE_SIZE
+                    dec @mid
+                    jmp .x64_tlb_pg
+                .x64_tlb_all:
+                    mov @pc, cr3
+                    mov cr3, @pc
+                .x64_tlb_ack:
+                    mov qword [@cpu + tt.CpuLocal.tlb_gen], @lo
+                    jmp .x64_irq_eoi
+                .x64_chk_resched:
+                    cmp @t0, tt.VEC_RESCHED_X64
+                    jne .x64_chk_halt
+                    inc dword [@cpu + tt.CpuLocal.need_resched]
+                    jmp .x64_irq_eoi
+                .x64_chk_halt:
+                    cmp @t0, tt.VEC_PROC_HALT_X64
+                    je .x64_do_halt
+                    cmp @t0, tt.VEC_PANIC_HALT_X64
+                    jne .x64_irq_eoi
+                .x64_do_halt:
+                    lea @tbl, [rel timer_eoi_va]
+                    mov @tbl, qword [@tbl]
+                    test @tbl, @tbl
+                    jz .x64_halt_spin
+                    mov dword [@tbl + 0xb0], 0
+                .x64_halt_spin:
+                    cli
+                    hlt
+                    jmp .x64_halt_spin
                 .x64_irq_eoi:
                     lea @tbl, [rel timer_eoi_va]
                     mov @tbl, qword [@tbl]
@@ -105,7 +194,7 @@ region text
                     cmp @t0:32, 1020
                     b.hs .a64_irq_done                  // spurious INTID >= 1020
                     cmp @t0:32, tt.PPI_VTIMER_A64
-                    b.ne .a64_irq_eoi
+                    b.ne .a64_chk_tlb
                     ldr @t1, [@cpu, tt.CpuLocal.tick_count]
                     add @t1, @t1, 1
                     str @t1, [@cpu, tt.CpuLocal.tick_count]
@@ -113,6 +202,38 @@ region text
                     mov @t1, 3
                     msr cntv_ctl_el0, @t1
                     isb
+                    b .a64_irq_eoi
+                .a64_chk_tlb:
+                    cmp @t0:32, tt.SGI_TLB_SHOOTDOWN_A64
+                    b.ne .a64_chk_resched
+                    adrp @tbl, tlb_req_ptr
+                    add @tbl, @tbl, (tlb_req_ptr & 0xfff)
+                    ldr @tbl, [@tbl]
+                    cbz @tbl, .a64_irq_eoi
+                    ldar @lo, [@tbl]                    // acquire req.gen
+                    isb                                 // synchronize sender's tlbi ...is
+                    add @hi, @cpu, tt.CpuLocal.tlb_gen
+                    stlr @lo, [@hi]                     // release ack cpu.tlb_gen
+                    b .a64_irq_eoi
+                .a64_chk_resched:
+                    cmp @t0:32, tt.SGI_RESCHED_A64
+                    b.ne .a64_chk_halt
+                    ldr @t1:32, [@cpu, tt.CpuLocal.need_resched]
+                    add @t1:32, @t1:32, 1
+                    str @t1:32, [@cpu, tt.CpuLocal.need_resched]
+                    b .a64_irq_eoi
+                .a64_chk_halt:
+                    cmp @t0:32, tt.SGI_PROC_HALT_A64
+                    b.eq .a64_do_halt
+                    cmp @t0:32, tt.SGI_PANIC_HALT_A64
+                    b.ne .a64_irq_eoi
+                .a64_do_halt:
+                    msr icc_eoir1_el1, @t0
+                    isb
+                    msr daifset, 0xf
+                .a64_halt_spin:
+                    wfi
+                    b .a64_halt_spin
                 .a64_irq_eoi:
                     msr icc_eoir1_el1, @t0
                     isb
@@ -311,6 +432,34 @@ if_arch x86
     x64_irq_timer:
         push 0
         push tt.VEC_TIMER_X64
+        push tt.TRAP_KIND_IRQ
+        jmp x64_trap_common
+
+    align 16
+    x64_irq_tlb:
+        push 0
+        push tt.VEC_TLB_SHOOTDOWN_X64
+        push tt.TRAP_KIND_IRQ
+        jmp x64_trap_common
+
+    align 16
+    x64_irq_resched:
+        push 0
+        push tt.VEC_RESCHED_X64
+        push tt.TRAP_KIND_IRQ
+        jmp x64_trap_common
+
+    align 16
+    x64_irq_proc_halt:
+        push 0
+        push tt.VEC_PROC_HALT_X64
+        push tt.TRAP_KIND_IRQ
+        jmp x64_trap_common
+
+    align 16
+    x64_irq_panic_halt:
+        push 0
+        push tt.VEC_PANIC_HALT_X64
         push tt.TRAP_KIND_IRQ
         jmp x64_trap_common
 
@@ -575,9 +724,29 @@ end
                     mov edx, 3                          // IST3 = #MC
                     call x64_set_idt_gate
 
-                    // Wire local timer IRQ (vec 32) and spurious IRQ (vec 255)
+                    // Wire local timer IRQ (vec 32), SMP IPIs (240..243), and spurious IRQ (255)
                     mov edi, tt.VEC_TIMER_X64
                     lea rsi, [rel x64_irq_timer]
+                    xor edx, edx
+                    call x64_set_idt_gate
+
+                    mov edi, tt.VEC_TLB_SHOOTDOWN_X64
+                    lea rsi, [rel x64_irq_tlb]
+                    xor edx, edx
+                    call x64_set_idt_gate
+
+                    mov edi, tt.VEC_RESCHED_X64
+                    lea rsi, [rel x64_irq_resched]
+                    xor edx, edx
+                    call x64_set_idt_gate
+
+                    mov edi, tt.VEC_PROC_HALT_X64
+                    lea rsi, [rel x64_irq_proc_halt]
+                    xor edx, edx
+                    call x64_set_idt_gate
+
+                    mov edi, tt.VEC_PANIC_HALT_X64
+                    lea rsi, [rel x64_irq_panic_halt]
                     xor edx, edx
                     call x64_set_idt_gate
 

@@ -149,13 +149,18 @@ region text
                 tst w9, 4
                 b.ne .wake_gicr
 
-                // 3. Configure PPI 27 on SGI_base (gicr_va + 0x10000): Group 1 NS & Enable
+                // 3. Configure SGIs 0..3 + PPI 27 on SGI_base (gicr_va + 0x10000): Group 1 NS & Enable
                 add x10, @aux, 0x10000
                 ldr w9, [x10, 0x80]
+                orr w9, w9, 0x0f                        // SGIs 0..3
                 orr w9, w9, (1 << tt.PPI_VTIMER_A64)
                 str w9, [x10, 0x80]                     // GICR_IGROUPR0
-                mov w9, (1 << tt.PPI_VTIMER_A64)
+                mov w9, 0x0f
+                orr w9, w9, (1 << tt.PPI_VTIMER_A64)
                 str w9, [x10, 0x100]                    // GICR_ISENABLER0
+                movz w9, 0x8080
+                movk w9, 0x8080, lsl 16
+                str w9, [x10, 0x400]                    // GICR_IPRIORITYR0 (SGIs 0..3 prio 0x80)
                 dmb oshst
 
                 // 4. Enable GICv3 CPU interface (named sysregs from kyogre #32)
@@ -264,6 +269,212 @@ region text
                 hlt
             elseif_arch aarch64
                 wfi
+            end
+            ret
+        end
+
+    // timer_read_hw_id() -> ret0=live hardware CPU ID (LAPIC ID on x86_64, MPIDR_EL1 & 0xff00ffffff on aarch64)
+    align 4
+    contract timer_read_hw_id
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.ret0, abi.t0
+        stack_max 0
+        stack_net 0
+    end
+    timer_read_hw_id:
+        do
+            if_arch x86
+                lea rdi, [rel timer_ctrl_va]
+                mov rdi, qword [rdi]
+                mov eax, dword [rdi + 0x20]             // LAPIC ID register
+                shr eax, 24
+            elseif_arch aarch64
+                mrs x0, mpidr_el1
+                movz x9, 0xffff
+                movk x9, 0x00ff, lsl 16
+                movk x9, 0xff00, lsl 32
+                and x0, x0, x9
+            end
+            ret
+        end
+
+    // timer_init_ap(arg0=gicr_va [arm64 only]) — enable AP local interrupt controller (LAPIC / GICR + ICC)
+    align 4
+    contract timer_init_ap
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    timer_init_ap:
+        do
+            if_arch x86
+                lea rsi, [rel timer_ctrl_va]
+                mov rsi, qword [rsi]
+                mov dword [rsi + 0x80], 0               // TPR = 0
+                mov dword [rsi + 0xf0], 0x1ff           // SVR = APIC enable | spurious 0xff
+                mov dword [rsi + 0x3e0], 0x3            // DIV = 16
+                mov dword [rsi + 0x320], tt.VEC_TIMER_X64
+                mov dword [rsi + 0x380], 0              // stopped until armed
+            elseif_arch aarch64
+                // Wake this AP's GICR redistributor at x0
+                ldr w9, [x0, 0x14]
+                bic w9, w9, 2
+                str w9, [x0, 0x14]
+            .ap_wake:
+                ldr w9, [x0, 0x14]
+                tst w9, 4
+                b.ne .ap_wake
+                add x10, x0, 0x10000
+                ldr w9, [x10, 0x80]
+                orr w9, w9, 0x0f
+                orr w9, w9, (1 << tt.PPI_VTIMER_A64)
+                str w9, [x10, 0x80]
+                mov w9, 0x0f
+                orr w9, w9, (1 << tt.PPI_VTIMER_A64)
+                str w9, [x10, 0x100]
+                movz w9, 0x8080
+                movk w9, 0x8080, lsl 16
+                str w9, [x10, 0x400]
+                dmb oshst
+                mov x9, 1
+                msr icc_sre_el1, x9
+                isb
+                mov x9, 0xff
+                msr icc_pmr_el1, x9
+                msr icc_bpr1_el1, xzr
+                mov x9, 1
+                msr icc_igrpen1_el1, x9
+                isb
+                mov x9, 3
+                msr cntv_ctl_el0, x9
+                isb
+            end
+            ret
+        end
+
+    // timer_busy_wait_us(arg0=microseconds) — precise monotonic busy wait (HPET / CNTVCT_EL0)
+    align 4
+    contract timer_busy_wait_us
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 32
+        stack_net 0
+    end
+    timer_busy_wait_us:
+        do
+            let us @ abi.arg0, target @ abi.s0, r0 @ abi.ret0, t0 @ abi.t0
+            frame save abi.lr, abi.s0, align 16
+                t0 = 1000
+                target = us
+                target *= t0
+                invoke timer_now_ns
+                target += r0
+            .wait_us:
+                invoke timer_now_ns
+                if r0 <u target then
+                    goto .wait_us
+                end
+            end
+            ret
+        end
+
+    // timer_send_init(arg0=target_lapic_id) — x86_64 LAPIC INIT IPI (no-op on aarch64)
+    align 4
+    contract timer_send_init
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg1, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    timer_send_init:
+        do
+            if_arch x86
+                lea rsi, [rel timer_ctrl_va]
+                mov rsi, qword [rsi]
+            .wait_icr1:
+                test dword [rsi + 0x300], (1 << 12)
+                jnz .wait_icr1
+                mov r10d, edi
+                shl r10d, 24
+                mov dword [rsi + 0x310], r10d
+                mov dword [rsi + 0x300], 0x00004500     // INIT, Assert, Edge
+            .wait_icr2:
+                test dword [rsi + 0x300], (1 << 12)
+                jnz .wait_icr2
+            elseif_arch aarch64
+            end
+            ret
+        end
+
+    // timer_send_sipi(arg0=target_lapic_id, arg1=vector_page) — x86_64 LAPIC Startup IPI (no-op on aarch64)
+    align 4
+    contract timer_send_sipi
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.arg2, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    timer_send_sipi:
+        do
+            if_arch x86
+                lea rdx, [rel timer_ctrl_va]
+                mov rdx, qword [rdx]
+            .wait_s1:
+                test dword [rdx + 0x300], (1 << 12)
+                jnz .wait_s1
+                mov r10d, edi
+                shl r10d, 24
+                mov dword [rdx + 0x310], r10d
+                mov r10d, esi
+                and r10d, 0xff
+                or r10d, 0x00004600                     // SIPI, Assert, Edge
+                mov dword [rdx + 0x300], r10d
+            .wait_s2:
+                test dword [rdx + 0x300], (1 << 12)
+                jnz .wait_s2
+            elseif_arch aarch64
+            end
+            ret
+        end
+
+    // timer_send_ipi_all_others(arg0=vec_or_sgi) — broadcast IPI to all online CPUs except self
+    align 4
+    contract timer_send_ipi_all_others
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg1, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    timer_send_ipi_all_others:
+        do
+            if_arch x86
+                lea rsi, [rel timer_ctrl_va]
+                mov rsi, qword [rsi]
+            .wait_b1:
+                test dword [rsi + 0x300], (1 << 12)
+                jnz .wait_b1
+                mov r10d, edi
+                and r10d, 0xff
+                or r10d, 0x000c4000                     // All Excluding Self | Assert | Fixed
+                mov dword [rsi + 0x300], r10d
+            .wait_b2:
+                test dword [rsi + 0x300], (1 << 12)
+                jnz .wait_b2
+            elseif_arch aarch64
+                // ICC_SGI1R_EL1: IRM=1 (bit 40 = all except self), INTID in [27:24]
+                and x9, x0, 0xf
+                lsl x9, x9, 24
+                orr x9, x9, (1 << 40)
+                dsb ishst
+                msr icc_sgi1r_el1, x9
+                isb
             end
             ret
         end
