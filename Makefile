@@ -218,7 +218,7 @@ test-m5: check direct uefi initrd
 test-m6: check direct uefi initrd
 	@truncate -s 4M $(BUILD_DIR)/m6_disk.img
 	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --initrd $(INITRD_X64) --smp 4 --mem 256M --timeout 20 \
-		--disk $(BUILD_DIR)/m6_disk.img --rng --append=--ktest=m6 --expect "[KTEST-RESULT] PASS passed=9 failed=0"
+		--disk $(BUILD_DIR)/m6_disk.img --rng --gpu --append=--ktest=m6 --expect "[KTEST-RESULT] PASS passed=9 failed=0"
 	@rm -rf $(ESP_X64) && mkdir -p $(ESP_X64)/EFI/BOOT
 	@cp $(UEFI_X64) $(ESP_X64)/EFI/BOOT/BOOTX64.EFI
 	@cp $(KERNEL_X64) $(ESP_X64)/groudon.gex

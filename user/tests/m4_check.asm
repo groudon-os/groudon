@@ -59,6 +59,87 @@ _start:
             invoke usys.u_syscall5
         end
 
+        // Mode 13: M6 B1 2-Window Compositor Client (Slot 3 = shared VmObj, Slot 4 = Compositor ChannelEnd)
+        // Writes pixels to Slot 3 VmObj, sends 64B PresentReq (damage_ptr=0), waits for Feedback+BufferRelease!
+        if mode == 13 then
+            movi @a0, H_SELF_SPACE
+            a1 = 0
+            movi @a2, H_SHARED_VMO
+            a3 = 0
+            movi @a4, 4096
+            a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+            invoke usys.u_sys_vm_map
+            if r1 == err.OK then
+                movi @t0, 0xff112233ff445566
+                mem64[r0] = t0
+            end
+
+            // Build 64B PresentReq in m5_msg (damage_ptr = 0 per wire ABI!)
+            addr @t0, m5_msg
+            t1 = 0
+            i = 0
+            while i <u 64 do
+                mem64[t0 + i] = t1
+                i += 8
+            end
+            t1 = 1
+            mem64[t0 + devt.PresentReq.backing_id] = t1
+            t1 = 32
+            mem32[t0 + devt.PresentReq.width] = t1:32
+            mem32[t0 + devt.PresentReq.height] = t1:32
+            t1 = 128
+            mem32[t0 + devt.PresentReq.stride_bytes] = t1:32
+            t1 = devt.FMT_XRGB8888
+            mem16[t0 + devt.PresentReq.format] = t1
+            t1 = 77
+            mem64[t0 + devt.PresentReq.present_id] = t1
+
+            addr @a2, m5_desc
+            mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+            t1 = 0
+            mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
+            t1 = devt.PresentReq.SIZE
+            mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+            t1 = 0
+            mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+            mem32[a2 + ipc.ChanMsgDesc.flags] = t1:32
+            mem32[a2 + ipc.ChanMsgDesc.pad] = t1:32
+            a0 = sc.SYS_CHAN_SEND
+            movi @a1, H_CTL_CHAN
+            invoke usys.u_syscall5
+
+            // Wait for 56B (32B PresentationFeedback + 24B BufferRelease) reply from compositor!
+        .b1_wait_rep:
+            addr @a2, m5_desc
+            addr @t0, m5_msg
+            mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+            t1 = 64
+            mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+            t1 = 0
+            mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+            a0 = sc.SYS_CHAN_RECV
+            movi @a1, H_CTL_CHAN
+            invoke usys.u_syscall5
+            t1 = err.ERR_AGAIN
+            if r1 == t1 then
+                a0 = sc.SYS_THREAD_YIELD
+                invoke usys.u_syscall5
+                goto .b1_wait_rep
+            end
+            // Verify released present_id == 77 -> exit 0!
+            addr @t0, m5_msg
+            t0 += 32
+            t1 = mem64[t0 + devt.BufferRelease.present_id]
+            if t1 == 77 then
+                a0 = sc.SYS_PROC_EXIT
+                a1 = 0
+                invoke usys.u_syscall5
+            end
+            a0 = sc.SYS_PROC_EXIT
+            a1 = 9
+            invoke usys.u_syscall5
+        end
+
         // Mode 12: M6 B5 permanent-wedge DMA child (Slot 4 = Control ChannelEnd)
         // Opens DEV_KIND_BLK, pins 8 KiB DmaBuf, sets FI_WEDGE=2 permanent, sends "rdy", yields until proc_kill!
         if mode == 12 then

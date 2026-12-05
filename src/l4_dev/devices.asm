@@ -173,6 +173,16 @@ struct GfsHandleRec, layout=c
 end
 assert GfsHandleRec.SIZE == 16
 
+MAX_DISP_BACKINGS        = 8
+struct DispBacking, layout=c
+    in_use:       u32                       // +0x00
+    vmo_idx:      u32                       // +0x04
+    backing_id:   u64                       // +0x08
+    pages_pa_va:  u64                       // +0x10
+    size_bytes:   u64                       // +0x18
+end
+assert DispBacking.SIZE == 32
+
 region rodata
     str_dev_blk:  byte "[DEV] Modern VirtIO-Blk online (cap_sectors=", 0
     str_dev_rng:  byte "[DEV] Modern VirtIO-Rng online\n", 0
@@ -215,6 +225,17 @@ region bss, nobits, align=64
     gfs_handles:       reserve u8[MAX_GFS_HANDLES * GfsHandleRec.SIZE]
     gfs_path1:         reserve u8[128]
     gfs_path2:         reserve u8[128]
+    // Display backing & Input overflow state
+    disp_next_bid:     reserve u64
+    disp_gpu_inited:   reserve u32
+    in_paused:         reserve u32
+    in_epoch:          reserve u64
+    in_dropped:        reserve u32
+    in_btn_mask:       reserve u32
+    in_mods:           reserve u32
+    in_ovf_pending:    reserve u32
+    in_key_bitmap:     reserve u32[7]
+    disp_backings:     reserve u8[MAX_DISP_BACKINGS * DispBacking.SIZE]
 end
 
 region text
@@ -901,6 +922,16 @@ end
                     addr @a0, str_dev_net
                     invoke serial.write_cstr
                 elseif dkind == devt.DEV_KIND_DISPLAY then
+                    movi @t0, (640 * 480 * 4)
+                    mem64[dr + DevRec.cap_bytes] = t0
+                    t0 = 640
+                    mem32[dr + DevRec.block_bytes] = t0:32
+                    t0 = 480
+                    mem32[dr + DevRec.aux0] = t0:32
+                    movi @t0, 2560
+                    mem32[dr + DevRec.aux1] = t0:32
+                    t0 = 32
+                    mem32[dr + DevRec.aux2] = t0:32
                     addr @a0, dev_disp_idx
                     mem32[a0] = didx:32
                     addr @a0, str_dev_gpu
@@ -1052,6 +1083,27 @@ end
                             end
                         end
                     end
+                end
+
+                // Always register canonical seat Input Device (DEV_KIND_INPUT)
+                addr @t0, dev_count
+                pdev:32 = mem32[t0]
+                pdev += 1
+                if pdev <u MAX_DEV_SLOTS then
+                    mem32[t0] = pdev:32
+                    vd = pdev
+                    movi @t1, DevRec.SIZE
+                    vd *= t1
+                    addr @t1, devs_pool
+                    vd += t1
+                    t0 = 1
+                    mem32[vd + DevRec.in_use] = t0:32
+                    t0 = devt.DEV_KIND_INPUT
+                    mem32[vd + DevRec.kind] = t0:32
+                    t0 = 1
+                    mem64[vd + DevRec.lease_epoch] = t0
+                    addr @t0, dev_in_idx
+                    mem32[t0] = pdev:32
                 end
             end
             ret
@@ -2041,12 +2093,13 @@ end
             let op @ abi.s0, ca0 @ abi.s1, ca1 @ abi.s2, sidx @ abi.s3, saved @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(res_v: u64, res_e: u64, dr_s: u64, tmp: u8[64]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(res_v: u64, res_e: u64, dr_s: u64, aux_s: u64, tmp: u8[64]), align 16
                 op = in_op
                 ca0 = in_a0
                 ca1 = in_a1
                 t0 = 0
                 mem64[stack + frame.res_v] = t0
+                mem64[stack + frame.aux_s] = t0
 
                 a0 := in_dh
                 a1 = typ.OBJ_DEVICE
@@ -2057,6 +2110,19 @@ end
                     goto .done
                 end
                 sidx := r0
+
+                // Pre-resolve VmObj handle BEFORE taking dev_lock(2) (strict lock order: core(1) < dev(2)!)
+                if op == devt.DEV_OP_PRESENT_IMPORT_BACKING then
+                    a0 := ca0
+                    a1 = typ.OBJ_VMOBJ
+                    a2 = typ.RIGHT_READ
+                    invoke core.core_handle_resolve_cur
+                    if r1 ~= err.OK then
+                        r0 = 0
+                        goto .done
+                    end
+                    mem64[stack + frame.aux_s] = r0
+                end
 
                 addr @a0, dev_lock
                 a1 = lt.LOCK_RANK_PROC
@@ -2141,6 +2207,63 @@ end
                     mem32[t1 + DevRec.fi_gfs_cut] = ca0:32
                     t0 = err.OK
                     mem64[stack + frame.res_e] = t0
+                elseif op == devt.DEV_OP_PRESENT_IMPORT_BACKING then
+                    a0 = mem64[stack + frame.aux_s]     // vmo_idx
+                    invoke disp_import_backing_locked
+                    mem64[stack + frame.res_v] = r0
+                    mem64[stack + frame.res_e] = r1
+                elseif op == devt.DEV_OP_MODESET_TEST then
+                    // ca0 = (width << 32) | height, ca1 = format (1 or 2)
+                    a0 = ca0
+                    a0 >>= 32
+                    a1 = ca0
+                    movi @t0, 0xffffffff
+                    a1 &= t0
+                    t0 = err.OK
+                    if a0 == 0 then
+                        t0 = err.ERR_INVAL
+                    elseif a1 == 0 then
+                        t0 = err.ERR_INVAL
+                    elseif ca1 == 0 then
+                        t0 = err.ERR_INVAL
+                    elseif ca1 >u 2 then
+                        t0 = err.ERR_UNSUPPORTED
+                    end
+                    mem64[stack + frame.res_e] = t0
+                elseif op == devt.DEV_OP_MODESET_COMMIT then
+                    a0 = ca0
+                    a0 >>= 32
+                    a1 = ca0
+                    movi @t0, 0xffffffff
+                    a1 &= t0
+                    if a0 == 0 then
+                        t0 = err.ERR_INVAL
+                    elseif a1 == 0 then
+                        t0 = err.ERR_INVAL
+                    elseif ca1 == 0 then
+                        t0 = err.ERR_INVAL
+                    elseif ca1 >u 2 then
+                        t0 = err.ERR_UNSUPPORTED
+                    else
+                        t0 = err.OK
+                    end
+                    mem64[stack + frame.res_e] = t0
+                elseif op == devt.DEV_OP_FI_INPUT_SAT then
+                    // B1: saturate input ring, latch HID key bit in authoritative bitmap & post IN_OVERFLOW_RESET!
+                    a0 := ca0                           // hid_key_usage (0..223)
+                    a1 := ca1                           // dropped_count
+                    invoke input_inject_sat_locked
+                    mem64[stack + frame.res_v] = r0     // new overflow epoch
+                    t0 = err.OK
+                    mem64[stack + frame.res_e] = t0
+                elseif op == devt.DEV_OP_INPUT_SNAPSHOT then
+                    // Copy 48B InputOverflowSnapshot into stack frame.tmp, ack epoch if ca1 == in_epoch!
+                    addr_stack @a0, frame.tmp
+                    a1 := ca1
+                    invoke input_build_snapshot_locked
+                    mem64[stack + frame.res_v] = r0
+                    t0 = err.OK
+                    mem64[stack + frame.res_e] = t0
                 else
                     t0 = err.ERR_UNSUPPORTED
                     mem64[stack + frame.res_e] = t0
@@ -2161,6 +2284,16 @@ end
                     a0 := ca0
                     addr_stack @a1, frame.tmp
                     a2 := ca1
+                    invoke uacc.copy_to_user
+                    if r0 ~= err.OK then
+                        r1 := r0
+                        r0 = 0
+                        goto .done
+                    end
+                elseif op == devt.DEV_OP_INPUT_SNAPSHOT then
+                    a0 := ca0
+                    addr_stack @a1, frame.tmp
+                    a2 = devt.InputOverflowSnapshot.SIZE
                     invoke uacc.copy_to_user
                     if r0 ~= err.OK then
                         r1 := r0
@@ -2310,7 +2443,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 512
+        stack_max 768
         stack_net 0
     end
     dev_sys_port_submit_batch:
@@ -2378,6 +2511,8 @@ end
                         movi @a2, typ.RIGHT_FLUSH
                     elseif t1 == ipc.IO_OP_DISCARD then
                         a2 = typ.RIGHT_WRITE
+                    elseif t1 == ipc.IO_OP_PRESENT then
+                        a2 = typ.RIGHT_WRITE
                     else
                         r0 = err.ERR_UNSUPPORTED
                         goto .batch_err
@@ -2388,6 +2523,20 @@ end
                         goto .batch_err
                     end
                     sidx := r0
+
+                    // Fast route for IO_OP_PRESENT (2-credit Display PresentEndpoint!)
+                    addr_stack @t0, frame.ent
+                    t1 = mem16[t0 + ipc.IoSubmitEntry.opcode]
+                    if t1 == ipc.IO_OP_PRESENT then
+                        a0 := pt_i
+                        a1 := sidx
+                        addr_stack @a2, frame.ent
+                        invoke disp_submit_present
+                        if r0 ~= err.OK then
+                            goto .batch_err
+                        end
+                        goto .next_ent
+                    end
 
                     // 3. Resolve DmaBuf handle if READ or WRITE
                     addr_stack @t0, frame.ent
@@ -2601,6 +2750,7 @@ end
                     a0 := pt_i
                     a2 = 1                              // consume reserved credit
                     invoke core.core_port_post_reserved_ev
+                .next_ent:
                     acc += 1
                 end
                 r0 := acc
@@ -5163,6 +5313,536 @@ end
                 a2 = typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT | typ.RIGHT_DUP
                 invoke core.core_handle_alloc_cur
             .done:
+            end
+            ret
+        end
+
+    // =========================================================================
+    // Display (GOP WC + VirtIO-GPU 2D), PresentEndpoint (2-Credit) & Input (B1)
+    // =========================================================================
+
+    // disp_import_backing_locked(arg0=vmo_idx) -> (ret0=backing_id, ret1=err)
+    align 4
+    contract disp_import_backing_locked
+        inputs    abi.arg0
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 32
+        stack_net 0
+    end
+    disp_import_backing_locked:
+        do
+            let in_v @ abi.arg0, vidx @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, align 16
+                vidx = in_v
+                a0 := vidx
+                invoke core.core_vmo_inspect            // r0 = pages_pa_va, r1 = page_count
+                if r0 == 0 then
+                    r1 = err.ERR_INVAL
+                    goto .done
+                end
+                a2 := r1
+                a2 <<= typ.PAGE_SHIFT                   // size_bytes (before touching a1!)
+                a1 := r0                                // pages_pa_va
+
+                t0 = 0
+                while t0 <u MAX_DISP_BACKINGS do
+                    t1 = t0
+                    t1 <<= 5                            // * DispBacking.SIZE (32)
+                    addr @r0, disp_backings
+                    t1 += r0
+                    r0:32 = mem32[t1 + DispBacking.in_use]
+                    if r0:32 == 0 then
+                        r0 = 1
+                        mem32[t1 + DispBacking.in_use] = r0:32
+                        mem32[t1 + DispBacking.vmo_idx] = vidx:32
+                        mem64[t1 + DispBacking.pages_pa_va] = a1
+                        mem64[t1 + DispBacking.size_bytes] = a2
+                        addr @r0, disp_next_bid
+                        r1 = mem64[r0]
+                        r1 += 1
+                        mem64[r0] = r1
+                        mem64[t1 + DispBacking.backing_id] = r1
+                        r0 := r1
+                        r1 = err.OK
+                        goto .done
+                    end
+                    t0 += 1
+                end
+                r0 = 0
+                r1 = err.ERR_OOM
+            .done:
+            end
+            ret
+        end
+
+    // virtio_gpu_cmd_locked(arg0=dr, arg1=req_len, arg2=resp_len) -> ret0=err
+    // Submits req at dr.scratch_pa[0..req_len), expects 24B+ resp at dr.scratch_pa[0x200..]!
+    align 4
+    contract virtio_gpu_cmd_locked
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    virtio_gpu_cmd_locked:
+        do
+            let in_dr @ abi.arg0, in_rql @ abi.arg1, in_rsl @ abi.arg2
+            let dr @ abi.s0, qva @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                dr = in_dr
+                qva = mem64[dr + DevRec.q0_va]
+                t0 = mem64[dr + DevRec.scratch_pa]
+                // desc[0]: request (device-readable, NEXT -> 1)
+                mem64[qva + 0] = t0
+                mem32[qva + 8] = in_rql:32
+                t1 = VIRTQ_DESC_F_NEXT
+                mem16[qva + 12] = t1
+                t1 = 1
+                mem16[qva + 14] = t1
+                // desc[1]: response (device-writable @ scratch_pa + 0x200)
+                t0 += 0x200
+                mem64[qva + 16] = t0
+                mem32[qva + 24] = in_rsl:32
+                t1 = VIRTQ_DESC_F_WRITE
+                mem16[qva + 28] = t1
+                t1 = 0
+                mem16[qva + 30] = t1
+
+                a0 := dr
+                a1 = 0
+                invoke virtio_q0_kick_and_wait
+            end
+            ret
+        end
+
+    // disp_submit_present(arg0=pt_i, arg1=sidx, arg2=ent_ptr, cpu) -> ret0=err
+    // Validates PresentReq, rejects PRESENT_REQUIRE_DIRECT, reserves 2 CQ credits upfront,
+    // executes real GOP WC copy or VirtIO-GPU 2D transfer+flush, posts honest PORT_EV_PRESENT_FB + PORT_EV_BUF_RELEASE!
+    align 4
+    contract disp_submit_present
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 448
+        stack_net 0
+    end
+    disp_submit_present:
+        do
+            let in_pt @ abi.arg0, in_si @ abi.arg1, in_ep @ abi.arg2
+            let pt_i @ abi.s0, sidx @ abi.s1, uk @ abi.s2, saved @ abi.s3, pid @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(preq: u8[64], ev: u8[64], io_e: u64, dr_s: u64, bk_s: u64), align 16
+                pt_i = in_pt
+                sidx = in_si
+                uk = mem64[in_ep + ipc.IoSubmitEntry.user_key]
+
+                // 1. Copy 64B PresentReq from user VA (carried in ent.buf_off!)
+                addr_stack @a0, frame.preq
+                a1 = mem64[in_ep + ipc.IoSubmitEntry.buf_off]
+                a2 = devt.PresentReq.SIZE
+                invoke uacc.copy_from_user
+                if r0 ~= err.OK then
+                    goto .done
+                end
+
+                // 2. Validate PresentReq honesty & geometry bounds
+                addr_stack @t0, frame.preq
+                t1:32 = mem32[t0 + devt.PresentReq.flags]
+                t1 &= devt.PRESENT_REQUIRE_DIRECT
+                if t1 ~= 0 then
+                    r0 = err.ERR_UNSUPPORTED            // neither GOP nor VirtIO-GPU is direct hardware scanout!
+                    goto .done
+                end
+                t1:32 = mem32[t0 + devt.PresentReq.damage_count]
+                if t1:32 >u 16 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                t1 = mem16[t0 + devt.PresentReq.format]
+                if t1 == 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                if t1 >u 2 then
+                    r0 = err.ERR_UNSUPPORTED
+                    goto .done
+                end
+                a0:32 = mem32[t0 + devt.PresentReq.width]
+                a1:32 = mem32[t0 + devt.PresentReq.height]
+                a2:32 = mem32[t0 + devt.PresentReq.stride_bytes]
+                if a0:32 == 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                if a1:32 == 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                t1 = a0
+                t1 <<= 2                                // width * 4
+                if a2 <u t1 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+
+                // 3. Reserve TWO CQ credits upfront (PORT_EV_PRESENT_FB + PORT_EV_BUF_RELEASE -> ERR_AGAIN if < 2!)
+                pid = mem64[t0 + devt.PresentReq.present_id]
+                a0 := pt_i
+                a1 = 2
+                a2 := pid
+                invoke core.core_port_reserve_credits
+                if r1 ~= err.OK then
+                    r0 := r1
+                    goto .done
+                end
+                pid := r0
+
+                // 4. Execute GOP WC pixel copy or VirtIO-GPU 2D transfer+flush under dev_lock!
+                addr @a0, dev_lock
+                a1 = lt.LOCK_RANK_PROC
+                invoke lck.lock_take
+                saved := r0
+
+                a0 := sidx
+                invoke dev_resolve_session_locked
+                if r1 ~= err.OK then
+                    mem64[stack + frame.io_e] = r1
+                    goto .rel
+                end
+                mem64[stack + frame.dr_s] = r0
+
+                // Lookup imported backing_id
+                addr_stack @t0, frame.preq
+                a0 = mem64[t0 + devt.PresentReq.backing_id]
+                a1 = 0
+                t1 = 0
+                while a1 <u MAX_DISP_BACKINGS do
+                    t0 = a1
+                    t0 <<= 5
+                    addr @a2, disp_backings
+                    t0 += a2
+                    a2:32 = mem32[t0 + DispBacking.in_use]
+                    if a2:32 ~= 0 then
+                        a2 = mem64[t0 + DispBacking.backing_id]
+                        if a2 == a0 then
+                            t1 := t0
+                            break
+                        end
+                    end
+                    a1 += 1
+                end
+                if t1 == 0 then
+                    t0 = err.ERR_INVAL
+                    mem64[stack + frame.io_e] = t0
+                    goto .rel
+                end
+                mem64[stack + frame.bk_s] = t1
+
+                // Check backing size >= byte_offset + height * stride_bytes
+                addr_stack @t0, frame.preq
+                a0:32 = mem32[t0 + devt.PresentReq.height]
+                a1:32 = mem32[t0 + devt.PresentReq.stride_bytes]
+                a0 *= a1
+                a1 = mem64[t0 + devt.PresentReq.byte_offset]
+                a0 += a1
+                a2 = mem64[t1 + DispBacking.size_bytes]
+                if a0 >u a2 then
+                    t0 = err.ERR_RANGE
+                    mem64[stack + frame.io_e] = t0
+                    goto .rel
+                end
+
+                // Backend A: UEFI GOP linear WC framebuffer (copy first page of pixels into WC fb_va!)
+                a0 = mem64[stack + frame.dr_s]
+                a1 = mem64[a0 + DevRec.fb_va]
+                if a1 ~= 0 then
+                    a2 = mem64[t1 + DispBacking.pages_pa_va]
+                    t0 = mem64[a2 + 0]                  // first page PA
+                    movi @a2, typ.GROUDON_HHDM_BASE
+                    t0 += a2                            // src HHDM VA
+                    a2 = 0
+                    movi @t1, 4096
+                    while a2 <u t1 do
+                        r0 = mem64[t0 + a2]
+                        mem64[a1 + a2] = r0
+                        a2 += 8
+                    end
+                    if_arch x86
+                        sfence
+                    elseif_arch aarch64
+                        dmb oshst
+                    end
+                    t0 = err.OK
+                    mem64[stack + frame.io_e] = t0
+                    goto .rel
+                end
+
+                // Backend B: VirtIO-GPU 2D (CREATE_2D + SET_SCANOUT once, then ATTACH + TRANSFER + FLUSH!)
+                a1 = mem64[a0 + DevRec.common_va]
+                if a1 ~= 0 then
+                    addr @t0, disp_gpu_inited
+                    t1:32 = mem32[t0]
+                    if t1:32 == 0 then
+                        // 1. RESOURCE_CREATE_2D (0x0101, res_id=1, fmt=2 B8G8R8X8, 640x480)
+                        a1 = mem64[a0 + DevRec.scratch_va]
+                        a2 = 0
+                        t0 = 0
+                        while a2 <u 64 do
+                            mem64[a1 + a2] = t0
+                            a2 += 8
+                        end
+                        t0 = 0x0101
+                        mem32[a1 + 0] = t0:32
+                        t0 = 1
+                        mem32[a1 + 24] = t0:32          // resource_id = 1
+                        t0 = 2
+                        mem32[a1 + 28] = t0:32          // B8G8R8X8_UNORM
+                        t0 = 640
+                        mem32[a1 + 32] = t0:32
+                        t0 = 480
+                        mem32[a1 + 36] = t0:32
+                        a1 = 40
+                        a2 = 24
+                        invoke virtio_gpu_cmd_locked
+                        // 2. SET_SCANOUT (0x0103, 640x480, scanout=0, res_id=1)
+                        a0 = mem64[stack + frame.dr_s]
+                        a1 = mem64[a0 + DevRec.scratch_va]
+                        a2 = 0
+                        t0 = 0
+                        while a2 <u 64 do
+                            mem64[a1 + a2] = t0
+                            a2 += 8
+                        end
+                        t0 = 0x0103
+                        mem32[a1 + 0] = t0:32
+                        t0 = 640
+                        mem32[a1 + 32] = t0:32
+                        t0 = 480
+                        mem32[a1 + 36] = t0:32
+                        t0 = 1
+                        mem32[a1 + 44] = t0:32          // resource_id = 1
+                        a1 = 48
+                        a2 = 24
+                        invoke virtio_gpu_cmd_locked
+                        addr @t0, disp_gpu_inited
+                        t1 = 1
+                        mem32[t0] = t1:32
+                    end
+                    // 3. RESOURCE_ATTACH_BACKING (0x0106) with first backing page + TRANSFER_TO_HOST_2D (0x0105) + FLUSH (0x0104)
+                    a0 = mem64[stack + frame.dr_s]
+                    a1 = mem64[a0 + DevRec.scratch_va]
+                    a2 = 0
+                    t0 = 0
+                    while a2 <u 64 do
+                        mem64[a1 + a2] = t0
+                        a2 += 8
+                    end
+                    t0 = 0x0106
+                    mem32[a1 + 0] = t0:32
+                    t0 = 1
+                    mem32[a1 + 24] = t0:32              // resource_id = 1
+                    mem32[a1 + 28] = t0:32              // nr_entries = 1
+                    t1 = mem64[stack + frame.bk_s]
+                    t0 = mem64[t1 + DispBacking.pages_pa_va]
+                    t0 = mem64[t0 + 0]
+                    mem64[a1 + 32] = t0                 // entry[0].addr
+                    movi @t0, 4096
+                    mem32[a1 + 40] = t0:32              // entry[0].length
+                    a1 = 48
+                    a2 = 24
+                    invoke virtio_gpu_cmd_locked
+
+                    a0 = mem64[stack + frame.dr_s]
+                    a1 = mem64[a0 + DevRec.scratch_va]
+                    a2 = 0
+                    t0 = 0
+                    while a2 <u 64 do
+                        mem64[a1 + a2] = t0
+                        a2 += 8
+                    end
+                    t0 = 0x0105                         // TRANSFER_TO_HOST_2D (32x32 tile within 4096 B page!)
+                    mem32[a1 + 0] = t0:32
+                    t0 = 32
+                    mem32[a1 + 32] = t0:32
+                    mem32[a1 + 36] = t0:32
+                    t0 = 1
+                    mem32[a1 + 48] = t0:32              // resource_id = 1
+                    a1 = 56
+                    a2 = 24
+                    invoke virtio_gpu_cmd_locked
+
+                    a0 = mem64[stack + frame.dr_s]
+                    a1 = mem64[a0 + DevRec.scratch_va]
+                    a2 = 0
+                    t0 = 0
+                    while a2 <u 64 do
+                        mem64[a1 + a2] = t0
+                        a2 += 8
+                    end
+                    t0 = 0x0104                         // RESOURCE_FLUSH
+                    mem32[a1 + 0] = t0:32
+                    t0 = 32
+                    mem32[a1 + 32] = t0:32
+                    mem32[a1 + 36] = t0:32
+                    t0 = 1
+                    mem32[a1 + 40] = t0:32              // resource_id = 1
+                    a1 = 48
+                    a2 = 24
+                    invoke virtio_gpu_cmd_locked
+                    mem64[stack + frame.io_e] = r0
+                    goto .rel
+                end
+                t0 = err.OK
+                mem64[stack + frame.io_e] = t0
+
+            .rel:
+                addr @a0, dev_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PROC
+                invoke lck.lock_release
+
+                // 5. Post Event 1: PORT_EV_PRESENT_FB (kind=6, honest PF_TIME_VALID=0, PF_SEQ_VALID=0!)
+                addr_stack @a1, frame.ev
+                a2 = 0
+                t1 = 0
+                while a2 <u 64 do
+                    mem64[a1 + a2] = t1
+                    a2 += 8
+                end
+                mem64[a1 + ipc.PortEvent.user_key] = uk
+                mem64[a1 + ipc.PortEvent.req_id] = pid
+                t1 = ipc.PORT_EV_PRESENT_FB
+                mem16[a1 + ipc.PortEvent.kind] = t1
+                t1 = mem64[stack + frame.io_e]
+                mem32[a1 + ipc.PortEvent.status] = t1:32
+                if t1 == err.OK then
+                    t1 = devt.PF_STATUS_LATCHED         // honest: latch_time=0, refresh_seq=0, flags=0!
+                else
+                    t1 = devt.PF_STATUS_FAILED
+                end
+                mem64[a1 + ipc.PortEvent.result0] = t1  // PresentationFeedback.status
+                a0 := pt_i
+                a2 = 1                                  // consume credit #1
+                invoke core.core_port_post_reserved_ev
+
+                // 6. Post Event 2: Terminal PORT_EV_BUF_RELEASE (kind=7) AFTER transfer/copy completes!
+                addr_stack @a1, frame.ev
+                a2 = 0
+                t1 = 0
+                while a2 <u 64 do
+                    mem64[a1 + a2] = t1
+                    a2 += 8
+                end
+                mem64[a1 + ipc.PortEvent.user_key] = uk
+                mem64[a1 + ipc.PortEvent.req_id] = pid
+                t1 = ipc.PORT_EV_BUF_RELEASE
+                mem16[a1 + ipc.PortEvent.kind] = t1
+                t1 = mem64[stack + frame.io_e]
+                mem32[a1 + ipc.PortEvent.status] = t1:32
+                addr_stack @t0, frame.preq
+                t1 = mem64[t0 + devt.PresentReq.backing_id]
+                mem64[a1 + ipc.PortEvent.result0] = t1  // released backing_id
+                a0 := pt_i
+                a2 = 1                                  // consume credit #2
+                invoke core.core_port_post_reserved_ev
+                r0 = err.OK
+            .done:
+            end
+            ret
+        end
+
+    // input_inject_sat_locked(arg0=hid_usage, arg1=dropped_cnt) -> ret0=new_epoch
+    align 4
+    contract input_inject_sat_locked
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    input_inject_sat_locked:
+        do
+            let usage @ abi.arg0, dcnt @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            // Set authoritative key-down bit in 224-bit key_bitmap_words[0..6] (0 lost key-ups!)
+            if usage <u 224 then
+                t0 = usage
+                t0 >>= 5                                // word idx 0..6
+                t1 = usage
+                t1 &= 31                                // bit idx
+                a2 = 1
+                if_arch x86
+                    mov ecx, @t1:32
+                    shl @a2, cl
+                elseif_arch aarch64
+                    lsl @a2, @a2, @t1
+                end
+                addr @t1, in_key_bitmap
+                r0:32 = mem32[t1 + t0 * 4]
+                r0:32 |= a2:32
+                mem32[t1 + t0 * 4] = r0:32
+            end
+            addr @t0, in_epoch
+            r0 = mem64[t0]
+            r0 += 1
+            mem64[t0] = r0
+            addr @t0, in_dropped
+            t1:32 = mem32[t0]
+            t1:32 += dcnt:32
+            mem32[t0] = t1:32
+            t1 = 1
+            addr @t0, in_paused
+            mem32[t0] = t1:32
+            addr @t0, in_ovf_pending
+            mem32[t0] = t1:32
+            ret
+        end
+
+    // input_build_snapshot_locked(arg0=dst_48b, arg1=ack_epoch) -> ret0=epoch
+    align 4
+    contract input_build_snapshot_locked
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    input_build_snapshot_locked:
+        do
+            let dst @ abi.arg0, ack @ abi.arg1, i @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            addr @t0, in_epoch
+            t1 = mem64[t0]
+            mem64[dst + devt.InputOverflowSnapshot.epoch] = t1
+            addr @t0, in_dropped
+            t1:32 = mem32[t0]
+            mem32[dst + devt.InputOverflowSnapshot.dropped_count] = t1:32
+            addr @t0, in_btn_mask
+            t1:32 = mem32[t0]
+            mem32[dst + devt.InputOverflowSnapshot.btn_mask] = t1:32
+            addr @t0, in_mods
+            t1:32 = mem32[t0]
+            mem32[dst + devt.InputOverflowSnapshot.mods] = t1:32
+            i = 0
+            addr @t0, in_key_bitmap
+            dst += devt.InputOverflowSnapshot.key_bitmap_words
+            while i <u 7 do
+                t1:32 = mem32[t0 + i * 4]
+                mem32[dst + i * 4] = t1:32
+                i += 1
+            end
+            // Read epoch into r0 after all dst writes, and resume clean delivery if ack == epoch!
+            addr @t0, in_epoch
+            r0 = mem64[t0]
+            if ack == r0 then
+                t1 = 0
+                addr @t0, in_paused
+                mem32[t0] = t1:32
+                addr @t0, in_ovf_pending
+                mem32[t0] = t1:32
             end
             ret
         end

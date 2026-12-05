@@ -51,12 +51,14 @@ msg_m5_4:       byte "[KEEPER] PASS M5 4/6 channel_move_on_enqueue_and_drain\n",
 msg_m5_5:       byte "[KEEPER] PASS M5 5/6 bytestream_duplex_flood_and_abort\n", 0
 msg_m5_6:       byte "[KEEPER] PASS M5 6/6 keeper_single_port_and_console\n", 0
 msg_m5_all:     byte "[KEEPER] ALL M5 + B4 + CONSOLE CHECKS PASSED!\n", 0
-msg_m6_1:       byte "[KEEPER] PASS M6 1/5 virtio_rng_and_dev_query\n", 0
-msg_m6_2:       byte "[KEEPER] PASS M6 2/5 dmabuf_sg_virtio_blk_and_lease\n", 0
-msg_m6_3:       byte "[KEEPER] PASS M6 3/5 gfs_cow_tx_conflict_confinement_and_vmo\n", 0
-msg_m6_4:       byte "[KEEPER] PASS M6 4/5 b2_gfs_torn_superblock_and_power_cut\n", 0
-msg_m6_5:       byte "[KEEPER] PASS M6 5/5 b5_wedge_quarantine_on_proc_kill\n", 0
-msg_m6_all:     byte "[KEEPER] ALL M6 STORAGE + B2 + B5 CHECKS PASSED!\n", 0
+msg_m6_1:       byte "[KEEPER] PASS M6 1/7 virtio_rng_and_dev_query\n", 0
+msg_m6_2:       byte "[KEEPER] PASS M6 2/7 dmabuf_sg_virtio_blk_and_lease\n", 0
+msg_m6_3:       byte "[KEEPER] PASS M6 3/7 gfs_cow_tx_conflict_confinement_and_vmo\n", 0
+msg_m6_4:       byte "[KEEPER] PASS M6 4/7 b2_gfs_torn_superblock_and_power_cut\n", 0
+msg_m6_5:       byte "[KEEPER] PASS M6 5/7 display_2credit_honest_fb_and_input_overflow\n", 0
+msg_m6_6:       byte "[KEEPER] PASS M6 6/7 b1_2window_compositor_and_lease_revoke\n", 0
+msg_m6_7:       byte "[KEEPER] PASS M6 7/7 b5_wedge_quarantine_on_proc_kill\n", 0
+msg_m6_all:     byte "[KEEPER] ALL M6 STORAGE + DISPLAY + B1/B2/B5 CHECKS PASSED!\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0
 str_gfs_beta:   byte "beta.txt", 0
 str_gfs_bad1:   byte "/etc", 0
@@ -112,6 +114,10 @@ region bss, write, nobits, align=16
     m6_gfs_pt:  reserve u64
     m6_gfs_blk: reserve u64
     m6_gfs_dir: reserve u64
+    m6_preq:    reserve u8[devt.PresentReq.SIZE]
+    m6_isnap:   reserve u8[devt.InputOverflowSnapshot.SIZE]
+    m6_comp_ch: reserve u64[2]
+    m6_comp_pr: reserve u64[2]
 end
 
 region text, exec, align=16
@@ -3004,7 +3010,469 @@ _start:
                 invoke log_cstr
 
                 // -------------------------------------------------------------
-                // M6 TEST 5/5: B5 Permanent Wedge Quarantine on proc_kill!
+                // M6 TEST 5/7: Display (VirtIO-GPU 2D / UEFI GOP WC) Modeset,
+                //              2-Credit Backpressure, Honest Feedback, & Input
+                //              Overflow Snapshot (0 Lost Key-Ups)!
+                // -------------------------------------------------------------
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_DISPLAY
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                r_a := r0                               // disp_h
+
+                // Modeset TEST & COMMIT: valid 640x480 FMT_XRGB8888 -> OK, invalid 0x480 -> ERR_INVAL
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_MODESET_TEST
+                a3 = 640
+                a3 <<= 32
+                a3 |= 480
+                a4 = devt.FMT_XRGB8888
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_MODESET_TEST
+                a3 = 480                                // width == 0 -> ERR_INVAL!
+                a4 = devt.FMT_XRGB8888
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+
+                // Allocate 4 KiB display backing VmObj, import into Display endpoint!
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_ROOT_JOB
+                movi @a2, 4096
+                a3 = 0
+                invoke usys.u_syscall5
+                r_b := r0                               // disp_vmo_h
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_PRESENT_IMPORT_BACKING
+                a3 := r_b
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                r_c := r0                               // backing_id
+
+                // Create Port with exact cap = 8, fill 7 slots with timers -> only 1 slot free!
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 8
+                a3 = 0
+                invoke usys.u_syscall5
+                r_d := r0                               // disp_port_h
+
+                // Build valid 64B PresentReq (32x32 XRGB8888, 4096 B)
+                addr @t0, m6_preq
+                t1 = 0
+                a0 = 0
+                while a0 <u 64 do
+                    mem64[t0 + a0] = t1
+                    a0 += 8
+                end
+                mem64[t0 + devt.PresentReq.backing_id] = r_c
+                t1 = 32
+                mem32[t0 + devt.PresentReq.width] = t1:32
+                mem32[t0 + devt.PresentReq.height] = t1:32
+                t1 = 128
+                mem32[t0 + devt.PresentReq.stride_bytes] = t1:32
+                t1 = devt.FMT_XRGB8888
+                mem16[t0 + devt.PresentReq.format] = t1
+                t1 = 501
+                mem64[t0 + devt.PresentReq.present_id] = t1
+
+                // Build IoSubmitEntry for IO_OP_PRESENT (buf_off = &m6_preq)
+                addr @t0, m6_io_sq
+                t1 = 0x301
+                mem64[t0 + ipc.IoSubmitEntry.user_key] = t1
+                mem64[t0 + ipc.IoSubmitEntry.target] = r_a
+                t1 = 0
+                mem64[t0 + ipc.IoSubmitEntry.buf_handle] = t1
+                t1 = ipc.IO_OP_PRESENT
+                mem16[t0 + ipc.IoSubmitEntry.opcode] = t1
+                t1 = 0
+                mem16[t0 + ipc.IoSubmitEntry.flags] = t1
+                mem32[t0 + ipc.IoSubmitEntry.aux32] = t1:32
+                mem64[t0 + ipc.IoSubmitEntry.target_off] = t1
+                addr @t1, m6_preq
+                mem64[t0 + ipc.IoSubmitEntry.buf_off] = t1
+                t1 = devt.PresentReq.SIZE
+                mem64[t0 + ipc.IoSubmitEntry.len] = t1
+                t1 = 501
+                mem64[t0 + ipc.IoSubmitEntry.req_id] = t1
+
+                // First verify PRESENT_REQUIRE_DIRECT returns ERR_UNSUPPORTED on GOP & VirtIO-GPU!
+                addr @t0, m6_preq
+                t1 = devt.PRESENT_REQUIRE_DIRECT
+                mem32[t0 + devt.PresentReq.flags] = t1:32
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := r_d
+                addr @a2, m6_io_sq
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_UNSUPPORTED
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                addr @t0, m6_preq
+                t1 = 0
+                mem32[t0 + devt.PresentReq.flags] = t1:32
+
+                // Fill 7 of 8 Port slots -> IO_OP_PRESENT (needs 2 credits!) MUST fail with ERR_AGAIN!
+                r_e = 0
+                while r_e <u 7 do
+                    a0 = sc.SYS_PORT_TIMER
+                    a1 := r_d
+                    a2 = 1
+                    a3 := r_e
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    r_e += 1
+                end
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := r_d
+                addr @a2, m6_io_sq
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_AGAIN
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                // Drain all 7 timers, then submit IO_OP_PRESENT -> receives PORT_EV_PRESENT_FB + PORT_EV_BUF_RELEASE!
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_d
+                addr @a2, m5_ev_buf
+                a3 = 7
+                a4 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := r_d
+                addr @a2, m6_io_sq
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_d
+                addr @a2, m5_ev_buf
+                a3 = 2
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 2 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                // Event 0: honest PORT_EV_PRESENT_FB (kind=6, result0=PF_STATUS_LATCHED, flags=0!)
+                addr @t0, m5_ev_buf
+                t1 = mem16[t0 + ipc.PortEvent.kind]
+                if t1 ~= ipc.PORT_EV_PRESENT_FB then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                t1 = mem64[t0 + ipc.PortEvent.result0]
+                if t1 ~= devt.PF_STATUS_LATCHED then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                // Event 1: terminal PORT_EV_BUF_RELEASE (kind=7, result0=backing_id!)
+                t0 += ipc.PortEvent.SIZE
+                t1 = mem16[t0 + ipc.PortEvent.kind]
+                if t1 ~= ipc.PORT_EV_BUF_RELEASE then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                t1 = mem64[t0 + ipc.PortEvent.result0]
+                if t1 ~= r_c then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+
+                // Verify DEV_KIND_INPUT FI_INPUT_SATURATE + DEV_OP_INPUT_SNAPSHOT (0 lost key-ups!)
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_INPUT
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'I'
+                    invoke fail_step
+                end
+                r_e := r0                               // input_h
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_e
+                a2 = devt.DEV_OP_FI_INPUT_SAT
+                a3 = 4                                  // HID key usage 4 ('A')
+                a4 = 17                                 // 17 dropped events
+                invoke usys.u_syscall5
+                if r0 ~= 1 then
+                    a0 = 'I'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_e
+                a2 = devt.DEV_OP_INPUT_SNAPSHOT
+                addr @a3, m6_isnap
+                a4 = 1                                  // ack epoch 1
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'I'
+                    invoke fail_step
+                end
+                addr @t0, m6_isnap
+                t1 = mem64[t0 + devt.InputOverflowSnapshot.epoch]
+                if t1 ~= 1 then
+                    a0 = 'I'
+                    invoke fail_step
+                end
+                t1:32 = mem32[t0 + devt.InputOverflowSnapshot.dropped_count]
+                if t1:32 ~= 17 then
+                    a0 = 'I'
+                    invoke fail_step
+                end
+                t1:32 = mem32[t0 + devt.InputOverflowSnapshot.key_bitmap_words]
+                t1 &= (1 << 4)
+                if t1 == 0 then
+                    a0 = 'I'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_e
+                invoke usys.u_syscall5
+                addr @a0, msg_m6_5
+                invoke log_cstr
+
+                // -------------------------------------------------------------
+                // M6 TEST 6/7: B1 2-Window Userspace Compositor (Same Surface/
+                //              PresentReq ABI Over ChannelEnd!) + Lease Revoke!
+                // -------------------------------------------------------------
+                // Spawn 2 Mode-13 compositor clients (each shares disp_vmo_h + its own ChannelEnd!)
+                r_e = 0
+                while r_e <u 2 do
+                    a0 = sc.SYS_CHAN_CREATE
+                    movi @a1, H_ROOT_JOB
+                    a2 = 4
+                    a3 = 0
+                    addr @a4, m5_ends
+                    invoke usys.u_syscall5
+                    addr @t0, m5_ends
+                    t1 = mem64[t0 + 0]                  // comp_end
+                    addr @a0, m6_comp_ch
+                    mem64[a0 + r_e * 8] = t1
+                    t1 = mem64[t0 + 8]                  // client_end -> moved to Slot 4!
+
+                    addr @t0, grants_buf
+                    mem64[t0 + st.HandleGrant.src_handle] = r_b
+                    a1 = 3
+                    mem32[t0 + st.HandleGrant.dst_slot] = a1:32
+                    movi @a1, typ.RIGHT_ALL
+                    mem32[t0 + st.HandleGrant.rights_mask] = a1:32
+                    a1 = 0                              // dup VMO
+                    mem32[t0 + st.HandleGrant.flags] = a1:32
+                    mem32[t0 + st.HandleGrant.pad] = a1:32
+
+                    t0 += st.HandleGrant.SIZE
+                    mem64[t0 + st.HandleGrant.src_handle] = t1
+                    a1 = 4
+                    mem32[t0 + st.HandleGrant.dst_slot] = a1:32
+                    movi @a1, typ.RIGHT_ALL
+                    mem32[t0 + st.HandleGrant.rights_mask] = a1:32
+                    a1 = st.GRANT_MOVE
+                    mem32[t0 + st.HandleGrant.flags] = a1:32
+                    a1 = 0
+                    mem32[t0 + st.HandleGrant.pad] = a1:32
+
+                    addr @t0, desc_buf
+                    addr @t1, grants_buf
+                    mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                    t1 = 2
+                    mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                    t1 = 0
+                    mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                    t1 = 13                             // Mode 13: B1 Compositor Client!
+                    mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                    movi @t1, 16384
+                    mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+
+                    a0 = sc.SYS_PROC_SPAWN
+                    movi @a1, H_ROOT_JOB
+                    movi @a2, H_CHECK_IMG
+                    addr @a3, desc_buf
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        a0 = 'W'
+                        invoke fail_step
+                    end
+                    addr @a0, m6_comp_pr
+                    mem64[a0 + r_e * 8] = r0
+                    r_e += 1
+                end
+
+                // Receive 64B PresentReq from BOTH client windows!
+                r_e = 0
+                while r_e <u 2 do
+                .comp_rx:
+                    addr @a2, m5_desc
+                    addr @t0, m5_rx_buf
+                    mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                    t1 = 0
+                    mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
+                    t1 = 64
+                    mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                    t1 = 0
+                    mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+                    addr @t0, m6_comp_ch
+                    a1 = mem64[t0 + r_e * 8]
+                    a0 = sc.SYS_CHAN_RECV
+                    invoke usys.u_syscall5
+                    t1 = err.ERR_AGAIN
+                    if r1 == t1 then
+                        a0 = sc.SYS_THREAD_YIELD
+                        invoke usys.u_syscall5
+                        goto .comp_rx
+                    end
+                    addr @t0, m5_rx_buf
+                    t1 = mem64[t0 + devt.PresentReq.present_id]
+                    if t1 ~= 77 then
+                        a0 = 'W'
+                        invoke fail_step
+                    end
+                    r_e += 1
+                end
+
+                // Composite & present to hardware Display BEFORE releasing either client's buffer!
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := r_d
+                addr @a2, m6_io_sq
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_d
+                addr @a2, m5_ev_buf
+                a3 = 2
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 2 then
+                    a0 = 'W'
+                    invoke fail_step
+                end
+
+                // Now reply PresentationFeedback (32B) + BufferRelease (24B) to BOTH clients & wait clean exit!
+                addr @t0, m5_tx_buf
+                t1 = 0
+                a0 = 0
+                while a0 <u 64 do
+                    mem64[t0 + a0] = t1
+                    a0 += 8
+                end
+                t1 = 77
+                mem64[t0 + devt.PresentationFeedback.present_id] = t1
+                t1 = devt.PF_STATUS_LATCHED
+                mem32[t0 + devt.PresentationFeedback.status] = t1:32
+                t0 += 32
+                t1 = 77
+                mem64[t0 + devt.BufferRelease.present_id] = t1
+                t1 = 1
+                mem64[t0 + devt.BufferRelease.backing_id] = t1
+
+                r_e = 0
+                while r_e <u 2 do
+                    addr @a2, m5_desc
+                    addr @t0, m5_tx_buf
+                    mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                    t1 = 56
+                    mem32[a2 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                    t1 = 0
+                    mem32[a2 + ipc.ChanMsgDesc.handles_len] = t1:32
+                    addr @t0, m6_comp_ch
+                    a1 = mem64[t0 + r_e * 8]
+                    a0 = sc.SYS_CHAN_SEND
+                    invoke usys.u_syscall5
+
+                    addr @t0, m6_comp_pr
+                    a0 = mem64[t0 + r_e * 8]
+                    addr @a1, frec1_buf
+                    invoke wait_proc_done
+                    addr @t0, frec1_buf
+                    t1:32 = mem32[t0 + tt.FaultRecord.exit_status]
+                    if t1:32 ~= 0 then
+                        a0 = 'W'
+                        invoke fail_step
+                    end
+                    addr @t0, m6_comp_ch
+                    a1 = mem64[t0 + r_e * 8]
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    invoke usys.u_syscall5
+                    addr @t0, m6_comp_pr
+                    a1 = mem64[t0 + r_e * 8]
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    invoke usys.u_syscall5
+                    r_e += 1
+                end
+
+                // Verify DisplayLease revoke invalidates leased disp_h -> ERR_DEVICE_LOST!
+                a0 = sc.SYS_DEV_LEASE_ACQUIRE
+                a1 := r_a
+                a2 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_DEV_LEASE_REVOKE
+                a1 := r_a
+                a2 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := r_d
+                addr @a2, m6_io_sq
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_d
+                addr @a2, m5_ev_buf
+                a3 = 2
+                a4 = 0
+                invoke usys.u_syscall5
+                addr @t0, m5_ev_buf
+                t1:32 = mem32[t0 + ipc.PortEvent.status]
+                a0 = err.ERR_DEVICE_LOST
+                if t1:32 ~= a0:32 then
+                    a0 = 'W'
+                    invoke fail_step
+                end
+
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_d
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_b
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_a
+                invoke usys.u_syscall5
+                addr @a0, msg_m6_6
+                invoke log_cstr
+
+                // -------------------------------------------------------------
+                // M6 TEST 7/7: B5 Permanent Wedge Quarantine on proc_kill!
                 // -------------------------------------------------------------
                 a0 = sc.SYS_CHAN_CREATE
                 movi @a1, H_ROOT_JOB
@@ -3091,7 +3559,7 @@ _start:
                     invoke fail_step
                 end
 
-                addr @a0, msg_m6_5
+                addr @a0, msg_m6_7
                 invoke log_cstr
                 addr @a0, msg_m6_all
                 invoke log_cstr

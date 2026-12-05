@@ -1889,6 +1889,15 @@ end
                     goto .pid1_done
                 end
                 invoke core_sched_resched
+                // Re-check PID 1 & arm bounded 4 ms wakeup timer before hlt/wfi (zero lost-wakeup!)
+                addr @t0, procs_pool
+                t0 += st.ProcObj.SIZE
+                t1:32 = mem32[t0 + st.ProcObj.state]
+                if t1:32 ~= st.PROC_ALIVE then
+                    goto .pid1_done
+                end
+                movi @a0, st.QUANTUM_NS
+                invoke timer.timer_arm_oneshot_ns
                 invoke cpu_hal.irq_enable
                 invoke timer.timer_wait_irq
                 goto .bsp_loop
