@@ -16,7 +16,7 @@ org 0x100000
 
 XEN_ELFNOTE_PHYS32_ENTRY = 18
 HVM_START_MAGIC          = 0x336ec578
-BOOT_MMAP_CAP            = 64
+BOOT_MMAP_CAP            = gl.BOOT_MMAP_CAP
 PT_POOL_PAGES            = 128
 
 // ---- Outer PVH ELF64 Header (1 PT_LOAD + 1 PT_NOTE) ----
@@ -207,9 +207,6 @@ pvh_main64:
             addr.near @a3, ehdr
             addr.near @a4, pvh_mem_end
             a4 -= a3
-            a4 += typ.PAGE_OFFSET_MASK
-            movi @t0, typ.PAGE_MASK
-            a4 &= t0
             a5 = bi.MEM_REGION_BOOT_RECLAIM
             invoke gl.mmap_carve
             cnt := r0
@@ -219,20 +216,12 @@ pvh_main64:
             if a0:32 ~= 0 then
                 a1 = mem64[hvm + 16]
                 if a1 ~= 0 then
-                    t0 = mem64[a1]
-                    t1 = mem64[a1 + 8]
-                    if t1 ~= 0 then
+                    a3 = mem64[a1]
+                    a4 = mem64[a1 + 8]
+                    if a4 ~= 0 then
                         addr.near @a0, boot_info
-                        mem64[a0 + bi.GroudonBootInfo.initrd_phys] = t0
-                        mem64[a0 + bi.GroudonBootInfo.initrd_size] = t1
-                        movi @a5, typ.PAGE_MASK
-                        a3 = t0
-                        a3 &= a5
-                        a4 = t0
-                        a4 += t1
-                        a4 += typ.PAGE_OFFSET_MASK
-                        a4 &= a5
-                        a4 -= a3
+                        mem64[a0 + bi.GroudonBootInfo.initrd_phys] = a3
+                        mem64[a0 + bi.GroudonBootInfo.initrd_size] = a4
                         addr.near @a0, boot_mmap
                         a1 := cnt
                         a2 = BOOT_MMAP_CAP
@@ -287,32 +276,16 @@ pvh_main64:
 
             // Build final 4-level page tables via shared portable boot_pt.asm
             addr.near @a0, pt_pool_desc
-            invoke bpt.pt_alloc_page
+            addr.near @a1, boot_mmap
+            a2 := cnt
+            addr.near @a3, embedded_kernel_gex
+            a4 := kphys
+            addr.near @a5, handoff_trampoline_page
+            invoke bpt.pt_build_boot_tables
             if r0 == 0 then
                 goto .fail
             end
             pml4 := r0
-
-            addr.near @a0, pt_pool_desc
-            a1 := pml4
-            addr.near @a2, boot_mmap
-            a3 := cnt
-            invoke bpt.pt_map_hhdm
-
-            addr.near @a0, pt_pool_desc
-            a1 := pml4
-            addr.near @a2, embedded_kernel_gex
-            a3 := kphys
-            invoke bpt.pt_map_kernel
-
-            // Map ONLY the 1-page identity handoff trampoline (RX)
-            addr.near @a0, pt_pool_desc
-            a1 := pml4
-            addr.near @a2, handoff_trampoline_page
-            a3 := a2
-            a4 = typ.PAGE_SIZE
-            movi @a5, bpt.PT_TRAMP_LEAF
-            invoke bpt.pt_map_range
 
             // Populate GroudonBootInfo v1 via shared boot_finalize_info
             addr.near @a0, boot_info

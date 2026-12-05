@@ -14,6 +14,10 @@ elseif_arch aarch64
     GEX_HOST_ARCH = gex.GEX_ARCH_ARM64
 end
 
+BOOT_MMAP_CAP = 256
+// Direct-Mappable RAM kinds: USABLE(1), ACPI_RECLAIM(3), BOOT_RECLAIM(6), KERNEL_IMAGE(7)
+DIRECT_RAM_MASK = (1 << 1) | (1 << 3) | (1 << 6) | (1 << 7)
+
 region text
     // mmap_normalize(arg0=entries_ptr, arg1=count) -> ret0=new_count
     // Clips Direct-Mappable RAM at 64 TiB, trims USABLE inward to 4 KiB, sorts ascending, coalesces adjacent identical kinds.
@@ -33,9 +37,6 @@ region text
             let base_v @ abi.arg4, end_v @ abi.arg5, kind @ abi.t0, flg @ abi.t1
             let res @ abi.ret0
 
-            assert_distinct out_n, orig_cnt
-            assert_distinct i, orig_cnt
-
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(k_len: u64, k_meta: u64, n_tmp: u64), align 16
                 arr = in_arr
                 orig_cnt = in_cnt
@@ -54,17 +55,17 @@ region text
                     if end_v ~= 0 then
                         end_v += base_v
                         if end_v >u base_v then
-                            if kind:32 == bi.MEM_REGION_USABLE then
-                                goto .clip_ram
-                            end
-                            if kind:32 == bi.MEM_REGION_ACPI_RECLAIM then
-                                goto .clip_ram
-                            end
-                            if kind:32 == bi.MEM_REGION_BOOT_RECLAIM then
-                                goto .clip_ram
-                            end
-                            if kind:32 == bi.MEM_REGION_KERNEL_IMAGE then
-                                goto .clip_ram
+                            if kind:32 <u 16 then
+                                // Test if Direct-Mappable RAM (kinds 1,3,6,7)
+                                if kind:32 == bi.MEM_REGION_USABLE then
+                                    goto .clip_ram
+                                elseif kind:32 == bi.MEM_REGION_ACPI_RECLAIM then
+                                    goto .clip_ram
+                                elseif kind:32 == bi.MEM_REGION_BOOT_RECLAIM then
+                                    goto .clip_ram
+                                elseif kind:32 == bi.MEM_REGION_KERNEL_IMAGE then
+                                    goto .clip_ram
+                                end
                             end
                             goto .keep_entry
                         .clip_ram:
@@ -179,6 +180,7 @@ region text
         end
 
     // mmap_carve(arg0=arr, arg1=cnt, arg2=cap, arg3=carve_base, arg4=carve_len, arg5=carve_kind) -> ret0=new_cnt
+    // Outward-aligns [carve_base, carve_base+carve_len) to 4 KiB pages, splits overlaps, appends carved entry, normalizes.
     align 4
     contract mmap_carve
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
@@ -199,15 +201,22 @@ region text
                 arr = in_arr
                 cnt = in_cnt
                 cap = in_cap
-                cbase = in_cbase
-                mem64[stack + frame.clen] = in_clen
                 mem64[stack + frame.ckind] = in_ckind
                 if in_clen == 0 then
                     r0 := cnt
                     goto .done
                 end
-                cend = cbase
+                // Page-align [in_cbase, in_cbase + in_clen) outward
+                movi @ekind, typ.PAGE_MASK
+                cbase = in_cbase
+                cbase &= ekind
+                cend = in_cbase
                 cend += in_clen
+                cend += typ.PAGE_OFFSET_MASK
+                cend &= ekind
+                tmp = cend
+                tmp -= cbase
+                mem64[stack + frame.clen] = tmp
 
                 i = 0
                 cur = arr
@@ -324,8 +333,109 @@ region text
             ret
         end
 
+    // gex_validate_kernel(arg0=gex_ptr, arg1=gex_len, arg2=out_info) -> ret0=GEX_OK(0) or error
+    // Shared by both direct shims (via gex_load_kernel) and UEFI loaders (pre-ExitBootServices).
+    align 4
+    contract gex_validate_kernel
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 896
+        stack_net 0
+    end
+    gex_validate_kernel:
+        do
+            let in_gex @ abi.arg0, in_len @ abi.arg1, in_info @ abi.arg2
+            let info @ abi.s0, a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, locals(pol: sgex.GexPolicy), align 16
+                info = in_info
+                addr_stack @a2, frame.pol
+                t0 = 0
+                mem64[a2 + 0] = t0
+                mem64[a2 + 8] = t0
+                t0 = GEX_HOST_ARCH
+                mem8[a2 + sgex.GexPolicy.expected_arch] = t0
+                t0 = gex.GEX_KIND_KERNEL
+                mem8[a2 + sgex.GexPolicy.expected_kind] = t0
+                t0 = typ.PAGE_SHIFT
+                mem8[a2 + sgex.GexPolicy.host_page_shift] = t0
+
+                a3 := info
+                invoke sgex.gex_validate
+                if r0 ~= gex.GEX_OK then
+                    goto .done
+                end
+
+                t0 = mem64[info + sgex.GexInfo.image_base]
+                movi @t1, typ.GROUDON_KERNEL_VBASE
+                if t0 ~= t1 then
+                    r0 = gex.GEX_ERR_INVAL
+                    goto .done
+                end
+                t0:32 = mem32[info + sgex.GexInfo.flags]
+                t0:32 &= gex.GEX_F_FIXED
+                if t0:32 == 0 then
+                    r0 = gex.GEX_ERR_INVAL
+                    goto .done
+                end
+                r0 = gex.GEX_OK
+            .done:
+            end
+            ret
+        end
+
+    // gex_copy_segments(arg0=gex_ptr, arg1=info, arg2=kphys)
+    // Copies file-backed segments and zeroes trailing .bss [file_size .. mem_size).
+    align 4
+    contract gex_copy_segments
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    gex_copy_segments:
+        do
+            let gptr @ abi.arg0, info @ abi.arg1, kphys @ abi.arg2
+            let dst @ abi.arg3, src @ abi.arg4, rem @ abi.arg5, seg @ abi.t0, n @ abi.t1
+
+            n = mem8[info + sgex.GexInfo.seg_count]
+            seg = gptr
+            seg += gex.GexHeader.SIZE
+            while n ~= 0 do
+                dst = mem64[seg + gex.GexSegment.vaddr_rva]
+                dst += kphys
+                rem:32 = mem32[seg + gex.GexSegment.file_size]
+                if rem ~= 0 then
+                    src = mem64[seg + gex.GexSegment.file_off]
+                    src += gptr
+                    while rem ~= 0 do
+                        info = mem8[src]
+                        mem8[dst] = info
+                        src += 1
+                        dst += 1
+                        rem -= 1
+                    end
+                end
+                rem:32 = mem32[seg + gex.GexSegment.file_size]
+                src = mem64[seg + gex.GexSegment.mem_size]
+                src -= rem
+                info = 0
+                while src ~= 0 do
+                    mem8[dst] = info
+                    dst += 1
+                    src -= 1
+                end
+                seg += gex.GexSegment.SIZE
+                n -= 1
+            end
+            ret
+        end
+
     // gex_load_kernel(arg0=gex_ptr, arg1=gex_len, arg2=mmap, arg3=cnt, arg4=out_info, arg5=min_pa)
-    // Validates GEX1 kernel image via std/gex.asm, allocates contiguous PA, copies segments + zeroes .bss, carves KERNEL_IMAGE.
+    // Direct-shim helper: validate, allocate from USABLE mmap, copy segments, carve KERNEL_IMAGE.
     // Returns (ret0=new_mmap_cnt [0 on error], ret1=kernel_phys_base)
     align 4
     contract gex_load_kernel
@@ -342,54 +452,22 @@ region text
             let gptr @ abi.s0, mmap @ abi.s1, info @ abi.s2, cnt @ abi.s3, kphys @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let a4 @ abi.arg4, a5 @ abi.arg5, r0 @ abi.ret0, r1 @ abi.ret1
-            let t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(pol: sgex.GexPolicy, min_pa: u64, ksize: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(min_pa: u64, ksize: u64), align 16
                 gptr = in_gex
                 mmap = in_mmap
                 cnt = in_cnt
                 info = in_info
                 mem64[stack + frame.min_pa] = in_min
 
-                // Populate GexPolicy: host arch, GEX_KIND_KERNEL, 4 KiB granule
-                addr_stack @a2, frame.pol
-                t0 = 0
-                mem64[a2 + 0] = t0
-                mem64[a2 + 8] = t0
-                t0 = GEX_HOST_ARCH
-                mem8[a2 + sgex.GexPolicy.expected_arch] = t0
-                t0 = gex.GEX_KIND_KERNEL
-                mem8[a2 + sgex.GexPolicy.expected_kind] = t0
-                t0 = typ.PAGE_SHIFT
-                mem8[a2 + sgex.GexPolicy.host_page_shift] = t0
-
-                // Validate GEX1 image via std/gex.asm (CRC32C, header isolation, sorted W^X segments)
-                a0 := gptr
-                a3 := info
-                invoke sgex.gex_validate
+                a2 := info
+                invoke gex_validate_kernel
                 if r0 ~= gex.GEX_OK then
                     r0 = 0
                     r1 = 0
                     goto .done
                 end
 
-                // Require FIXED higher-half base == GROUDON_KERNEL_VBASE
-                t0 = mem64[info + sgex.GexInfo.image_base]
-                movi @t1, typ.GROUDON_KERNEL_VBASE
-                if t0 ~= t1 then
-                    r0 = 0
-                    r1 = 0
-                    goto .done
-                end
-                t0:32 = mem32[info + sgex.GexInfo.flags]
-                t0:32 &= gex.GEX_F_FIXED
-                if t0:32 == 0 then
-                    r0 = 0
-                    r1 = 0
-                    goto .done
-                end
-
-                // Allocate contiguous physical span for image_span
                 a3 = mem64[info + sgex.GexInfo.image_span]
                 mem64[stack + frame.ksize] = a3
                 a0 := mmap
@@ -402,41 +480,14 @@ region text
                 end
                 kphys := r0
 
-                // Copy file-backed segment bytes and zero trailing .bss [file_size .. mem_size)
-                a4 = mem8[info + sgex.GexInfo.seg_count]
-                a5 = gptr
-                a5 += gex.GexHeader.SIZE
-                while a4 ~= 0 do
-                    a0 = mem64[a5 + gex.GexSegment.vaddr_rva]
-                    a0 += kphys                         // dst PA
-                    a2:32 = mem32[a5 + gex.GexSegment.file_size]
-                    a3 = mem64[a5 + gex.GexSegment.mem_size]
-                    a3 -= a2                            // zero_len
-                    if a2 ~= 0 then
-                        a1 = mem64[a5 + gex.GexSegment.file_off]
-                        a1 += gptr                      // src ptr
-                        while a2 ~= 0 do
-                            t0 = mem8[a1]
-                            mem8[a0] = t0
-                            a1 += 1
-                            a0 += 1
-                            a2 -= 1
-                        end
-                    end
-                    t0 = 0
-                    while a3 ~= 0 do
-                        mem8[a0] = t0
-                        a0 += 1
-                        a3 -= 1
-                    end
-                    a5 += gex.GexSegment.SIZE
-                    a4 -= 1
-                end
+                a0 := gptr
+                a1 := info
+                a2 := kphys
+                invoke gex_copy_segments
 
-                // Carve [kphys, image_span) -> KERNEL_IMAGE
                 a0 := mmap
                 a1 := cnt
-                a2 = 64
+                a2 = BOOT_MMAP_CAP
                 a3 := kphys
                 a4 = mem64[stack + frame.ksize]
                 a5 = bi.MEM_REGION_KERNEL_IMAGE

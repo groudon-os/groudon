@@ -12,12 +12,14 @@ if_arch x86
     PT_RW_NX_LEAF   = (1 << 0) | (1 << 1) | (1 << 8) | (1 << 63)
     PT_TRAMP_LEAF   = (1 << 0)
     PT_DEV_LEAF     = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 63)
+    BOOT_DUAL_ROOT  = 0
 elseif_arch aarch64
     PT_RX_LEAF      = 3 | (2 << 6) | (3 << 8) | (1 << 10) | (1 << 54)
     PT_RO_NX_LEAF   = 3 | (2 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54)
     PT_RW_NX_LEAF   = 3 | (0 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54)
     PT_TRAMP_LEAF   = PT_RX_LEAF
     PT_DEV_LEAF     = 3 | (2 << 2) | (0 << 6) | (1 << 10) | (1 << 53) | (1 << 54)
+    BOOT_DUAL_ROOT  = 1
 end
 
 PT_ADDR_MASK = 0x0000fffffffff000
@@ -121,7 +123,6 @@ region text
                 mem64[stack + frame.flg] = in_flg
 
                 while rem ~= 0 do
-                    // Walk L4 -> L3 -> L2
                     a0 := pool
                     a1 := root
                     a2 = va
@@ -141,8 +142,6 @@ region text
                         goto .done
                     end
                     a1 := r0
-
-                    // Try 2 MiB leaf at L2 if aligned, rem >= 2 MiB, and L2 slot is empty
                     a2 = va
                     a2 >>= 21
                     a2 &= 0x1ff
@@ -171,8 +170,6 @@ region text
                             end
                         end
                     end
-
-                    // Descend L2 -> L1 and install 4 KiB leaf (a1 already holds L2 table PA)
                     a0 := pool
                     invoke pt_ensure_table
                     if r0 == 0 then
@@ -201,127 +198,136 @@ region text
             ret
         end
 
-    // pt_map_hhdm(arg0=pool, arg1=root_pa, arg2=mmap_ptr, arg3=mmap_cnt)
+    // pt_build_boot_tables(arg0=pool, arg1=mmap, arg2=cnt, arg3=gex_ptr, arg4=kphys, arg5=tramp_pa)
+    // Allocates root PT(s), maps RAM-only HHDM, W^X kernel + RO/NX aliases, and 1-page identity trampoline.
+    // Returns (ret0=root_hi [PML4 / TTBR1], ret1=root_lo [PML4 / TTBR0]), or (0, 0) on OOM.
     align 4
-    contract pt_map_hhdm
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 208
+    contract pt_build_boot_tables
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 256
         stack_net 0
     end
-    pt_map_hhdm:
+    pt_build_boot_tables:
         do
-            let in_pool @ abi.arg0, in_root @ abi.arg1, in_mmap @ abi.arg2, in_cnt @ abi.arg3
-            let pool @ abi.s0, root @ abi.s1, cur @ abi.s2, rem @ abi.s3, hhdm @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let k @ abi.t0
+            let in_pool @ abi.arg0, in_mmap @ abi.arg1, in_cnt @ abi.arg2
+            let in_gex @ abi.arg3, in_kphys @ abi.arg4, in_tramp @ abi.arg5
+            let pool @ abi.s0, root_hi @ abi.s1, cur @ abi.s2, rem @ abi.s3, hhdm @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let a4 @ abi.arg4, a5 @ abi.arg5, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(gex_p: u64, kphys: u64, tramp: u64, root_lo: u64, seg_pa: u64, seg_len: u64, hflg: u64), align 16
                 pool = in_pool
-                root = in_root
                 cur = in_mmap
                 rem = in_cnt
+                mem64[stack + frame.gex_p] = in_gex
+                mem64[stack + frame.kphys] = in_kphys
+                mem64[stack + frame.tramp] = in_tramp
                 movi @hhdm, typ.GROUDON_HHDM_BASE
 
-                while rem ~= 0 do
-                    k:32 = mem32[cur + bi.GroudonMemRegion.kind]
-                    if k:32 == bi.MEM_REGION_USABLE then
-                        goto .do_map
-                    end
-                    if k:32 == bi.MEM_REGION_ACPI_RECLAIM then
-                        goto .do_map
-                    end
-                    if k:32 ~= bi.MEM_REGION_BOOT_RECLAIM then
-                        goto .next
-                    end
-                .do_map:
+                a0 := pool
+                invoke pt_alloc_page
+                if r0 == 0 then
+                    r1 = 0
+                    goto .done
+                end
+                root_hi := r0
+                mem64[stack + frame.root_lo] = r0
+                a0 = BOOT_DUAL_ROOT
+                if a0 ~= 0 then
                     a0 := pool
-                    a1 := root
+                    invoke pt_alloc_page
+                    if r0 == 0 then
+                        r1 = 0
+                        goto .done
+                    end
+                    mem64[stack + frame.root_lo] = r0
+                end
+
+                // 1. RAM-only HHDM (USABLE, ACPI_RECLAIM, BOOT_RECLAIM; kernel mapped below)
+                while rem ~= 0 do
+                    t0:32 = mem32[cur + bi.GroudonMemRegion.kind]
+                    if t0:32 == bi.MEM_REGION_USABLE then
+                        goto .map_ram
+                    elseif t0:32 == bi.MEM_REGION_ACPI_RECLAIM then
+                        goto .map_ram
+                    elseif t0:32 ~= bi.MEM_REGION_BOOT_RECLAIM then
+                        goto .next_ram
+                    end
+                .map_ram:
+                    a0 := pool
+                    a1 := root_hi
                     a3 = mem64[cur + bi.GroudonMemRegion.base]
                     a4 = mem64[cur + bi.GroudonMemRegion.len]
                     a2 = a3
-                    movi @k, typ.PAGE_MASK
-                    a3 &= k
+                    movi @t0, typ.PAGE_MASK
+                    a3 &= t0
                     a4 += a2
                     a4 += typ.PAGE_OFFSET_MASK
-                    a4 &= k
+                    a4 &= t0
                     a4 -= a3
                     a2 = a3
                     a2 += hhdm
                     movi @a5, PT_RW_NX_LEAF
                     invoke pt_map_range
-                .next:
+                .next_ram:
                     cur += bi.GroudonMemRegion.SIZE
                     rem -= 1
                 end
-            end
-            ret
-        end
 
-    // pt_map_kernel(arg0=pool, arg1=root_pa, arg2=gex_ptr, arg3=kphys)
-    // Walks validated GexSegment[0..seg_count), mapping strict W^X at higher-half VA + W^X-safe HHDM aliases.
-    align 4
-    contract pt_map_kernel
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 240
-        stack_net 0
-    end
-    pt_map_kernel:
-        do
-            let in_pool @ abi.arg0, in_root @ abi.arg1, in_gex @ abi.arg2, in_kphys @ abi.arg3
-            let pool @ abi.s0, root @ abi.s1, seg @ abi.s2, rem @ abi.s3, kphys @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let flg @ abi.t0, hflg @ abi.t1
-
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(seg_pa: u64, seg_len: u64, hhdm_flg: u64), align 16
-                pool = in_pool
-                root = in_root
-                kphys = in_kphys
-                rem = mem8[in_gex + gex.GexHeader.seg_count]
-                seg = in_gex
-                seg += gex.GexHeader.SIZE
-
+                // 2. Strict W^X higher-half kernel + W^X-safe HHDM aliases
+                cur = mem64[stack + frame.gex_p]
+                rem = mem8[cur + gex.GexHeader.seg_count]
+                cur += gex.GexHeader.SIZE
                 while rem ~= 0 do
-                    a3 = mem64[seg + gex.GexSegment.vaddr_rva]
+                    a3 = mem64[cur + gex.GexSegment.vaddr_rva]
                     movi @a2, typ.GROUDON_KERNEL_VBASE
-                    a2 += a3                        // higher-half VA
-                    a3 += kphys                     // backing PA
-                    a4 = mem64[seg + gex.GexSegment.mem_size]
+                    a2 += a3
+                    t0 = mem64[stack + frame.kphys]
+                    a3 += t0
+                    a4 = mem64[cur + gex.GexSegment.mem_size]
                     mem64[stack + frame.seg_pa] = a3
                     mem64[stack + frame.seg_len] = a4
-
-                    flg = mem8[seg + gex.GexSegment.kind]
-                    if flg == gex.SEG_RX then
+                    t0 = mem8[cur + gex.GexSegment.kind]
+                    if t0 == gex.SEG_RX then
                         movi @a5, PT_RX_LEAF
-                        movi @hflg, PT_RO_NX_LEAF
-                    elseif flg == gex.SEG_RW then
+                        movi @t1, PT_RO_NX_LEAF
+                    elseif t0 == gex.SEG_RW then
                         movi @a5, PT_RW_NX_LEAF
-                        movi @hflg, PT_RW_NX_LEAF
-                    else                            // SEG_RO or SEG_RO_REL
+                        movi @t1, PT_RW_NX_LEAF
+                    else
                         movi @a5, PT_RO_NX_LEAF
-                        movi @hflg, PT_RO_NX_LEAF
+                        movi @t1, PT_RO_NX_LEAF
                     end
-                    mem64[stack + frame.hhdm_flg] = hflg
-
+                    mem64[stack + frame.hflg] = t1
                     a0 := pool
-                    a1 := root
+                    a1 := root_hi
                     invoke pt_map_range
-
                     a0 := pool
-                    a1 := root
+                    a1 := root_hi
                     a3 = mem64[stack + frame.seg_pa]
-                    movi @a2, typ.GROUDON_HHDM_BASE
-                    a2 += a3
+                    a2 = a3
+                    a2 += hhdm
                     a4 = mem64[stack + frame.seg_len]
-                    a5 = mem64[stack + frame.hhdm_flg]
+                    a5 = mem64[stack + frame.hflg]
                     invoke pt_map_range
-
-                    seg += gex.GexSegment.SIZE
+                    cur += gex.GexSegment.SIZE
                     rem -= 1
                 end
+
+                // 3. Single 4 KiB identity handoff trampoline (RX)
+                a0 := pool
+                a1 = mem64[stack + frame.root_lo]
+                a2 = mem64[stack + frame.tramp]
+                a3 := a2
+                a4 = typ.PAGE_SIZE
+                movi @a5, PT_TRAMP_LEAF
+                invoke pt_map_range
+
+                r0 := root_hi
+                r1 = mem64[stack + frame.root_lo]
+            .done:
             end
             ret
         end
