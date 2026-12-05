@@ -47,6 +47,7 @@ lint:
 
 check: lint kernel
 	$(KYOGRE) check --target sysv_x64,aapcs64 --contracts --prune src/spine.asm
+	$(KYOGRE) check --target sysv_x64,aapcs64 --contracts tools/ci/boot_common_check.asm
 	$(MAKE) wx no-simd
 
 wx: $(KERNEL_X64) $(KERNEL_ARM64)
@@ -59,11 +60,12 @@ no-simd: $(KERNEL_X64) $(KERNEL_ARM64)
 
 # ---- Milestone M0 Direct-Boot Tests ----
 test-m0: check direct
+	$(PYTHON) tools/ci/check_arm64_image.py --image $(IMG_ARM64) --kernel-elf $(KERNEL_ARM64)
 	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --expect "[GROUDON] M0 OK arch=x86_64"
 	@if command -v $(QEMU_ARM64) >/dev/null 2>&1; then \
 		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --expect "[GROUDON] M0 OK arch=aarch64"; \
 	else \
-		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 static checks, ELF W^X, no-simd & Image build PASSED (runtime skipped)"; \
+		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 static checks, ELF W^X, no-simd & Image verification PASSED (runtime skipped)"; \
 	fi
 
 test-m0-neg: kernel | $(BUILD_DIR)

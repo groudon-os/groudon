@@ -2,7 +2,7 @@
 
 From-scratch, bare-metal monolithic kernel for `x86_64` and `aarch64`, written in Kyogre assembly for the [SharkkHQ](https://github.com/sharkkhq) ecosystem (`kyogre`, `rotom`, `regigigas`).
 
-> **Status:** First specification pass complete — preparing `M0` dual-arch higher-half bring-up.
+> **Status:** `M0` dual-arch higher-half scaffold & heartbeat complete (`x86_64` live QEMU Q35 + 6/6 `[BOOT-FAIL]` tests green; `aarch64` `Image` + ELF64 W^X + static contracts green) — preparing `M1` (PMM/VMM, traps, `ExFixupTable[]`, `ktest`).
 
 ---
 
@@ -66,6 +66,7 @@ Read the full normative index, release gates (`G0`–`G5`), and co-design synthe
 | **08** | [Kyogre Toolchain Strategy, `std/` Audit & Gap Matrix](docs/spec/08-kyogre-toolchain-and-gaps.md) | `--emit bin`, `L0`–`L5` DAG, `std/` audit, `GAP-K1`..`GAP-K8` |
 | **09** | [Hardware Bring-Up Ladder, Milestones & Verification Gates](docs/spec/09-bringup-milestones-and-verification.md) | 5-rung hardware ladder, `M0`–`M8`, `G0`–`G5`, `B1`–`B5`, Defogger CI |
 | **10** | [Simplicity, Complexity Budget & Production Hardening](docs/spec/10-simplicity-and-complexity-budget.md) | `<= 30,000 LOC` ceiling, refusal ledger, P0/P1 hardening |
+| **11** | [GEX (Groudon Executable) Binary Format (v1)](docs/spec/11-gex-executable-format.md) | Trimmed general-purpose W^X executable format (`GEX1`), bounded extensions, Kyogre `--emit gex` |
 
 ---
 
