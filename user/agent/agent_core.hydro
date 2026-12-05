@@ -1,0 +1,1316 @@
+// user/agent/agent_core.hydro — Groudon Isolated AI Agent Core State Machine
+// Pure freestanding portable Hydro v0 (zero syscalls, zero heap, dual-arch sysv_x64 & aapcs64).
+// Implements:
+//   - Bounded 32-turn / 64 KiB Conversation Context Ring with automatic 75% compaction + disclosure marker
+//   - Framed AgentFrameHdr (user/lib/proto_agent.asm) encoder/decoder with strict monotonic seq
+//   - Deterministic Mock Provider (pane.snapshot, fs.read, fs.apply tool-call loops + 3-chunk streaming)
+//   - HTTP/1.1 + OpenAI Chat Completions JSON request builder (with RFC 8259 string escaping)
+//   - Mid-turn cancellation discarding late timer/network events cleanly
+
+const AGENT_PROTO_MAGIC: u32    = 0x41474E54
+const AGENT_MAX_PAYLOAD: u64    = 4080
+const AGENT_FRAME_HDR_SIZE: u64 = 16
+
+const AGENT_MSG_PROMPT: u16      = 1
+const AGENT_MSG_TEXT_DELTA: u16  = 2
+const AGENT_MSG_TOOL_CALL: u16   = 3
+const AGENT_MSG_TOOL_RESULT: u16 = 4
+const AGENT_MSG_TURN_DONE: u16   = 5
+const AGENT_MSG_CANCEL: u16      = 6
+const AGENT_MSG_ERROR: u16       = 7
+const AGENT_MSG_SET_CONFIG: u16  = 8
+
+const ROLE_USER: u8        = 1
+const ROLE_ASSISTANT: u8   = 2
+const ROLE_TOOL_CALL: u8   = 3
+const ROLE_TOOL_RESULT: u8 = 4
+const ROLE_SYSTEM: u8      = 5
+
+const CTX_MAX_ENTRIES: u32     = 32
+const CTX_ARENA_CAP: u32       = 65536
+const CTX_COMPACT_BYTES: u32   = 49152
+const CTX_COMPACT_ENTRIES: u32 = 24
+const CTX_ENTRY_SIZE: u64      = 16
+
+const PROVIDER_MOCK: u32 = 0
+const PROVIDER_HTTP: u32 = 1
+
+const MOCK_NONE: u32 = 0
+const MOCK_CHAT: u32 = 1
+const MOCK_PANE: u32 = 2
+const MOCK_READ: u32 = 3
+const MOCK_EDIT: u32 = 4
+
+const TX_SLOTS: u32       = 8
+const TX_SLOT_STRIDE: u64 = 4096
+const HTTP_REQ_CAP: u64   = 16384
+
+const SSE_EV_NEED_MORE: i32  = 0
+const SSE_EV_TEXT_DELTA: i32 = 1
+const SSE_EV_TOOL_CALL: i32  = 2
+const SSE_EV_DONE: i32       = 3
+const SSE_EV_ERR: i32        = -1
+
+// Scratch buffer layout (4096 B total):
+//   [0..64)     model_buf
+//   [64..256)   tool_preview (up to 192 B)
+//   [256..4096) asst_accum (up to 3840 B)
+const SCR_MODEL_OFF: u64   = 0
+const SCR_MODEL_CAP: u64   = 64
+const SCR_PREVIEW_OFF: u64 = 64
+const SCR_PREVIEW_CAP: u64 = 160
+const SCR_ASST_OFF: u64    = 256
+const SCR_ASST_CAP: u64    = 3840
+
+struct ContextEntry
+    role:    u8
+    pad0:    u8
+    pad1:    u16
+    turn_id: u32
+    off:     u32
+    len:     u32
+end
+
+struct AgentFrameHdr
+    magic:   u32
+    kind:    u16
+    flags:   u16
+    turn_id: u32
+    seq:     u32
+end
+
+struct AgentState
+    provider:          u32
+    has_netd:          u32
+    http_ipv4_be:      u32
+    http_port:         u32
+    model_len:         u32
+    turn_active:       u32
+    active_turn_id:    u32
+    turn_seq:          u32
+    waiting_tool:      u32
+    canceled:          u32
+    http_active:       u32
+    http_got_delta:    u32
+    mock_mode:         u32
+    mock_step:         u32
+    tool_preview_len:  u32
+    asst_accum_len:    u32
+    ctx_count:         u32
+    ctx_arena_used:    u32
+    ctx_compact_count: u32
+    tx_head:           u32
+    tx_tail:           u32
+    tx_count:          u32
+    want_net_connect:  u32
+    want_net_abort:    u32
+    want_timer_cancel: u32
+    pad0:              u32
+    want_timer_ms:     u64
+    http_req_len:      u64
+    ctx_entries_ptr:   u64
+    ctx_arena_ptr:     u64
+    tx_slots_ptr:      u64
+    tx_lens_ptr:       u64
+    http_req_ptr:      u64
+    scratch_ptr:       u64
+end
+
+region text
+
+    // ---- Low-level Byte Helpers ----
+
+    function ac_tolower(b: u8): u8
+        if b >= 65 then
+            if b <= 90 then
+                return b + 32
+            end
+        end
+        return b
+    end
+
+    function ac_memcpy(dst: *u8, src: *u8, n: u64): u64
+        local i: u64 = 0
+        while i < n do
+            dst[i] = src[i]
+            i = i + 1
+        end
+        return n
+    end
+
+    function ac_buf_push_byte(dst: *u8, pos: u64, cap: u64, ch: u8): u64
+        if pos < cap then
+            dst[pos] = ch
+            return pos + 1
+        end
+        return pos
+    end
+
+    function ac_buf_push_slice(dst: *u8, pos: u64, cap: u64, src: *u8, n: u64): u64
+        local i: u64 = 0
+        local p: u64 = pos
+        while i < n do
+            if p >= cap then
+                break
+            end
+            dst[p] = src[i]
+            p = p + 1
+            i = i + 1
+        end
+        return p
+    end
+
+    // Unsigned integer division by 10 (portable, zero-dependency)
+    function ac_udiv10(n: u64): u64
+        local q: u64 = (n >> 1) + (n >> 2)
+        q = q + (q >> 4)
+        q = q + (q >> 8)
+        q = q + (q >> 16)
+        q = q + (q >> 32)
+        q = q >> 3
+        local r: u64 = n - (((q << 2) + q) << 1)
+        if r >= 10 then
+            q = q + 1
+        end
+        return q
+    end
+
+    // Append unsigned decimal u64 to buffer
+    function ac_buf_push_u64(dst: *u8, pos: u64, cap: u64, val: u64): u64
+        if val == 0 then
+            return ac_buf_push_byte(dst, pos, cap, 48)
+        end
+        local tmp: u64 = val
+        local start: u64 = pos
+        local p: u64 = pos
+        while tmp > 0 do
+            local q: u64 = ac_udiv10(tmp)
+            local rem: u64 = tmp - (q * 10)
+            p = ac_buf_push_byte(dst, p, cap, (48 + rem) as u8)
+            tmp = q
+        end
+        // Reverse written digits in-place
+        local lo: u64 = start
+        local hi: u64 = p - 1
+        while lo < hi do
+            local a: u8 = dst[lo]
+            local b: u8 = dst[hi]
+            dst[lo] = b
+            dst[hi] = a
+            lo = lo + 1
+            hi = hi - 1
+        end
+        return p
+    end
+
+    // Append RFC 8259 JSON-escaped string contents (without surrounding quotes)
+    function ac_buf_push_json_esc(dst: *u8, pos: u64, cap: u64, src: *u8, n: u64): u64
+        local i: u64 = 0
+        local p: u64 = pos
+        while i < n do
+            local c: u8 = src[i]
+            if c == 34 then
+                p = ac_buf_push_byte(dst, p, cap, 92)
+                p = ac_buf_push_byte(dst, p, cap, 34)
+            elseif c == 92 then
+                p = ac_buf_push_byte(dst, p, cap, 92)
+                p = ac_buf_push_byte(dst, p, cap, 92)
+            elseif c == 10 then
+                p = ac_buf_push_byte(dst, p, cap, 92)
+                p = ac_buf_push_byte(dst, p, cap, 110)
+            elseif c == 13 then
+                p = ac_buf_push_byte(dst, p, cap, 92)
+                p = ac_buf_push_byte(dst, p, cap, 114)
+            elseif c == 9 then
+                p = ac_buf_push_byte(dst, p, cap, 92)
+                p = ac_buf_push_byte(dst, p, cap, 116)
+            elseif c < 32 then
+                // skip other control chars
+            else
+                p = ac_buf_push_byte(dst, p, cap, c)
+            end
+            i = i + 1
+        end
+        return p
+    end
+
+    // Case-insensitive substring search for up to 8-byte ASCII pattern packed little-endian in pat
+    function ac_contains_packed(buf: *u8, len: u64, pat: u64, plen: u64): u32
+        if len < plen then
+            return 0
+        end
+        local i: u64 = 0
+        while i + plen <= len do
+            local ok: u32 = 1
+            local k: u64 = 0
+            local cur: u64 = pat
+            while k < plen do
+                local want: u8 = (cur & 255) as u8
+                if ac_tolower(buf[i + k]) ~= want then
+                    ok = 0
+                    break
+                end
+                k = k + 1
+                cur = cur >> 8
+            end
+            if ok == 1 then
+                return 1
+            end
+            i = i + 1
+        end
+        return 0
+    end
+
+    // ---- Initialization ----
+
+    function agent_init(st: *AgentState, has_netd: u32, entries_p: *u8, arena_p: *u8, tx_p: *u8, tx_lens_p: *u8): u64
+        st.provider = PROVIDER_MOCK
+        st.has_netd = has_netd
+        st.http_ipv4_be = 0x0202000a // 10.0.2.2 in network byte order (LE u32)
+        st.http_port = 8080
+        st.turn_active = 0
+        st.active_turn_id = 0
+        st.turn_seq = 0
+        st.waiting_tool = 0
+        st.canceled = 0
+        st.http_active = 0
+        st.http_got_delta = 0
+        st.mock_mode = MOCK_NONE
+        st.mock_step = 0
+        st.tool_preview_len = 0
+        st.asst_accum_len = 0
+        st.ctx_count = 0
+        st.ctx_arena_used = 0
+        st.ctx_compact_count = 0
+        st.tx_head = 0
+        st.tx_tail = 0
+        st.tx_count = 0
+        st.want_net_connect = 0
+        st.want_net_abort = 0
+        st.want_timer_cancel = 0
+        st.pad0 = 0
+        st.want_timer_ms = 0
+        st.http_req_len = 0
+        st.ctx_entries_ptr = entries_p as u64
+        st.ctx_arena_ptr = arena_p as u64
+        st.tx_slots_ptr = tx_p as u64
+        st.tx_lens_ptr = tx_lens_p as u64
+        return 0
+    end
+
+    function agent_init_bufs(st: *AgentState, http_req_p: *u8, scratch_p: *u8): u64
+        st.http_req_ptr = http_req_p as u64
+        st.scratch_ptr = scratch_p as u64
+        // Default model: "gpt-4o-mini" (11 bytes)
+        local mb: *u8 = scratch_p
+        mb[0] = 103  // g
+        mb[1] = 112  // p
+        mb[2] = 116  // t
+        mb[3] = 45   // -
+        mb[4] = 52   // 4
+        mb[5] = 111  // o
+        mb[6] = 45   // -
+        mb[7] = 109  // m
+        mb[8] = 105  // i
+        mb[9] = 110  // n
+        mb[10] = 105 // i
+        st.model_len = 11
+        return 0
+    end
+
+    // ---- Outbox Frame Queue ----
+
+    function agent_emit_frame(st: *AgentState, kind: u16, turn_id: u32, pay_ptr: *u8, pay_len: u64): u32
+        if st.tx_count >= TX_SLOTS then
+            return 0
+        end
+        local clamped: u64 = pay_len
+        if clamped > AGENT_MAX_PAYLOAD then
+            clamped = AGENT_MAX_PAYLOAD
+        end
+        local slot: u32 = st.tx_tail
+        local dst_addr: u64 = st.tx_slots_ptr + ((slot as u64) * TX_SLOT_STRIDE)
+        local hdr: *AgentFrameHdr = dst_addr as *AgentFrameHdr
+        hdr.magic = AGENT_PROTO_MAGIC
+        hdr.kind = kind
+        hdr.flags = 0
+        hdr.turn_id = turn_id
+        hdr.seq = st.turn_seq
+        st.turn_seq = st.turn_seq + 1
+
+        if clamped > 0 then
+            local dst_pay: *u8 = (dst_addr + AGENT_FRAME_HDR_SIZE) as *u8
+            ac_memcpy(dst_pay, pay_ptr, clamped)
+        end
+
+        local lens: *u64 = st.tx_lens_ptr as *u64
+        lens[slot] = AGENT_FRAME_HDR_SIZE + clamped
+
+        local next_tail: u32 = slot + 1
+        if next_tail >= TX_SLOTS then
+            next_tail = 0
+        end
+        st.tx_tail = next_tail
+        st.tx_count = st.tx_count + 1
+        return 1
+    end
+
+    // Pop next outbound frame for spine to send on H_SHELL_CHAN.
+    // Returns (ptr, len); (0, 0) if empty.
+    function agent_pop_tx_frame(st: *AgentState): (u64, u64)
+        if st.tx_count == 0 then
+            return 0, 0
+        end
+        local slot: u32 = st.tx_head
+        local ptr: u64 = st.tx_slots_ptr + ((slot as u64) * TX_SLOT_STRIDE)
+        local lens: *u64 = st.tx_lens_ptr as *u64
+        local flen: u64 = lens[slot]
+
+        local next_head: u32 = slot + 1
+        if next_head >= TX_SLOTS then
+            next_head = 0
+        end
+        st.tx_head = next_head
+        st.tx_count = st.tx_count - 1
+        return ptr, flen
+    end
+
+    // ---- Conversation Context Ring Manager (32 turns, 64 KiB, 75% auto-compaction) ----
+
+    // Write compaction disclosure marker into dst[0..43)
+    function ctx_write_disclosure(dst: *u8): u32
+        // "[context compacted: older turns summarized]" (43 bytes)
+        dst[0] = 91   // [
+        dst[1] = 99   // c
+        dst[2] = 111  // o
+        dst[3] = 110  // n
+        dst[4] = 116  // t
+        dst[5] = 101  // e
+        dst[6] = 120  // x
+        dst[7] = 116  // t
+        dst[8] = 32   //
+        dst[9] = 99   // c
+        dst[10] = 111 // o
+        dst[11] = 109 // m
+        dst[12] = 112 // p
+        dst[13] = 97  // a
+        dst[14] = 99  // c
+        dst[15] = 116 // t
+        dst[16] = 101 // e
+        dst[17] = 100 // d
+        dst[18] = 58  // :
+        dst[19] = 32  //
+        dst[20] = 111 // o
+        dst[21] = 108 // l
+        dst[22] = 100 // d
+        dst[23] = 101 // e
+        dst[24] = 114 // r
+        dst[25] = 32  //
+        dst[26] = 116 // t
+        dst[27] = 117 // u
+        dst[28] = 114 // r
+        dst[29] = 110 // n
+        dst[30] = 115 // s
+        dst[31] = 32  //
+        dst[32] = 115 // s
+        dst[33] = 117 // u
+        dst[34] = 109 // m
+        dst[35] = 109 // m
+        dst[36] = 97  // a
+        dst[37] = 114 // r
+        dst[38] = 105 // i
+        dst[39] = 122 // z
+        dst[40] = 101 // e
+        dst[41] = 100 // d
+        dst[42] = 93  // ]
+        return 43
+    end
+
+    // Compact context ring: keep newest up to 8 entries fitting within 16 KiB,
+    // prepend disclosure marker at slot 0, update arena_used & compact_count.
+    function ctx_compact(st: *AgentState): u32
+        local cnt: u32 = st.ctx_count
+        local keep_max: u32 = 8
+        local keep_start: u32 = 0
+        if cnt > keep_max then
+            keep_start = cnt - keep_max
+        end
+
+        // Ensure retained entries fit in HTTP_REQ_CAP (16 KiB) staging buffer
+        local total_keep_bytes: u32 = 0
+        local idx: u32 = cnt
+        local final_start: u32 = cnt
+        while idx > keep_start do
+            idx = idx - 1
+            local e_addr: u64 = st.ctx_entries_ptr + ((idx as u64) * CTX_ENTRY_SIZE)
+            local ent: *ContextEntry = e_addr as *ContextEntry
+            if total_keep_bytes + ent.len > 15360 then
+                break
+            end
+            total_keep_bytes = total_keep_bytes + ent.len
+            final_start = idx
+        end
+
+        // Stage retained bytes into http_req_ptr (safe scratch: compaction happens before request build)
+        local stage: *u8 = st.http_req_ptr as *u8
+        local arena: *u8 = st.ctx_arena_ptr as *u8
+        local stage_pos: u32 = 0
+        local k: u32 = final_start
+        while k < cnt do
+            local e2_addr: u64 = st.ctx_entries_ptr + ((k as u64) * CTX_ENTRY_SIZE)
+            local ent2: *ContextEntry = e2_addr as *ContextEntry
+            local src_p: *u8 = (st.ctx_arena_ptr + (ent2.off as u64)) as *u8
+            local dst_p: *u8 = (st.http_req_ptr + (stage_pos as u64)) as *u8
+            ac_memcpy(dst_p, src_p, ent2.len as u64)
+            stage_pos = stage_pos + ent2.len
+            k = k + 1
+        end
+
+        // Write disclosure marker at arena[0..43) and slot 0
+        local dlen: u32 = ctx_write_disclosure(arena)
+        local slot0: *ContextEntry = st.ctx_entries_ptr as *ContextEntry
+        slot0.role = ROLE_SYSTEM
+        slot0.pad0 = 0
+        slot0.pad1 = 0
+        slot0.turn_id = 0
+        slot0.off = 0
+        slot0.len = dlen
+
+        // Copy staged retained entries into arena[dlen..] and slots[1..]
+        local new_cnt: u32 = 1
+        local new_used: u32 = dlen
+        local st_off: u32 = 0
+        local r: u32 = final_start
+        while r < cnt do
+            local src_e_addr: u64 = st.ctx_entries_ptr + ((r as u64) * CTX_ENTRY_SIZE)
+            local src_e: *ContextEntry = src_e_addr as *ContextEntry
+            local s_role: u8 = src_e.role
+            local s_tid: u32 = src_e.turn_id
+            local s_len: u32 = src_e.len
+
+            local dst_e_addr: u64 = st.ctx_entries_ptr + ((new_cnt as u64) * CTX_ENTRY_SIZE)
+            local dst_e: *ContextEntry = dst_e_addr as *ContextEntry
+            dst_e.role = s_role
+            dst_e.pad0 = 0
+            dst_e.pad1 = 0
+            dst_e.turn_id = s_tid
+            dst_e.off = new_used
+            dst_e.len = s_len
+
+            local a_dst: *u8 = (st.ctx_arena_ptr + (new_used as u64)) as *u8
+            local s_src: *u8 = (st.http_req_ptr + (st_off as u64)) as *u8
+            ac_memcpy(a_dst, s_src, s_len as u64)
+
+            new_used = new_used + s_len
+            st_off = st_off + s_len
+            new_cnt = new_cnt + 1
+            r = r + 1
+        end
+
+        st.ctx_count = new_cnt
+        st.ctx_arena_used = new_used
+        st.ctx_compact_count = st.ctx_compact_count + 1
+        return new_cnt
+    end
+
+    // Append message to bounded context ring; auto-compacts if >= 75% full!
+    function ctx_append(st: *AgentState, role: u8, turn_id: u32, ptr: *u8, len: u32): u32
+        local clamped: u32 = len
+        if clamped > 8192 then
+            clamped = 8192
+        end
+
+        // Trigger automatic compaction when > 75% byte capacity OR >= 75% entry capacity
+        if (st.ctx_arena_used + clamped) > CTX_COMPACT_BYTES then
+            ctx_compact(st)
+        elseif st.ctx_count >= CTX_COMPACT_ENTRIES then
+            ctx_compact(st)
+        end
+
+        // Safety clamp if still full
+        if st.ctx_count >= CTX_MAX_ENTRIES then
+            ctx_compact(st)
+        end
+        if (st.ctx_arena_used + clamped) > CTX_ARENA_CAP then
+            clamped = CTX_ARENA_CAP - st.ctx_arena_used
+        end
+
+        local idx: u32 = st.ctx_count
+        local e_addr: u64 = st.ctx_entries_ptr + ((idx as u64) * CTX_ENTRY_SIZE)
+        local ent: *ContextEntry = e_addr as *ContextEntry
+        ent.role = role
+        ent.pad0 = 0
+        ent.pad1 = 0
+        ent.turn_id = turn_id
+        ent.off = st.ctx_arena_used
+        ent.len = clamped
+
+        if clamped > 0 then
+            local dst_p: *u8 = (st.ctx_arena_ptr + (st.ctx_arena_used as u64)) as *u8
+            ac_memcpy(dst_p, ptr, clamped as u64)
+        end
+
+        st.ctx_arena_used = st.ctx_arena_used + clamped
+        st.ctx_count = idx + 1
+        return st.ctx_count
+    end
+
+    // ---- Config Parsing (AGENT_MSG_SET_CONFIG) ----
+
+    // Parse dotted IPv4 string "A.B.C.D" into network byte order LE u32 (A | B<<8 | C<<16 | D<<24)
+    function ac_parse_ipv4_be(buf: *u8, len: u64): u32
+        local oct: u32 = 0
+        local val: u32 = 0
+        local res: u32 = 0
+        local i: u64 = 0
+        local has_dig: u32 = 0
+        while i < len do
+            local c: u8 = buf[i]
+            if c >= 48 then
+                if c <= 57 then
+                    val = (val * 10) + ((c - 48) as u32)
+                    if val > 255 then return 0 end
+                    has_dig = 1
+                else
+                    break
+                end
+            elseif c == 46 then
+                if has_dig == 0 then return 0 end
+                if oct == 0 then
+                    res = res | val
+                elseif oct == 1 then
+                    res = res | (val << 8)
+                elseif oct == 2 then
+                    res = res | (val << 16)
+                else
+                    return 0
+                end
+                oct = oct + 1
+                val = 0
+                has_dig = 0
+            else
+                break
+            end
+            i = i + 1
+        end
+        if oct ~= 3 then return 0 end
+        if has_dig == 0 then return 0 end
+        res = res | (val << 24)
+        return res
+    end
+
+    // Simple JSON key lookup for config payload: matches first 4 bytes of key packed in k4 + exact klen
+    function ac_find_cfg_key(buf: *u8, len: u64, k4: u64, klen: u64): i64
+        local c0: u8 = (k4 & 255) as u8
+        local c1: u8 = ((k4 >> 8) & 255) as u8
+        local c2: u8 = ((k4 >> 16) & 255) as u8
+        local c3: u8 = ((k4 >> 24) & 255) as u8
+        local i: u64 = 0
+        while i + klen + 3 <= len do
+            if buf[i] == 34 then
+                if buf[i + 1] == c0 then
+                    if buf[i + 2] == c1 then
+                        if buf[i + 3] == c2 then
+                            if buf[i + 4] == c3 then
+                                if buf[i + 1 + klen] == 34 then
+                                    local j: u64 = i + 2 + klen
+                                    while j < len do
+                                        if buf[j] == 58 then
+                                            j = j + 1
+                                            while j < len do
+                                                if buf[j] ~= 32 then
+                                                    return j as i64
+                                                end
+                                                j = j + 1
+                                            end
+                                            return -1
+                                        end
+                                        j = j + 1
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            i = i + 1
+        end
+        return -1
+    end
+
+    function agent_handle_config(st: *AgentState, pay: *u8, plen: u64): u32
+        // 1. "provider": "http" or "mock" (8 chars: "prov" = 0x766f7270)
+        local pv: i64 = ac_find_cfg_key(pay, plen, 0x766f7270, 8)
+        if pv >= 0 then
+            local p_off: u64 = pv as u64
+            if p_off + 5 < plen then
+                if pay[p_off] == 34 then
+                    if pay[p_off + 1] == 104 then // 'h' -> http
+                        st.provider = PROVIDER_HTTP
+                    elseif pay[p_off + 1] == 109 then // 'm' -> mock
+                        st.provider = PROVIDER_MOCK
+                    end
+                end
+            end
+        end
+
+        // 2. "host": "10.0.2.2" (4 chars: "host" = 0x74736f68)
+        local hv: i64 = ac_find_cfg_key(pay, plen, 0x74736f68, 4)
+        if hv >= 0 then
+            local h_off: u64 = hv as u64
+            if h_off + 2 < plen then
+                if pay[h_off] == 34 then
+                    local hs: u64 = h_off + 1
+                    local he: u64 = hs
+                    while he < plen do
+                        if pay[he] == 34 then break end
+                        he = he + 1
+                    end
+                    local ip: u32 = ac_parse_ipv4_be(((pay as u64) + hs) as *u8, he - hs)
+                    if ip ~= 0 then
+                        st.http_ipv4_be = ip
+                    end
+                end
+            end
+        end
+
+        // 3. "port": 8080 (4 chars: "port" = 0x74726f70)
+        local ptv: i64 = ac_find_cfg_key(pay, plen, 0x74726f70, 4)
+        if ptv >= 0 then
+            local po: u64 = ptv as u64
+            local port_v: u32 = 0
+            local any_d: u32 = 0
+            while po < plen do
+                local dc: u8 = pay[po]
+                if dc >= 48 then
+                    if dc <= 57 then
+                        port_v = (port_v * 10) + ((dc - 48) as u32)
+                        any_d = 1
+                    else
+                        break
+                    end
+                else
+                    break
+                end
+                po = po + 1
+            end
+            if any_d == 1 then
+                if port_v > 0 then
+                    if port_v <= 65535 then
+                        st.http_port = port_v
+                    end
+                end
+            end
+        end
+
+        // 4. "model": "..." (5 chars: "mode" = 0x65646f6d)
+        local mv: i64 = ac_find_cfg_key(pay, plen, 0x65646f6d, 5)
+        if mv >= 0 then
+            local m_off: u64 = mv as u64
+            if m_off + 2 < plen then
+                if pay[m_off] == 34 then
+                    local ms: u64 = m_off + 1
+                    local me: u64 = ms
+                    while me < plen do
+                        if pay[me] == 34 then break end
+                        me = me + 1
+                    end
+                    local mlen: u64 = me - ms
+                    if mlen > 0 then
+                        if mlen > SCR_MODEL_CAP then
+                            mlen = SCR_MODEL_CAP
+                        end
+                        ac_memcpy((st.scratch_ptr + SCR_MODEL_OFF) as *u8, ((pay as u64) + ms) as *u8, mlen)
+                        st.model_len = mlen as u32
+                    end
+                end
+            end
+        end
+        return 1
+    end
+
+    // ---- Mock Provider Engine ----
+
+    function agent_emit_mock_tool(st: *AgentState, mode: u32): u32
+        // Write deterministic tool-call JSON into scratch[SCR_ASST_OFF..] and emit AGENT_MSG_TOOL_CALL
+        local buf: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+        local n: u64 = 0
+        if mode == MOCK_PANE then
+            // {"id":"t1","name":"pane.snapshot","args":{"pane":0}} (52 B)
+            buf[0] = 123  buf[1] = 34   buf[2] = 105  buf[3] = 100  buf[4] = 34   buf[5] = 58
+            buf[6] = 34   buf[7] = 116  buf[8] = 49   buf[9] = 34   buf[10] = 44  buf[11] = 34
+            buf[12] = 110 buf[13] = 97  buf[14] = 109 buf[15] = 101 buf[16] = 34  buf[17] = 58
+            buf[18] = 34  buf[19] = 112 buf[20] = 97  buf[21] = 110 buf[22] = 101 buf[23] = 46
+            buf[24] = 115 buf[25] = 110 buf[26] = 97  buf[27] = 112 buf[28] = 115 buf[29] = 104
+            buf[30] = 111 buf[31] = 116 buf[32] = 34  buf[33] = 44  buf[34] = 34  buf[35] = 97
+            buf[36] = 114 buf[37] = 103 buf[38] = 115 buf[39] = 34  buf[40] = 58  buf[41] = 123
+            buf[42] = 34  buf[43] = 112 buf[44] = 97  buf[45] = 110 buf[46] = 101 buf[47] = 34
+            buf[48] = 58  buf[49] = 48  buf[50] = 125 buf[51] = 125
+            n = 52
+        elseif mode == MOCK_READ then
+            // {"id":"t2","name":"fs.read","args":{"path":"init.lua"}} (55 B)
+            buf[0] = 123  buf[1] = 34   buf[2] = 105  buf[3] = 100  buf[4] = 34   buf[5] = 58
+            buf[6] = 34   buf[7] = 116  buf[8] = 50   buf[9] = 34   buf[10] = 44  buf[11] = 34
+            buf[12] = 110 buf[13] = 97  buf[14] = 109 buf[15] = 101 buf[16] = 34  buf[17] = 58
+            buf[18] = 34  buf[19] = 102 buf[20] = 115 buf[21] = 46  buf[22] = 114 buf[23] = 101
+            buf[24] = 97  buf[25] = 100 buf[26] = 34  buf[27] = 44  buf[28] = 34  buf[29] = 97
+            buf[30] = 114 buf[31] = 103 buf[32] = 115 buf[33] = 34  buf[34] = 58  buf[35] = 123
+            buf[36] = 34  buf[37] = 112 buf[38] = 97  buf[39] = 116 buf[40] = 104 buf[41] = 34
+            buf[42] = 58  buf[43] = 34  buf[44] = 105 buf[45] = 110 buf[46] = 105 buf[47] = 116
+            buf[48] = 46  buf[49] = 108 buf[50] = 117 buf[51] = 97  buf[52] = 34  buf[53] = 125
+            buf[54] = 125
+            n = 55
+        else
+            // {"id":"t3","name":"fs.apply","args":{"path":"note.txt","content":"hello from kahlua ai\n"}} (90 B)
+            buf[0] = 123  buf[1] = 34   buf[2] = 105  buf[3] = 100  buf[4] = 34   buf[5] = 58
+            buf[6] = 34   buf[7] = 116  buf[8] = 51   buf[9] = 34   buf[10] = 44  buf[11] = 34
+            buf[12] = 110 buf[13] = 97  buf[14] = 109 buf[15] = 101 buf[16] = 34  buf[17] = 58
+            buf[18] = 34  buf[19] = 102 buf[20] = 115 buf[21] = 46  buf[22] = 97  buf[23] = 112
+            buf[24] = 112 buf[25] = 108 buf[26] = 121 buf[27] = 34  buf[28] = 44  buf[29] = 34
+            buf[30] = 97  buf[31] = 114 buf[32] = 103 buf[33] = 115 buf[34] = 34  buf[35] = 58
+            buf[36] = 123 buf[37] = 34  buf[38] = 112 buf[39] = 97  buf[40] = 116 buf[41] = 104
+            buf[42] = 34  buf[43] = 58  buf[44] = 34  buf[45] = 110 buf[46] = 111 buf[47] = 116
+            buf[48] = 101 buf[49] = 46  buf[50] = 116 buf[51] = 120 buf[52] = 116 buf[53] = 34
+            buf[54] = 44  buf[55] = 34  buf[56] = 99  buf[57] = 111 buf[58] = 110 buf[59] = 116
+            buf[60] = 101 buf[61] = 110 buf[62] = 116 buf[63] = 34  buf[64] = 58  buf[65] = 34
+            buf[66] = 104 buf[67] = 101 buf[68] = 108 buf[69] = 108 buf[70] = 111 buf[71] = 32
+            buf[72] = 102 buf[73] = 114 buf[74] = 111 buf[75] = 109 buf[76] = 32  buf[77] = 107
+            buf[78] = 97  buf[79] = 104 buf[80] = 108 buf[81] = 117 buf[82] = 97  buf[83] = 32
+            buf[84] = 97  buf[85] = 105 buf[86] = 92  buf[87] = 110 buf[88] = 34  buf[89] = 125
+            buf[90] = 125
+            n = 91
+        end
+        ctx_append(st, ROLE_TOOL_CALL, st.active_turn_id, buf, n as u32)
+        agent_emit_frame(st, AGENT_MSG_TOOL_CALL, st.active_turn_id, buf, n)
+        st.waiting_tool = 1
+        return 1
+    end
+
+    function agent_start_mock_turn(st: *AgentState, prompt: *u8, plen: u64): u32
+        // Route prompt to deterministic mock script (little-endian packed ASCII)
+        if ac_contains_packed(prompt, plen, 0x656e6170, 4) == 1 then // "pane"
+            st.mock_mode = MOCK_PANE
+            st.mock_step = 0
+            return agent_emit_mock_tool(st, MOCK_PANE)
+        elseif ac_contains_packed(prompt, plen, 0x6e6565726373, 6) == 1 then // "screen"
+            st.mock_mode = MOCK_PANE
+            st.mock_step = 0
+            return agent_emit_mock_tool(st, MOCK_PANE)
+        elseif ac_contains_packed(prompt, plen, 0x64616572, 4) == 1 then // "read"
+            st.mock_mode = MOCK_READ
+            st.mock_step = 0
+            return agent_emit_mock_tool(st, MOCK_READ)
+        elseif ac_contains_packed(prompt, plen, 0x656c6966, 4) == 1 then // "file"
+            st.mock_mode = MOCK_READ
+            st.mock_step = 0
+            return agent_emit_mock_tool(st, MOCK_READ)
+        elseif ac_contains_packed(prompt, plen, 0x74696465, 4) == 1 then // "edit"
+            st.mock_mode = MOCK_EDIT
+            st.mock_step = 0
+            return agent_emit_mock_tool(st, MOCK_EDIT)
+        elseif ac_contains_packed(prompt, plen, 0x6574697277, 5) == 1 then // "write"
+            st.mock_mode = MOCK_EDIT
+            st.mock_step = 0
+            return agent_emit_mock_tool(st, MOCK_EDIT)
+        end
+
+        // Default multi-chunk chat response (3 TEXT_DELTA chunks + TURN_DONE via timer ticks)
+        st.mock_mode = MOCK_CHAT
+        st.mock_step = 1
+        st.want_timer_ms = 5
+        return 1
+    end
+
+    // Append one OpenAI tool schema object: {"type":"function","function":{"name":"<name>","parameters":{"type":"object"}}}
+    function ac_push_tool_schema(dst: *u8, pos: u64, cap: u64, name: *u8, nlen: u64): u64
+        local p: u64 = pos
+        // {"type":"function","function":{"name":" (39 B)
+        if p + 40 < cap then
+            dst[p] = 123    dst[p+1] = 34   dst[p+2] = 116  dst[p+3] = 121  dst[p+4] = 112
+            dst[p+5] = 101  dst[p+6] = 34   dst[p+7] = 58   dst[p+8] = 34   dst[p+9] = 102
+            dst[p+10] = 117 dst[p+11] = 110 dst[p+12] = 99  dst[p+13] = 116 dst[p+14] = 105
+            dst[p+15] = 111 dst[p+16] = 110 dst[p+17] = 34  dst[p+18] = 44  dst[p+19] = 34
+            dst[p+20] = 102 dst[p+21] = 117 dst[p+22] = 110 dst[p+23] = 99  dst[p+24] = 116
+            dst[p+25] = 105 dst[p+26] = 111 dst[p+27] = 110 dst[p+28] = 34  dst[p+29] = 58
+            dst[p+30] = 123 dst[p+31] = 34  dst[p+32] = 110 dst[p+33] = 97  dst[p+34] = 109
+            dst[p+35] = 101 dst[p+36] = 34  dst[p+37] = 58  dst[p+38] = 34
+            p = p + 39
+        end
+        p = ac_buf_push_slice(dst, p, cap, name, nlen)
+        // ","parameters":{"type":"object"}}} (34 B)
+        if p + 35 < cap then
+            dst[p] = 34     dst[p+1] = 44   dst[p+2] = 34   dst[p+3] = 112  dst[p+4] = 97
+            dst[p+5] = 114  dst[p+6] = 97   dst[p+7] = 109  dst[p+8] = 101  dst[p+9] = 116
+            dst[p+10] = 101 dst[p+11] = 114 dst[p+12] = 115 dst[p+13] = 34  dst[p+14] = 58
+            dst[p+15] = 123 dst[p+16] = 34  dst[p+17] = 116 dst[p+18] = 121 dst[p+19] = 112
+            dst[p+20] = 101 dst[p+21] = 34  dst[p+22] = 58  dst[p+23] = 34  dst[p+24] = 111
+            dst[p+25] = 98  dst[p+26] = 106 dst[p+27] = 101 dst[p+28] = 99  dst[p+29] = 116
+            dst[p+30] = 34  dst[p+31] = 125 dst[p+32] = 125 dst[p+33] = 125
+            p = p + 34
+        end
+        return p
+    end
+
+    // ---- HTTP/1.1 + OpenAI JSON Request Builder ----
+
+    function agent_build_http_req(st: *AgentState): u64
+        // First build JSON body in http_req_ptr + 512, then prepend HTTP/1.1 headers with exact Content-Length!
+        local req: *u8 = st.http_req_ptr as *u8
+        local body: *u8 = (st.http_req_ptr + 512) as *u8
+        local bcap: u64 = HTTP_REQ_CAP - 512
+        local bp: u64 = 0
+
+        // {"model":"
+        body[0] = 123 body[1] = 34  body[2] = 109 body[3] = 111 body[4] = 100
+        body[5] = 101 body[6] = 108 body[7] = 34  body[8] = 58  body[9] = 34
+        bp = 10
+        bp = ac_buf_push_slice(body, bp, bcap, (st.scratch_ptr + SCR_MODEL_OFF) as *u8, st.model_len as u64)
+
+        // ","stream":true,"messages":[
+        if bp + 28 < bcap then
+            body[bp] = 34      body[bp + 1] = 44  body[bp + 2] = 34  body[bp + 3] = 115
+            body[bp + 4] = 116 body[bp + 5] = 114 body[bp + 6] = 101 body[bp + 7] = 97
+            body[bp + 8] = 109 body[bp + 9] = 34  body[bp + 10] = 58 body[bp + 11] = 116
+            body[bp + 12] = 114 body[bp + 13] = 117 body[bp + 14] = 101 body[bp + 15] = 44
+            body[bp + 16] = 34 body[bp + 17] = 109 body[bp + 18] = 101 body[bp + 19] = 115
+            body[bp + 20] = 115 body[bp + 21] = 97 body[bp + 22] = 103 body[bp + 23] = 101
+            body[bp + 24] = 115 body[bp + 25] = 34 body[bp + 26] = 58 body[bp + 27] = 91
+            bp = bp + 28
+        end
+
+        // Serialize context ring entries as OpenAI chat messages
+        local ci: u32 = 0
+        local cnt: u32 = st.ctx_count
+        while ci < cnt do
+            if ci > 0 then
+                bp = ac_buf_push_byte(body, bp, bcap, 44) // ,
+            end
+            local ea: u64 = st.ctx_entries_ptr + ((ci as u64) * CTX_ENTRY_SIZE)
+            local ent: *ContextEntry = ea as *ContextEntry
+            local erole: u8 = ent.role
+
+            // {"role":"
+            if bp + 9 < bcap then
+                body[bp] = 123    body[bp + 1] = 34 body[bp + 2] = 114 body[bp + 3] = 111
+                body[bp + 4] = 108 body[bp + 5] = 101 body[bp + 6] = 34 body[bp + 7] = 58
+                body[bp + 8] = 34
+                bp = bp + 9
+            end
+            if erole == ROLE_USER then
+                // user
+                bp = ac_buf_push_byte(body, bp, bcap, 117)
+                bp = ac_buf_push_byte(body, bp, bcap, 115)
+                bp = ac_buf_push_byte(body, bp, bcap, 101)
+                bp = ac_buf_push_byte(body, bp, bcap, 114)
+            elseif erole == ROLE_SYSTEM then
+                // system
+                bp = ac_buf_push_byte(body, bp, bcap, 115)
+                bp = ac_buf_push_byte(body, bp, bcap, 121)
+                bp = ac_buf_push_byte(body, bp, bcap, 115)
+                bp = ac_buf_push_byte(body, bp, bcap, 116)
+                bp = ac_buf_push_byte(body, bp, bcap, 101)
+                bp = ac_buf_push_byte(body, bp, bcap, 109)
+            elseif erole == ROLE_TOOL_RESULT then
+                // user (compatible with all OpenAI-like endpoints even without tool_call_id)
+                bp = ac_buf_push_byte(body, bp, bcap, 117)
+                bp = ac_buf_push_byte(body, bp, bcap, 115)
+                bp = ac_buf_push_byte(body, bp, bcap, 101)
+                bp = ac_buf_push_byte(body, bp, bcap, 114)
+            else
+                // assistant
+                bp = ac_buf_push_byte(body, bp, bcap, 97)
+                bp = ac_buf_push_byte(body, bp, bcap, 115)
+                bp = ac_buf_push_byte(body, bp, bcap, 115)
+                bp = ac_buf_push_byte(body, bp, bcap, 105)
+                bp = ac_buf_push_byte(body, bp, bcap, 115)
+                bp = ac_buf_push_byte(body, bp, bcap, 116)
+                bp = ac_buf_push_byte(body, bp, bcap, 97)
+                bp = ac_buf_push_byte(body, bp, bcap, 110)
+                bp = ac_buf_push_byte(body, bp, bcap, 116)
+            end
+
+            // ","content":"
+            if bp + 13 < bcap then
+                body[bp] = 34     body[bp + 1] = 44  body[bp + 2] = 34  body[bp + 3] = 99
+                body[bp + 4] = 111 body[bp + 5] = 110 body[bp + 6] = 116 body[bp + 7] = 101
+                body[bp + 8] = 110 body[bp + 9] = 116 body[bp + 10] = 34 body[bp + 11] = 58
+                body[bp + 12] = 34
+                bp = bp + 13
+            end
+            local msg_p: *u8 = (st.ctx_arena_ptr + (ent.off as u64)) as *u8
+            bp = ac_buf_push_json_esc(body, bp, bcap, msg_p, ent.len as u64)
+
+            // "}
+            bp = ac_buf_push_byte(body, bp, bcap, 34)
+            bp = ac_buf_push_byte(body, bp, bcap, 125)
+            ci = ci + 1
+        end
+
+        // ],"tools":[
+        if bp + 12 < bcap then
+            body[bp] = 93     body[bp+1] = 44  body[bp+2] = 34  body[bp+3] = 116
+            body[bp+4] = 111  body[bp+5] = 111 body[bp+6] = 108 body[bp+7] = 115
+            body[bp+8] = 34   body[bp+9] = 58  body[bp+10] = 91
+            bp = bp + 11
+        end
+        local tnb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+        // "pane.snapshot" (13 B)
+        tnb[0] = 112 tnb[1] = 97  tnb[2] = 110 tnb[3] = 101 tnb[4] = 46
+        tnb[5] = 115 tnb[6] = 110 tnb[7] = 97  tnb[8] = 112 tnb[9] = 115
+        tnb[10] = 104 tnb[11] = 111 tnb[12] = 116
+        bp = ac_push_tool_schema(body, bp, bcap, tnb, 13)
+        bp = ac_buf_push_byte(body, bp, bcap, 44) // ,
+        // "fs.read" (7 B)
+        tnb[0] = 102 tnb[1] = 115 tnb[2] = 46 tnb[3] = 114 tnb[4] = 101 tnb[5] = 97 tnb[6] = 100
+        bp = ac_push_tool_schema(body, bp, bcap, tnb, 7)
+        bp = ac_buf_push_byte(body, bp, bcap, 44) // ,
+        // "fs.apply" (8 B)
+        tnb[0] = 102 tnb[1] = 115 tnb[2] = 46 tnb[3] = 97 tnb[4] = 112 tnb[5] = 112 tnb[6] = 108 tnb[7] = 121
+        bp = ac_push_tool_schema(body, bp, bcap, tnb, 8)
+        // ]}
+        bp = ac_buf_push_byte(body, bp, bcap, 93)
+        bp = ac_buf_push_byte(body, bp, bcap, 125)
+
+        // Build HTTP/1.1 header at req[0..]
+        local hp: u64 = 0
+        // "POST /v1/chat/completions HTTP/1.1\r\n" (36 B)
+        req[0] = 80  req[1] = 79  req[2] = 83  req[3] = 84  req[4] = 32  req[5] = 47
+        req[6] = 118 req[7] = 49  req[8] = 47  req[9] = 99  req[10] = 104 req[11] = 97
+        req[12] = 116 req[13] = 47 req[14] = 99 req[15] = 111 req[16] = 109 req[17] = 112
+        req[18] = 108 req[19] = 101 req[20] = 116 req[21] = 105 req[22] = 111 req[23] = 110
+        req[24] = 115 req[25] = 32 req[26] = 72 req[27] = 84 req[28] = 84 req[29] = 80
+        req[30] = 47 req[31] = 49 req[32] = 46 req[33] = 49 req[34] = 13 req[35] = 10
+        hp = 36
+
+        // "Host: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+        req[hp] = 72 req[hp+1] = 111 req[hp+2] = 115 req[hp+3] = 116 req[hp+4] = 58 req[hp+5] = 32
+        req[hp+6] = 108 req[hp+7] = 111 req[hp+8] = 99 req[hp+9] = 97 req[hp+10] = 108 req[hp+11] = 104
+        req[hp+12] = 111 req[hp+13] = 115 req[hp+14] = 116 req[hp+15] = 13 req[hp+16] = 10
+        hp = hp + 17
+
+        req[hp] = 67 req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 116 req[hp+4] = 101 req[hp+5] = 110
+        req[hp+6] = 116 req[hp+7] = 45 req[hp+8] = 84 req[hp+9] = 121 req[hp+10] = 112 req[hp+11] = 101
+        req[hp+12] = 58 req[hp+13] = 32 req[hp+14] = 97 req[hp+15] = 112 req[hp+16] = 112 req[hp+17] = 108
+        req[hp+18] = 105 req[hp+19] = 99 req[hp+20] = 97 req[hp+21] = 116 req[hp+22] = 105 req[hp+23] = 111
+        req[hp+24] = 110 req[hp+25] = 47 req[hp+26] = 106 req[hp+27] = 115 req[hp+28] = 111 req[hp+29] = 110
+        req[hp+30] = 13 req[hp+31] = 10
+        hp = hp + 32
+
+        req[hp] = 67 req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 110 req[hp+4] = 101 req[hp+5] = 99
+        req[hp+6] = 116 req[hp+7] = 105 req[hp+8] = 111 req[hp+9] = 110 req[hp+10] = 58 req[hp+11] = 32
+        req[hp+12] = 99 req[hp+13] = 108 req[hp+14] = 111 req[hp+15] = 115 req[hp+16] = 101 req[hp+17] = 13
+        req[hp+18] = 10
+        hp = hp + 19
+
+        req[hp] = 67 req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 116 req[hp+4] = 101 req[hp+5] = 110
+        req[hp+6] = 116 req[hp+7] = 45 req[hp+8] = 76 req[hp+9] = 101 req[hp+10] = 110 req[hp+11] = 103
+        req[hp+12] = 116 req[hp+13] = 104 req[hp+14] = 58 req[hp+15] = 32
+        hp = hp + 16
+
+        hp = ac_buf_push_u64(req, hp, 500, bp)
+        req[hp] = 13
+        req[hp + 1] = 10
+        req[hp + 2] = 13
+        req[hp + 3] = 10
+        hp = hp + 4
+
+        // Shift body right after headers (hp <= 200 < 512 so forward copy is always non-overlapping!)
+        ac_memcpy(((st.http_req_ptr) + hp) as *u8, body, bp)
+        st.http_req_len = hp + bp
+        return st.http_req_len
+    end
+
+    function agent_start_http_turn(st: *AgentState): u32
+        agent_build_http_req(st)
+        st.http_active = 1
+        st.http_got_delta = 0
+        st.asst_accum_len = 0
+        st.want_net_connect = 1
+        st.want_timer_ms = 30000
+        return 1
+    end
+
+    // ---- Main Protocol Dispatch (shell -> agent) ----
+
+    function agent_on_shell_frame(st: *AgentState, frame_ptr: *u8, frame_len: u64): u32
+        if frame_len < AGENT_FRAME_HDR_SIZE then
+            return 0
+        end
+        local hdr: *AgentFrameHdr = frame_ptr as *AgentFrameHdr
+        if hdr.magic ~= AGENT_PROTO_MAGIC then
+            return 0
+        end
+        local kind: u16 = hdr.kind
+        local tid: u32 = hdr.turn_id
+        local pay: *u8 = ((frame_ptr as u64) + AGENT_FRAME_HDR_SIZE) as *u8
+        local plen: u64 = frame_len - AGENT_FRAME_HDR_SIZE
+
+        if kind == AGENT_MSG_SET_CONFIG then
+            return agent_handle_config(st, pay, plen)
+        end
+
+        if kind == AGENT_MSG_CANCEL then
+            if st.turn_active == 1 then
+                local tid_ok: u32 = 0
+                if tid == 0 then
+                    tid_ok = 1
+                elseif tid == st.active_turn_id then
+                    tid_ok = 1
+                end
+                if tid_ok == 1 then
+                    local cancel_tid: u32 = st.active_turn_id
+                    st.turn_active = 0
+                    st.canceled = 1
+                    st.waiting_tool = 0
+                    st.mock_step = 0
+                    st.want_timer_cancel = 1
+                    if st.http_active == 1 then
+                        st.http_active = 0
+                        st.want_net_abort = 1
+                    end
+                    // Emit single terminal AGENT_MSG_ERROR with "canceled" and matching turn_id
+                    local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+                    eb[0] = 99  eb[1] = 97  eb[2] = 110 eb[3] = 99
+                    eb[4] = 101 eb[5] = 108 eb[6] = 101 eb[7] = 100
+                    agent_emit_frame(st, AGENT_MSG_ERROR, cancel_tid, eb, 8)
+                end
+            end
+            return 1
+        end
+
+        if kind == AGENT_MSG_PROMPT then
+            // Abort any previous active turn cleanly
+            if st.http_active == 1 then
+                st.http_active = 0
+                st.want_net_abort = 1
+            end
+            st.want_timer_cancel = 1
+            st.active_turn_id = tid
+            st.turn_seq = 0
+            st.turn_active = 1
+            st.canceled = 0
+            st.waiting_tool = 0
+            st.asst_accum_len = 0
+
+            ctx_append(st, ROLE_USER, tid, pay, plen as u32)
+
+            if st.provider == PROVIDER_HTTP then
+                if st.has_netd == 1 then
+                    return agent_start_http_turn(st)
+                end
+            end
+            return agent_start_mock_turn(st, pay, plen)
+        end
+
+        if kind == AGENT_MSG_TOOL_RESULT then
+            if st.turn_active == 0 then
+                return 0
+            end
+            if tid ~= st.active_turn_id then
+                return 0
+            end
+            ctx_append(st, ROLE_TOOL_RESULT, tid, pay, plen as u32)
+            st.waiting_tool = 0
+
+            if st.provider == PROVIDER_HTTP then
+                if st.has_netd == 1 then
+                    return agent_start_http_turn(st)
+                end
+            end
+
+            // Mock provider: stash preview of tool result and schedule summary delta
+            local pcopy: u64 = plen
+            if pcopy > SCR_PREVIEW_CAP then
+                pcopy = SCR_PREVIEW_CAP
+            end
+            if pcopy > 0 then
+                ac_memcpy((st.scratch_ptr + SCR_PREVIEW_OFF) as *u8, pay, pcopy)
+            end
+            st.tool_preview_len = pcopy as u32
+            st.mock_step = 10
+            st.want_timer_ms = 5
+            return 1
+        end
+
+        return 0
+    end
+
+    // ---- Timer Tick Handler (Mock streaming & HTTP timeout) ----
+
+    function agent_on_timer(st: *AgentState): u32
+        // Discard late timer ticks after cancel or turn end!
+        if st.turn_active == 0 then
+            return 0
+        end
+        if st.canceled == 1 then
+            return 0
+        end
+
+        // HTTP timeout
+        if st.http_active == 1 then
+            st.http_active = 0
+            st.turn_active = 0
+            st.want_net_abort = 1
+            local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+            // "http timeout" (12 B)
+            eb[0] = 104 eb[1] = 116 eb[2] = 116 eb[3] = 112 eb[4] = 32  eb[5] = 116
+            eb[6] = 105 eb[7] = 109 eb[8] = 101 eb[9] = 111 eb[10] = 117 eb[11] = 116
+            agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 12)
+            return 1
+        end
+
+        local buf: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+        local step: u32 = st.mock_step
+
+        if step == 1 then
+            // Chunk 1: "Groudon agent: " (15 B)
+            buf[0] = 71  buf[1] = 114 buf[2] = 111 buf[3] = 117 buf[4] = 100
+            buf[5] = 111 buf[6] = 110 buf[7] = 32  buf[8] = 97  buf[9] = 103
+            buf[10] = 101 buf[11] = 110 buf[12] = 116 buf[13] = 58 buf[14] = 32
+            agent_emit_frame(st, AGENT_MSG_TEXT_DELTA, st.active_turn_id, buf, 15)
+            st.mock_step = 2
+            st.want_timer_ms = 5
+            return 1
+        elseif step == 2 then
+            // Chunk 2: "mock provider " (14 B)
+            buf[0] = 109 buf[1] = 111 buf[2] = 99  buf[3] = 107 buf[4] = 32
+            buf[5] = 112 buf[6] = 114 buf[7] = 111 buf[8] = 118 buf[9] = 105
+            buf[10] = 100 buf[11] = 101 buf[12] = 114 buf[13] = 32
+            agent_emit_frame(st, AGENT_MSG_TEXT_DELTA, st.active_turn_id, buf, 14)
+            st.mock_step = 3
+            st.want_timer_ms = 5
+            return 1
+        elseif step == 3 then
+            // Chunk 3: "ready." (6 B) + TURN_DONE
+            buf[0] = 114 buf[1] = 101 buf[2] = 97 buf[3] = 100 buf[4] = 121 buf[5] = 46
+            agent_emit_frame(st, AGENT_MSG_TEXT_DELTA, st.active_turn_id, buf, 6)
+            ctx_append(st, ROLE_ASSISTANT, st.active_turn_id, buf, 6)
+            agent_emit_frame(st, AGENT_MSG_TURN_DONE, st.active_turn_id, buf, 0)
+            st.mock_step = 0
+            st.turn_active = 0
+            return 1
+        elseif step == 10 then
+            // Post-tool summary referencing received tool result!
+            local pos: u64 = 0
+            // "Tool result: " (13 B)
+            buf[0] = 84  buf[1] = 111 buf[2] = 111 buf[3] = 108 buf[4] = 32
+            buf[5] = 114 buf[6] = 101 buf[7] = 115 buf[8] = 117 buf[9] = 108
+            buf[10] = 116 buf[11] = 58 buf[12] = 32
+            pos = 13
+            if st.tool_preview_len > 0 then
+                pos = ac_buf_push_slice(buf, pos, SCR_ASST_CAP, (st.scratch_ptr + SCR_PREVIEW_OFF) as *u8, st.tool_preview_len as u64)
+            end
+            agent_emit_frame(st, AGENT_MSG_TEXT_DELTA, st.active_turn_id, buf, pos)
+            ctx_append(st, ROLE_ASSISTANT, st.active_turn_id, buf, pos as u32)
+            agent_emit_frame(st, AGENT_MSG_TURN_DONE, st.active_turn_id, buf, 0)
+            st.mock_step = 0
+            st.turn_active = 0
+            return 1
+        end
+
+        return 0
+    end
+
+    // ---- HTTP/SSE Event Handlers ----
+
+    function agent_on_sse_event(st: *AgentState, ev_kind: i32, out_ptr: *u8, out_len: u64): u32
+        // Discard late network events after cancel or turn end!
+        if st.turn_active == 0 then
+            return 0
+        end
+        if st.canceled == 1 then
+            return 0
+        end
+        if st.http_active == 0 then
+            return 0
+        end
+
+        if ev_kind == SSE_EV_TEXT_DELTA then
+            st.http_got_delta = 1
+            // Append to assistant accumulator
+            local accum: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+            local new_len: u64 = ac_buf_push_slice(accum, st.asst_accum_len as u64, SCR_ASST_CAP, out_ptr, out_len)
+            st.asst_accum_len = new_len as u32
+            agent_emit_frame(st, AGENT_MSG_TEXT_DELTA, st.active_turn_id, out_ptr, out_len)
+            return 1
+        elseif ev_kind == SSE_EV_TOOL_CALL then
+            ctx_append(st, ROLE_TOOL_CALL, st.active_turn_id, out_ptr, out_len as u32)
+            agent_emit_frame(st, AGENT_MSG_TOOL_CALL, st.active_turn_id, out_ptr, out_len)
+            st.waiting_tool = 1
+            st.http_active = 0
+            st.want_net_abort = 1
+            st.want_timer_cancel = 1
+            return 1
+        elseif ev_kind == SSE_EV_DONE then
+            if st.asst_accum_len > 0 then
+                ctx_append(st, ROLE_ASSISTANT, st.active_turn_id, (st.scratch_ptr + SCR_ASST_OFF) as *u8, st.asst_accum_len)
+            end
+            agent_emit_frame(st, AGENT_MSG_TURN_DONE, st.active_turn_id, out_ptr, 0)
+            st.http_active = 0
+            st.turn_active = 0
+            st.want_net_abort = 1
+            st.want_timer_cancel = 1
+            return 1
+        elseif ev_kind == SSE_EV_ERR then
+            local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+            // "http sse error" (14 B)
+            eb[0] = 104 eb[1] = 116 eb[2] = 116 eb[3] = 112 eb[4] = 32  eb[5] = 115
+            eb[6] = 115 eb[7] = 101 eb[8] = 32  eb[9] = 101 eb[10] = 114 eb[11] = 114
+            eb[12] = 111 eb[13] = 114
+            agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 14)
+            st.http_active = 0
+            st.turn_active = 0
+            st.want_net_abort = 1
+            st.want_timer_cancel = 1
+            return 1
+        end
+        return 0
+    end
+
+    function agent_on_net_eof(st: *AgentState): u32
+        if st.turn_active == 0 then
+            return 0
+        end
+        if st.http_active == 0 then
+            return 0
+        end
+        st.http_active = 0
+        st.want_net_abort = 1
+        st.want_timer_cancel = 1
+        if st.waiting_tool == 1 then
+            return 0
+        end
+        if st.asst_accum_len > 0 then
+            ctx_append(st, ROLE_ASSISTANT, st.active_turn_id, (st.scratch_ptr + SCR_ASST_OFF) as *u8, st.asst_accum_len)
+        end
+        local dummy: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+        if st.http_got_delta == 1 then
+            agent_emit_frame(st, AGENT_MSG_TURN_DONE, st.active_turn_id, dummy, 0)
+        else
+            // "net eof" (7 B)
+            dummy[0] = 110 dummy[1] = 101 dummy[2] = 116 dummy[3] = 32
+            dummy[4] = 101 dummy[5] = 111 dummy[6] = 102
+            agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, dummy, 7)
+        end
+        st.turn_active = 0
+        return 1
+    end
+
+    function agent_on_net_connect_err(st: *AgentState): u32
+        if st.turn_active == 0 then
+            return 0
+        end
+        st.http_active = 0
+        st.turn_active = 0
+        st.want_timer_cancel = 1
+        local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+        // "netd connect failed" (19 B)
+        eb[0] = 110 eb[1] = 101 eb[2] = 116 eb[3] = 100 eb[4] = 32
+        eb[5] = 99  eb[6] = 111 eb[7] = 110 eb[8] = 110 eb[9] = 101
+        eb[10] = 99 eb[11] = 116 eb[12] = 32 eb[13] = 102 eb[14] = 97
+        eb[15] = 105 eb[16] = 108 eb[17] = 101 eb[18] = 100
+        agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 19)
+        return 1
+    end
+
+end

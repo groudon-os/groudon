@@ -1,0 +1,973 @@
+// user/agent/sse.hydro — Incremental HTTP/1.1 + Chunked + SSE + OpenAI JSON Delta Decoder
+// Freestanding, zero heap, zero syscalls, 100% dual-arch portable Hydro v0.
+// Handles arbitrary TCP read boundaries (1-byte, 3-byte, 7-byte, or full-frame splits).
+
+const SSE_EV_NEED_MORE: i32  = 0
+const SSE_EV_TEXT_DELTA: i32 = 1
+const SSE_EV_TOOL_CALL: i32  = 2
+const SSE_EV_DONE: i32       = 3
+const SSE_EV_ERR: i32        = -1
+
+const HTTP_ST_STATUS: u32       = 0
+const HTTP_ST_HEADERS: u32      = 1
+const HTTP_ST_BODY_RAW: u32     = 2
+const HTTP_ST_BODY_CHUNKED: u32 = 3
+const HTTP_ST_DONE: u32         = 4
+const HTTP_ST_ERR: u32          = 5
+
+const CK_ST_SIZE: u32          = 0
+const CK_ST_EXT: u32           = 1
+const CK_ST_SIZE_LF: u32       = 2
+const CK_ST_DATA: u32          = 3
+const CK_ST_DATA_CR: u32       = 4
+const CK_ST_DATA_LF: u32       = 5
+const CK_ST_TRAILER_START: u32 = 6
+const CK_ST_TRAILER_LINE: u32  = 7
+const CK_ST_TRAILER_LF: u32    = 8
+const CK_ST_TRAILER_ENDLF: u32 = 9
+const CK_ST_DONE: u32          = 10
+const CK_ST_ERR: u32           = 11
+
+const SSE_HDR_CAP: u32  = 256
+const SSE_LINE_CAP: u32 = 4096
+const SSE_DATA_CAP: u32 = 4096
+const SSE_OUT_CAP: u32  = 4080
+const SSE_ID_CAP: u32   = 64
+const SSE_NAME_CAP: u32 = 64
+const SSE_ARGS_CAP: u32 = 2048
+
+struct SseParser
+    http_state:       u32
+    http_status:      u32
+    is_chunked:       u32
+    hdr_len:          u32
+    chunk_state:      u32
+    chunk_hex_digits: u32
+    chunk_rem:        u64
+    sse_line_len:     u32
+    sse_data_len:     u32
+    sse_seen_data:    u32
+    sse_done:         u32
+    tool_active:      u32
+    tool_id_len:      u32
+    tool_name_len:    u32
+    tool_args_len:    u32
+    last_out_len:     u64
+    hdr_line_ptr:     u64
+    line_buf_ptr:     u64
+    data_buf_ptr:     u64
+    out_buf_ptr:      u64
+    tool_id_ptr:      u64
+    tool_name_ptr:    u64
+    tool_args_ptr:    u64
+end
+
+region text
+
+    // Initialize SseParser with caller-provided scratch buffers.
+    // All 7 buffers live in BSS/arena (zero heap allocation).
+    function sse_init(p: *SseParser, hdr_p: *u8, line_p: *u8, data_p: *u8, out_p: *u8, id_p: *u8): u64
+        p.http_state = HTTP_ST_STATUS
+        p.http_status = 0
+        p.is_chunked = 0
+        p.hdr_len = 0
+        p.chunk_state = CK_ST_SIZE
+        p.chunk_hex_digits = 0
+        p.chunk_rem = 0
+        p.sse_line_len = 0
+        p.sse_data_len = 0
+        p.sse_seen_data = 0
+        p.sse_done = 0
+        p.tool_active = 0
+        p.tool_id_len = 0
+        p.tool_name_len = 0
+        p.tool_args_len = 0
+        p.last_out_len = 0
+        p.hdr_line_ptr = hdr_p as u64
+        p.line_buf_ptr = line_p as u64
+        p.data_buf_ptr = data_p as u64
+        p.out_buf_ptr = out_p as u64
+        p.tool_id_ptr = id_p as u64
+        p.tool_name_ptr = (id_p as u64) + (SSE_ID_CAP as u64)
+        p.tool_args_ptr = (id_p as u64) + (SSE_ID_CAP as u64) + (SSE_NAME_CAP as u64)
+        return 0
+    end
+
+    // Lowercase ASCII byte helper
+    function sse_tolower(b: u8): u8
+        if b >= 65 then
+            if b <= 90 then
+                return b + 32
+            end
+        end
+        return b
+    end
+
+    // Hex nibble helper -> 0..15 or 255 on invalid
+    function sse_hex_val(b: u8): u32
+        if b >= 48 then
+            if b <= 57 then
+                return (b - 48) as u32
+            end
+        end
+        local lc: u8 = sse_tolower(b)
+        if lc >= 97 then
+            if lc <= 102 then
+                return ((lc - 97) as u32) + 10
+            end
+        end
+        return 255
+    end
+
+    // Check if header line is "transfer-encoding: ... chunked ..." (case-insensitive)
+    function sse_hdr_is_chunked(buf: *u8, len: u32): u32
+        // Need at least "transfer-encoding:chunked" (25 bytes)
+        if len < 25 then
+            return 0
+        end
+        // Match prefix "transfer-encoding:" (18 bytes)
+        if sse_tolower(buf[0]) ~= 116 then return 0 end // t
+        if sse_tolower(buf[1]) ~= 114 then return 0 end // r
+        if sse_tolower(buf[2]) ~= 97  then return 0 end // a
+        if sse_tolower(buf[3]) ~= 110 then return 0 end // n
+        if sse_tolower(buf[4]) ~= 115 then return 0 end // s
+        if sse_tolower(buf[5]) ~= 102 then return 0 end // f
+        if sse_tolower(buf[6]) ~= 101 then return 0 end // e
+        if sse_tolower(buf[7]) ~= 114 then return 0 end // r
+        if buf[8] ~= 45 then return 0 end               // -
+        if sse_tolower(buf[9]) ~= 101 then return 0 end // e
+        if sse_tolower(buf[10]) ~= 110 then return 0 end // n
+        if sse_tolower(buf[11]) ~= 99  then return 0 end // c
+        if sse_tolower(buf[12]) ~= 111 then return 0 end // o
+        if sse_tolower(buf[13]) ~= 100 then return 0 end // d
+        if sse_tolower(buf[14]) ~= 105 then return 0 end // i
+        if sse_tolower(buf[15]) ~= 110 then return 0 end // n
+        if sse_tolower(buf[16]) ~= 103 then return 0 end // g
+        if buf[17] ~= 58 then return 0 end               // :
+
+        // Search remainder for "chunked" (7 bytes)
+        local i: u32 = 18
+        while i + 7 <= len do
+            if sse_tolower(buf[i]) == 99 then           // c
+                if sse_tolower(buf[i + 1]) == 104 then  // h
+                    if sse_tolower(buf[i + 2]) == 117 then // u
+                        if sse_tolower(buf[i + 3]) == 110 then // n
+                            if sse_tolower(buf[i + 4]) == 107 then // k
+                                if sse_tolower(buf[i + 5]) == 101 then // e
+                                    if sse_tolower(buf[i + 6]) == 100 then // d
+                                        return 1
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            i = i + 1
+        end
+        return 0
+    end
+
+    // Parse HTTP status line: "HTTP/1.x NNN ..." -> status code (e.g. 200) or 0 on error
+    function sse_parse_status_line(buf: *u8, len: u32): u32
+        local i: u32 = 0
+        // Find first space
+        while i < len do
+            if buf[i] == 32 then
+                break
+            end
+            i = i + 1
+        end
+        while i < len do
+            if buf[i] ~= 32 then
+                break
+            end
+            i = i + 1
+        end
+        if i + 3 > len then
+            return 0
+        end
+        local d0: u8 = buf[i]
+        local d1: u8 = buf[i + 1]
+        local d2: u8 = buf[i + 2]
+        if d0 < 48 then return 0 end
+        if d0 > 57 then return 0 end
+        if d1 < 48 then return 0 end
+        if d1 > 57 then return 0 end
+        if d2 < 48 then return 0 end
+        if d2 > 57 then return 0 end
+        local code: u32 = (((d0 - 48) as u32) * 100) + (((d1 - 48) as u32) * 10) + ((d2 - 48) as u32)
+        return code
+    end
+
+    // Find JSON object key `"<key>"` followed by `:` inside src[0..src_len), skipping string interiors.
+    // Returns byte offset of the first non-whitespace byte of the value, or -1 if not found.
+    function sse_find_json_key(src: *u8, src_len: u64, key: *u8, key_len: u64): i64
+        local i: u64 = 0
+        while i < src_len do
+            local ch: u8 = src[i]
+            if ch == 34 then
+                // Start of JSON string literal at i
+                local s_start: u64 = i + 1
+                local j: u64 = s_start
+                while j < src_len do
+                    local c: u8 = src[j]
+                    if c == 92 then
+                        // Skip escaped char
+                        j = j + 2
+                    elseif c == 34 then
+                        break
+                    else
+                        j = j + 1
+                    end
+                end
+                if j >= src_len then
+                    return -1
+                end
+                local slen: u64 = j - s_start
+                local after_q: u64 = j + 1
+                // Skip whitespace after closing quote
+                local k: u64 = after_q
+                while k < src_len do
+                    local ws: u8 = src[k]
+                    if ws == 32 then
+                        k = k + 1
+                    elseif ws == 9 then
+                        k = k + 1
+                    elseif ws == 10 then
+                        k = k + 1
+                    elseif ws == 13 then
+                        k = k + 1
+                    else
+                        break
+                    end
+                end
+                if k < src_len then
+                    if src[k] == 58 then
+                        // This string is an object key! Check if it matches key[0..key_len)
+                        if slen == key_len then
+                            local eq: u32 = 1
+                            local m: u64 = 0
+                            while m < key_len do
+                                if src[s_start + m] ~= key[m] then
+                                    eq = 0
+                                    break
+                                end
+                                m = m + 1
+                            end
+                            if eq == 1 then
+                                // Skip whitespace after ':'
+                                local v: u64 = k + 1
+                                while v < src_len do
+                                    local ws2: u8 = src[v]
+                                    if ws2 == 32 then
+                                        v = v + 1
+                                    elseif ws2 == 9 then
+                                        v = v + 1
+                                    elseif ws2 == 10 then
+                                        v = v + 1
+                                    elseif ws2 == 13 then
+                                        v = v + 1
+                                    else
+                                        break
+                                    end
+                                end
+                                if v < src_len then
+                                    return v as i64
+                                end
+                                return -1
+                            end
+                        end
+                    end
+                end
+                i = after_q
+            else
+                i = i + 1
+            end
+        end
+        return -1
+    end
+
+    // Decode a JSON string starting at src[pos] (must be '"') into dst[0..dst_cap).
+    // Handles \n, \r, \t, \", \\, \/, \b, \f, and \uXXXX (ASCII & 2/3-byte UTF-8).
+    // Returns decoded length >= 0, or -1 if not a string / malformed.
+    function sse_decode_json_str(src: *u8, src_len: u64, pos: u64, dst: *u8, dst_cap: u64): i64
+        if pos >= src_len then
+            return -1
+        end
+        if src[pos] ~= 34 then
+            return -1
+        end
+        local i: u64 = pos + 1
+        local out_n: u64 = 0
+        while i < src_len do
+            local ch: u8 = src[i]
+            if ch == 34 then
+                return out_n as i64
+            elseif ch == 92 then
+                i = i + 1
+                if i >= src_len then
+                    return -1
+                end
+                local esc: u8 = src[i]
+                i = i + 1
+                if esc == 117 then
+                    // \uXXXX
+                    if i + 4 > src_len then
+                        return -1
+                    end
+                    local h0: u32 = sse_hex_val(src[i])
+                    local h1: u32 = sse_hex_val(src[i + 1])
+                    local h2: u32 = sse_hex_val(src[i + 2])
+                    local h3: u32 = sse_hex_val(src[i + 3])
+                    if h0 >= 16 then return -1 end
+                    if h1 >= 16 then return -1 end
+                    if h2 >= 16 then return -1 end
+                    if h3 >= 16 then return -1 end
+                    local cp: u32 = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                    i = i + 4
+                    if cp < 128 then
+                        if out_n < dst_cap then
+                            dst[out_n] = cp as u8
+                            out_n = out_n + 1
+                        end
+                    elseif cp < 2048 then
+                        if out_n + 2 <= dst_cap then
+                            dst[out_n] = (192 | (cp >> 6)) as u8
+                            dst[out_n + 1] = (128 | (cp & 63)) as u8
+                            out_n = out_n + 2
+                        end
+                    else
+                        if out_n + 3 <= dst_cap then
+                            dst[out_n] = (224 | (cp >> 12)) as u8
+                            dst[out_n + 1] = (128 | ((cp >> 6) & 63)) as u8
+                            dst[out_n + 2] = (128 | (cp & 63)) as u8
+                            out_n = out_n + 3
+                        end
+                    end
+                else
+                    local dec: u8 = esc
+                    if esc == 110 then
+                        dec = 10      // \n
+                    elseif esc == 114 then
+                        dec = 13      // \r
+                    elseif esc == 116 then
+                        dec = 9       // \t
+                    elseif esc == 98 then
+                        dec = 8       // \b
+                    elseif esc == 102 then
+                        dec = 12      // \f
+                    end
+                    if out_n < dst_cap then
+                        dst[out_n] = dec
+                        out_n = out_n + 1
+                    end
+                end
+            else
+                if out_n < dst_cap then
+                    dst[out_n] = ch
+                    out_n = out_n + 1
+                end
+                i = i + 1
+            end
+        end
+        return -1
+    end
+
+    // Extract JSON string value for a given key inside src[0..src_len) into dst[0..dst_cap).
+    // Returns decoded length >= 0, or -1 if missing or null/non-string.
+    function sse_extract_json_str(src: *u8, src_len: u64, key: *u8, key_len: u64, dst: *u8, dst_cap: u64): i64
+        local voff: i64 = sse_find_json_key(src, src_len, key, key_len)
+        if voff < 0 then
+            return -1
+        end
+        return sse_decode_json_str(src, src_len, voff as u64, dst, dst_cap)
+    end
+
+    // Append raw bytes to dst at *cur_len (clamped to cap)
+    function sse_buf_append(dst: *u8, cur: u64, cap: u64, src: *u8, n: u64): u64
+        local i: u64 = 0
+        local pos: u64 = cur
+        while i < n do
+            if pos >= cap then
+                break
+            end
+            dst[pos] = src[i]
+            pos = pos + 1
+            i = i + 1
+        end
+        return pos
+    end
+
+    // Format accumulated tool call into out_buf as:
+    // {"id":"<id>","name":"<name>","args":<args_or_{}>}
+    function sse_emit_tool_json(p: *SseParser): u64
+        local out: *u8 = p.out_buf_ptr as *u8
+        local pos: u64 = 0
+        local cap: u64 = SSE_OUT_CAP as u64
+
+        // {"id":"
+        out[0] = 123 // {
+        out[1] = 34  // "
+        out[2] = 105 // i
+        out[3] = 100 // d
+        out[4] = 34  // "
+        out[5] = 58  // :
+        out[6] = 34  // "
+        pos = 7
+
+        if p.tool_id_len > 0 then
+            pos = sse_buf_append(out, pos, cap, p.tool_id_ptr as *u8, p.tool_id_len as u64)
+        else
+            // fallback "c1"
+            out[pos] = 99
+            out[pos + 1] = 49
+            pos = pos + 2
+        end
+
+        // ","name":"
+        if pos + 10 < cap then
+            out[pos] = 34
+            out[pos + 1] = 44
+            out[pos + 2] = 34
+            out[pos + 3] = 110
+            out[pos + 4] = 97
+            out[pos + 5] = 109
+            out[pos + 6] = 101
+            out[pos + 7] = 34
+            out[pos + 8] = 58
+            out[pos + 9] = 34
+            pos = pos + 10
+        end
+
+        if p.tool_name_len > 0 then
+            pos = sse_buf_append(out, pos, cap, p.tool_name_ptr as *u8, p.tool_name_len as u64)
+        end
+
+        // ","args":
+        if pos + 9 < cap then
+            out[pos] = 34
+            out[pos + 1] = 44
+            out[pos + 2] = 34
+            out[pos + 3] = 97
+            out[pos + 4] = 114
+            out[pos + 5] = 103
+            out[pos + 6] = 115
+            out[pos + 7] = 34
+            out[pos + 8] = 58
+            pos = pos + 9
+        end
+
+        if p.tool_args_len > 0 then
+            pos = sse_buf_append(out, pos, cap, p.tool_args_ptr as *u8, p.tool_args_len as u64)
+        else
+            if pos + 2 < cap then
+                out[pos] = 123
+                out[pos + 1] = 125
+                pos = pos + 2
+            end
+        end
+
+        if pos < cap then
+            out[pos] = 125 // }
+            pos = pos + 1
+        end
+
+        p.last_out_len = pos
+        p.tool_active = 0
+        p.tool_id_len = 0
+        p.tool_name_len = 0
+        p.tool_args_len = 0
+        return pos
+    end
+
+    // Helper: check if buf[0..len) equals "[DONE]"
+    function sse_is_done_marker(buf: *u8, len: u32): u32
+        local s: u32 = 0
+        local e: u32 = len
+        while s < e do
+            local c: u8 = buf[s]
+            if c == 32 then
+                s = s + 1
+            elseif c == 9 then
+                s = s + 1
+            else
+                break
+            end
+        end
+        while e > s do
+            local c2: u8 = buf[e - 1]
+            if c2 == 32 then
+                e = e - 1
+            elseif c2 == 9 then
+                e = e - 1
+            else
+                break
+            end
+        end
+        if (e - s) ~= 6 then
+            return 0
+        end
+        if buf[s] ~= 91 then return 0 end     // [
+        if buf[s + 1] ~= 68 then return 0 end // D
+        if buf[s + 2] ~= 79 then return 0 end // O
+        if buf[s + 3] ~= 78 then return 0 end // N
+        if buf[s + 4] ~= 69 then return 0 end // E
+        if buf[s + 5] ~= 93 then return 0 end // ]
+        return 1
+    end
+
+    // Dispatch one completed SSE event payload in data_buf[0..sse_data_len)
+    function sse_dispatch_event(p: *SseParser): i32
+        local data: *u8 = p.data_buf_ptr as *u8
+        local dlen: u32 = p.sse_data_len
+        if dlen == 0 then
+            return SSE_EV_NEED_MORE
+        end
+        if sse_is_done_marker(data, dlen) == 1 then
+            p.sse_done = 1
+            if p.tool_active ~= 0 then
+                sse_emit_tool_json(p)
+                return SSE_EV_TOOL_CALL
+            end
+            return SSE_EV_DONE
+        end
+
+        // Build key names in hdr_line scratch (safe: headers are already done!)
+        local kbuf: *u8 = p.hdr_line_ptr as *u8
+
+        // 1. Narrow to "delta" if present
+        kbuf[0] = 100 // d
+        kbuf[1] = 101 // e
+        kbuf[2] = 108 // l
+        kbuf[3] = 116 // t
+        kbuf[4] = 97  // a
+        local delta_off: i64 = sse_find_json_key(data, dlen as u64, kbuf, 5)
+        local sub_ptr: *u8 = data
+        local sub_len: u64 = dlen as u64
+        if delta_off >= 0 then
+            sub_ptr = ((data as u64) + (delta_off as u64)) as *u8
+            sub_len = (dlen as u64) - (delta_off as u64)
+        end
+
+        // 2. Check for "content" string in delta
+        kbuf[0] = 99  // c
+        kbuf[1] = 111 // o
+        kbuf[2] = 110 // n
+        kbuf[3] = 116 // t
+        kbuf[4] = 101 // e
+        kbuf[5] = 110 // n
+        kbuf[6] = 116 // t
+        local clen: i64 = sse_extract_json_str(sub_ptr, sub_len, kbuf, 7, p.out_buf_ptr as *u8, SSE_OUT_CAP as u64)
+        if clen > 0 then
+            p.last_out_len = clen as u64
+            return SSE_EV_TEXT_DELTA
+        end
+
+        // 3. Check for "tool_calls" in delta
+        kbuf[0] = 116 // t
+        kbuf[1] = 111 // o
+        kbuf[2] = 111 // o
+        kbuf[3] = 108 // l
+        kbuf[4] = 95  // _
+        kbuf[5] = 99  // c
+        kbuf[6] = 97  // a
+        kbuf[7] = 108 // l
+        kbuf[8] = 108 // l
+        kbuf[9] = 115 // s
+        local tc_off: i64 = sse_find_json_key(sub_ptr, sub_len, kbuf, 10)
+        if tc_off >= 0 then
+            p.tool_active = 1
+            local tc_ptr: *u8 = ((sub_ptr as u64) + (tc_off as u64)) as *u8
+            local tc_len: u64 = sub_len - (tc_off as u64)
+
+            // Extract "id" if present
+            kbuf[0] = 105 // i
+            kbuf[1] = 100 // d
+            local id_n: i64 = sse_extract_json_str(tc_ptr, tc_len, kbuf, 2, p.out_buf_ptr as *u8, SSE_ID_CAP as u64)
+            if id_n > 0 then
+                local new_id_n: u64 = sse_buf_append(p.tool_id_ptr as *u8, 0, SSE_ID_CAP as u64, p.out_buf_ptr as *u8, id_n as u64)
+                p.tool_id_len = new_id_n as u32
+            end
+
+            // Extract "name" if present
+            kbuf[0] = 110 // n
+            kbuf[1] = 97  // a
+            kbuf[2] = 109 // m
+            kbuf[3] = 101 // e
+            local nm_n: i64 = sse_extract_json_str(tc_ptr, tc_len, kbuf, 4, p.out_buf_ptr as *u8, SSE_NAME_CAP as u64)
+            if nm_n > 0 then
+                local new_nm_n: u64 = sse_buf_append(p.tool_name_ptr as *u8, p.tool_name_len as u64, SSE_NAME_CAP as u64, p.out_buf_ptr as *u8, nm_n as u64)
+                p.tool_name_len = new_nm_n as u32
+            end
+
+            // Extract "arguments" fragment if present
+            kbuf[0] = 97  // a
+            kbuf[1] = 114 // r
+            kbuf[2] = 103 // g
+            kbuf[3] = 117 // u
+            kbuf[4] = 109 // m
+            kbuf[5] = 101 // e
+            kbuf[6] = 110 // n
+            kbuf[7] = 116 // t
+            kbuf[8] = 115 // s
+            local ar_n: i64 = sse_extract_json_str(tc_ptr, tc_len, kbuf, 9, p.out_buf_ptr as *u8, SSE_ARGS_CAP as u64)
+            if ar_n > 0 then
+                local new_ar_n: u64 = sse_buf_append(p.tool_args_ptr as *u8, p.tool_args_len as u64, SSE_ARGS_CAP as u64, p.out_buf_ptr as *u8, ar_n as u64)
+                p.tool_args_len = new_ar_n as u32
+            end
+        end
+
+        // 4. Check "finish_reason": "tool_calls"
+        if p.tool_active ~= 0 then
+            kbuf[0] = 102 // f
+            kbuf[1] = 105 // i
+            kbuf[2] = 110 // n
+            kbuf[3] = 105 // i
+            kbuf[4] = 115 // s
+            kbuf[5] = 104 // h
+            kbuf[6] = 95  // _
+            kbuf[7] = 114 // r
+            kbuf[8] = 101 // e
+            kbuf[9] = 97  // a
+            kbuf[10] = 115 // s
+            kbuf[11] = 111 // o
+            kbuf[12] = 110 // n
+            local fr_n: i64 = sse_extract_json_str(data, dlen as u64, kbuf, 13, p.out_buf_ptr as *u8, 32)
+            if fr_n == 10 then
+                local ob: *u8 = p.out_buf_ptr as *u8
+                if ob[0] == 116 then
+                    if ob[4] == 95 then
+                        if ob[9] == 115 then
+                            sse_emit_tool_json(p)
+                            return SSE_EV_TOOL_CALL
+                        end
+                    end
+                end
+            end
+        end
+
+        return SSE_EV_NEED_MORE
+    end
+
+    // Feed a single decoded body byte into the SSE line/frame assembler
+    function sse_feed_body_byte(p: *SseParser, ch: u8): i32
+        if ch == 13 then
+            // Ignore CR in SSE lines
+            return SSE_EV_NEED_MORE
+        end
+        if ch == 10 then
+            local llen: u32 = p.sse_line_len
+            if llen == 0 then
+                // Blank line terminates current SSE event
+                if p.sse_seen_data ~= 0 then
+                    local ev: i32 = sse_dispatch_event(p)
+                    p.sse_data_len = 0
+                    p.sse_seen_data = 0
+                    return ev
+                end
+                return SSE_EV_NEED_MORE
+            end
+
+            // Non-empty SSE line: check for "data:" prefix
+            local lbuf: *u8 = p.line_buf_ptr as *u8
+            if llen >= 5 then
+                if lbuf[0] == 100 then      // d
+                    if lbuf[1] == 97 then   // a
+                        if lbuf[2] == 116 then // t
+                            if lbuf[3] == 97 then // a
+                                if lbuf[4] == 58 then // :
+                                    local off: u32 = 5
+                                    if off < llen then
+                                        if lbuf[off] == 32 then
+                                            off = off + 1
+                                        end
+                                    end
+                                    local dbuf: *u8 = p.data_buf_ptr as *u8
+                                    local dlen: u32 = p.sse_data_len
+                                    if p.sse_seen_data ~= 0 then
+                                        if dlen < SSE_DATA_CAP then
+                                            dbuf[dlen] = 10
+                                            dlen = dlen + 1
+                                        end
+                                    end
+                                    while off < llen do
+                                        if dlen >= SSE_DATA_CAP then
+                                            break
+                                        end
+                                        dbuf[dlen] = lbuf[off]
+                                        dlen = dlen + 1
+                                        off = off + 1
+                                    end
+                                    p.sse_data_len = dlen
+                                    p.sse_seen_data = 1
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            p.sse_line_len = 0
+            return SSE_EV_NEED_MORE
+        end
+
+        // Regular byte -> append to line_buf
+        local pos: u32 = p.sse_line_len
+        if pos < SSE_LINE_CAP then
+            local lbuf2: *u8 = p.line_buf_ptr as *u8
+            lbuf2[pos] = ch
+            p.sse_line_len = pos + 1
+        end
+        return SSE_EV_NEED_MORE
+    end
+
+    // Incremental HTTP/1.1 + Chunked + SSE parser step.
+    // Consumes bytes from in_ptr[0..in_len) until either an SSE event is emitted or input is exhausted.
+    // Writes exact bytes consumed into *consumed_out and output byte length into *out_len_out.
+    function sse_step(p: *SseParser, in_ptr: *u8, in_len: u64, consumed_out: *u64, out_len_out: *u64): i32
+        consumed_out[0] = 0
+        out_len_out[0] = 0
+
+        if p.sse_done ~= 0 then
+            return SSE_EV_DONE
+        end
+        if p.http_state == HTTP_ST_ERR then
+            return SSE_EV_ERR
+        end
+        if p.http_state == HTTP_ST_DONE then
+            if p.tool_active ~= 0 then
+                local tlen: u64 = sse_emit_tool_json(p)
+                out_len_out[0] = tlen
+                return SSE_EV_TOOL_CALL
+            end
+            return SSE_EV_DONE
+        end
+
+        local i: u64 = 0
+        while i < in_len do
+            local ch: u8 = in_ptr[i]
+            local hst: u32 = p.http_state
+
+            if hst == HTTP_ST_STATUS then
+                i = i + 1
+                if ch == 13 then
+                    // skip CR
+                elseif ch == 10 then
+                    local code: u32 = sse_parse_status_line(p.hdr_line_ptr as *u8, p.hdr_len)
+                    p.http_status = code
+                    p.hdr_len = 0
+                    if code ~= 200 then
+                        p.http_state = HTTP_ST_ERR
+                        consumed_out[0] = i
+                        return SSE_EV_ERR
+                    end
+                    p.http_state = HTTP_ST_HEADERS
+                else
+                    local hl: u32 = p.hdr_len
+                    if hl < SSE_HDR_CAP then
+                        local hb: *u8 = p.hdr_line_ptr as *u8
+                        hb[hl] = ch
+                        p.hdr_len = hl + 1
+                    end
+                end
+
+            elseif hst == HTTP_ST_HEADERS then
+                i = i + 1
+                if ch == 13 then
+                    // skip CR
+                elseif ch == 10 then
+                    local hl2: u32 = p.hdr_len
+                    if hl2 == 0 then
+                        // End of HTTP headers
+                        if p.is_chunked ~= 0 then
+                            p.http_state = HTTP_ST_BODY_CHUNKED
+                            p.chunk_state = CK_ST_SIZE
+                            p.chunk_hex_digits = 0
+                            p.chunk_rem = 0
+                        else
+                            p.http_state = HTTP_ST_BODY_RAW
+                        end
+                    else
+                        if sse_hdr_is_chunked(p.hdr_line_ptr as *u8, hl2) == 1 then
+                            p.is_chunked = 1
+                        end
+                        p.hdr_len = 0
+                    end
+                else
+                    local hl3: u32 = p.hdr_len
+                    if hl3 < SSE_HDR_CAP then
+                        local hb2: *u8 = p.hdr_line_ptr as *u8
+                        hb2[hl3] = ch
+                        p.hdr_len = hl3 + 1
+                    end
+                end
+
+            elseif hst == HTTP_ST_BODY_RAW then
+                i = i + 1
+                local ev_raw: i32 = sse_feed_body_byte(p, ch)
+                if ev_raw ~= SSE_EV_NEED_MORE then
+                    consumed_out[0] = i
+                    out_len_out[0] = p.last_out_len
+                    return ev_raw
+                end
+
+            elseif hst == HTTP_ST_BODY_CHUNKED then
+                local cst: u32 = p.chunk_state
+                if cst == CK_ST_SIZE then
+                    i = i + 1
+                    if ch == 59 then
+                        // ';' chunk-ext
+                        if p.chunk_hex_digits == 0 then
+                            p.http_state = HTTP_ST_ERR
+                            consumed_out[0] = i
+                            return SSE_EV_ERR
+                        end
+                        p.chunk_state = CK_ST_EXT
+                    elseif ch == 13 then
+                        if p.chunk_hex_digits == 0 then
+                            p.http_state = HTTP_ST_ERR
+                            consumed_out[0] = i
+                            return SSE_EV_ERR
+                        end
+                        p.chunk_state = CK_ST_SIZE_LF
+                    elseif ch == 10 then
+                        if p.chunk_hex_digits == 0 then
+                            p.http_state = HTTP_ST_ERR
+                            consumed_out[0] = i
+                            return SSE_EV_ERR
+                        end
+                        if p.chunk_rem == 0 then
+                            p.chunk_state = CK_ST_TRAILER_START
+                        else
+                            p.chunk_state = CK_ST_DATA
+                        end
+                    else
+                        local hv: u32 = sse_hex_val(ch)
+                        if hv >= 16 then
+                            p.http_state = HTTP_ST_ERR
+                            consumed_out[0] = i
+                            return SSE_EV_ERR
+                        end
+                        p.chunk_rem = (p.chunk_rem << 4) | (hv as u64)
+                        p.chunk_hex_digits = p.chunk_hex_digits + 1
+                    end
+                elseif cst == CK_ST_EXT then
+                    i = i + 1
+                    if ch == 13 then
+                        p.chunk_state = CK_ST_SIZE_LF
+                    elseif ch == 10 then
+                        if p.chunk_rem == 0 then
+                            p.chunk_state = CK_ST_TRAILER_START
+                        else
+                            p.chunk_state = CK_ST_DATA
+                        end
+                    end
+                elseif cst == CK_ST_SIZE_LF then
+                    i = i + 1
+                    if ch ~= 10 then
+                        p.http_state = HTTP_ST_ERR
+                        consumed_out[0] = i
+                        return SSE_EV_ERR
+                    end
+                    if p.chunk_rem == 0 then
+                        p.chunk_state = CK_ST_TRAILER_START
+                    else
+                        p.chunk_state = CK_ST_DATA
+                    end
+                elseif cst == CK_ST_DATA then
+                    i = i + 1
+                    p.chunk_rem = p.chunk_rem - 1
+                    if p.chunk_rem == 0 then
+                        p.chunk_state = CK_ST_DATA_CR
+                    end
+                    local ev_ck: i32 = sse_feed_body_byte(p, ch)
+                    if ev_ck ~= SSE_EV_NEED_MORE then
+                        consumed_out[0] = i
+                        out_len_out[0] = p.last_out_len
+                        return ev_ck
+                    end
+                elseif cst == CK_ST_DATA_CR then
+                    i = i + 1
+                    if ch == 13 then
+                        p.chunk_state = CK_ST_DATA_LF
+                    elseif ch == 10 then
+                        p.chunk_hex_digits = 0
+                        p.chunk_rem = 0
+                        p.chunk_state = CK_ST_SIZE
+                    else
+                        p.http_state = HTTP_ST_ERR
+                        consumed_out[0] = i
+                        return SSE_EV_ERR
+                    end
+                elseif cst == CK_ST_DATA_LF then
+                    i = i + 1
+                    if ch ~= 10 then
+                        p.http_state = HTTP_ST_ERR
+                        consumed_out[0] = i
+                        return SSE_EV_ERR
+                    end
+                    p.chunk_hex_digits = 0
+                    p.chunk_rem = 0
+                    p.chunk_state = CK_ST_SIZE
+                elseif cst == CK_ST_TRAILER_START then
+                    i = i + 1
+                    if ch == 13 then
+                        p.chunk_state = CK_ST_TRAILER_ENDLF
+                    elseif ch == 10 then
+                        p.chunk_state = CK_ST_DONE
+                        p.http_state = HTTP_ST_DONE
+                        consumed_out[0] = i
+                        if p.tool_active ~= 0 then
+                            local tlen2: u64 = sse_emit_tool_json(p)
+                            out_len_out[0] = tlen2
+                            return SSE_EV_TOOL_CALL
+                        end
+                        return SSE_EV_DONE
+                    else
+                        p.chunk_state = CK_ST_TRAILER_LINE
+                    end
+                elseif cst == CK_ST_TRAILER_LINE then
+                    i = i + 1
+                    if ch == 13 then
+                        p.chunk_state = CK_ST_TRAILER_LF
+                    elseif ch == 10 then
+                        p.chunk_state = CK_ST_TRAILER_START
+                    end
+                elseif cst == CK_ST_TRAILER_LF then
+                    i = i + 1
+                    if ch ~= 10 then
+                        p.http_state = HTTP_ST_ERR
+                        consumed_out[0] = i
+                        return SSE_EV_ERR
+                    end
+                    p.chunk_state = CK_ST_TRAILER_START
+                elseif cst == CK_ST_TRAILER_ENDLF then
+                    i = i + 1
+                    if ch ~= 10 then
+                        p.http_state = HTTP_ST_ERR
+                        consumed_out[0] = i
+                        return SSE_EV_ERR
+                    end
+                    p.chunk_state = CK_ST_DONE
+                    p.http_state = HTTP_ST_DONE
+                    consumed_out[0] = i
+                    if p.tool_active ~= 0 then
+                        local tlen3: u64 = sse_emit_tool_json(p)
+                        out_len_out[0] = tlen3
+                        return SSE_EV_TOOL_CALL
+                    end
+                    return SSE_EV_DONE
+                else
+                    p.http_state = HTTP_ST_ERR
+                    consumed_out[0] = i
+                    return SSE_EV_ERR
+                end
+            else
+                break
+            end
+        end
+
+        consumed_out[0] = i
+        return SSE_EV_NEED_MORE
+    end
+end
