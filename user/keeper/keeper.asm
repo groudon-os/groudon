@@ -63,6 +63,11 @@ msg_neta_1:     byte "[KEEPER-A] PASS 1/3 netd_online_and_rt1_udp_received\n", 0
 msg_neta_2:     byte "[KEEPER-A] PASS 2/3 netd_killed_bytestream_aborted_err_peer_closed\n", 0
 msg_neta_3:     byte "[KEEPER-A] PASS 3/3 netd_restarted_and_rt2_tcp_received\n", 0
 msg_netb_ok:    byte "[KEEPER-B] PASS netd_client_arp_rt1_and_post_restart_rt2\n", 0
+msg_m7_1:       byte "[KEEPER] PASS M7 1/4 ring_attach_hardening_and_single_drain_mode\n", 0
+msg_m7_2:       byte "[KEEPER] PASS M7 2/4 ring_monotonic_index_and_midbatch_tail_safety\n", 0
+msg_m7_3:       byte "[KEEPER] PASS M7 3/4 smp_toctou_mutator_torture_4cpu\n", 0
+msg_m7_4:       byte "[KEEPER] PASS M7 4/4 spsc_ring_vs_submit_batch_2x_benchmark\n", 0
+msg_m7_all:     byte "[KEEPER] ALL M7 SPSC PORT RING + HYDRO PILOT CHECKS PASSED!\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0
 str_gfs_beta:   byte "beta.txt", 0
 str_gfs_bad1:   byte "/etc", 0
@@ -122,6 +127,19 @@ region bss, write, nobits, align=16
     m6_isnap:   reserve u8[devt.InputOverflowSnapshot.SIZE]
     m6_comp_ch: reserve u64[2]
     m6_comp_pr: reserve u64[2]
+    // M7 SPSC ring & TOCTOU mutator state
+    m7_sq_va:   reserve u64
+    m7_cq_va:   reserve u64
+    m7_sq_vmo:  reserve u64
+    m7_cq_vmo:  reserve u64
+    m7_blk_h:   reserve u64
+    m7_dma_h:   reserve u64
+    m7_stop:    reserve u64
+    m7_done:    reserve u64
+    m7_base_ns: reserve u64
+    m7_ring_ns: reserve u64
+    m7_sq_ent:  reserve u8[ipc.IoSubmitEntry.SIZE]
+    m7_mut_stk: reserve u8[4096]
 end
 
 region text, exec, align=16
@@ -299,6 +317,13 @@ _start:
         // If entry_arg == 5 (--ktest=m6b), Guest B netd client supervisor!
         if r_a == 5 then
             invoke run_m6_net_guest_b
+            a0 = sc.SYS_PROC_EXIT
+            a1 = 0
+            invoke usys.u_syscall5
+        end
+        // If entry_arg == 6 (--ktest=m7), M7 SPSC Port Ring + Hydro Pilot + 2x Bench suite!
+        if r_a == 6 then
+            invoke run_m7_suite
             a0 = sc.SYS_PROC_EXIT
             a1 = 0
             invoke usys.u_syscall5
@@ -3906,6 +3931,856 @@ _start:
                     invoke fail_step
                 end
                 addr @a0, msg_netb_ok
+                invoke log_cstr
+            end
+            ret
+        end
+
+    // =========================================================================
+    // M7 Helpers: TOCTOU Mutator Thread + M7 SPSC Port Ring Suite & 2x Bench
+    // =========================================================================
+
+    // m7_mutator_thread(arg0=sq_va) — runs on sibling CPU (-smp 4), rapidly mutating
+    // SQ entry slots [0..31] concurrently with kernel SQ doorbell snapshots!
+    align 4
+    m7_mutator_thread:
+        do
+            let sqva @ abi.s0, k @ abi.s1
+            let a0 @ abi.arg0, t0 @ abi.t0, t1 @ abi.t1
+            sqva = a0
+            k = 0
+        .mut_loop:
+            addr @t0, m7_stop
+            t1 = mem64[t0]
+            if t1 ~= 0 then
+                addr @t0, m7_done
+                t1 = 1
+                mem64[t0] = t1
+                a0 = sc.SYS_THREAD_EXIT
+                invoke usys.u_syscall5
+            end
+            // Flip slot (k & 31) opcode/target/len between valid & invalid values!
+            t0 = k
+            t0 &= 31
+            t0 <<= 6
+            t0 += ipc.PortRingHeader.SIZE
+            t0 += sqva
+            t1 = k
+            t1 &= 1
+            if t1 == 0 then
+                t1 = 0xDEAD
+                mem64[t0 + ipc.IoSubmitEntry.target] = t1
+                t1 = 99
+                mem16[t0 + ipc.IoSubmitEntry.opcode] = t1
+                movi @t1, 0x12345678
+                mem64[t0 + ipc.IoSubmitEntry.len] = t1
+            else
+                addr @t1, m7_blk_h
+                t1 = mem64[t1]
+                mem64[t0 + ipc.IoSubmitEntry.target] = t1
+                t1 = ipc.IO_OP_READ
+                mem16[t0 + ipc.IoSubmitEntry.opcode] = t1
+                t1 = 512
+                mem64[t0 + ipc.IoSubmitEntry.len] = t1
+            end
+            k += 1
+            goto .mut_loop
+        end
+
+    // helper: m7_fill_read_ent(arg0=dst_64b, arg1=lba_bytes, arg2=req_id)
+    align 4
+    m7_fill_read_ent:
+        do
+            let dst @ abi.arg0, off @ abi.arg1, rid @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
+            t0 = 0
+            t1 = 0
+            while t0 <u 64 do
+                mem64[dst + t0] = t1
+                t0 += 8
+            end
+            mem64[dst + ipc.IoSubmitEntry.user_key] = rid
+            addr @t0, m7_blk_h
+            t0 = mem64[t0]
+            mem64[dst + ipc.IoSubmitEntry.target] = t0
+            addr @t0, m7_dma_h
+            t0 = mem64[t0]
+            mem64[dst + ipc.IoSubmitEntry.buf_handle] = t0
+            t0 = ipc.IO_OP_READ
+            mem16[dst + ipc.IoSubmitEntry.opcode] = t0
+            mem64[dst + ipc.IoSubmitEntry.target_off] = off
+            t0 = 512
+            mem64[dst + ipc.IoSubmitEntry.len] = t0
+            mem64[dst + ipc.IoSubmitEntry.req_id] = rid
+            ret
+        end
+
+    // run_m7_suite() — M7 SPSC Port Rings (0x36), Hardening, TOCTOU Torture & 2x Microbench!
+    align 4
+    run_m7_suite:
+        do
+            let pt_h @ abi.s0, sq_va @ abi.s1, cq_va @ abi.s2, r_c @ abi.s3, r_d @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                // =============================================================
+                // M7 TEST 1: Hardened port_ring_attach & Single Active Drain Mode
+                // =============================================================
+                // Allocate 2x 4 KiB VmObjs (SQ & CQ) and map RW
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_ROOT_JOB
+                movi @a2, typ.PAGE_SIZE
+                a3 = 0
+                invoke usys.u_syscall5
+                addr @t0, m7_sq_vmo
+                mem64[t0] = r0
+
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_ROOT_JOB
+                movi @a2, typ.PAGE_SIZE
+                a3 = 0
+                invoke usys.u_syscall5
+                addr @t0, m7_cq_vmo
+                mem64[t0] = r0
+
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                addr @t0, m7_sq_vmo
+                a2 = mem64[t0]
+                a3 = 0
+                movi @a4, typ.PAGE_SIZE
+                a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                invoke usys.u_sys_vm_map
+                sq_va := r0
+                addr @t0, m7_sq_va
+                mem64[t0] = sq_va
+
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                addr @t0, m7_cq_vmo
+                a2 = mem64[t0]
+                a3 = 0
+                movi @a4, typ.PAGE_SIZE
+                a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                invoke usys.u_sys_vm_map
+                cq_va := r0
+                addr @t0, m7_cq_va
+                mem64[t0] = cq_va
+
+                // Negative 1: wrong Port capacity (cap=16 != 32) -> ERR_INVAL
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 16
+                a3 = 0
+                invoke usys.u_syscall5
+                r_c := r0
+                a0 = sc.SYS_PORT_RING_ATTACH
+                a1 := r_c
+                addr @t0, m7_sq_vmo
+                a2 = mem64[t0]
+                addr @t0, m7_cq_vmo
+                a3 = mem64[t0]
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_c
+                invoke usys.u_syscall5
+
+                // Create cap=32 Port
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = ipc.PORT_RING_CAP
+                a3 = 0
+                invoke usys.u_syscall5
+                pt_h := r0
+
+                // Negative 2: sq == cq -> ERR_INVAL
+                a0 = sc.SYS_PORT_RING_ATTACH
+                a1 := pt_h
+                addr @t0, m7_sq_vmo
+                a2 = mem64[t0]
+                a3 := a2
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+
+                // Negative 3: non-zero flags -> ERR_INVAL
+                a0 = sc.SYS_PORT_RING_ATTACH
+                a1 := pt_h
+                addr @t0, m7_sq_vmo
+                a2 = mem64[t0]
+                addr @t0, m7_cq_vmo
+                a3 = mem64[t0]
+                a4 = 1
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+
+                // Positive attach!
+                a0 = sc.SYS_PORT_RING_ATTACH
+                a1 := pt_h
+                addr @t0, m7_sq_vmo
+                a2 = mem64[t0]
+                addr @t0, m7_cq_vmo
+                a3 = mem64[t0]
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '1'
+                    invoke fail_step
+                end
+
+                // Verify PortRingHeader magic ("PRNG"), version=1, entry_size=64, ring_mask=31
+                t0:32 = mem32[sq_va + ipc.PortRingHeader.magic]
+                movi @t1, ipc.PORT_RING_MAGIC
+                if t0:32 ~= t1:32 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+                t0:32 = mem32[cq_va + ipc.PortRingHeader.ring_mask]
+                if t0:32 ~= ipc.PORT_RING_MASK then
+                    a0 = '1'
+                    invoke fail_step
+                end
+
+                // Negative 4: re-attach -> ERR_BUSY
+                a0 = sc.SYS_PORT_RING_ATTACH
+                a1 := pt_h
+                addr @t0, m7_sq_vmo
+                a2 = mem64[t0]
+                addr @t0, m7_cq_vmo
+                a3 = mem64[t0]
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_BUSY
+                if r1 ~= t1 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+
+                // Negative 5: vmobj_seal_exec on attached ring VmObj -> ERR_BUSY!
+                a0 = sc.SYS_VMOBJ_SEAL_EXEC
+                addr @t0, m7_sq_vmo
+                a1 = mem64[t0]
+                invoke usys.u_syscall5
+                t1 = err.ERR_BUSY
+                if r1 ~= t1 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+
+                // Negative 6: Single Active Drain Mode — port_wait with non-zero out_ptr -> ERR_BUSY!
+                a0 = sc.SYS_PORT_WAIT
+                a1 := pt_h
+                addr @a2, m5_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_BUSY
+                if r1 ~= t1 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+
+                // Negative 7: port_wait(pt_h, 0, 1, 0) -> ERR_INVAL!
+                a0 = sc.SYS_PORT_WAIT
+                a1 := pt_h
+                a2 = 0
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+
+                // Positive 8: port_wait(pt_h, 0, 0, now + 2 ms) -> ERR_TIMED_OUT!
+                a0 = sc.SYS_CLOCK_MONOTONIC
+                invoke usys.u_syscall5
+                movi @t0, 2000000
+                a4 = r0
+                a4 += t0
+                a0 = sc.SYS_PORT_WAIT
+                a1 := pt_h
+                a2 = 0
+                a3 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_TIMED_OUT
+                if r1 ~= t1 then
+                    a0 = '1'
+                    invoke fail_step
+                end
+                addr @a0, msg_m7_1
+                invoke log_cstr
+
+                // =============================================================
+                // M7 TEST 2: Monotonic Index Security & Mid-Batch Tail Safety
+                // =============================================================
+                // Open VirtIO-Blk & create 4 KiB DmaBuf
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_BLK
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                addr @t0, m7_blk_h
+                mem64[t0] = r0
+
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_ROOT_JOB
+                movi @a2, typ.PAGE_SIZE
+                a3 = 0
+                invoke usys.u_syscall5
+                r_c := r0
+                a0 = sc.SYS_DMABUF_CREATE
+                a1 := r_c
+                a2 = 0
+                movi @a3, typ.PAGE_SIZE
+                a4 = devt.DMA_DIR_BIDIR
+                addr @t0, m7_blk_h
+                a5 = mem64[t0]
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                addr @t0, m7_dma_h
+                mem64[t0] = r0
+
+                // Corrupt sq.head backward (0xFFFFFFFF) -> ERR_INVAL!
+                movi @t0, 0xffffffff
+                mem32[sq_va + ipc.PortRingHeader.head] = t0:32
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := pt_h
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+
+                // Corrupt sq.head > cap (33) -> ERR_INVAL!
+                t0 = 33
+                mem32[sq_va + ipc.PortRingHeader.head] = t0:32
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := pt_h
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+
+                // Mid-batch failure: 4 entries where #0,#1 valid, #2 bad target, #3 valid!
+                a0 = sq_va
+                a0 += 128
+                a1 = 0
+                a2 = 10
+                invoke m7_fill_read_ent
+                a0 = sq_va
+                a0 += 192
+                a1 = 512
+                a2 = 11
+                invoke m7_fill_read_ent
+                a0 = sq_va
+                a0 += 256
+                a1 = 1024
+                a2 = 12
+                invoke m7_fill_read_ent
+                // Sabotage entry #2 target handle!
+                a0 = sq_va
+                a0 += 256
+                movi @t0, 0xDEAD
+                mem64[a0 + ipc.IoSubmitEntry.target] = t0
+                a0 = sq_va
+                a0 += 320
+                a1 = 1536
+                a2 = 13
+                invoke m7_fill_read_ent
+
+                if_arch aarch64
+                    dmb ishst
+                elseif_arch x86
+                    sfence
+                end
+                t0 = 4
+                mem32[sq_va + ipc.PortRingHeader.head] = t0:32
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := pt_h
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                // MUST return (2, OK), sq.tail == 2 (entry #2 NOT dropped!), cq.head == 2!
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                if r0 ~= 2 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                t0:32 = mem32[sq_va + ipc.PortRingHeader.tail]
+                if t0:32 ~= 2 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                t0:32 = mem32[cq_va + ipc.PortRingHeader.head]
+                if t0:32 ~= 2 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+
+                // port_wait(pt_h, 0, 0, 0) -> returns (2, OK) without copying!
+                a0 = sc.SYS_PORT_WAIT
+                a1 := pt_h
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                if r0 ~= 2 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+
+                // Corrupt cq.tail backward (0xFFFFFFFF) & ahead of head (3) -> ERR_INVAL!
+                movi @t0, 0xffffffff
+                mem32[cq_va + ipc.PortRingHeader.tail] = t0:32
+                a0 = sc.SYS_PORT_WAIT
+                a1 := pt_h
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                t0 = 3
+                mem32[cq_va + ipc.PortRingHeader.tail] = t0:32
+                a0 = sc.SYS_PORT_WAIT
+                a1 := pt_h
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+
+                // Consume 2 CQ events, repair entry #2, kick again -> completes #2 and #3!
+                t0 = 2
+                mem32[cq_va + ipc.PortRingHeader.tail] = t0:32
+                a0 = sq_va
+                a0 += 256
+                a1 = 1024
+                a2 = 12
+                invoke m7_fill_read_ent
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := pt_h
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                if r0 ~= 2 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                t0:32 = mem32[sq_va + ipc.PortRingHeader.tail]
+                if t0:32 ~= 4 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                t0:32 = mem32[cq_va + ipc.PortRingHeader.head]
+                if t0:32 ~= 4 then
+                    a0 = '2'
+                    invoke fail_step
+                end
+                mem32[cq_va + ipc.PortRingHeader.tail] = t0:32
+                addr @a0, msg_m7_2
+                invoke log_cstr
+
+                // =============================================================
+                // M7 TEST 3: SMP TOCTOU Mutator Thread Torture (-smp 4)
+                // =============================================================
+                addr @t0, m7_stop
+                t1 = 0
+                mem64[t0] = t1
+                addr @t0, m7_done
+                mem64[t0] = t1
+
+                a0 = sc.SYS_THREAD_CREATE
+                movi @a1, H_SELF_PROC
+                addr @a2, m7_mutator_thread
+                addr @a3, m7_mut_stk
+                movi @t0, 4080
+                a3 += t0
+                a4 := sq_va
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '3'
+                    invoke fail_step
+                end
+
+                // Hammer 128 SQ doorbell kicks while sibling CPU mutates SQ entries!
+                r_c = 0
+                r_d = 4                                 // current sq.head
+                while r_c <u 128 do
+                    // Fill slot (r_d & 31) with valid READ, advance head by 1, kick doorbell
+                    t0 = r_d
+                    t0 &= 31
+                    t0 <<= 6
+                    t0 += ipc.PortRingHeader.SIZE
+                    a0 = sq_va
+                    a0 += t0
+                    a1 = 0
+                    a2 = 100
+                    a2 += r_c
+                    invoke m7_fill_read_ent
+                    // Only advance sq.head if previous entry was consumed (sq.tail == r_d)
+                    t0:32 = mem32[sq_va + ipc.PortRingHeader.tail]
+                    if t0:32 == r_d:32 then
+                        r_d += 1
+                        if_arch aarch64
+                            dmb ishst
+                        elseif_arch x86
+                            sfence
+                        end
+                        mem32[sq_va + ipc.PortRingHeader.head] = r_d:32
+                    end
+                    a0 = sc.SYS_PORT_SUBMIT_BATCH
+                    a1 := pt_h
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    // Drain any completed CQ events cleanly
+                    t0:32 = mem32[cq_va + ipc.PortRingHeader.head]
+                    mem32[cq_va + ipc.PortRingHeader.tail] = t0:32
+                    r_c += 1
+                end
+
+                // Stop mutator thread & wait for clean exit
+                addr @t0, m7_stop
+                t1 = 1
+                mem64[t0] = t1
+            .wait_mut:
+                addr @t0, m7_done
+                t1 = mem64[t0]
+                if t1 == 0 then
+                    a0 = sc.SYS_THREAD_YIELD
+                    invoke usys.u_syscall5
+                    goto .wait_mut
+                end
+                addr @a0, msg_m7_3
+                invoke log_cstr
+
+                // =============================================================
+                // M7 TEST 4: Clean Port Teardown/Re-Attach + 2x Throughput Benchmark!
+                // =============================================================
+                // Close pt_h -> verifies OBJ_PORT ref_count==0 unpins VMO_F_RING_PINNED!
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := pt_h
+                invoke usys.u_syscall5
+
+                // Create fresh cap=32 ring Port + baseline copy-mode Port
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = ipc.PORT_RING_CAP
+                a3 = 0
+                invoke usys.u_syscall5
+                pt_h := r0                              // ring port
+                a0 = sc.SYS_PORT_RING_ATTACH
+                a1 := pt_h
+                addr @t0, m7_sq_vmo
+                a2 = mem64[t0]
+                addr @t0, m7_cq_vmo
+                a3 = mem64[t0]
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '4'
+                    invoke fail_step
+                end
+
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = ipc.PORT_RING_CAP
+                a3 = 0
+                invoke usys.u_syscall5
+                r_c := r0                               // baseline copy-mode port
+
+                // Warmup both paths (16 ops each)
+                r_d = 0
+                while r_d <u 16 do
+                    addr @a0, m7_sq_ent
+                    a1 = 0
+                    a2 = 1
+                    invoke m7_fill_read_ent
+                    a0 = sc.SYS_PORT_SUBMIT_BATCH
+                    a1 := r_c
+                    addr @a2, m7_sq_ent
+                    a3 = 1
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    a0 = sc.SYS_PORT_WAIT
+                    a1 := r_c
+                    addr @a2, m5_ev_buf
+                    a3 = 1
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    r_d += 1
+                end
+                r_d = 0
+                while r_d <u 16 do
+                    t0 = r_d
+                    t0 <<= 6
+                    t0 += ipc.PortRingHeader.SIZE
+                    a0 = sq_va
+                    a0 += t0
+                    a1 = 0
+                    a2 = 1
+                    a2 += r_d
+                    invoke m7_fill_read_ent
+                    r_d += 1
+                end
+                t0 = 16
+                mem32[sq_va + ipc.PortRingHeader.head] = t0:32
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := pt_h
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                mem32[cq_va + ipc.PortRingHeader.tail] = t0:32
+
+                // Alternating A / B / A / B benchmark: 2 rounds x 128 ops = 256 completed, drained ops each!
+                addr @t0, m7_base_ns
+                t1 = 0
+                mem64[t0] = t1
+                addr @t0, m7_ring_ns
+                mem64[t0] = t1
+
+                // Track ring cursor in m7_stop (reused temp: starts at 16!)
+                addr @t0, m7_stop
+                t1 = 16
+                mem64[t0] = t1
+
+                // 2 alternating rounds (round stored in m7_done)
+                addr @t0, m7_done
+                t1 = 0
+                mem64[t0] = t1
+            .bench_round:
+                addr @t0, m7_done
+                t1 = mem64[t0]
+                if t1 >=u 2 then
+                    goto .bench_check
+                end
+
+                // --- Path A: Baseline port_submit_batch + port_wait (128 ops) ---
+                a0 = sc.SYS_CLOCK_MONOTONIC
+                invoke usys.u_syscall5
+                addr @t0, m6_gfs_pt
+                mem64[t0] = r0                          // t_start
+                r_d = 0
+                while r_d <u 128 do
+                    addr @a0, m7_sq_ent
+                    a1 = 0
+                    a2 = 1
+                    a2 += r_d
+                    invoke m7_fill_read_ent
+                    a0 = sc.SYS_PORT_SUBMIT_BATCH
+                    a1 := r_c
+                    addr @a2, m7_sq_ent
+                    a3 = 1
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    if r0 ~= 1 then
+                        a0 = '4'
+                        invoke fail_step
+                    end
+                    a0 = sc.SYS_PORT_WAIT
+                    a1 := r_c
+                    addr @a2, m5_ev_buf
+                    a3 = 1
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    if r0 ~= 1 then
+                        a0 = '4'
+                        invoke fail_step
+                    end
+                    r_d += 1
+                end
+                a0 = sc.SYS_CLOCK_MONOTONIC
+                invoke usys.u_syscall5
+                addr @t0, m6_gfs_pt
+                t1 = mem64[t0]
+                r0 -= t1
+                addr @t0, m7_base_ns
+                t1 = mem64[t0]
+                t1 += r0
+                mem64[t0] = t1
+
+                // --- Path B: Mapped SPSC Ring (8 x 16-op batches = 128 ops, 0 port_wait syscalls!) ---
+                a0 = sc.SYS_CLOCK_MONOTONIC
+                invoke usys.u_syscall5
+                addr @t0, m6_gfs_pt
+                mem64[t0] = r0
+                r_d = 0
+                while r_d <u 8 do
+                    addr @t0, m7_stop
+                    a4 = mem64[t0]                      // cur ring head
+                    a5 = 0
+                    while a5 <u 16 do
+                        t0 = a4
+                        t0 += a5
+                        t0 &= 31
+                        t0 <<= 6
+                        t0 += ipc.PortRingHeader.SIZE
+                        a0 = sq_va
+                        a0 += t0
+                        a1 = 0
+                        a2 = 1
+                        a2 += a5
+                        invoke m7_fill_read_ent
+                        a5 += 1
+                    end
+                    a4 += 16
+                    addr @t0, m7_stop
+                    mem64[t0] = a4
+                    if_arch aarch64
+                        dmb ishst
+                    elseif_arch x86
+                        sfence
+                    end
+                    mem32[sq_va + ipc.PortRingHeader.head] = a4:32
+                    a0 = sc.SYS_PORT_SUBMIT_BATCH
+                    a1 := pt_h
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    if r0 ~= 16 then
+                        a0 = '4'
+                        invoke fail_step
+                    end
+                    // Zero-syscall mapped CQ drain & status verification!
+                    if_arch aarch64
+                        dmb ishld
+                    elseif_arch x86
+                        lfence
+                    end
+                    addr @t0, m7_stop
+                    a4 = mem64[t0]
+                    t0:32 = mem32[cq_va + ipc.PortRingHeader.head]
+                    if t0:32 ~= a4:32 then
+                        a0 = '4'
+                        invoke fail_step
+                    end
+                    // Verify all 16 CQ slots had status == OK & result0 == 512
+                    a5 = a4
+                    a5 -= 16
+                    while a5 <u a4 do
+                        t0 = a5
+                        t0 &= 31
+                        t0 <<= 6
+                        t0 += ipc.PortRingHeader.SIZE
+                        t0 += cq_va
+                        t1:32 = mem32[t0 + ipc.PortEvent.status]
+                        if t1:32 ~= 0 then
+                            a0 = '4'
+                            invoke fail_step
+                        end
+                        t1 = mem64[t0 + ipc.PortEvent.result0]
+                        if t1 ~= 512 then
+                            a0 = '4'
+                            invoke fail_step
+                        end
+                        a5 += 1
+                    end
+                    if_arch aarch64
+                        dmb ish
+                    elseif_arch x86
+                        sfence
+                    end
+                    mem32[cq_va + ipc.PortRingHeader.tail] = a4:32
+                    r_d += 1
+                end
+                a0 = sc.SYS_CLOCK_MONOTONIC
+                invoke usys.u_syscall5
+                addr @t0, m6_gfs_pt
+                t1 = mem64[t0]
+                r0 -= t1
+                addr @t0, m7_ring_ns
+                t1 = mem64[t0]
+                t1 += r0
+                mem64[t0] = t1
+
+                addr @t0, m7_done
+                t1 = mem64[t0]
+                t1 += 1
+                mem64[t0] = t1
+                goto .bench_round
+
+            .bench_check:
+                // Assert >= 2x ops/sec throughput (base_ns >= 2 * ring_ns)!
+                addr @t0, m7_base_ns
+                a0 = mem64[t0]
+                addr @t0, m7_ring_ns
+                a1 = mem64[t0]
+                if a1 == 0 then
+                    a0 = '4'
+                    invoke fail_step
+                end
+                a1 <<= 1                                // 2 * ring_ns
+                if a0 <u a1 then
+                    a0 = 'B'
+                    invoke fail_step
+                end
+
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_c
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := pt_h
+                invoke usys.u_syscall5
+
+                addr @a0, msg_m7_4
+                invoke log_cstr
+                addr @a0, msg_m7_all
                 invoke log_cstr
             end
             ret

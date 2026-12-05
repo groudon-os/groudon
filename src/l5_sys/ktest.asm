@@ -93,6 +93,8 @@ name_m6_dev:
     byte "m6_virtio_dmabuf_gfs_disp_net_and_b1_b2_b5", 0
 name_m6_b5_pmm:
     byte "m6_b5_pmm_quarantine_audit", 0
+name_m7_ring:
+    byte "m7_spsc_port_ring_hydro_toctou_and_2x_bench", 0
 str_keeper_gex:
     byte "keeper.gex", 0
 str_m4check_gex:
@@ -201,6 +203,10 @@ region text
                                     end
                                 end
                                 r0 = tt.KTEST_SUITE_M6
+                                ret
+                            end
+                            if c2:32 == '7' then
+                                r0 = tt.KTEST_SUITE_M7
                                 ret
                             end
                         end
@@ -1262,6 +1268,16 @@ end
                     invoke test_m4_ring3_keeper
                     a1 := r0
                     addr @a0, name_m6_dev
+                    a2 := sum_p
+                    invoke run_one_case
+                elseif suite == tt.KTEST_SUITE_M7 then
+                    a0 := boot
+                    invoke dev.dev_init
+                    a0 := boot
+                    a1 = 6
+                    invoke test_m4_ring3_keeper
+                    a1 := r0
+                    addr @a0, name_m7_ring
                     a2 := sum_p
                     invoke run_one_case
                 end

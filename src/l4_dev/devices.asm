@@ -1384,6 +1384,256 @@ end
             ret
         end
 
+    // ---- virtio_blk_read_batch_locked(arg0=DevRec*, arg1=bat_ptr (32B*N), arg2=count (1..16), arg3=dma_i, cpu) ----
+    // Enqueues up to 16 single-page VirtIO-Blk READs onto Q0 with ONE MMIO doorbell kick!
+    // Input per 32B item: +0x00 user_key, +0x08 req_id, +0x10 target_off, +0x18 (len<<48)|buf_off.
+    // Output per 32B item: +0x10 len, +0x18 status (OK or negative ERR_*).
+    align 4
+    contract virtio_blk_read_batch_locked
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 192
+        stack_net 0
+    end
+    virtio_blk_read_batch_locked:
+        do
+            let dr @ abi.s0, bat @ abi.s1, cnt @ abi.s2, drec @ abi.s3, i @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(n_sub: u64, qva: u64, sva: u64, spa: u64), align 16
+                dr = a0
+                bat = a1
+                cnt = a2
+                drec = a3
+                drec <<= 6
+                addr @t0, dmabufs_pool
+                drec += t0
+
+                t0 = mem64[dr + DevRec.q0_va]
+                mem64[stack + frame.qva] = t0
+                t0 = mem64[dr + DevRec.scratch_va]
+                mem64[stack + frame.sva] = t0
+                t0 = mem64[dr + DevRec.scratch_pa]
+                mem64[stack + frame.spa] = t0
+                t0 = 0
+                mem64[stack + frame.n_sub] = t0
+
+                t0:32 = mem32[dr + DevRec.kind]
+                if t0:32 ~= devt.DEV_KIND_BLK then
+                    a0 = err.ERR_UNSUPPORTED
+                    goto .fail_all
+                end
+                t0:32 = mem32[drec + DmaBufRec.quarantined]
+                if t0:32 ~= 0 then
+                    a0 = err.ERR_DEVICE_LOST
+                    goto .fail_all
+                end
+                t0:32 = mem32[drec + DmaBufRec.dir]
+                t0 &= devt.DMA_DIR_FROM_DEV
+                if t0 == 0 then
+                    a0 = err.ERR_ACCESS
+                    goto .fail_all
+                end
+
+                i = 0
+                while i <u cnt do
+                    a0 = i
+                    a0 <<= 5
+                    a0 += bat
+                    a1 = mem64[a0 + 0x10]               // target_off
+                    a2 = mem64[a0 + 0x18]               // (len<<48) | buf_off
+                    a3 = a2
+                    a3 >>= 48                           // len
+                    mem64[a0 + 0x10] = a3               // save len for CQ result0!
+                    movi @t0, 0x0000ffffffffffff
+                    a2 &= t0                            // buf_off
+
+                    t0 = mem64[dr + DevRec.cap_bytes]
+                    if a1 >u t0 then
+                        t1 = err.ERR_RANGE
+                        mem64[a0 + 0x18] = t1
+                        goto .next_b
+                    end
+                    t0 -= a1
+                    if a3 >u t0 then
+                        t1 = err.ERR_RANGE
+                        mem64[a0 + 0x18] = t1
+                        goto .next_b
+                    end
+                    t0 = mem64[drec + DmaBufRec.len_bytes]
+                    if a2 >u t0 then
+                        t1 = err.ERR_RANGE
+                        mem64[a0 + 0x18] = t1
+                        goto .next_b
+                    end
+                    t0 -= a2
+                    if a3 >u t0 then
+                        t1 = err.ERR_RANGE
+                        mem64[a0 + 0x18] = t1
+                        goto .next_b
+                    end
+
+                    t0 = a2
+                    t0 >>= typ.PAGE_SHIFT
+                    t1 = mem64[drec + DmaBufRec.start_page]
+                    t0 += t1
+                    t1 = mem64[drec + DmaBufRec.pages_pa_va]
+                    t0 = mem64[t1 + t0 * 8]
+                    a2 &= typ.PAGE_OFFSET_MASK
+                    t0 += a2                            // data_pa
+
+                    a4 = mem64[stack + frame.n_sub]     // scratch slot k (0..15)
+                    mem64[a0 + 0x18] = a4               // positive 0..15 -> submitted!
+                    a5 = a4
+                    a5 <<= 5
+                    t1 = mem64[stack + frame.sva]
+                    t1 += a5
+                    r0 = VIRTIO_BLK_T_IN
+                    mem32[t1 + 0] = r0:32
+                    r0 = 0
+                    mem32[t1 + 4] = r0:32
+                    a1 >>= 9
+                    mem64[t1 + 8] = a1
+                    r0 = 0xff
+                    mem8[t1 + 16] = r0
+
+                    // head_desc = k * 3
+                    r0 = a4
+                    a1 = a4
+                    a1 <<= 1
+                    r0 += a1
+                    a1 = r0
+                    a1 <<= 4
+                    a2 = mem64[stack + frame.qva]
+                    a1 += a2
+
+                    a2 = mem64[stack + frame.spa]
+                    a2 += a5
+                    mem64[a1 + 0] = a2
+                    t1 = 16
+                    mem32[a1 + 8] = t1:32
+                    t1 = VIRTQ_DESC_F_NEXT
+                    mem16[a1 + 12] = t1
+                    t1 = r0
+                    t1 += 1
+                    mem16[a1 + 14] = t1
+
+                    mem64[a1 + 16] = t0
+                    mem32[a1 + 24] = a3:32
+                    t1 = VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE
+                    mem16[a1 + 28] = t1
+                    t1 = r0
+                    t1 += 2
+                    mem16[a1 + 30] = t1
+
+                    a2 += 16
+                    mem64[a1 + 32] = a2
+                    t1 = 1
+                    mem32[a1 + 40] = t1:32
+                    t1 = VIRTQ_DESC_F_WRITE
+                    mem16[a1 + 44] = t1
+                    t1 = 0
+                    mem16[a1 + 46] = t1
+
+                    a2:32 = mem32[dr + DevRec.q0_avail_idx]
+                    a2 += a4
+                    a2 &= (VIRTQ_SIZE - 1)
+                    t1 = mem64[stack + frame.qva]
+                    t1 += VIRTQ_AVAIL_RING_OFF
+                    mem16[t1 + a2 * 2] = r0
+
+                    a4 += 1
+                    mem64[stack + frame.n_sub] = a4
+                .next_b:
+                    i += 1
+                end
+
+                a4 = mem64[stack + frame.n_sub]
+                if a4 ~= 0 then
+                    if_arch aarch64
+                        dmb oshst
+                    elseif_arch x86
+                        sfence
+                    end
+                    a0:32 = mem32[dr + DevRec.q0_avail_idx]
+                    a0 += a4
+                    mem32[dr + DevRec.q0_avail_idx] = a0:32
+                    t1 = mem64[stack + frame.qva]
+                    t1 += VIRTQ_AVAIL_IDX_OFF
+                    mem16[t1] = a0
+
+                    // Single MMIO doorbell write for the entire batch!
+                    a0:32 = mem32[dr + DevRec.q0_notify]
+                    a2:32 = mem32[dr + DevRec.notify_mult]
+                    a0 *= a2
+                    t1 = mem64[dr + DevRec.notify_va]
+                    a0 += t1
+                    a1 = 0
+                    invoke mmio.mmio_write16
+
+                    a0:32 = mem32[dr + DevRec.q0_last_used]
+                    a0 += a4
+                    a0 &= 0xffff
+                    a1 = mem64[stack + frame.qva]
+                    a2 = 0
+                    movi @a3, 20000000
+                    while a2 <u a3 do
+                        if_arch aarch64
+                            dmb oshld
+                        elseif_arch x86
+                            lfence
+                        end
+                        t0 = a1
+                        t0 += VIRTQ_USED_IDX_OFF
+                        t0 = mem16[t0]
+                        if t0 == a0 then
+                            mem32[dr + DevRec.q0_last_used] = a0:32
+                            goto .harvest
+                        end
+                        a2 += 1
+                    end
+                    a0 = err.ERR_TIMED_OUT
+                    goto .fail_all
+
+                .harvest:
+                    i = 0
+                    while i <u cnt do
+                        a0 = i
+                        a0 <<= 5
+                        a0 += bat
+                        a1 = mem64[a0 + 0x18]
+                        if a1 <u 32 then
+                            a1 <<= 5
+                            t1 = mem64[stack + frame.sva]
+                            t1 += a1
+                            t0 = mem8[t1 + 16]
+                            if t0 == 0 then
+                                t1 = err.OK
+                            else
+                                t1 = err.ERR_IO
+                            end
+                            mem64[a0 + 0x18] = t1
+                        end
+                        i += 1
+                    end
+                end
+                goto .done
+
+            .fail_all:
+                i = 0
+                while i <u cnt do
+                    a1 = i
+                    a1 <<= 5
+                    a1 += bat
+                    mem64[a1 + 0x18] = a0
+                    i += 1
+                end
+            .done:
+            end
+            ret
+        end
+
     // ---- Internal helper: resolve DevSession + DevRec under dev_lock ----
     // dev_resolve_session_locked(arg0=sess_idx) -> (ret0=dr, ret1=err)
     align 4
@@ -2572,8 +2822,8 @@ end
     contract dev_sys_port_submit_batch
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 768
+        clobbers  abi.volatile_gp, flags
+        stack_max 1408
         stack_net 0
     end
     dev_sys_port_submit_batch:
@@ -2594,10 +2844,12 @@ end
                 ret
             end
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ent: u8[64], ev: u8[64], dma_i: u64, rid_s: u64, saved: u64, io_e: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ent: u8[64], ev: u8[64], sq_info: u64[3], bat: u8[512], dma_i: u64, rid_s: u64, saved: u64, io_e: u64, rmode: u64, f_tgt: u64, f_buf: u64, bn: u64), align 16
                 uva = in_va
                 cnt = in_cnt
                 acc = 0
+                t0 = 0
+                mem64[stack + frame.rmode] = t0
 
                 a0 := in_ph
                 a1 = typ.OBJ_PORT
@@ -2609,22 +2861,258 @@ end
                 end
                 pt_i := r0
 
+                // Mapped SQ Ring Doorbell Mode (Spec 05 §5.2): entries_va == 0 && count == 0!
                 if cnt == 0 then
-                    r0 = 0
-                    r1 = err.OK
-                    goto .done
+                    if uva ~= 0 then
+                        r0 = 0
+                        r1 = err.OK
+                        goto .done
+                    end
+                    a0 := pt_i
+                    addr_stack @a1, frame.sq_info
+                    invoke core.core_port_sq_begin
+                    if r1 ~= err.OK then
+                        r0 = 0
+                        goto .done
+                    end
+                    if r0 == 0 then
+                        r0 = 0
+                        r1 = err.OK
+                        goto .done
+                    end
+                    cnt := r0
+                    t0 = 1
+                    mem64[stack + frame.rmode] = t0
                 end
 
                 while acc <u cnt do
-                    // 1. Snapshot 64B IoSubmitEntry from user memory
-                    addr_stack @a0, frame.ent
-                    a1 = acc
-                    a1 <<= 6
-                    a1 += uva
-                    a2 = ipc.IoSubmitEntry.SIZE
-                    invoke uacc.copy_from_user
-                    if r0 ~= err.OK then
-                        goto .batch_err
+                    // Fast batched VirtIO-Blk READ path in SQ Ring Doorbell Mode (up to 16 ops per 1 MMIO kick!)
+                    t0 = mem64[stack + frame.rmode]
+                    if t0 ~= 0 then
+                        a0 = cnt
+                        a0 -= acc
+                        if a0 >=u 2 then
+                            if a0 >u 16 then
+                                a0 = 16
+                            end
+                            mem64[stack + frame.bn] = a0
+                            // Snapshot up to 16 consecutive single-page IO_OP_READs targeting same Device & DmaBuf!
+                            a1 = 0
+                            while a1 <u a0 do
+                                // Compute slot VA = sq_page0_va + 128 + (((sq_tail + acc + a1) & sq_mask) << 6)
+                                addr_stack @t0, frame.sq_info
+                                a2 = mem64[t0 + 8]      // sq_tail
+                                a2 += acc
+                                a2 += a1
+                                a3 = mem64[t0 + 16]     // sq_mask
+                                a2 &= a3
+                                a2 <<= 6
+                                a2 += ipc.PortRingHeader.SIZE
+                                a3 = mem64[t0 + 0]      // sq_page0_va
+                                a2 += a3
+                                // Snapshot 64B entry into frame.ent (TOCTOU-safe!)
+                                addr_stack @a3, frame.ent
+                                t0 = 0
+                                while t0 <u 64 do
+                                    t1 = mem64[a2 + t0]
+                                    mem64[a3 + t0] = t1
+                                    t0 += 8
+                                end
+                                t0 = mem16[a3 + ipc.IoSubmitEntry.opcode]
+                                if t0 ~= ipc.IO_OP_READ then
+                                    break
+                                end
+                                t0 = mem16[a3 + ipc.IoSubmitEntry.flags]
+                                if t0 ~= 0 then
+                                    break
+                                end
+                                t0 = mem64[a3 + ipc.IoSubmitEntry.len]
+                                if t0 == 0 then
+                                    break
+                                end
+                                movi @a4, typ.PAGE_SIZE
+                                if t0 >u a4 then
+                                    break
+                                end
+                                t1 = mem64[a3 + ipc.IoSubmitEntry.target_off]
+                                t1 |= t0
+                                t1 &= 511
+                                if t1 ~= 0 then
+                                    break
+                                end
+                                t1 = mem64[a3 + ipc.IoSubmitEntry.buf_off]
+                                t1 &= typ.PAGE_OFFSET_MASK
+                                t1 += t0
+                                if t1 >u a4 then
+                                    break
+                                end
+                                if a1 == 0 then
+                                    t1 = mem64[a3 + ipc.IoSubmitEntry.target]
+                                    mem64[stack + frame.f_tgt] = t1
+                                    t1 = mem64[a3 + ipc.IoSubmitEntry.buf_handle]
+                                    mem64[stack + frame.f_buf] = t1
+                                else
+                                    t1 = mem64[a3 + ipc.IoSubmitEntry.target]
+                                    a4 = mem64[stack + frame.f_tgt]
+                                    if t1 ~= a4 then
+                                        break
+                                    end
+                                    t1 = mem64[a3 + ipc.IoSubmitEntry.buf_handle]
+                                    a4 = mem64[stack + frame.f_buf]
+                                    if t1 ~= a4 then
+                                        break
+                                    end
+                                end
+                                // Pack into 32B frame.bat[a1]
+                                addr_stack @a4, frame.bat
+                                a5 = a1
+                                a5 <<= 5
+                                a4 += a5
+                                t1 = mem64[a3 + ipc.IoSubmitEntry.user_key]
+                                mem64[a4 + 0x00] = t1
+                                t1 = mem64[a3 + ipc.IoSubmitEntry.req_id]
+                                mem64[a4 + 0x08] = t1
+                                t1 = mem64[a3 + ipc.IoSubmitEntry.target_off]
+                                mem64[a4 + 0x10] = t1
+                                t1 = t0                 // len (<= 4096)
+                                t1 <<= 48
+                                a5 = mem64[a3 + ipc.IoSubmitEntry.buf_off]
+                                t1 |= a5
+                                mem64[a4 + 0x18] = t1
+                                a1 += 1
+                            end
+                            if a1 >=u 2 then
+                                mem64[stack + frame.bn] = a1
+                                // Resolve Device & DmaBuf handles ONCE for entire batch!
+                                a0 = mem64[stack + frame.f_tgt]
+                                a1 = typ.OBJ_DEVICE
+                                a2 = typ.RIGHT_READ
+                                invoke core.core_handle_resolve_cur
+                                if r1 ~= err.OK then
+                                    goto .single_ent
+                                end
+                                sidx := r0
+                                a0 = mem64[stack + frame.f_buf]
+                                a1 = typ.OBJ_DMABUF
+                                a2 = 0
+                                invoke core.core_handle_resolve_cur
+                                if r1 ~= err.OK then
+                                    goto .single_ent
+                                end
+                                mem64[stack + frame.dma_i] = r0
+                                // Reserve bn CQ credits upfront!
+                                a0 := pt_i
+                                a1 = mem64[stack + frame.bn]
+                                a2 = 1
+                                invoke core.core_port_reserve_credits
+                                if r1 ~= err.OK then
+                                    goto .single_ent
+                                end
+                                // Execute batched VirtIO-Blk Q0 kick under dev_lock(2)!
+                                addr @a0, dev_lock
+                                a1 = lt.LOCK_RANK_PROC
+                                invoke lck.lock_take
+                                mem64[stack + frame.saved] = r0
+
+                                a0 := sidx
+                                invoke dev_resolve_session_locked
+                                if r1 ~= err.OK then
+                                    t1 := r1
+                                    a1 = 0
+                                    a2 = mem64[stack + frame.bn]
+                                    while a1 <u a2 do
+                                        addr_stack @a3, frame.bat
+                                        a4 = a1
+                                        a4 <<= 5
+                                        a3 += a4
+                                        mem64[a3 + 0x18] = t1
+                                        a1 += 1
+                                    end
+                                else
+                                    a0 := r0
+                                    addr_stack @a1, frame.bat
+                                    a2 = mem64[stack + frame.bn]
+                                    a3 = mem64[stack + frame.dma_i]
+                                    invoke virtio_blk_read_batch_locked
+                                end
+
+                                addr @a0, dev_lock
+                                a1 = mem64[stack + frame.saved]
+                                a2 = lt.LOCK_RANK_PROC
+                                invoke lck.lock_release
+
+                                // Post all bn completions directly into mapped CQ ring!
+                                a4 = 0
+                                a5 = mem64[stack + frame.bn]
+                                while a4 <u a5 do
+                                    mem64[stack + frame.rid_s] = a4
+                                    addr_stack @a1, frame.ev
+                                    a2 = 0
+                                    t1 = 0
+                                    while a2 <u 64 do
+                                        mem64[a1 + a2] = t1
+                                        a2 += 8
+                                    end
+                                    addr_stack @t0, frame.bat
+                                    a2 = a4
+                                    a2 <<= 5
+                                    t0 += a2
+                                    t1 = mem64[t0 + 0x00]
+                                    mem64[a1 + ipc.PortEvent.user_key] = t1
+                                    t1 = mem64[t0 + 0x08]
+                                    mem64[a1 + ipc.PortEvent.req_id] = t1
+                                    t1 = ipc.PORT_EV_COMPLETE
+                                    mem16[a1 + ipc.PortEvent.kind] = t1
+                                    t1 = mem64[t0 + 0x18]
+                                    mem32[a1 + ipc.PortEvent.status] = t1:32
+                                    if t1 == err.OK then
+                                        t1 = mem64[t0 + 0x10]
+                                        mem64[a1 + ipc.PortEvent.result0] = t1
+                                    end
+                                    a0 := pt_i
+                                    a2 = 1
+                                    invoke core.core_port_post_reserved_ev
+                                    a4 = mem64[stack + frame.rid_s]
+                                    a4 += 1
+                                    a5 = mem64[stack + frame.bn]
+                                end
+                                a4 = mem64[stack + frame.bn]
+                                acc += a4
+                                goto .batch_loop_tail
+                            end
+                        end
+                    end
+
+                .single_ent:
+                    // 1. Snapshot 64B IoSubmitEntry from SQ ring page (ring_mode) or user VA (syscall batch)
+                    t0 = mem64[stack + frame.rmode]
+                    if t0 ~= 0 then
+                        addr_stack @t0, frame.sq_info
+                        a0 = mem64[t0 + 8]              // sq_tail
+                        a0 += acc
+                        a1 = mem64[t0 + 16]             // sq_mask
+                        a0 &= a1
+                        a0 <<= 6
+                        a0 += ipc.PortRingHeader.SIZE
+                        a1 = mem64[t0 + 0]              // sq_page0_va
+                        a0 += a1
+                        addr_stack @a1, frame.ent
+                        t0 = 0
+                        while t0 <u 64 do
+                            t1 = mem64[a0 + t0]
+                            mem64[a1 + t0] = t1
+                            t0 += 8
+                        end
+                    else
+                        addr_stack @a0, frame.ent
+                        a1 = acc
+                        a1 <<= 6
+                        a1 += uva
+                        a2 = ipc.IoSubmitEntry.SIZE
+                        invoke uacc.copy_from_user
+                        if r0 ~= err.OK then
+                            goto .batch_err
+                        end
                     end
 
                     // 2. Resolve target Device handle
@@ -2904,10 +3392,11 @@ end
                     invoke core.core_port_post_reserved_ev
                 .next_ent:
                     acc += 1
+                .batch_loop_tail:
                 end
                 r0 := acc
                 r1 = err.OK
-                goto .done
+                goto .sq_finish
 
             .batch_err:
                 if acc ~= 0 then
@@ -2916,6 +3405,19 @@ end
                 else
                     r1 := r0
                     r0 = 0
+                end
+            .sq_finish:
+                t0 = mem64[stack + frame.rmode]
+                if t0 ~= 0 then
+                    mem64[stack + frame.io_e] = r1
+                    mem64[stack + frame.rid_s] = r0
+                    a0 := pt_i
+                    addr_stack @t0, frame.sq_info
+                    a1 = mem64[t0 + 8]                  // initial sq_tail
+                    a1 += acc                           // ONLY advance by admitted acc!
+                    invoke core.core_port_sq_end
+                    r0 = mem64[stack + frame.rid_s]
+                    r1 = mem64[stack + frame.io_e]
                 end
             .done:
             end
@@ -4963,8 +5465,8 @@ end
     contract dev_sys_fs_tx_commit
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 512
+        clobbers  abi.volatile_gp, flags
+        stack_max 576
         stack_net 0
     end
     dev_sys_fs_tx_commit:
@@ -5578,8 +6080,8 @@ end
     contract disp_submit_present
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 448
+        clobbers  abi.volatile_gp, flags
+        stack_max 512
         stack_net 0
     end
     disp_submit_present:
@@ -6008,8 +6510,8 @@ end
     contract net_submit_op
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 384
+        clobbers  abi.volatile_gp, flags
+        stack_max 448
         stack_net 0
     end
     net_submit_op:

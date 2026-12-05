@@ -30,7 +30,7 @@ OVMF_VARS    ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 AAVMF_CODE   ?= /usr/share/AAVMF/AAVMF_CODE.fd
 AAVMF_VARS   ?= /usr/share/AAVMF/AAVMF_VARS.fd
 
-.PHONY: all kernel direct uefi user initrd check lint wx test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 clean
+.PHONY: all kernel direct uefi user initrd check lint wx test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd
 
@@ -246,6 +246,21 @@ test-m6: check direct uefi initrd
 		--esp $(ESP_X64) --disk $(BUILD_DIR)/m6_disk.img --rng --smp 4 --mem 256M --timeout 25 \
 		--expect "[KTEST-RESULT] PASS passed=9 failed=0"
 	$(PYTHON) tools/ci/test_m6_net.py
+
+# ---- Milestone M7: Hardened Mapped SPSC Port Rings (0x36), Hydro Pilot & 2x Microbench ----
+test-m7: check direct uefi initrd
+	@truncate -s 4M $(BUILD_DIR)/m7_disk.img
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --initrd $(INITRD_X64) --smp 4 --mem 256M --timeout 25 \
+		--disk $(BUILD_DIR)/m7_disk.img --append=--ktest=m7 --expect "[KTEST-RESULT] PASS passed=8 failed=0"
+	@rm -rf $(ESP_X64) && mkdir -p $(ESP_X64)/EFI/BOOT
+	@cp $(UEFI_X64) $(ESP_X64)/EFI/BOOT/BOOTX64.EFI
+	@cp $(KERNEL_X64) $(ESP_X64)/groudon.gex
+	@cp $(INITRD_X64) $(ESP_X64)/initrd.lz4
+	@printf '%s\n' '--ktest=m7' > $(ESP_X64)/cmdline.txt
+	@truncate -s 4M $(BUILD_DIR)/m7_disk.img
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --uefi --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) \
+		--esp $(ESP_X64) --disk $(BUILD_DIR)/m7_disk.img --smp 4 --mem 256M --timeout 30 \
+		--expect "[KTEST-RESULT] PASS passed=8 failed=0"
 
 clean:
 	rm -rf $(BUILD_DIR)
