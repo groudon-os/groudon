@@ -5,12 +5,23 @@ import "l0/errors.asm" as err
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
 import "l0/mm_types.asm" as mm
+import "l0/trap_types.asm" as tt
+import "l0/lock_types.asm" as lt
+import "l1/lock.asm" as lck
 
 if_arch x86
     bits 64
+    PMM_SKIP_TRAMP_PFN = 8                  // Reserve PA 0x8000 for x86_64 real-mode AP SIPI trampoline
+elseif_arch aarch64
+    PMM_SKIP_TRAMP_PFN = 0
 end
 
+PMM_MAG_CAP   = 32                          // Per-CPU order-0 magazine cap
+PMM_MAG_BATCH = 16                          // Refill / drain batch size
+
 region bss, nobits, align=64
+    pmm_lock:           reserve u8[lt.SpinLock.SIZE]
+    pmm_cpu_table:      reserve u64
     pmm_free_heads:     reserve u64[mm.PMM_NUM_ORDERS]
     pmm_total_pages:    reserve u64
     pmm_free_pages:     reserve u64
@@ -160,7 +171,16 @@ region text
                 end_pfn >>= typ.PAGE_SHIFT
 
                 while pfn <u end_pfn do
-                    // Find largest order 0..10 aligned to pfn and fitting within end_pfn - pfn
+                    // Reserve PA 0x8000 (PFN 8) on x86_64 for AP SIPI trampoline
+                    t0 = PMM_SKIP_TRAMP_PFN
+                    if t0 ~= 0 then
+                        if pfn == t0 then
+                            pfn += 1
+                            continue
+                        end
+                    end
+
+                    // Find largest order 0..10 aligned to pfn and fitting within end_pfn - pfn (never crossing PFN 8)
                     ord = mm.PMM_MAX_ORDER
                     while ord ~= 0 do
                         blk = 1
@@ -177,7 +197,18 @@ region text
                             t1 = end_pfn
                             t1 -= pfn
                             if t1 >=u blk then
-                                break
+                                t0 = PMM_SKIP_TRAMP_PFN
+                                if t0 == 0 then
+                                    break
+                                end
+                                if pfn >u t0 then
+                                    break
+                                end
+                                t1 = pfn
+                                t1 += blk
+                                if t1 <=u t0 then
+                                    break
+                                end
                             end
                         end
                         ord -= 1
@@ -234,6 +265,10 @@ region text
 
                 addr @t0, pmm_bump_used_end
                 mem64[t0] = bused
+
+                // Initialize global PhysAlloc ticket lock
+                addr @a0, pmm_lock
+                invoke lck.lock_init
 
                 // Zero buddy free lists & counters
                 addr @t0, pmm_free_heads
@@ -373,16 +408,34 @@ region text
             ret
         end
 
-    // pmm_alloc_order(arg0=order, arg1=from_reserve) -> (ret0=pa, ret1=err)
+    // pmm_set_cpu_table(arg0=cpu_locals_va) — register CpuLocal[] base so pmm_stats sums cached magazines
     align 4
-    contract pmm_alloc_order
+    contract pmm_set_cpu_table
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.t0
+        stack_max 0
+        stack_net 0
+    end
+    pmm_set_cpu_table:
+        do
+            let tbl @ abi.arg0, p @ abi.t0
+            addr @p, pmm_cpu_table
+            mem64[p] = tbl
+            ret
+        end
+
+    // pmm_alloc_order_locked(arg0=order, arg1=from_reserve) -> (ret0=pa, ret1=err)
+    // Caller MUST hold pmm_lock (LOCK_RANK_PHYS_ALLOC).
+    align 4
+    contract pmm_alloc_order_locked
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 96
         stack_net 0
     end
-    pmm_alloc_order:
+    pmm_alloc_order_locked:
         do
             let in_ord @ abi.arg0, in_resv @ abi.arg1
             let ord @ abi.s0, cur_ord @ abi.s1, pfn @ abi.s2, pages @ abi.s3, resv @ abi.s4
@@ -507,16 +560,17 @@ region text
             ret
         end
 
-    // pmm_free_order(arg0=pa, arg1=order) -> ret0=OK(0) or ERR_INVAL/ERR_RANGE
+    // pmm_free_order_locked(arg0=pa, arg1=order) -> ret0=OK(0) or ERR_INVAL/ERR_RANGE
+    // Caller MUST hold pmm_lock (LOCK_RANK_PHYS_ALLOC).
     align 4
-    contract pmm_free_order
+    contract pmm_free_order_locked
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
         stack_max 96
         stack_net 0
     end
-    pmm_free_order:
+    pmm_free_order_locked:
         do
             let in_pa @ abi.arg0, in_ord @ abi.arg1
             let pfn @ abi.s0, ord @ abi.s1, pages @ abi.s2, max_pfn @ abi.s3, pf_base @ abi.s4
@@ -584,6 +638,12 @@ region text
                     r0 = err.ERR_BUSY
                     goto .done
                 end
+                t0:32 = mem32[pf + mm.PageFrame.flags]
+                t0:32 &= mm.PF_F_IN_MAG
+                if t0:32 ~= 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
 
                 // Iteratively coalesce with XOR buddy while free & matching order
                 while ord <u mm.PMM_MAX_ORDER do
@@ -647,22 +707,367 @@ region text
             ret
         end
 
-    // pmm_stats() -> (ret0=free_pages, ret1=admissible_free)
+    // pmm_alloc_order(arg0=order, arg1=from_reserve, cpu) -> (ret0=pa, ret1=err)
+    // Fast path: order-0 normal alloc pops directly from CpuLocal.page_mag_head (lock-free, local IRQ mask).
+    align 4
+    contract pmm_alloc_order
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 160
+        stack_net 0
+    end
+    pmm_alloc_order:
+        do
+            let in_ord @ abi.arg0, in_resv @ abi.arg1
+            let ord @ abi.s0, resv @ abi.s1, saved @ abi.s2, pf @ abi.s3, batch @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                ord = in_ord
+                resv = in_resv
+
+                if ord == 0 then
+                    if resv == 0 then
+                        // Fast path: try local per-CPU magazine under local IRQ mask
+                        if_arch x86
+                            pushfq
+                            pop @saved
+                            cli
+                        elseif_arch aarch64
+                            mrs @saved, daif
+                            msr daifset, 0xf
+                        end
+                        t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                        if t0:32 ~= 0 then
+                            pf = mem64[cpu + tt.CpuLocal.page_mag_head]
+                            t1 = mem64[pf + mm.PageFrame.link_next_or_owner]
+                            mem64[cpu + tt.CpuLocal.page_mag_head] = t1
+                            t0:32 -= 1
+                            mem32[cpu + tt.CpuLocal.page_mag_count] = t0:32
+                            t1 = 0
+                            mem64[pf + mm.PageFrame.link_next_or_owner] = t1
+                            mem32[pf + mm.PageFrame.flags] = t1:32
+                            if_arch x86
+                                test @saved, (1 << 9)
+                                jz .fast_a_done
+                                sti
+                            .fast_a_done:
+                            elseif_arch aarch64
+                                msr daif, @saved
+                            end
+                            movi @t0, typ.GROUDON_PAGEFRAME_BASE
+                            r0 = pf
+                            r0 -= t0
+                            r0 >>= 5
+                            r0 <<= typ.PAGE_SHIFT
+                            r1 = err.OK
+                            goto .done
+                        end
+                        // Restore IRQs before taking ranked pmm_lock for batch refill
+                        if_arch x86
+                            test @saved, (1 << 9)
+                            jz .refill_start
+                            sti
+                        .refill_start:
+                        elseif_arch aarch64
+                            msr daif, @saved
+                        end
+
+                        addr @a0, pmm_lock
+                        a1 = lt.LOCK_RANK_PHYS_ALLOC
+                        invoke lck.lock_take
+                        saved := r0
+
+                        // Allocate 1 page directly + refill up to PMM_MAG_BATCH - 1 into local magazine
+                        a0 = 0
+                        a1 = 0
+                        invoke pmm_alloc_order_locked
+                        if r1 ~= err.OK then
+                            ord := r1
+                            addr @a0, pmm_lock
+                            a1 := saved
+                            a2 = lt.LOCK_RANK_PHYS_ALLOC
+                            invoke lck.lock_release
+                            r0 = 0
+                            r1 := ord
+                            goto .done
+                        end
+                        pf := r0                                // return PA saved in pf
+                        batch = PMM_MAG_BATCH - 1
+                        while batch ~= 0 do
+                            t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                            if t0:32 >=u PMM_MAG_CAP then
+                                break
+                            end
+                            a0 = 0
+                            a1 = 0
+                            invoke pmm_alloc_order_locked
+                            if r1 ~= err.OK then
+                                break
+                            end
+                            // Push r0 (PA) onto cpu.page_mag_head with PF_F_IN_MAG
+                            t0 = r0
+                            t0 >>= typ.PAGE_SHIFT
+                            t0 <<= 5
+                            movi @t1, typ.GROUDON_PAGEFRAME_BASE
+                            t0 += t1
+                            t1 = mem64[cpu + tt.CpuLocal.page_mag_head]
+                            mem64[t0 + mm.PageFrame.link_next_or_owner] = t1
+                            mem64[cpu + tt.CpuLocal.page_mag_head] = t0
+                            t1 = mm.PF_F_IN_MAG
+                            mem32[t0 + mm.PageFrame.flags] = t1:32
+                            t1:32 = mem32[cpu + tt.CpuLocal.cpu_id]
+                            mem8[t0 + mm.PageFrame.cpu_mag] = t1
+                            t1:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                            t1:32 += 1
+                            mem32[cpu + tt.CpuLocal.page_mag_count] = t1:32
+                            batch -= 1
+                        end
+
+                        addr @a0, pmm_lock
+                        a1 := saved
+                        a2 = lt.LOCK_RANK_PHYS_ALLOC
+                        invoke lck.lock_release
+                        r0 := pf
+                        r1 = err.OK
+                        goto .done
+                    end
+                end
+
+                // Slow / higher-order / reserve path under pmm_lock
+                addr @a0, pmm_lock
+                a1 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_take
+                saved := r0
+
+                a0 := ord
+                a1 := resv
+                invoke pmm_alloc_order_locked
+                pf := r0
+                batch := r1
+
+                addr @a0, pmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_release
+
+                r0 := pf
+                r1 := batch
+            .done:
+            end
+            ret
+        end
+
+    // pmm_free_order(arg0=pa, arg1=order, cpu) -> ret0=OK(0) or ERR_INVAL/ERR_RANGE/ERR_BUSY
+    // Fast path: valid order-0 non-reserve page pushes onto CpuLocal.page_mag_head (drains batch on full).
+    align 4
+    contract pmm_free_order
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 160
+        stack_net 0
+    end
+    pmm_free_order:
+        do
+            let in_pa @ abi.arg0, in_ord @ abi.arg1
+            let pa @ abi.s0, ord @ abi.s1, saved @ abi.s2, pf @ abi.s3, batch @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                pa = in_pa
+                ord = in_ord
+
+                if ord == 0 then
+                    t0 = pa
+                    t0 &= typ.PAGE_OFFSET_MASK
+                    if t0 ~= 0 then
+                        r0 = err.ERR_INVAL
+                        goto .done
+                    end
+                    t0 = pa
+                    t0 >>= typ.PAGE_SHIFT
+                    addr @t1, pmm_max_pfn
+                    t1 = mem64[t1]
+                    if t0 >=u t1 then
+                        r0 = err.ERR_RANGE
+                        goto .done
+                    end
+                    pf = t0
+                    pf <<= 5
+                    movi @t1, typ.GROUDON_PAGEFRAME_BASE
+                    pf += t1
+
+                    t0 = mem8[pf + mm.PageFrame.state]
+                    if t0 ~= mm.PF_STATE_ALLOC_KERN then
+                        r0 = err.ERR_INVAL
+                        goto .done
+                    end
+                    t0 = mem8[pf + mm.PageFrame.order]
+                    if t0 ~= 0 then
+                        r0 = err.ERR_INVAL
+                        goto .done
+                    end
+                    t0:32 = mem32[pf + mm.PageFrame.pin_count]
+                    if t0:32 ~= 0 then
+                        r0 = err.ERR_BUSY
+                        goto .done
+                    end
+                    t0:32 = mem32[pf + mm.PageFrame.flags]
+                    t1 = t0
+                    t1 &= mm.PF_F_IN_MAG
+                    if t1 ~= 0 then
+                        r0 = err.ERR_INVAL
+                        goto .done
+                    end
+                    t1 = t0
+                    t1 &= mm.PF_F_KERN_RESERVE
+                    if t1 == 0 then
+                        // Fast path: push to local magazine under local IRQ mask
+                        if_arch x86
+                            pushfq
+                            pop @saved
+                            cli
+                        elseif_arch aarch64
+                            mrs @saved, daif
+                            msr daifset, 0xf
+                        end
+                        t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                        if t0:32 <u PMM_MAG_CAP then
+                            t1 = mem64[cpu + tt.CpuLocal.page_mag_head]
+                            mem64[pf + mm.PageFrame.link_next_or_owner] = t1
+                            mem64[cpu + tt.CpuLocal.page_mag_head] = pf
+                            t1 = mm.PF_F_IN_MAG
+                            mem32[pf + mm.PageFrame.flags] = t1:32
+                            t1:32 = mem32[cpu + tt.CpuLocal.cpu_id]
+                            mem8[pf + mm.PageFrame.cpu_mag] = t1
+                            t0:32 += 1
+                            mem32[cpu + tt.CpuLocal.page_mag_count] = t0:32
+                            if_arch x86
+                                test @saved, (1 << 9)
+                                jz .fast_f_done
+                                sti
+                            .fast_f_done:
+                            elseif_arch aarch64
+                                msr daif, @saved
+                            end
+                            r0 = err.OK
+                            goto .done
+                        end
+                        // Restore IRQs then drain PMM_MAG_BATCH pages under pmm_lock + free current page
+                        if_arch x86
+                            test @saved, (1 << 9)
+                            jz .drain_start
+                            sti
+                        .drain_start:
+                        elseif_arch aarch64
+                            msr daif, @saved
+                        end
+
+                        addr @a0, pmm_lock
+                        a1 = lt.LOCK_RANK_PHYS_ALLOC
+                        invoke lck.lock_take
+                        saved := r0
+
+                        batch = PMM_MAG_BATCH
+                        while batch ~= 0 do
+                            t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                            if t0:32 == 0 then
+                                break
+                            end
+                            pf = mem64[cpu + tt.CpuLocal.page_mag_head]
+                            t1 = mem64[pf + mm.PageFrame.link_next_or_owner]
+                            mem64[cpu + tt.CpuLocal.page_mag_head] = t1
+                            t0:32 -= 1
+                            mem32[cpu + tt.CpuLocal.page_mag_count] = t0:32
+                            t1 = 0
+                            mem64[pf + mm.PageFrame.link_next_or_owner] = t1
+                            mem32[pf + mm.PageFrame.flags] = t1:32
+                            movi @t0, typ.GROUDON_PAGEFRAME_BASE
+                            a0 = pf
+                            a0 -= t0
+                            a0 >>= 5
+                            a0 <<= typ.PAGE_SHIFT
+                            a1 = 0
+                            invoke pmm_free_order_locked
+                            batch -= 1
+                        end
+
+                        a0 := pa
+                        a1 = 0
+                        invoke pmm_free_order_locked
+                        pf := r0
+
+                        addr @a0, pmm_lock
+                        a1 := saved
+                        a2 = lt.LOCK_RANK_PHYS_ALLOC
+                        invoke lck.lock_release
+                        r0 := pf
+                        goto .done
+                    end
+                end
+
+                // Slow / higher-order / reserve path under pmm_lock
+                addr @a0, pmm_lock
+                a1 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_take
+                saved := r0
+
+                a0 := pa
+                a1 := ord
+                invoke pmm_free_order_locked
+                pf := r0
+
+                addr @a0, pmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_release
+                r0 := pf
+            .done:
+            end
+            ret
+        end
+
+    // pmm_stats() -> (ret0=total_free_pages [buddy + all per-CPU magazines], ret1=admissible_free)
     align 4
     contract pmm_stats
         inputs    none
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 0
         stack_net 0
     end
     pmm_stats:
         do
-            let p @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1
+            let p @ abi.arg0, cur @ abi.arg1, i @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             addr @p, pmm_free_pages
-            r0 = mem64[p]
-            addr @p, pmm_admissible
-            r1 = mem64[p]
+            t0 = mem64[p]
+            addr @p, pmm_cpu_table
+            cur = mem64[p]
+            if cur ~= 0 then
+                i = 0
+                while i <u tt.MAX_CPUS do
+                    t1:32 = mem32[cur + tt.CpuLocal.online_flags]
+                    t1:32 &= tt.CPU_FLAG_ONLINE
+                    if t1:32 ~= 0 then
+                        t1:32 = mem32[cur + tt.CpuLocal.page_mag_count]
+                        t0 += t1
+                    end
+                    cur += tt.CpuLocal.SIZE
+                    i += 1
+                end
+            end
+            addr @p, pmm_reserve_pages
+            t1 = mem64[p]
+            r0 := t0
+            if t0 >=u t1 then
+                r1 = t0
+                r1 -= t1
+            else
+                r1 = 0
+            end
             ret
         end
 end

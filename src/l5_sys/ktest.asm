@@ -281,10 +281,10 @@ region text
     // Exercises order 0..4 alloc/split/coalesce, exact free-count conservation, and error paths.
     align 4
     contract test_pmm_buddy
-        inputs    none
+        inputs    cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 192
+        stack_max 256
         stack_net 0
     end
     test_pmm_buddy:
@@ -403,10 +403,10 @@ region text
     // and deterministic fault on VM_GUARD_BOTH bottom guard page (0xfffff00000000ff8).
     align 4
     contract test_vmm_audit
-        inputs    abi.arg0
+        inputs    abi.arg0, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 256
+        stack_max 320
         stack_net 0
     end
     test_vmm_audit:

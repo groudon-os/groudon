@@ -5,38 +5,48 @@ import "l0/errors.asm" as err
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
 import "l0/mm_types.asm" as mm
+import "l0/lock_types.asm" as lt
 import "l1/tlb.asm" as tlb
+import "l1/lock.asm" as lck
 
 if_arch x86
     bits 64
     VMM_RX_LEAF     = (1 << 0) | (1 << 8)                                 // P | G
+    VMM_RX_NG_LEAF  = (1 << 0)                                            // P (non-global RX, for AP tramp)
     VMM_RO_NX_LEAF  = (1 << 0) | (1 << 8) | (1 << 63)                     // P | G | NX
+    VMM_RO_NG_LEAF  = (1 << 0) | (1 << 63)                                // P | NX (non-global RO, for fw/temp)
     VMM_RW_NX_LEAF  = (1 << 0) | (1 << 1) | (1 << 8) | (1 << 63)          // P | W | G | NX
     VMM_UC_LEAF     = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 63)          // P | W | PCD(PAT2=UC) | NX
     VMM_WC_LEAF     = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 63)          // P | W | PWT(PAT1=WC) | NX
     L4_KERN_START   = 256
     L4_HHDM_START   = 272
     L4_HHDM_END     = 400
+    VMM_HAS_PML4_0  = 1
 elseif_arch aarch64
     // Attr0=WB(0<<2), Attr1=NC/WC(1<<2), Attr2=Device/UC(2<<2), AP_RW=0<<6, AP_RO=2<<6, SH_IS=3<<8, AF=1<<10, PXN=1<<53, UXN=1<<54, PAGE=3
     VMM_RX_LEAF     = 3 | (2 << 6) | (3 << 8) | (1 << 10) | (1 << 54)
+    VMM_RX_NG_LEAF  = VMM_RX_LEAF
     VMM_RO_NX_LEAF  = 3 | (2 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54)
+    VMM_RO_NG_LEAF  = VMM_RO_NX_LEAF
     VMM_RW_NX_LEAF  = 3 | (0 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54)
     VMM_UC_LEAF     = 3 | (2 << 2) | (0 << 6) | (1 << 10) | (1 << 53) | (1 << 54)
     VMM_WC_LEAF     = 3 | (1 << 2) | (0 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54)
     L4_KERN_START   = 0
     L4_HHDM_START   = 272
     L4_HHDM_END     = 400
+    VMM_HAS_PML4_0  = 0
 end
 
 VMM_ADDR_MASK       = 0x0000fffffffff000
-VMM_PT_CACHE_CAP    = 64
+VMM_PT_CACHE_CAP    = 128
 
 region bss, nobits, align=16
+    vmm_lock:           reserve u8[lt.SpinLock.SIZE]
     vmm_kern_root_pa:   reserve u64
     vmm_bump_cur:       reserve u64
     vmm_bump_end:       reserve u64
     vmm_mmio_cursor:    reserve u64
+    vmm_fw_cursor:      reserve u64
     vmm_rx_pages:       reserve u64
     vmm_ro_pages:       reserve u64
     vmm_pt_cache:       reserve u64[VMM_PT_CACHE_CAP]
@@ -395,7 +405,9 @@ region text
                 t1 >>= typ.PAGE_SHIFT
                 mem64[t0] = t1
 
-                // Initialize bump window & MMIO cursor (skip page 0 = GROUDON_EARLY_UART_VA)
+                // Initialize VMM lock, bump window, MMIO cursor, and temp firmware RO cursor
+                addr @a0, vmm_lock
+                invoke lck.lock_init
                 addr @t0, vmm_bump_cur
                 mem64[t0] = in_bb
                 addr @t0, vmm_bump_end
@@ -407,6 +419,9 @@ region text
                 a0 = typ.PAGE_SIZE
                 t1 += a0
                 addr @t0, vmm_mmio_cursor
+                mem64[t0] = t1
+                movi @t1, typ.GROUDON_VMALLOC_BASE
+                addr @t0, vmm_fw_cursor
                 mem64[t0] = t1
 
                 // Allocate canonical L4 root
@@ -692,20 +707,37 @@ region text
             ret
         end
 
-    // vmm_map_page(arg0=va, arg1=pa, arg2=prot, arg3=mem_attr) -> ret0=OK(0) or ERR_INVAL/ERR_OOM
+    // vmm_get_kern_root_pa() -> ret0=vmm_kern_root_pa
+    align 4
+    contract vmm_get_kern_root_pa
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.ret0
+        stack_max 0
+        stack_net 0
+    end
+    vmm_get_kern_root_pa:
+        do
+            let p @ abi.arg0, r0 @ abi.ret0
+            addr @p, vmm_kern_root_pa
+            r0 = mem64[p]
+            ret
+        end
+
+    // vmm_map_page(arg0=va, arg1=pa, arg2=prot, arg3=mem_attr, cpu) -> ret0=OK(0) or ERR_INVAL/ERR_OOM
     // Strict W^X: rejects VM_PROT_WRITE | VM_PROT_EXEC with ERR_INVAL before touching any PTE!
     align 4
     contract vmm_map_page
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 192
+        stack_max 256
         stack_net 0
     end
     vmm_map_page:
         do
             let in_va @ abi.arg0, in_pa @ abi.arg1, in_prot @ abi.arg2, in_attr @ abi.arg3
-            let va @ abi.s0, pa @ abi.s1, flg @ abi.s2
+            let va @ abi.s0, pa @ abi.s1, flg @ abi.s2, saved @ abi.s3, res @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, t0 @ abi.t0
 
@@ -729,7 +761,7 @@ region text
                 ret
             end
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
                 va = in_va
                 pa = in_pa
                 if in_attr == typ.MEM_ATTR_UC then
@@ -744,6 +776,11 @@ region text
                     movi @flg, VMM_RO_NX_LEAF
                 end
 
+                addr @a0, vmm_lock
+                a1 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_take
+                saved := r0
+
                 addr @t0, vmm_kern_root_pa
                 a0 = mem64[t0]
                 a1 := va
@@ -751,22 +788,298 @@ region text
                 a3 = typ.PAGE_SIZE
                 a4 := flg
                 invoke vmm_map_raw
-                if r0 == err.OK then
+                res := r0
+                if res == err.OK then
                     a0 := va
                     invoke tlb.tlb_flush_page
-                    r0 = err.OK
+                end
+
+                addr @a0, vmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_release
+                r0 := res
+            end
+            ret
+        end
+
+    // vmm_unmap_page(arg0=va, cpu) -> ret0=OK(0)
+    // Clears a 4 KiB PTE in vmm_kern_root_pa and invalidates local TLB (caller broadcasts SMP shootdown).
+    align 4
+    contract vmm_unmap_page
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    vmm_unmap_page:
+        do
+            let in_va @ abi.arg0
+            let va @ abi.s0, saved @ abi.s1
+            let tbl @ abi.arg0, idx @ abi.arg1, hhdm @ abi.arg2, a2 @ abi.arg2, r0 @ abi.ret0, ent @ abi.t0, m @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                va = in_va
+                addr @tbl, vmm_lock
+                idx = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_take
+                saved := r0
+
+                movi @hhdm, typ.GROUDON_HHDM_BASE
+                movi @m, VMM_ADDR_MASK
+                addr @tbl, vmm_kern_root_pa
+                tbl = mem64[tbl]
+                tbl += hhdm
+                idx = va
+                idx >>= 39
+                idx &= 0x1ff
+                ent = mem64[tbl + idx * 8]
+                idx = ent
+                idx &= 1
+                if idx == 0 then
+                    goto .unlock
+                end
+                tbl = ent
+                tbl &= m
+                tbl += hhdm
+                idx = va
+                idx >>= 30
+                idx &= 0x1ff
+                ent = mem64[tbl + idx * 8]
+                idx = ent
+                idx &= 1
+                if idx == 0 then
+                    goto .unlock
+                end
+                tbl = ent
+                tbl &= m
+                tbl += hhdm
+                idx = va
+                idx >>= 21
+                idx &= 0x1ff
+                ent = mem64[tbl + idx * 8]
+                idx = ent
+                idx &= 1
+                if idx == 0 then
+                    goto .unlock
+                end
+                tbl = ent
+                tbl &= m
+                tbl += hhdm
+                idx = va
+                idx >>= 12
+                idx &= 0x1ff
+                ent = 0
+                mem64[tbl + idx * 8] = ent
+                tbl := va
+                invoke tlb.tlb_flush_page
+            .unlock:
+                addr @tbl, vmm_lock
+                idx := saved
+                a2 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_release
+                r0 = err.OK
+            end
+            ret
+        end
+
+    // vmm_map_fw_ro(arg0=pa, arg1=len, cpu) -> (ret0=va, ret1=err)
+    // Temporarily maps firmware tables (even in PVH RESERVED / ACPI_NVS) as RO+NX outside HHDM.
+    align 4
+    contract vmm_map_fw_ro
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 256
+        stack_net 0
+    end
+    vmm_map_fw_ro:
+        do
+            let in_pa @ abi.arg0, in_len @ abi.arg1
+            let pa @ abi.s0, alen @ abi.s1, va_base @ abi.s2, off @ abi.s3, saved @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+
+            if in_len == 0 then
+                r0 = 0
+                r1 = err.ERR_INVAL
+                ret
+            end
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                off = in_pa
+                off &= typ.PAGE_OFFSET_MASK
+                movi @t0, typ.PAGE_MASK
+                pa = in_pa
+                pa &= t0
+                alen = in_len
+                alen += off
+                alen += typ.PAGE_OFFSET_MASK
+                alen &= t0
+
+                addr @a0, vmm_lock
+                a1 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_take
+                saved := r0
+
+                addr @t0, vmm_fw_cursor
+                va_base = mem64[t0]
+                a0 = va_base
+                a0 += alen
+                mem64[t0] = a0
+
+                addr @t0, vmm_kern_root_pa
+                a0 = mem64[t0]
+                a1 := va_base
+                a2 := pa
+                a3 := alen
+                movi @a4, VMM_RO_NG_LEAF
+                invoke vmm_map_raw
+                pa := r0
+
+                addr @a0, vmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_release
+
+                if pa ~= err.OK then
+                    r0 = 0
+                    r1 := pa
+                else
+                    r0 = va_base
+                    r0 += off
+                    r1 = err.OK
                 end
             end
             ret
         end
 
-    // vmm_map_mmio(arg0=pa, arg1=len, arg2=mem_attr) -> (ret0=va, ret1=err)
+    // vmm_unmap_fw_ro(arg0=va, arg1=len, cpu) — unmaps pages previously mapped by vmm_map_fw_ro
+    align 4
+    contract vmm_unmap_fw_ro
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 144
+        stack_net 0
+    end
+    vmm_unmap_fw_ro:
+        do
+            let in_va @ abi.arg0, in_len @ abi.arg1
+            let cur @ abi.s0, end_va @ abi.s1, a0 @ abi.arg0, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                movi @t0, typ.PAGE_MASK
+                cur = in_va
+                cur &= t0
+                end_va = in_va
+                end_va += in_len
+                end_va += typ.PAGE_OFFSET_MASK
+                end_va &= t0
+                while cur <u end_va do
+                    a0 := cur
+                    invoke vmm_unmap_page
+                    t0 = typ.PAGE_SIZE
+                    cur += t0
+                end
+            end
+            ret
+        end
+
+    // vmm_map_low_tramp(arg0=pa, cpu) -> ret0=OK(0) or ERR_OOM
+    // Maps 1 identity page VA=pa -> PA=pa as non-global RX for x86_64 AP SIPI bootstrap (clears on teardown!).
+    align 4
+    contract vmm_map_low_tramp
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 256
+        stack_net 0
+    end
+    vmm_map_low_tramp:
+        do
+            let in_pa @ abi.arg0
+            let pa @ abi.s0, saved @ abi.s1, res @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                pa = in_pa
+                addr @a0, vmm_lock
+                a1 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_take
+                saved := r0
+
+                addr @t0, vmm_kern_root_pa
+                a0 = mem64[t0]
+                a1 := pa
+                a2 := pa
+                a3 = typ.PAGE_SIZE
+                movi @a4, VMM_RX_NG_LEAF
+                invoke vmm_map_raw
+                res := r0
+                if res == err.OK then
+                    a0 := pa
+                    invoke tlb.tlb_flush_page
+                end
+
+                addr @a0, vmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_release
+                r0 := res
+            end
+            ret
+        end
+
+    // vmm_unmap_low_tramp(cpu) — clears PML4[0] on x86_64 & reloads CR3 so G3 audit sees PML4[0] == 0
+    align 4
+    contract vmm_unmap_low_tramp
+        inputs    cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, flags
+        stack_max 96
+        stack_net 0
+    end
+    vmm_unmap_low_tramp:
+        do
+            let saved @ abi.s0, a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, align 16
+                addr @a0, vmm_lock
+                a1 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_take
+                saved := r0
+
+                t0 = VMM_HAS_PML4_0
+                if t0 ~= 0 then
+                    addr @a0, vmm_kern_root_pa
+                    a1 = mem64[a0]
+                    movi @t0, typ.GROUDON_HHDM_BASE
+                    a0 = a1
+                    a0 += t0
+                    t0 = 0
+                    mem64[a0] = t0                          // Clear PML4[0] completely
+                    a0 := a1
+                    invoke tlb.tlb_switch_kernel_root
+                end
+
+                addr @a0, vmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_release
+            end
+            ret
+        end
+
+    // vmm_map_mmio(arg0=pa, arg1=len, arg2=mem_attr, cpu) -> (ret0=va, ret1=err)
     align 4
     contract vmm_map_mmio
-        inputs    abi.arg0, abi.arg1, abi.arg2
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 224
+        stack_max 256
         stack_net 0
     end
     vmm_map_mmio:
@@ -787,7 +1100,7 @@ region text
                 ret
             end
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(saved: u64), align 16
                 off = in_pa
                 off &= typ.PAGE_OFFSET_MASK
                 movi @t0, typ.PAGE_MASK
@@ -804,6 +1117,11 @@ region text
                     movi @flg, VMM_UC_LEAF
                 end
 
+                addr @a0, vmm_lock
+                a1 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_take
+                mem64[stack + frame.saved] = r0
+
                 addr @t0, vmm_mmio_cursor
                 va_base = mem64[t0]
                 a0 = va_base
@@ -817,8 +1135,15 @@ region text
                 a3 := alen
                 a4 := flg
                 invoke vmm_map_raw
-                if r0 ~= err.OK then
-                    r1 := r0
+                pa := r0
+
+                addr @a0, vmm_lock
+                a1 = mem64[stack + frame.saved]
+                a2 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_release
+
+                if pa ~= err.OK then
+                    r1 := pa
                     r0 = 0
                 else
                     r0 = va_base
@@ -829,14 +1154,14 @@ region text
             ret
         end
 
-    // vmm_map_kstack_slot(arg0=slot_idx, arg1=pa0, arg2=pa1, arg3=pa2, arg4=pa3) -> (ret0=stack_top_va, ret1=err)
+    // vmm_map_kstack_slot(arg0=slot_idx, arg1=pa0, arg2=pa1, arg3=pa2, arg4=pa3, cpu) -> (ret0=stack_top_va, ret1=err)
     // Maps 16 KiB RW+NX stack inside 64 KiB VM_GUARD_BOTH slot (4 KiB low guard + 16 KiB stack + 44 KiB high guard).
     align 4
     contract vmm_map_kstack_slot
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 256
+        stack_max 320
         stack_net 0
     end
     vmm_map_kstack_slot:

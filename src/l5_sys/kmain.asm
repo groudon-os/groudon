@@ -145,7 +145,7 @@ region text
                 end
                 bused := r0
 
-                // 8. Initialize Order 0..10 buddy PMM over remaining USABLE pages
+                // 8. Initialize Order 0..10 buddy PMM over remaining USABLE pages & wire CpuLocal[] for magazine stats
                 a0 := boot
                 a1 := bbase
                 a2 := bused
@@ -153,9 +153,12 @@ region text
                 if r0 ~= err.OK then
                     goto .mm_fail
                 end
+                invoke cpu_hal.cpu_get_table
+                a0 := r0
+                invoke pmm.pmm_set_cpu_table
 
-                // 9. Supply 16 runtime PT pages from PMM reserve to VMM for kstack/MMIO mappings
-                cnt = 16
+                // 9. Supply 64 runtime PT pages from PMM reserve to VMM for kstacks, APs, FW tables & MMIO
+                cnt = 64
                 while cnt ~= 0 do
                     a0 = 0
                     a1 = 1

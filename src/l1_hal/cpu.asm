@@ -293,6 +293,22 @@ end
             ret
         end
 
+    // cpu_get_table() -> ret0=&cpu_locals[0]
+    align 4
+    contract cpu_get_table
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.ret0
+        stack_max 0
+        stack_net 0
+    end
+    cpu_get_table:
+        do
+            let r0 @ abi.ret0
+            addr @r0, cpu_locals
+            ret
+        end
+
     // cpu_set_kstack_top(arg0=top_va) — update cpu.kstack_top & TSS.rsp0
     align 4
     contract cpu_set_kstack_top

@@ -188,7 +188,6 @@ region text
                 // 1. Release-store serving + 1
                 a1:32 = mem32[in_lp + lt.SpinLock.serving]
                 a1:32 += 1
-                a0 = in_lp
                 a0 += lt.SpinLock.serving
                 invoke atom.atomic_store_rel_u32
 
@@ -270,7 +269,6 @@ region text
             frame save abi.lr, align 16
                 a1:32 = mem32[in_lp + lt.SpinLock.serving]
                 a1:32 += 1
-                a0 = in_lp
                 a0 += lt.SpinLock.serving
                 invoke atom.atomic_store_rel_u32
 
