@@ -51,10 +51,22 @@ msg_m5_4:       byte "[KEEPER] PASS M5 4/6 channel_move_on_enqueue_and_drain\n",
 msg_m5_5:       byte "[KEEPER] PASS M5 5/6 bytestream_duplex_flood_and_abort\n", 0
 msg_m5_6:       byte "[KEEPER] PASS M5 6/6 keeper_single_port_and_console\n", 0
 msg_m5_all:     byte "[KEEPER] ALL M5 + B4 + CONSOLE CHECKS PASSED!\n", 0
-msg_m6_1:       byte "[KEEPER] PASS M6 1/3 virtio_rng_and_dev_query\n", 0
-msg_m6_2:       byte "[KEEPER] PASS M6 2/3 dmabuf_sg_virtio_blk_and_lease\n", 0
-msg_m6_3:       byte "[KEEPER] PASS M6 3/3 b5_wedge_quarantine_on_proc_kill\n", 0
-msg_m6_all:     byte "[KEEPER] ALL M6 COMMIT 1 CHECKS PASSED!\n", 0
+msg_m6_1:       byte "[KEEPER] PASS M6 1/5 virtio_rng_and_dev_query\n", 0
+msg_m6_2:       byte "[KEEPER] PASS M6 2/5 dmabuf_sg_virtio_blk_and_lease\n", 0
+msg_m6_3:       byte "[KEEPER] PASS M6 3/5 gfs_cow_tx_conflict_confinement_and_vmo\n", 0
+msg_m6_4:       byte "[KEEPER] PASS M6 4/5 b2_gfs_torn_superblock_and_power_cut\n", 0
+msg_m6_5:       byte "[KEEPER] PASS M6 5/5 b5_wedge_quarantine_on_proc_kill\n", 0
+msg_m6_all:     byte "[KEEPER] ALL M6 STORAGE + B2 + B5 CHECKS PASSED!\n", 0
+str_gfs_alpha:  byte "alpha.txt", 0
+str_gfs_beta:   byte "beta.txt", 0
+str_gfs_bad1:   byte "/etc", 0
+str_gfs_bad2:   byte "../x", 0
+str_gfs_bad3:   byte "a/../b", 0
+str_gfs_v1:     byte "GROUDON-GFS-V1!", 0
+str_gfs_v2:     byte "ATOMIC-PAIR-OK!", 0
+str_gfs_cut1:   byte "CUT1-UNSEEN-!!", 0
+str_gfs_torn:   byte "TORN-SB-BAD-!!", 0
+str_gfs_gen3:   byte "GEN3-SURVIVED!!", 0
 msg_fail:       byte "[KEEPER] FAIL step=", 0
 msg_nl:         byte "\n", 0
 end
@@ -94,6 +106,12 @@ region bss, write, nobits, align=16
     m6_info:    reserve u8[devt.DevInfo.SIZE]
     m6_io_sq:   reserve u8[4 * ipc.IoSubmitEntry.SIZE]
     m6_rng:     reserve u8[64]
+    m6_txop:    reserve u8[devt.FsTxOp.SIZE]
+    m6_fstat:   reserve u8[devt.FileStat.SIZE]
+    m6_dents:   reserve u8[128]
+    m6_gfs_pt:  reserve u64
+    m6_gfs_blk: reserve u64
+    m6_gfs_dir: reserve u64
 end
 
 region text, exec, align=16
@@ -2477,7 +2495,516 @@ _start:
                 invoke log_cstr
 
                 // -------------------------------------------------------------
-                // M6 TEST 3/3: B5 Permanent Wedge Quarantine on proc_kill!
+                // M6 TEST 3/5: Native GFS Format/Mount, Exclusion (ERR_BUSY),
+                //              Subtree Confinement (ERR_ACCESS), Atomic Multi-File
+                //              Commit, ERR_CONFLICT, dir_list & VMO_KIND_FILE_RO!
+                // -------------------------------------------------------------
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_BLK
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'a'
+                    invoke fail_step
+                end
+                r_a := r0                               // blk_h
+                addr @t0, m6_gfs_blk
+                mem64[t0] = r_a
+
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 16
+                a3 = 0
+                invoke usys.u_syscall5
+                r_b := r0                               // gfs_port_h
+                addr @t0, m6_gfs_pt
+                mem64[t0] = r_b
+
+                // Format & mount GFS volume!
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_GFS_FORMAT
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'b'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_GFS_MOUNT
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'c'
+                    invoke fail_step
+                end
+                r_c := r0                               // root_dir_h
+                addr @t0, m6_gfs_dir
+                mem64[t0] = r_c
+
+                // Verify duplicate mount & raw exclusive open BOTH return ERR_BUSY!
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_GFS_MOUNT
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_BUSY
+                if r1 ~= t1 then
+                    a0 = 'd'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_BLK
+                a2 = 1                                  // exclusive raw open
+                invoke usys.u_syscall5
+                t1 = err.ERR_BUSY
+                if r1 ~= t1 then
+                    a0 = 'e'
+                    invoke fail_step
+                end
+
+                // Verify strict subtree confinement (leading '/', '..', 'a/../b' -> ERR_ACCESS!)
+                a0 = sc.SYS_FILE_OPEN
+                a1 := r_c
+                addr @a2, str_gfs_bad1
+                a3 = 4
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_ACCESS
+                if r1 ~= t1 then
+                    a0 = 'f'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_FILE_OPEN
+                a1 := r_c
+                addr @a2, str_gfs_bad2
+                a3 = 4
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_ACCESS
+                if r1 ~= t1 then
+                    a0 = 'g'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_DIR_OPEN
+                a1 := r_c
+                addr @a2, str_gfs_bad3
+                a3 = 6
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_ACCESS
+                if r1 ~= t1 then
+                    a0 = 'h'
+                    invoke fail_step
+                end
+
+                // Open TWO concurrent transactions tx1 & tx2 (both anchored at Gen 1!)
+                a0 = sc.SYS_FS_TX_BEGIN
+                a1 := r_c
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'i'
+                    invoke fail_step
+                end
+                r_d := r0                               // tx1
+                a0 = sc.SYS_FS_TX_BEGIN
+                a1 := r_c
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'j'
+                    invoke fail_step
+                end
+                r_e := r0                               // tx2 (will hit ERR_CONFLICT!)
+
+                // Stage atomic multi-file create+write in tx1: alpha.txt + beta.txt!
+                addr @t0, m6_txop
+                t1 = devt.FS_TX_OP_CREATE_FILE
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                addr @t1, str_gfs_alpha
+                mem64[t0 + devt.FsTxOp.path_ptr] = t1
+                t1 = 9
+                mem32[t0 + devt.FsTxOp.path_len] = t1:32
+                a0 = sc.SYS_FS_TX_STAGE
+                a1 := r_c
+                a2 := r_d
+                addr @a3, m6_txop
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'k'
+                    invoke fail_step
+                end
+                addr @t0, m6_txop
+                t1 = devt.FS_TX_OP_WRITE_EXTENT
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                addr @t1, str_gfs_v1
+                mem64[t0 + devt.FsTxOp.data_ptr] = t1
+                t1 = 15
+                mem32[t0 + devt.FsTxOp.data_len] = t1:32
+                t1 = 0
+                mem32[t0 + devt.FsTxOp.file_off] = t1:32
+                a0 = sc.SYS_FS_TX_STAGE
+                a1 := r_c
+                a2 := r_d
+                addr @a3, m6_txop
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'l'
+                    invoke fail_step
+                end
+
+                addr @t0, m6_txop
+                t1 = devt.FS_TX_OP_CREATE_FILE
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                addr @t1, str_gfs_beta
+                mem64[t0 + devt.FsTxOp.path_ptr] = t1
+                t1 = 8
+                mem32[t0 + devt.FsTxOp.path_len] = t1:32
+                a0 = sc.SYS_FS_TX_STAGE
+                a1 := r_c
+                a2 := r_d
+                addr @a3, m6_txop
+                invoke usys.u_syscall5
+                addr @t0, m6_txop
+                t1 = devt.FS_TX_OP_WRITE_EXTENT
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                addr @t1, str_gfs_v2
+                mem64[t0 + devt.FsTxOp.data_ptr] = t1
+                t1 = 15
+                mem32[t0 + devt.FsTxOp.data_len] = t1:32
+                a0 = sc.SYS_FS_TX_STAGE
+                a1 := r_c
+                a2 := r_d
+                addr @a3, m6_txop
+                invoke usys.u_syscall5
+
+                // Commit tx1 -> expect OK, result0 == Gen 2!
+                a0 = sc.SYS_FS_TX_COMMIT
+                a1 := r_c
+                a2 := r_d
+                a3 := r_b
+                a4 = 0x201
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'm'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_b
+                addr @a2, m5_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                addr @t0, m5_ev_buf
+                t1:32 = mem32[t0 + ipc.PortEvent.status]
+                if t1:32 ~= err.OK then
+                    a0 = 'n'
+                    invoke fail_step
+                end
+                t1 = mem64[t0 + ipc.PortEvent.result0]
+                if t1 ~= 2 then
+                    a0 = 'o'
+                    invoke fail_step
+                end
+
+                // Commit stale tx2 (anchored at Gen 1 != 2) -> MUST post ERR_CONFLICT!
+                a0 = sc.SYS_FS_TX_COMMIT
+                a1 := r_c
+                a2 := r_e
+                a3 := r_b
+                a4 = 0x202
+                a5 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_b
+                addr @a2, m5_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                addr @t0, m5_ev_buf
+                t1:32 = mem32[t0 + ipc.PortEvent.status]
+                a0 = err.ERR_CONFLICT
+                if t1:32 ~= a0:32 then
+                    a0 = 'p'
+                    invoke fail_step
+                end
+
+                // Verify dir_list returns 2 entries, file_stat returns size=15, and file_as_vmo maps exact bytes!
+                a0 = sc.SYS_DIR_LIST
+                a1 := r_c
+                addr @a2, m6_dents
+                a3 = 128
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 2 then
+                    a0 = 'q'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_FILE_OPEN
+                a1 := r_c
+                addr @a2, str_gfs_alpha
+                a3 = 9
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'r'
+                    invoke fail_step
+                end
+                r_d := r0                               // alpha file_h
+                a0 = sc.SYS_FILE_STAT
+                a1 := r_d
+                addr @a2, m6_fstat
+                invoke usys.u_syscall5
+                addr @t0, m6_fstat
+                t1 = mem64[t0 + devt.FileStat.size_bytes]
+                if t1 ~= 15 then
+                    a0 = 's'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_FILE_AS_VMO
+                a1 := r_d
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 't'
+                    invoke fail_step
+                end
+                r_e := r0                               // ro_vmo_h (also pins Gen 2 extent!)
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                a2 := r_e
+                a3 = 0
+                movi @a4, 4096
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    a0 = 'u'
+                    invoke fail_step
+                end
+                t0 = mem64[r0]                          // first 8 bytes = "GROUDON-"
+                addr @a1, str_gfs_v1
+                t1 = mem64[a1]
+                if t0 ~= t1 then
+                    a0 = 'v'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_d
+                invoke usys.u_syscall5
+                addr @a0, msg_m6_3
+                invoke log_cstr
+
+                // -------------------------------------------------------------
+                // M6 TEST 4/5: B2 GFS Crash-Recovery Matrix (FI_GFS_POWER_CUT
+                //              1=pre-Flush1, 2=torn superblock, 3=pre-Flush2)!
+                // -------------------------------------------------------------
+                // 4a. Cut 1 (pre-Flush 1): superblocks untouched -> remount stays Gen 2!
+                a0 = sc.SYS_FS_TX_BEGIN
+                a1 := r_c
+                a2 = 0
+                invoke usys.u_syscall5
+                r_d := r0
+                addr @t0, m6_txop
+                t1 = devt.FS_TX_OP_WRITE_EXTENT
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                addr @t1, str_gfs_alpha
+                mem64[t0 + devt.FsTxOp.path_ptr] = t1
+                t1 = 9
+                mem32[t0 + devt.FsTxOp.path_len] = t1:32
+                addr @t1, str_gfs_cut1
+                mem64[t0 + devt.FsTxOp.data_ptr] = t1
+                t1 = 14
+                mem32[t0 + devt.FsTxOp.data_len] = t1:32
+                t1 = 0
+                mem32[t0 + devt.FsTxOp.file_off] = t1:32
+                a0 = sc.SYS_FS_TX_STAGE
+                a1 := r_c
+                a2 := r_d
+                addr @a3, m6_txop
+                invoke usys.u_syscall5
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_FI_GFS_CUT
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_FS_TX_COMMIT
+                a1 := r_c
+                a2 := r_d
+                a3 := r_b
+                a4 = 0x203
+                a5 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_b
+                addr @a2, m5_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                addr @t0, m5_ev_buf
+                t1:32 = mem32[t0 + ipc.PortEvent.status]
+                a0 = err.ERR_IO
+                if t1:32 ~= a0:32 then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_GFS_REMOUNT
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 2 then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+
+                // 4b. Cut 2 (TORN superblock Slot 1): CRC32C fails -> remount falls back to Slot 0 (Gen 2)!
+                a0 = sc.SYS_FS_TX_BEGIN
+                a1 := r_c
+                a2 = 0
+                invoke usys.u_syscall5
+                r_d := r0
+                addr @t0, m6_txop
+                addr @t1, str_gfs_torn
+                mem64[t0 + devt.FsTxOp.data_ptr] = t1
+                a0 = sc.SYS_FS_TX_STAGE
+                a1 := r_c
+                a2 := r_d
+                addr @a3, m6_txop
+                invoke usys.u_syscall5
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_FI_GFS_CUT
+                a3 = 2
+                a4 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_FS_TX_COMMIT
+                a1 := r_c
+                a2 := r_d
+                a3 := r_b
+                a4 = 0x204
+                a5 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_b
+                addr @a2, m5_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_GFS_REMOUNT
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 2 then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+
+                // 4c. Cut 3 (pre-Flush 2): valid Gen 3 superblock written -> remount recovers Gen 3 intact!
+                a0 = sc.SYS_FS_TX_BEGIN
+                a1 := r_c
+                a2 = 0
+                invoke usys.u_syscall5
+                r_d := r0
+                addr @t0, m6_txop
+                addr @t1, str_gfs_gen3
+                mem64[t0 + devt.FsTxOp.data_ptr] = t1
+                t1 = 15
+                mem32[t0 + devt.FsTxOp.data_len] = t1:32
+                a0 = sc.SYS_FS_TX_STAGE
+                a1 := r_c
+                a2 := r_d
+                addr @a3, m6_txop
+                invoke usys.u_syscall5
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_FI_GFS_CUT
+                a3 = 3
+                a4 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_FS_TX_COMMIT
+                a1 := r_c
+                a2 := r_d
+                a3 := r_b
+                a4 = 0x205
+                a5 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_b
+                addr @a2, m5_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_GFS_REMOUNT
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                if r0 ~= 3 then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+                // Verify alpha.txt on Gen 3 contains "GEN3-SURVIVED!!"
+                a0 = sc.SYS_FILE_OPEN
+                a1 := r_c
+                addr @a2, str_gfs_alpha
+                a3 = 9
+                a4 = 0
+                invoke usys.u_syscall5
+                r_d := r0
+                a0 = sc.SYS_FILE_AS_VMO
+                a1 := r_d
+                a2 = 0
+                invoke usys.u_syscall5
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                a2 := r0
+                a3 = 0
+                movi @a4, 4096
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                t0 = mem64[r0]
+                addr @a1, str_gfs_gen3
+                t1 = mem64[a1]
+                if t0 ~= t1 then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+
+                // Unmount GFS & close handles before B5 permanent wedge test!
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_GFS_UNMOUNT
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_d
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_c
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_b
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_a
+                invoke usys.u_syscall5
+                addr @a0, msg_m6_4
+                invoke log_cstr
+
+                // -------------------------------------------------------------
+                // M6 TEST 5/5: B5 Permanent Wedge Quarantine on proc_kill!
                 // -------------------------------------------------------------
                 a0 = sc.SYS_CHAN_CREATE
                 movi @a1, H_ROOT_JOB
@@ -2564,7 +3091,7 @@ _start:
                     invoke fail_step
                 end
 
-                addr @a0, msg_m6_3
+                addr @a0, msg_m6_5
                 invoke log_cstr
                 addr @a0, msg_m6_all
                 invoke log_cstr

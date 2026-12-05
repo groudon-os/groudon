@@ -188,6 +188,26 @@ end
                 elseif num == sc.SYS_STREAM_HALF_CLOSE then
                     invoke core.core_sys_stream_half_close
 
+                // Storage & GFS (0x50..0x58)
+                elseif num == sc.SYS_DIR_OPEN then
+                    invoke dev.dev_sys_dir_open
+                elseif num == sc.SYS_DIR_LIST then
+                    invoke dev.dev_sys_dir_list
+                elseif num == sc.SYS_FILE_OPEN then
+                    invoke dev.dev_sys_file_open
+                elseif num == sc.SYS_FILE_STAT then
+                    invoke dev.dev_sys_file_stat
+                elseif num == sc.SYS_FS_TX_BEGIN then
+                    invoke dev.dev_sys_fs_tx_begin
+                elseif num == sc.SYS_FS_TX_STAGE then
+                    invoke dev.dev_sys_fs_tx_stage
+                elseif num == sc.SYS_FS_TX_COMMIT then
+                    invoke dev.dev_sys_fs_tx_commit
+                elseif num == sc.SYS_FS_TX_ABORT then
+                    invoke dev.dev_sys_fs_tx_abort
+                elseif num == sc.SYS_FILE_AS_VMO then
+                    invoke dev.dev_sys_file_as_vmo
+
                 // Devices (0x60..0x64)
                 elseif num == sc.SYS_DEV_OPEN then
                     invoke dev.dev_sys_open
