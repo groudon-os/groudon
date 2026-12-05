@@ -15,6 +15,8 @@ pin cpu @ sysv_x64:r15, aapcs64:x28
 import "std/arena.asm" as std_arena
 import "std/atomic.asm" as std_atom
 import "std/slab.asm" as std_slab
+import "std/hash/crc32c.asm" as std_crc
+import "std/gex.asm" as std_gex
 import "l0/types.asm" as typ
 import "l1/mmio.asm" as mmio
 import "l1/serial.asm" as serial
@@ -34,8 +36,11 @@ import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
 import "l2/syspage.asm" as sysp
 import "l3/smp_stress.asm" as smp_core
+import "l3/core.asm" as core_mod
+import "l4/initrd.asm" as initrd_mod
 import "l5/kmain.asm" as kmain_mod
 import "l5/ktest.asm" as ktest_mod
+import "l5/syscall.asm" as sys_mod
 
 org typ.GROUDON_KERNEL_VBASE
 export _start
@@ -48,8 +53,8 @@ if_arch aarch64
     contract _start
         inputs    abi.arg0
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
-        stack_max 896
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        stack_max 2048
         stack_net 0
         noreturn
         raw_entry
@@ -59,7 +64,7 @@ elseif_arch x86
         inputs    abi.arg0
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
-        stack_max 896
+        stack_max 2048
         stack_net 0
         noreturn
         raw_entry
@@ -76,8 +81,10 @@ if_arch x86
     sub rdx, rcx                            // arg2 = ro_bytes
     call kmain_mod.kmain_init               // -> rax = boot_flags, rdx = bsp_kstack_top (0xfffff00000005000)
     mov rsp, rdx // advise:stack-reset
+    mov r12, rax                            // preserve boot_flags
+    call sys_mod.syscall_install_callbacks
     mov rdi, rbx                            // arg0 = boot_va
-    mov rsi, rax                            // arg1 = boot_flags
+    mov rsi, r12                            // arg1 = boot_flags
     call ktest_mod.ktest_main
 elseif_arch aarch64
     mov x19, x0                             // preserve boot_va
@@ -93,14 +100,19 @@ elseif_arch aarch64
     sub x2, x2, x3                          // arg2 = ro_bytes
     bl kmain_mod.kmain_init                 // -> x0 = boot_flags, x1 = bsp_kstack_top
     mov sp, x1 // advise:stack-reset
-    mov x1, x0                              // arg1 = boot_flags
+    mov x20, x0                             // preserve boot_flags
+    bl sys_mod.syscall_install_callbacks
+    mov x1, x20                             // arg1 = boot_flags
     mov x0, x19                             // arg0 = boot_va
     bl ktest_mod.ktest_main
 end
 
 emit kmain_mod.text
 emit ktest_mod.text
+emit sys_mod.text
+emit initrd_mod.text
 emit smp_core.text
+emit core_mod.text
 emit pmm.text
 emit vmm.text
 emit heap.text
@@ -108,6 +120,8 @@ emit sysp.text
 emit std_arena.text
 emit std_atom.text
 emit std_slab.text
+emit std_crc.text
+emit std_gex.text
 emit serial.text
 emit plat.text
 emit bv.text
@@ -129,6 +143,8 @@ region rodata, alloc, align=16
 kernel_ro_start:
 emit kmain_mod.rodata
 emit ktest_mod.rodata
+emit sys_mod.rodata
+emit std_crc.rodata
 emit serial.rodata
 emit uacc.rodata
 emit smp_hal.rodata
@@ -153,4 +169,6 @@ emit vmm.bss
 emit sysp.bss
 emit heap.bss
 emit smp_core.bss
+emit core_mod.bss
+emit initrd_mod.bss
 end

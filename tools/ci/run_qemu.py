@@ -29,6 +29,7 @@ def main() -> int:
     ap.add_argument("--forbid", default=None)
     ap.add_argument("--expect-fail", action="store_true")
     ap.add_argument("--append", default="")
+    ap.add_argument("--initrd", type=Path, default=None)
     ap.add_argument("--cpu", default=None)
     ap.add_argument("--smp", type=int, default=1)
     ap.add_argument("--mem", default=None)
@@ -99,7 +100,7 @@ def main() -> int:
                 print("[QEMU FAIL] --image is required for direct boot", file=sys.stderr)
                 return 1
             if args.arch == "x86_64":
-                cpu = args.cpu or "qemu64,+smep,+smap,+nx,+pcid,+invpcid"
+                cpu = args.cpu or "qemu64,+smep,+smap,+nx,+pcid,+invpcid,+invtsc"
                 cmd = [
                     "qemu-system-x86_64",
                     "-M", "q35",
@@ -125,6 +126,8 @@ def main() -> int:
                     "-display", "none",
                     "-no-reboot",
                 ]
+            if args.initrd:
+                cmd += ["-initrd", str(args.initrd)]
             if args.append:
                 cmd += ["-append", args.append]
 

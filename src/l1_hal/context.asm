@@ -13,14 +13,25 @@ region text
     // Saves non-pinned callee-saved GPRs onto prev stack, pivots SP onto next thread's guarded kernel stack,
     // updates CpuLocal.kstack_top / TSS.rsp0 / user TLS (IA32_FS_BASE / TPIDR_EL0), and restores next GPRs.
     align 16
+if_arch x86
     contract sched_switch_ctx
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
+        clobbers  rax, rbx, rcx, rdx, rsi, rdi, rbp, r10, r12, r13, r14, flags
         stack_max 112
         stack_net 0
         naked
     end
+elseif_arch aarch64
+    contract sched_switch_ctx
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
+        outputs   none
+        clobbers  x0, x1, x2, x3, x9, x19, x20, x21, x22, x23, x24, x25, x26, x27, x29, x30, flags
+        stack_max 112
+        stack_net 0
+        naked
+    end
+end
     sched_switch_ctx:
     if_arch x86
         // Save non-pinned callee-saved GPRs (NEVER push/pop r15!)
@@ -30,7 +41,7 @@ region text
         push r13
         push r14
         mov qword [rdi], rsp                            // *prev_sp_ptr = current RSP
-        mov rsp, rsi // advise:stack-reset 40           // pivot onto next thread's saved 40B callee frame
+        mov rsp, rsi // advise:stack-reset 40
 
         // Update CpuLocal.kstack_top & TSS.rsp0
         mov qword [r15 + tt.CpuLocal.kstack_top], rdx
@@ -61,7 +72,7 @@ region text
         str x30, [sp, 80]
         mov x9, sp
         str x9, [x0]                                    // *prev_sp_ptr = current SP
-        mov sp, x1 // advise:stack-reset 96             // pivot onto next thread's saved 96B callee frame
+        mov sp, x1 // advise:stack-reset 96
 
         // Update CpuLocal.kstack_top & user TLS (TPIDR_EL0)
         str x2, [x28, tt.CpuLocal.kstack_top]
@@ -110,7 +121,6 @@ region text
                 stp @z, @z, [@top, 48]
                 stp @z, @z, [@top, 64]
                 str @tramp, [@top, 80]
-                mov @r0, @top
             end
             ret
         end
@@ -119,15 +129,25 @@ region text
     // Drops cleanly from Ring 0/EL1 into Ring 3/EL0 for a brand-new user thread.
     // Zeroes all GPRs (including r15/x28!) so zero kernel pointers ever leak to userspace.
     align 16
+if_arch x86
     contract enter_user_first
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, flags
+        clobbers  rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13, r14, r15, flags
         stack_max 64
-        stack_net 0
-        noreturn
+        stack_net 40
         naked
     end
+elseif_arch aarch64
+    contract enter_user_first
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+        outputs   none
+        clobbers  x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, flags
+        stack_max 64
+        stack_net 0
+        naked
+    end
+end
     enter_user_first:
     if_arch x86
         cli

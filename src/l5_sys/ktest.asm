@@ -6,6 +6,7 @@ import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
 import "l0/mm_types.asm" as mm
 import "l0/trap_types.asm" as tt
+import "l0/sys_types.asm" as st
 import "l1/serial.asm" as serial
 import "l1/platform.asm" as plat
 import "l1/cpu.asm" as cpu_hal
@@ -16,6 +17,8 @@ import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
 import "l3/smp_stress.asm" as smp_core
+import "l3/core.asm" as core
+import "l4/initrd.asm" as initrd
 
 if_arch x86
     bits 64
@@ -81,6 +84,12 @@ name_tlb_ipi:
     byte "tlb_shootdown_and_resched_ipi", 0
 name_pin_torture:
     byte "pin_clobber_under_irq_4cpu", 0
+name_m4_keeper_b3:
+    byte "m4_ring3_keeper_sched_futex_and_b3", 0
+str_keeper_gex:
+    byte "keeper.gex", 0
+str_m4check_gex:
+    byte "m4_check.gex", 0
 end
 
 region text
@@ -159,6 +168,10 @@ region text
                             end
                             if c2:32 == '3' then
                                 r0 = tt.KTEST_SUITE_M3
+                                ret
+                            end
+                            if c2:32 == '4' then
+                                r0 = tt.KTEST_SUITE_M4
                                 ret
                             end
                         end
@@ -873,14 +886,108 @@ end
             ret
         end
 
+    // test_m4_ring3_keeper(arg0=boot_va, cpu) -> ret0=OK(0) or error
+    // Attaches GRD1 initrd, boots Ring-3/EL0 PID 1 (keeper.gex) across all 4 SMP cores, awaits exit code 0!
+    align 4
+if_arch aarch64
+    contract test_m4_ring3_keeper
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        stack_max 1408
+        stack_net 0
+    end
+elseif_arch x86
+    contract test_m4_ring3_keeper
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 1408
+        stack_net 0
+    end
+end
+    test_m4_ring3_keeper:
+        do
+            let in_boot @ abi.arg0
+            let boot @ abi.s0, kva @ abi.s1, klen @ abi.s2, cva @ abi.s3, clen @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                boot = in_boot
+                a0 = mem64[boot + bi.GroudonBootInfo.initrd_phys]
+                a1 = mem64[boot + bi.GroudonBootInfo.initrd_size]
+                invoke initrd.initrd_attach
+                if r0 ~= err.OK then
+                    goto .done
+                end
+
+                addr @a0, str_keeper_gex
+                invoke initrd.initrd_find
+                if r0 == 0 then
+                    r0 = err.ERR_NOT_FOUND
+                    goto .done
+                end
+                kva := r0
+                klen := r1
+
+                addr @a0, str_m4check_gex
+                invoke initrd.initrd_find
+                cva := r0
+                clen := r1
+
+                invoke smp_core.smp_online_count
+                a0 := r0
+                invoke core.core_init
+
+                // Spawn PID 1 (keeper.gex) with entry_arg = 1 (--ktest=m4 mode)
+                a0 = 0
+                a1 := kva
+                a2 := klen
+                a3 = 1
+                movi @a4, 65536
+                a5 = 0
+                invoke core.core_spawn_from_gex_buf
+                if r1 ~= err.OK then
+                    r0 := r1
+                    goto .done
+                end
+
+                // Pre-wire PID 1 grants: Slot 3 = m4_check.gex sealed VmObj, Slot 4 = Console Stream
+                a0 := cva
+                a1 := clen
+                invoke core.core_grant_pid1_boot_handles
+                if r0 ~= err.OK then
+                    goto .done
+                end
+
+                // Wake all APs into M4 SMP scheduler, then run BSP scheduler until PID 1 exits!
+                addr @a0, core.core_ap_sched_enter
+                invoke smp_core.smp_enter_scheduler
+
+                invoke core.core_bsp_run_until_pid1_exits
+                if r0 ~= st.PROC_EXITED then
+                    r0 = err.ERR_FAULT
+                    goto .done
+                end
+                if r1 ~= 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                r0 = err.OK
+            .done:
+            end
+            ret
+        end
+
     // ktest_main(arg0=boot_va, arg1=boot_flags) -> noreturn
     align 4
 if_arch aarch64
     contract ktest_main
         inputs    abi.arg0, abi.arg1, cpu
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
-        stack_max 512
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        stack_max 1792
         stack_net 0
         noreturn
     end
@@ -889,7 +996,7 @@ elseif_arch x86
         inputs    abi.arg0, abi.arg1, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
-        stack_max 512
+        stack_max 1792
         stack_net 0
         noreturn
     end
@@ -1047,6 +1154,13 @@ end
                     invoke smp_core.test_pin_clobber_under_irq_4cpu
                     a1 := r0
                     addr @a0, name_pin_torture
+                    a2 := sum_p
+                    invoke run_one_case
+                elseif suite == tt.KTEST_SUITE_M4 then
+                    a0 := boot
+                    invoke test_m4_ring3_keeper
+                    a1 := r0
+                    addr @a0, name_m4_keeper_b3
                     a2 := sum_p
                     invoke run_one_case
                 end

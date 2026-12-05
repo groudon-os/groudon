@@ -159,6 +159,15 @@ region text
 
     // trap_dispatch(arg0=tf_ptr, cpu) — portable exception/IRQ dispatcher
     align 4
+if_arch aarch64
+    contract trap_dispatch
+        inputs    abi.arg0, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        stack_max 768
+        stack_net 0
+    end
+elseif_arch x86
     contract trap_dispatch
         inputs    abi.arg0, cpu
         outputs   none
@@ -166,6 +175,7 @@ region text
         stack_max 768
         stack_net 0
     end
+end
     trap_dispatch:
         do
             let tf @ abi.arg0, tbl @ abi.arg1, lo @ abi.arg2, hi @ abi.arg3
@@ -595,7 +605,7 @@ if_arch x86
         inputs    none
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, flags
-        stack_max 1536
+        stack_max 2048
         stack_net 0
         naked
     end
@@ -917,14 +927,25 @@ elseif_arch aarch64
     assert ($ - a64_vbar_table) == 2048
 
     align 4
+if_arch aarch64
+    contract a64_vec_spx_sync
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        stack_max 2048
+        stack_net 0
+        naked
+    end
+elseif_arch x86
     contract a64_vec_spx_sync
         inputs    none
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, flags
-        stack_max 1536
+        stack_max 2048
         stack_net 0
         naked
     end
+end
     a64_vec_spx_sync:
         sub sp, sp, tt.TrapFrameArm64.SIZE
         stp x0, x1, [sp, 0]
@@ -1010,6 +1031,16 @@ elseif_arch aarch64
         b a64_trap_ret
 
     align 4
+if_arch aarch64
+    contract a64_vec_spx_irq
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        stack_max 1152
+        stack_net 0
+        naked
+    end
+elseif_arch x86
     contract a64_vec_spx_irq
         inputs    none
         outputs   none
@@ -1018,6 +1049,7 @@ elseif_arch aarch64
         stack_net 0
         naked
     end
+end
     a64_vec_spx_irq:
         sub sp, sp, tt.TrapFrameArm64.SIZE
         stp x0, x1, [sp, 0]

@@ -9,6 +9,7 @@ import "l0/boot_info.asm" as bi
 import "l0/mm_types.asm" as mm
 import "l0/trap_types.asm" as tt
 import "l0/lock_types.asm" as lt
+import "l0/sys_types.asm" as st
 import "l1/cpu.asm" as cpu_hal
 import "l1/traps.asm" as traps
 import "l1/timer.asm" as timer
@@ -35,6 +36,7 @@ WORK_LOCK_100K     = 1
 WORK_PMM_MAG_100K  = 2
 WORK_TLB_READ      = 3
 WORK_PIN_TORTURE   = 4
+WORK_ENTER_SCHED   = 5
 
 region bss, nobits, align=64
     smp_online_cnt:     reserve u32
@@ -56,6 +58,7 @@ region bss, nobits, align=64
     ap_work_gen:        reserve u64
     ap_work_done:       reserve u32
     ap_work_errs:       reserve u32
+    ap_sched_cb:        reserve u64
     stress_lock:        reserve u8[lt.SpinLock.SIZE]
     stress_counter:     reserve u64
     stress_test_va:     reserve u64
@@ -63,6 +66,27 @@ region bss, nobits, align=64
 end
 
 region text
+    // smp_enter_scheduler(arg0=ap_sched_cb_va) — wake all online APs into M4 scheduler loop
+    align 4
+    contract smp_enter_scheduler
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.t0, flags
+        stack_max 64
+        stack_net 0
+    end
+    smp_enter_scheduler:
+        do
+            let cb @ abi.arg0, a0 @ abi.arg0, t0 @ abi.t0
+            frame save abi.lr, align 16
+                addr @t0, ap_sched_cb
+                mem64[t0] = cb
+                a0 = WORK_ENTER_SCHED
+                invoke smp_run_ap_work
+            end
+            ret
+        end
+
     // smp_online_count() -> ret0=online CPU count (1..MAX_CPUS)
     align 4
     contract smp_online_count
@@ -327,15 +351,27 @@ region text
 
     // ap_entry_high(arg0=cpu_id) — higher-half AP entry on VM_GUARD_BOTH stack (noreturn)
     align 4
+if_arch aarch64
     contract ap_entry_high
         inputs    abi.arg0
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
-        stack_max 384
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        stack_max 960
         stack_net 0
         noreturn
         raw_entry
     end
+elseif_arch x86
+    contract ap_entry_high
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
+        stack_max 960
+        stack_net 0
+        noreturn
+        raw_entry
+    end
+end
     ap_entry_high:
         do
             let in_cid @ abi.arg0
@@ -423,6 +459,16 @@ region text
                     movi @a1, 0xdeadbeefcafebabe
                     invoke cpu_hal.cpu_torture_clobber_under_irq
                     t_err := r0
+                elseif cmd == WORK_ENTER_SCHED then
+                    addr @t0, ap_sched_cb
+                    t0 = mem64[t0]
+                    if t0 ~= 0 then
+                        if_arch x86
+                            call @t0 // advise:contract st.cb_sched_tick_fn
+                        elseif_arch aarch64
+                            blr @t0 // advise:contract st.cb_sched_tick_fn
+                        end
+                    end
                 end
 
                 if t_err ~= err.OK then

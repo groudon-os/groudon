@@ -73,6 +73,7 @@ RIGHT_ENUMERATE         = 1 << 18
 RIGHT_FLUSH             = 1 << 19
 RIGHT_DMA               = 1 << 20
 RIGHT_MODESET           = 1 << 21
+RIGHT_ALL               = 0x003fffff
 
 // ---- Deterministic QEMU / ktest Exit Codes ----
 KTEST_EXIT_PASS         = 0x10   // x86_64 isa-debug-exit 0xF4 -> raw host status 33

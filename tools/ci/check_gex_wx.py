@@ -38,6 +38,7 @@ def fail(msg: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", required=True, choices=sorted(ARCH_MAP))
+    ap.add_argument("--kind", default="kernel", choices=("kernel", "user"))
     ap.add_argument("gex", type=Path)
     args = ap.parse_args()
 
@@ -56,22 +57,28 @@ def main() -> int:
         fail(f"{args.gex}: bad magic {magic:#x}")
     if arch != ARCH_MAP[args.arch]:
         fail(f"{args.gex}: expected arch={ARCH_MAP[args.arch]}, got {arch}")
-    if kind != 1:
-        fail(f"{args.gex}: expected GEX_KIND_KERNEL (1), got {kind}")
+    exp_kind = 1 if args.kind == "kernel" else 2
+    if kind != exp_kind:
+        fail(f"{args.gex}: expected kind={exp_kind} ({args.kind}), got {kind}")
     if page_shift != 12:
         fail(f"{args.gex}: expected page_shift=12, got {page_shift}")
     if not (1 <= seg_count <= 8) or ext_count > 8:
         fail(f"{args.gex}: invalid seg_count={seg_count} or ext_count={ext_count}")
     if (p0 | p1 | p2 | reserved0) != 0:
         fail(f"{args.gex}: non-zero reserved/pad fields")
-    if flags != 1:
-        fail(f"{args.gex}: expected GEX_F_FIXED (1), got {flags:#x}")
+    exp_flags = 1 if args.kind == "kernel" else 2
+    if flags != exp_flags:
+        fail(f"{args.gex}: expected flags={exp_flags:#x}, got {flags:#x}")
     if (abi_ver >> 16) != 1:
         fail(f"{args.gex}: unsupported abi_version={abi_ver:#x}")
-    if stack_bytes != 0:
-        fail(f"{args.gex}: kernel image must have stack_bytes=0, got {stack_bytes}")
-    if image_base != KERNEL_VBASE:
-        fail(f"{args.gex}: expected image_base={KERNEL_VBASE:#x}, got {image_base:#x}")
+    if args.kind == "kernel":
+        if stack_bytes != 0:
+            fail(f"{args.gex}: kernel image must have stack_bytes=0, got {stack_bytes}")
+        if image_base != KERNEL_VBASE:
+            fail(f"{args.gex}: expected image_base={KERNEL_VBASE:#x}, got {image_base:#x}")
+    else:
+        if image_base != 0:
+            fail(f"{args.gex}: user PIC image must have image_base=0, got {image_base:#x}")
     if file_bytes != len(data):
         fail(f"{args.gex}: file_bytes={file_bytes} != actual {len(data)}")
 

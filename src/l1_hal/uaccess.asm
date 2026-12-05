@@ -208,10 +208,10 @@ end
     uaccess_read_u32:
 if_arch x86
         test rdi, 3
-        jnz .ru32_inval
+        jnz uaccess_ru32_inval
         mov r10, typ.USER_SPACE_END
         cmp rdi, r10
-        jae .ru32_fault
+        jae uaccess_ru32_fault
         stac
     uaccess_ru32_load:
         mov eax, dword [rdi]
@@ -220,33 +220,31 @@ if_arch x86
         ret
     uaccess_ru32_fixup:
         clac
-    .ru32_fault:
+    uaccess_ru32_fault:
         xor eax, eax
         mov rdx, err.ERR_FAULT
         ret
-    .ru32_inval:
+    uaccess_ru32_inval:
         xor eax, eax
         mov rdx, err.ERR_INVAL
         ret
 elseif_arch aarch64
         tst x0, 3
-        b.ne .ru32_inval
-        movz x9, 0xffff
-        movk x9, 0xffff, lsl 16
-        movk x9, 0x7fff, lsl 32
+        b.ne uaccess_ru32_inval
+        mov x9, 0x00007fffffffffff
         and x9, x9, -65536
         cmp x0, x9
-        b.hs .ru32_fault
+        b.hs uaccess_ru32_fault
     uaccess_ru32_load:
         ldtr w0, [x0]
         mov x1, 0
         ret
     uaccess_ru32_fixup:
-    .ru32_fault:
+    uaccess_ru32_fault:
         mov x0, 0
         mov x1, err.ERR_FAULT
         ret
-    .ru32_inval:
+    uaccess_ru32_inval:
         mov x0, 0
         mov x1, err.ERR_INVAL
         ret

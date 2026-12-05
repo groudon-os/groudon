@@ -17,6 +17,10 @@ VM_HUGE_REQUIRE         = 0x0020
 VM_SHARED               = 0x0040
 VM_POPULATE             = 0x0080
 
+// ---- VmObj Kinds & Flags ----
+VMO_KIND_ANON           = 1
+VMO_F_SEALED_EXEC       = 1 << 0
+
 // ---- Guarded Kernel Stack Slot Geometry (64 KiB slot) ----
 KSTACK_SLOT_BYTES       = 0x10000          // 64 KiB total slot
 KSTACK_GUARD_LOW_BYTES  = 0x1000           // 4 KiB unmapped bottom guard [slot+0x0000..+0x1000)

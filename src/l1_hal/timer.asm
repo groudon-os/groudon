@@ -259,7 +259,7 @@ region text
     contract timer_arm_oneshot_ns
         inputs    abi.arg0
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.ret1, abi.t0, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 0
         stack_net 0
     end
