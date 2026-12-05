@@ -1,5 +1,5 @@
 // src/l0_abi/ipc_types.asm — L0 ABI: Ports, Async Events, ChannelEnd, ByteStream & Console Frames (0 bytes emitted)
-// Spec: docs/spec/05-syscall-abi-ports-and-ipc.md §5–§6, 12-keeper-bare-metal-init.md
+// Spec: docs/spec/05-syscall-abi-ports-and-ipc.md §5–§6, 12-overseer-bare-metal-init.md
 
 // ---- Port Event Kinds (PortEvent.kind) ----
 PORT_EV_COMPLETE        = 1

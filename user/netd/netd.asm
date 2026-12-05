@@ -1,6 +1,6 @@
 // user/netd/netd.asm — Groudon Restartable Userspace Network Service (GEX_KIND_USER, 100% PIC)
 // Spec: docs/spec/07-storage-fs-and-networking.md §3
-// Pre-wired handles from keeper:
+// Pre-wired handles from overseer:
 //   Slot 0 = Self Proc, Slot 1 = Self VmSpace, Slot 2 = Owning Job,
 //   Slot 3 = DEV_KIND_NET (NetQueue), Slot 4 = App ByteStream
 // Entry arg (arg0):

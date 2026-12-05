@@ -1,5 +1,5 @@
 // src/l4_dev/initrd.asm — L4 DEV: Bounded GRD1 Initrd Archive Reader
-// Spec: docs/spec/09-bringup-milestones-and-verification.md §3, 12-keeper-bare-metal-init.md
+// Spec: docs/spec/09-bringup-milestones-and-verification.md §3, 12-overseer-bare-metal-init.md
 
 import "l0/errors.asm" as err
 import "l0/types.asm" as typ

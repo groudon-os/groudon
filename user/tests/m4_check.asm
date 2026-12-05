@@ -6,7 +6,7 @@
 //   4 = B3 bottom VM_GUARD_BOTH stack-guard faulter (dirties stack, then touches bottom guard page!)
 //   5 = Unrelated sibling canary (spins briefly, exits cleanly with 0)
 //   6 = Reserve-only FAULT_PAGE_UNCOMMITTED faulter
-// Pre-wired handles (from keeper HandleGrant[]):
+// Pre-wired handles (from overseer HandleGrant[]):
 //   Slot 0 = self Proc, Slot 1 = self VmSpace, Slot 2 = owning Job, Slot 3 = shared VmObj, Slot 4 = Console Stream
 
 import "l0/types.asm" as typ
@@ -172,7 +172,7 @@ _start:
             a4 = 0
             invoke usys.u_syscall5
 
-            // Signal keeper "rdy" on Slot 4!
+            // Signal overseer "rdy" on Slot 4!
             addr @t0, m5_msg
             t1 = 'r'
             mem8[t0 + 0] = t1
@@ -229,7 +229,7 @@ _start:
             movi @a1, H_CTL_CHAN
             invoke usys.u_syscall5
 
-            // 2. Receive CON_RESIZE (16 bytes) from keeper on Slot 4
+            // 2. Receive CON_RESIZE (16 bytes) from overseer on Slot 4
         .wait_rsz:
             addr @a2, m5_desc
             addr @t0, m5_msg
@@ -387,7 +387,7 @@ _start:
 
         // Mode 3: Cross-VA futex waker!
         if mode == 3 then
-            // Wait until keeper signals it is entering futex_wait (or spin briefly)
+            // Wait until overseer signals it is entering futex_wait (or spin briefly)
             i = 0
             movi @t1, 200000
             while i <u t1 do

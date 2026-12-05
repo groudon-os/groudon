@@ -1,7 +1,7 @@
 // user/shell/shell.asm — Groudon Interactive Console Groundwork Shell (GEX_KIND_USER, 100% PIC)
-// Pre-wired handles granted by PID 1 keeper:
+// Pre-wired handles granted by PID 1 overseer:
 //   Slot 0 = Self Proc, Slot 1 = Self VmSpace, Slot 2 = Bounded Session Job (16 MiB),
-//   Slot 3 = keeper Control ChannelEnd (plain-English Spec 12 verbs),
+//   Slot 3 = overseer Control ChannelEnd (plain-English Spec 12 verbs),
 //   Slot 4 = Full-Duplex Console ByteStream (event-driven via Port SIG_READABLE!)
 
 import "l0/types.asm" as typ
@@ -19,7 +19,7 @@ export _start
 H_SELF_PROC  = (1 << 16) | 0
 H_SELF_SPACE = (1 << 16) | 1
 H_SELF_JOB   = (1 << 16) | 2
-H_KEEPER_CTL = (1 << 16) | 3
+H_OVERSEER_CTL = (1 << 16) | 3
 H_CONSOLE    = (1 << 16) | 4
 
 region rodata, alloc, align=8
@@ -72,9 +72,9 @@ region text, exec, align=16
             ret
         end
 
-    // ask_keeper(arg0=verb_cstr) — sends plain-English verb on Slot 3 ChannelEnd & prints keeper reply!
+    // ask_overseer(arg0=verb_cstr) — sends plain-English verb on Slot 3 ChannelEnd & prints overseer reply!
     align 4
-    ask_keeper:
+    ask_overseer:
         do
             let s @ abi.s0, n @ abi.s1
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
@@ -99,14 +99,14 @@ region text, exec, align=16
                 mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
 
                 a0 = sc.SYS_CHAN_SEND
-                movi @a1, H_KEEPER_CTL
+                movi @a1, H_OVERSEER_CTL
                 addr @a2, chan_desc
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then
                     goto .done
                 end
 
-                // Wait for keeper's reply on our Port (key=2 = H_KEEPER_CTL SIG_READABLE)
+                // Wait for overseer's reply on our Port (key=2 = H_OVERSEER_CTL SIG_READABLE)
             .wait_rep:
                 addr @t0, chan_desc
                 addr @t1, ctl_reply
@@ -122,7 +122,7 @@ region text, exec, align=16
                 mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
 
                 a0 = sc.SYS_CHAN_RECV
-                movi @a1, H_KEEPER_CTL
+                movi @a1, H_OVERSEER_CTL
                 addr @a2, chan_desc
                 invoke usys.u_syscall5
                 t1 = err.ERR_AGAIN
@@ -174,23 +174,23 @@ region text, exec, align=16
                         goto .done
                     elseif t1 == 'a' then
                         addr @a0, verb_poff
-                        invoke ask_keeper
+                        invoke ask_overseer
                         a0 = sc.SYS_PROC_EXIT
                         a1 = 0
                         invoke usys.u_syscall5
                     end
                 elseif t1 == 'p' then
                     addr @a0, verb_poff
-                    invoke ask_keeper
+                    invoke ask_overseer
                     a0 = sc.SYS_PROC_EXIT
                     a1 = 0
                     invoke usys.u_syscall5
                 elseif t1 == 's' then
                     addr @a0, verb_status
-                    invoke ask_keeper
+                    invoke ask_overseer
                     goto .done
                 elseif t1 == 'c' then
-                    // Deliberate NULL dereference -> verifies FaultRecord & keeper auto-respawn!
+                    // Deliberate NULL dereference -> verifies FaultRecord & overseer auto-respawn!
                     t0 = 0
                     t1 = mem64[t0]
                     goto .done
@@ -209,7 +209,7 @@ _start:
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
         let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-        // 1. Create single event Port & bind Console RX (key=1) + keeper control ChannelEnd (key=2)!
+        // 1. Create single event Port & bind Console RX (key=1) + overseer control ChannelEnd (key=2)!
         a0 = sc.SYS_PORT_CREATE
         movi @a1, H_SELF_JOB
         a2 = 16
@@ -230,7 +230,7 @@ _start:
         a0 = sc.SYS_PORT_BIND
         addr @t0, port_h
         a1 = mem64[t0]
-        movi @a2, H_KEEPER_CTL
+        movi @a2, H_OVERSEER_CTL
         a3 = ipc.SIG_READABLE
         a4 = 2
         a5 = 0

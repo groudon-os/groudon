@@ -17,8 +17,8 @@ UEFI_X64     := $(BUILD_DIR)/BOOTX64.EFI
 UEFI_ARM64   := $(BUILD_DIR)/BOOTAA64.EFI
 ESP_X64      := $(BUILD_DIR)/esp-x64
 ESP_ARM64    := $(BUILD_DIR)/esp-arm64
-KEEPER_X64   := $(BUILD_DIR)/x64/keeper.gex
-KEEPER_ARM64 := $(BUILD_DIR)/arm64/keeper.gex
+OVERSEER_X64   := $(BUILD_DIR)/x64/overseer.gex
+OVERSEER_ARM64 := $(BUILD_DIR)/arm64/overseer.gex
 M4CHK_X64    := $(BUILD_DIR)/x64/m4_check.gex
 M4CHK_ARM64  := $(BUILD_DIR)/arm64/m4_check.gex
 NETD_X64     := $(BUILD_DIR)/x64/netd.gex
@@ -82,13 +82,13 @@ $(UEFI_ARM64): boot/uefi/aarch64.asm boot/uefi/uefi_common.asm boot/common/gex_l
 		-o $@ -m $(BUILD_DIR)/BOOTAA64.map -d $(BUILD_DIR)/BOOTAA64.d $<
 
 # ---- Ring-3/EL0 PIC GEX1 Userspace Binaries & GRD1 Initrd Archives ----
-user: $(KEEPER_X64) $(KEEPER_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETD_X64) $(NETD_ARM64) $(SHELL_X64) $(SHELL_ARM64)
+user: $(OVERSEER_X64) $(OVERSEER_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETD_X64) $(NETD_ARM64) $(SHELL_X64) $(SHELL_ARM64)
 
-$(KEEPER_X64): user/keeper/keeper.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(OVERSEER_X64): user/overseer/overseer.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(KEEPER_ARM64): user/keeper/keeper.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(OVERSEER_ARM64): user/overseer/overseer.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
@@ -118,19 +118,19 @@ $(SHELL_ARM64): user/shell/shell.asm user/lib/groudon_sys.asm $(wildcard src/l0_
 
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(KEEPER_X64) $(M4CHK_X64) $(NETD_X64) $(SHELL_X64) user/boot.plan tools/mkinitrd.py
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(KEEPER_X64)
+$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETD_X64) $(SHELL_X64) user/boot.plan tools/mkinitrd.py
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(OVERSEER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETD_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SHELL_X64)
-	$(PYTHON) tools/mkinitrd.py -o $@ keeper.gex=$(KEEPER_X64) m4_check.gex=$(M4CHK_X64) netd.gex=$(NETD_X64) shell.gex=$(SHELL_X64) boot.plan=user/boot.plan
+	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) netd.gex=$(NETD_X64) shell.gex=$(SHELL_X64) boot.plan=user/boot.plan
 
-$(INITRD_ARM64): $(KEEPER_ARM64) $(M4CHK_ARM64) $(NETD_ARM64) $(SHELL_ARM64) user/boot.plan tools/mkinitrd.py
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(KEEPER_ARM64)
+$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETD_ARM64) $(SHELL_ARM64) user/boot.plan tools/mkinitrd.py
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(OVERSEER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETD_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SHELL_ARM64)
-	$(PYTHON) tools/mkinitrd.py -o $@ keeper.gex=$(KEEPER_ARM64) m4_check.gex=$(M4CHK_ARM64) netd.gex=$(NETD_ARM64) shell.gex=$(SHELL_ARM64) boot.plan=user/boot.plan
+	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) netd.gex=$(NETD_ARM64) shell.gex=$(SHELL_ARM64) boot.plan=user/boot.plan
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -203,7 +203,7 @@ test-m3: check direct
 		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5 static & SMP contract proofs PASSED (runtime skipped)"; \
 	fi
 
-# ---- Milestone M4: Ring-3/EL0 PID 1 keeper, Job-Fair SMP Sched, Futex, SysPage & B3 FaultRecord ----
+# ---- Milestone M4: Ring-3/EL0 PID 1 overseer, Job-Fair SMP Sched, Futex, SysPage & B3 FaultRecord ----
 test-m4: check direct uefi initrd
 	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --initrd $(INITRD_X64) --smp 4 --mem 256M --timeout 20 \
 		--append=--ktest=m4 --expect "[KTEST-RESULT] PASS passed=8 failed=0"
@@ -220,7 +220,7 @@ test-m4: check direct uefi initrd
 		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --initrd $(INITRD_ARM64) --cpu cortex-a72 --smp 4 --mem 256M --timeout 20 \
 			--append=--ktest=m4 --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
 	else \
-		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5, keeper.gex, m4_check.gex & initrd-arm64.img proofs PASSED (runtime skipped)"; \
+		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5, overseer.gex, m4_check.gex & initrd-arm64.img proofs PASSED (runtime skipped)"; \
 	fi
 
 # ---- Milestone M5: Ports, Timers/Cancel, ChannelEnd, ByteStream, Console Pairing & B4 Races ----
@@ -240,7 +240,7 @@ test-m5: check direct uefi initrd
 		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --initrd $(INITRD_ARM64) --cpu cortex-a72 --smp 4 --mem 256M --timeout 20 \
 			--append=--ktest=m5 --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
 	else \
-		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5, keeper.gex, m4_check.gex & initrd-arm64.img proofs PASSED (runtime skipped)"; \
+		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5, overseer.gex, m4_check.gex & initrd-arm64.img proofs PASSED (runtime skipped)"; \
 	fi
 
 # ---- Milestone M6: Modern VirtIO 1.x PCI, DmaBuf/B5, GFS/B2, Display/B1 & netd ----
@@ -274,7 +274,7 @@ test-m7: check direct uefi initrd
 		--esp $(ESP_X64) --disk $(BUILD_DIR)/m7_disk.img --smp 4 --mem 256M --timeout 30 \
 		--expect "[KTEST-RESULT] PASS passed=8 failed=0"
 
-# ---- Interactive Console Groundwork (PID 1 keeper + event-driven serial Console + shell.gex) ----
+# ---- Interactive Console Groundwork (PID 1 overseer + event-driven serial Console + shell.gex) ----
 test-console: check direct initrd
 	$(PYTHON) tools/ci/test_console.py
 

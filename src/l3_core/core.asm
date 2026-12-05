@@ -2407,7 +2407,7 @@ end
                 t1 = mem8[t0 + sgex.GexInfo.seg_count]
                 mem64[stack + frame.seg_cnt] = t1
 
-                // 2. Allocate free ProcObj slot (slot 1 = PID 1 keeper, 2..MAX_PROCS-1 = children)
+                // 2. Allocate free ProcObj slot (slot 1 = PID 1 overseer, 2..MAX_PROCS-1 = children)
                 pidx = 1
                 while pidx <u st.MAX_PROCS do
                     t0 = pidx
@@ -2637,7 +2637,7 @@ end
         end
 
     // ---- core_grant_pid1_boot_handles(arg0=child_gex_va, arg1=child_gex_len, cpu) -> ret0=OK or err ----
-    // Pre-wires PID 1 (keeper) Slot 3 = sealed RO+X VmObj of m4_check.gex and Slot 4 = Console Stream!
+    // Pre-wires PID 1 (overseer) Slot 3 = sealed RO+X VmObj of m4_check.gex and Slot 4 = Console Stream!
     align 4
     contract core_grant_pid1_boot_handles
         inputs    abi.arg0, abi.arg1, cpu

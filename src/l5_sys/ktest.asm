@@ -85,8 +85,8 @@ name_tlb_ipi:
     byte "tlb_shootdown_and_resched_ipi", 0
 name_pin_torture:
     byte "pin_clobber_under_irq_4cpu", 0
-name_m4_keeper_b3:
-    byte "m4_ring3_keeper_sched_futex_and_b3", 0
+name_m4_overseer_b3:
+    byte "m4_ring3_overseer_sched_futex_and_b3", 0
 name_m5_ipc_b4:
     byte "m5_ports_ipc_console_and_b4_races", 0
 name_m6_dev:
@@ -95,8 +95,8 @@ name_m6_b5_pmm:
     byte "m6_b5_pmm_quarantine_audit", 0
 name_m7_ring:
     byte "m7_spsc_port_ring_hydro_toctou_and_2x_bench", 0
-str_keeper_gex:
-    byte "keeper.gex", 0
+str_overseer_gex:
+    byte "overseer.gex", 0
 str_m4check_gex:
     byte "m4_check.gex", 0
 str_netd_gex:
@@ -923,11 +923,11 @@ end
             ret
         end
 
-    // test_m4_ring3_keeper(arg0=boot_va, arg1=keeper_mode [1=M4, 2=M5], cpu) -> ret0=OK(0) or error
-    // Attaches GRD1 initrd, boots Ring-3/EL0 PID 1 (keeper.gex) across all 4 SMP cores, awaits exit code 0!
+    // test_m4_ring3_overseer(arg0=boot_va, arg1=overseer_mode [1=M4, 2=M5], cpu) -> ret0=OK(0) or error
+    // Attaches GRD1 initrd, boots Ring-3/EL0 PID 1 (overseer.gex) across all 4 SMP cores, awaits exit code 0!
     align 4
 if_arch aarch64
-    contract test_m4_ring3_keeper
+    contract test_m4_ring3_overseer
         inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
@@ -935,7 +935,7 @@ if_arch aarch64
         stack_net 0
     end
 elseif_arch x86
-    contract test_m4_ring3_keeper
+    contract test_m4_ring3_overseer
         inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
@@ -943,7 +943,7 @@ elseif_arch x86
         stack_net 0
     end
 end
-    test_m4_ring3_keeper:
+    test_m4_ring3_overseer:
         do
             let in_boot @ abi.arg0, in_mode @ abi.arg1
             let boot @ abi.s0, kva @ abi.s1, klen @ abi.s2, cva @ abi.s3, clen @ abi.s4
@@ -960,7 +960,7 @@ end
                     goto .done
                 end
 
-                addr @a0, str_keeper_gex
+                addr @a0, str_overseer_gex
                 invoke initrd.initrd_find
                 if r0 == 0 then
                     r0 = err.ERR_NOT_FOUND
@@ -987,7 +987,7 @@ end
                 a0 := r0
                 invoke core.core_init
 
-                // Spawn PID 1 (keeper.gex) with entry_arg = mode_s (1=M4, 2=M5)
+                // Spawn PID 1 (overseer.gex) with entry_arg = mode_s (1=M4, 2=M5)
                 a0 = 0
                 a1 := kva
                 a2 := klen
@@ -1069,14 +1069,14 @@ end
                 suite := r0
 
                 if suite <s 0 then
-                    // If an initrd is attached with no --ktest flag -> normal bare-metal OS boot to PID 1 keeper!
+                    // If an initrd is attached with no --ktest flag -> normal bare-metal OS boot to PID 1 overseer!
                     t0 = mem64[boot + bi.GroudonBootInfo.initrd_size]
                     if t0 ~= 0 then
                         a0 := boot
                         invoke dev.dev_init
                         a0 := boot
-                        a1 = 0                          // mode 0 = interactive PID 1 keeper + shell.gex!
-                        invoke test_m4_ring3_keeper
+                        a1 = 0                          // mode 0 = interactive PID 1 overseer + shell.gex!
+                        invoke test_m4_ring3_overseer
                         if r0 == err.OK then
                             suite = typ.KTEST_EXIT_PASS
                         else
@@ -1224,15 +1224,15 @@ end
                 elseif suite == tt.KTEST_SUITE_M4 then
                     a0 := boot
                     a1 = 1
-                    invoke test_m4_ring3_keeper
+                    invoke test_m4_ring3_overseer
                     a1 := r0
-                    addr @a0, name_m4_keeper_b3
+                    addr @a0, name_m4_overseer_b3
                     a2 := sum_p
                     invoke run_one_case
                 elseif suite == tt.KTEST_SUITE_M5 then
                     a0 := boot
                     a1 = 2
-                    invoke test_m4_ring3_keeper
+                    invoke test_m4_ring3_overseer
                     a1 := r0
                     addr @a0, name_m5_ipc_b4
                     a2 := sum_p
@@ -1242,7 +1242,7 @@ end
                     invoke dev.dev_init
                     a0 := boot
                     a1 = 3
-                    invoke test_m4_ring3_keeper
+                    invoke test_m4_ring3_overseer
                     a1 := r0
                     addr @a0, name_m6_dev
                     a2 := sum_p
@@ -1279,7 +1279,7 @@ end
                     invoke dev.dev_init
                     a0 := boot
                     a1 = 4
-                    invoke test_m4_ring3_keeper
+                    invoke test_m4_ring3_overseer
                     a1 := r0
                     addr @a0, name_m6_dev
                     a2 := sum_p
@@ -1289,7 +1289,7 @@ end
                     invoke dev.dev_init
                     a0 := boot
                     a1 = 5
-                    invoke test_m4_ring3_keeper
+                    invoke test_m4_ring3_overseer
                     a1 := r0
                     addr @a0, name_m6_dev
                     a2 := sum_p
@@ -1299,7 +1299,7 @@ end
                     invoke dev.dev_init
                     a0 := boot
                     a1 = 6
-                    invoke test_m4_ring3_keeper
+                    invoke test_m4_ring3_overseer
                     a1 := r0
                     addr @a0, name_m7_ring
                     a2 := sum_p

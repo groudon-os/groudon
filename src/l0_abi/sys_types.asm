@@ -146,7 +146,7 @@ assert VmSpaceRec.SIZE == 64
 // ---- Kernel Proc Object (160 bytes) ----
 struct ProcObj, layout=c
     lock:           u64                     // +0x00  SpinLock
-    id:             u64                     // +0x08  unique Proc ID (1 = keeper)
+    id:             u64                     // +0x08  unique Proc ID (1 = overseer)
     job_idx:        u32                     // +0x10  owning Job index
     vmspace_idx:    u32                     // +0x14  owning VmSpace index
     state:          u32                     // +0x18  PROC_*

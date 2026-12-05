@@ -21,7 +21,7 @@ This specification suite defines **Groudon**, a from-scratch, bare-metal monolit
 | **09** | [Hardware Bring-Up Ladder, Milestones & Verification Gates](09-bringup-milestones-and-verification.md) | 5-rung hardware ladder, `M0`–`M8` measurable exit gates, `G0`–`G5`, `B1`–`B5` behavioral suites, `ktest` & Defogger CI |
 | **10** | [Simplicity, Complexity Budget & Production Hardening](10-simplicity-and-complexity-budget.md) | Eliminated Linux/POSIX complexity, `<= 30,000 LOC` kernel budget, explicit v1 refusal ledger, P0/P1 hardening contracts |
 | **11** | [GEX (Groudon Executable) Binary Format Specification (v1)](11-gex-executable-format.md) | Simplified general-purpose W^X executable wrapper (`64 B` hdr, `<= 8` page-aligned segments, `<= 8` bounded extensions, `GEXF` envelope, Kyogre `--emit gex`) |
-| **12** | [`keeper`: Bare-Metal PID 1 & Plain-English Service Supervision](12-keeper-bare-metal-init.md) | Non-systemd bare-metal PID 1: pre-wired capability grants, plain-English `/boot.plan`, 8 control verbs, single `Port` loop over `Job`/`Proc`/`FaultRecord` |
+| **12** | [`overseer`: Bare-Metal PID 1 & Plain-English Service Supervision](12-overseer-bare-metal-init.md) | Non-systemd bare-metal PID 1: pre-wired capability grants, plain-English `/boot.plan`, 8 control verbs, single `Port` loop over `Job`/`Proc`/`FaultRecord` |
 
 ---
 

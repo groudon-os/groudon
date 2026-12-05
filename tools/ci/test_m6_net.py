@@ -99,7 +99,7 @@ def main() -> int:
         print(f"[QEMU 2-GUEST NET PASS] x86_64 ({elapsed_ms:.1f} ms, rcA={pa.returncode}, rcB={pb.returncode}): ARP + UDP + netd crash-restart (STREAM_ABORT) + TCP OK!")
         for tag, out in (("A", out_a), ("B", out_b)):
             for line in out.replace("\r", "").strip().splitlines():
-                if any(k in line for k in ("[DEV]", "[KEEPER", "[KTEST-RESULT]")):
+                if any(k in line for k in ("[DEV]", "[OVERSEER", "[KTEST-RESULT]")):
                     print(f"  [{tag}] {line}")
         return 0
 

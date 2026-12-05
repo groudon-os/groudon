@@ -1,5 +1,5 @@
-// user/keeper/keeper.asm — Groudon Bare-Metal PID 1 (keeper) & M4/B3 Userspace Verification Suite
-// Spec: docs/spec/12-keeper-bare-metal-init.md, 09-bringup-milestones-and-verification.md §3
+// user/overseer/overseer.asm — Groudon Bare-Metal PID 1 (overseer) & M4/B3 Userspace Verification Suite
+// Spec: docs/spec/12-overseer-bare-metal-init.md, 09-bringup-milestones-and-verification.md §3
 // Compiled with NO `org` -> emits GEX_KIND_USER + GEX_F_PIC strict W^X userspace image!
 // Pre-wired boot handles:
 //   Slot 0 = Self Proc, Slot 1 = Self VmSpace, Slot 2 = Root Job,
@@ -36,44 +36,44 @@ SHARED_SENTINEL = 32
 SHARED_FUTEX    = 64
 
 region rodata, alloc, align=8
-msg_boot:       byte "[KEEPER] PID 1 online in Ring 3/EL0!\n", 0
-msg_t1_ok:      byte "[KEEPER] PASS 1/6 syspage_seqlock_monotonic\n", 0
-msg_t2_ok:      byte "[KEEPER] PASS 2/6 handles_and_syscall_matrix\n", 0
-msg_t3_ok:      byte "[KEEPER] PASS 3/6 zero_overcommit_wx_and_quotas\n", 0
-msg_t4_ok:      byte "[KEEPER] PASS 4/6 job_fair_smp_sched_8vs1\n", 0
-msg_t5_ok:      byte "[KEEPER] PASS 5/6 cross_va_futex_timeout_and_unmap\n", 0
-msg_t6_ok:      byte "[KEEPER] PASS 6/6 b3_guard_page_and_immutable_fault_record\n", 0
-msg_all_ok:     byte "[KEEPER] ALL M4 + B3 USERSPACE CHECKS PASSED!\n", 0
-msg_m5_1:       byte "[KEEPER] PASS M5 1/6 b4_exit_before_bind_and_coalesce\n", 0
-msg_m5_2:       byte "[KEEPER] PASS M5 2/6 b4_port_cancel_vs_timer_smp_race\n", 0
-msg_m5_3:       byte "[KEEPER] PASS M5 3/6 b4_cq_saturation_and_fault_preserve\n", 0
-msg_m5_4:       byte "[KEEPER] PASS M5 4/6 channel_move_on_enqueue_and_drain\n", 0
-msg_m5_5:       byte "[KEEPER] PASS M5 5/6 bytestream_duplex_flood_and_abort\n", 0
-msg_m5_6:       byte "[KEEPER] PASS M5 6/6 keeper_single_port_and_console\n", 0
-msg_m5_all:     byte "[KEEPER] ALL M5 + B4 + CONSOLE CHECKS PASSED!\n", 0
-msg_m6_1:       byte "[KEEPER] PASS M6 1/7 virtio_rng_and_dev_query\n", 0
-msg_m6_2:       byte "[KEEPER] PASS M6 2/7 dmabuf_sg_virtio_blk_and_lease\n", 0
-msg_m6_3:       byte "[KEEPER] PASS M6 3/7 gfs_cow_tx_conflict_confinement_and_vmo\n", 0
-msg_m6_4:       byte "[KEEPER] PASS M6 4/7 b2_gfs_torn_superblock_and_power_cut\n", 0
-msg_m6_5:       byte "[KEEPER] PASS M6 5/7 display_2credit_honest_fb_and_input_overflow\n", 0
-msg_m6_6:       byte "[KEEPER] PASS M6 6/7 b1_2window_compositor_and_lease_revoke\n", 0
-msg_m6_7:       byte "[KEEPER] PASS M6 7/7 b5_wedge_quarantine_on_proc_kill\n", 0
-msg_m6_all:     byte "[KEEPER] ALL M6 STORAGE + DISPLAY + B1/B2/B5 CHECKS PASSED!\n", 0
-msg_neta_1:     byte "[KEEPER-A] PASS 1/3 netd_online_and_rt1_udp_received\n", 0
-msg_neta_2:     byte "[KEEPER-A] PASS 2/3 netd_killed_bytestream_aborted_err_peer_closed\n", 0
-msg_neta_3:     byte "[KEEPER-A] PASS 3/3 netd_restarted_and_rt2_tcp_received\n", 0
-msg_netb_ok:    byte "[KEEPER-B] PASS netd_client_arp_rt1_and_post_restart_rt2\n", 0
-msg_m7_1:       byte "[KEEPER] PASS M7 1/4 ring_attach_hardening_and_single_drain_mode\n", 0
-msg_m7_2:       byte "[KEEPER] PASS M7 2/4 ring_monotonic_index_and_midbatch_tail_safety\n", 0
-msg_m7_3:       byte "[KEEPER] PASS M7 3/4 smp_toctou_mutator_torture_4cpu\n", 0
-msg_m7_4:       byte "[KEEPER] PASS M7 4/4 spsc_ring_vs_submit_batch_2x_benchmark\n", 0
-msg_m7_all:     byte "[KEEPER] ALL M7 SPSC PORT RING + HYDRO PILOT CHECKS PASSED!\n", 0
-msg_k_online:   byte "[keeper] Groudon PID 1 online (single-Port supervisor)\n", 0
-msg_k_spawn:    byte "[keeper] starting shell in bounded 16 MiB Job\n", 0
-msg_k_crash:    byte "[keeper] shell crashed (fault); respawning...\n", 0
-msg_k_clean:    byte "[keeper] shell exited cleanly; powering off\n", 0
-msg_k_poff:     byte "[keeper] powering off\n", 0
-msg_k_st_pre:   byte "pid1=keeper shell=ready restarts=", 0
+msg_boot:       byte "[OVERSEER] PID 1 online in Ring 3/EL0!\n", 0
+msg_t1_ok:      byte "[OVERSEER] PASS 1/6 syspage_seqlock_monotonic\n", 0
+msg_t2_ok:      byte "[OVERSEER] PASS 2/6 handles_and_syscall_matrix\n", 0
+msg_t3_ok:      byte "[OVERSEER] PASS 3/6 zero_overcommit_wx_and_quotas\n", 0
+msg_t4_ok:      byte "[OVERSEER] PASS 4/6 job_fair_smp_sched_8vs1\n", 0
+msg_t5_ok:      byte "[OVERSEER] PASS 5/6 cross_va_futex_timeout_and_unmap\n", 0
+msg_t6_ok:      byte "[OVERSEER] PASS 6/6 b3_guard_page_and_immutable_fault_record\n", 0
+msg_all_ok:     byte "[OVERSEER] ALL M4 + B3 USERSPACE CHECKS PASSED!\n", 0
+msg_m5_1:       byte "[OVERSEER] PASS M5 1/6 b4_exit_before_bind_and_coalesce\n", 0
+msg_m5_2:       byte "[OVERSEER] PASS M5 2/6 b4_port_cancel_vs_timer_smp_race\n", 0
+msg_m5_3:       byte "[OVERSEER] PASS M5 3/6 b4_cq_saturation_and_fault_preserve\n", 0
+msg_m5_4:       byte "[OVERSEER] PASS M5 4/6 channel_move_on_enqueue_and_drain\n", 0
+msg_m5_5:       byte "[OVERSEER] PASS M5 5/6 bytestream_duplex_flood_and_abort\n", 0
+msg_m5_6:       byte "[OVERSEER] PASS M5 6/6 overseer_single_port_and_console\n", 0
+msg_m5_all:     byte "[OVERSEER] ALL M5 + B4 + CONSOLE CHECKS PASSED!\n", 0
+msg_m6_1:       byte "[OVERSEER] PASS M6 1/7 virtio_rng_and_dev_query\n", 0
+msg_m6_2:       byte "[OVERSEER] PASS M6 2/7 dmabuf_sg_virtio_blk_and_lease\n", 0
+msg_m6_3:       byte "[OVERSEER] PASS M6 3/7 gfs_cow_tx_conflict_confinement_and_vmo\n", 0
+msg_m6_4:       byte "[OVERSEER] PASS M6 4/7 b2_gfs_torn_superblock_and_power_cut\n", 0
+msg_m6_5:       byte "[OVERSEER] PASS M6 5/7 display_2credit_honest_fb_and_input_overflow\n", 0
+msg_m6_6:       byte "[OVERSEER] PASS M6 6/7 b1_2window_compositor_and_lease_revoke\n", 0
+msg_m6_7:       byte "[OVERSEER] PASS M6 7/7 b5_wedge_quarantine_on_proc_kill\n", 0
+msg_m6_all:     byte "[OVERSEER] ALL M6 STORAGE + DISPLAY + B1/B2/B5 CHECKS PASSED!\n", 0
+msg_neta_1:     byte "[OVERSEER-A] PASS 1/3 netd_online_and_rt1_udp_received\n", 0
+msg_neta_2:     byte "[OVERSEER-A] PASS 2/3 netd_killed_bytestream_aborted_err_peer_closed\n", 0
+msg_neta_3:     byte "[OVERSEER-A] PASS 3/3 netd_restarted_and_rt2_tcp_received\n", 0
+msg_netb_ok:    byte "[OVERSEER-B] PASS netd_client_arp_rt1_and_post_restart_rt2\n", 0
+msg_m7_1:       byte "[OVERSEER] PASS M7 1/4 ring_attach_hardening_and_single_drain_mode\n", 0
+msg_m7_2:       byte "[OVERSEER] PASS M7 2/4 ring_monotonic_index_and_midbatch_tail_safety\n", 0
+msg_m7_3:       byte "[OVERSEER] PASS M7 3/4 smp_toctou_mutator_torture_4cpu\n", 0
+msg_m7_4:       byte "[OVERSEER] PASS M7 4/4 spsc_ring_vs_submit_batch_2x_benchmark\n", 0
+msg_m7_all:     byte "[OVERSEER] ALL M7 SPSC PORT RING + HYDRO PILOT CHECKS PASSED!\n", 0
+msg_k_online:   byte "[overseer] Groudon PID 1 online (single-Port supervisor)\n", 0
+msg_k_spawn:    byte "[overseer] starting shell in bounded 16 MiB Job\n", 0
+msg_k_crash:    byte "[overseer] shell crashed (fault); respawning...\n", 0
+msg_k_clean:    byte "[overseer] shell exited cleanly; powering off\n", 0
+msg_k_poff:     byte "[overseer] powering off\n", 0
+msg_k_st_pre:   byte "pid1=overseer shell=ready restarts=", 0
 msg_k_ok_rng:   byte "ok rng\n", 0
 msg_k_ok_blk:   byte "ok blk\n", 0
 msg_k_unavail:  byte "unavailable\n", 0
@@ -88,7 +88,7 @@ str_gfs_v2:     byte "ATOMIC-PAIR-OK!", 0
 str_gfs_cut1:   byte "CUT1-UNSEEN-!!", 0
 str_gfs_torn:   byte "TORN-SB-BAD-!!", 0
 str_gfs_gen3:   byte "GEN3-SURVIVED!!", 0
-msg_fail:       byte "[KEEPER] FAIL step=", 0
+msg_fail:       byte "[OVERSEER] FAIL step=", 0
 msg_nl:         byte "\n", 0
 end
 
@@ -233,7 +233,7 @@ region text, exec, align=16
             ret
         end
 
-    // unmap_waiter_thread(arg0=futex_va) — parks in futex_wait until keeper vm_unmaps the VMA -> expects ERR_FAULT!
+    // unmap_waiter_thread(arg0=futex_va) — parks in futex_wait until overseer vm_unmaps the VMA -> expects ERR_FAULT!
     align 4
     unmap_waiter_thread:
         do
@@ -609,7 +609,7 @@ _start:
         // =====================================================================
         // TEST 4: Job-Fair Preemptive SMP Scheduling (Job A 1-thread vs Job B 8-threads on CPU 1!)
         // =====================================================================
-        // Create shared 4 KiB VmObj and map in keeper at VA_1
+        // Create shared 4 KiB VmObj and map in overseer at VA_1
         a0 = sc.SYS_VMOBJ_CREATE
         movi @a1, H_ROOT_JOB
         a2 = typ.PAGE_SIZE
@@ -1257,7 +1257,7 @@ _start:
         end
 
     // =========================================================================
-    // run_m5_suite() — Complete M5 + B4 + Console + Single-Port keeper Suite!
+    // run_m5_suite() — Complete M5 + B4 + Console + Single-Port overseer Suite!
     // =========================================================================
     align 4
     run_m5_suite:
@@ -1965,7 +1965,7 @@ _start:
                 invoke log_cstr
 
                 // -------------------------------------------------------------
-                // M5 TEST 6/6: keeper Single-Port Supervision + Console Pairing
+                // M5 TEST 6/6: overseer Single-Port Supervision + Console Pairing
                 //              (ByteStream 8 KiB flood + ChannelEnd CON_RESIZE)
                 // -------------------------------------------------------------
                 a0 = sc.SYS_PORT_CREATE
@@ -1973,7 +1973,7 @@ _start:
                 a2 = 16
                 a3 = 0
                 invoke usys.u_syscall5
-                r_a := r0                               // keeper's ONE Port!
+                r_a := r0                               // overseer's ONE Port!
 
                 // Create Console ByteStream [con_k, con_c] and Control ChannelEnd [ctl_k, ctl_c]
                 a0 = sc.SYS_STREAM_CREATE
@@ -1983,7 +1983,7 @@ _start:
                 addr @a4, m5_ends
                 invoke usys.u_syscall5
                 addr @t0, m5_ends
-                r_b = mem64[t0 + 0]                     // con_k (keeper)
+                r_b = mem64[t0 + 0]                     // con_k (overseer)
                 r_c = mem64[t0 + 8]                     // con_c (moved to child Slot 3!)
 
                 a0 = sc.SYS_CHAN_CREATE
@@ -1993,7 +1993,7 @@ _start:
                 addr @a4, m5_ends
                 invoke usys.u_syscall5
                 addr @t0, m5_ends
-                r_d = mem64[t0 + 0]                     // ctl_k (keeper)
+                r_d = mem64[t0 + 0]                     // ctl_k (overseer)
                 r_e = mem64[t0 + 8]                     // ctl_c (moved to child Slot 4!)
 
                 // Pre-wire HandleGrant[0..1] with GRANT_MOVE!
@@ -2042,7 +2042,7 @@ _start:
                 end
                 r_c := r0                               // child_proc_h (con_c was moved!)
 
-                // Bind con_k (key=1), ctl_k (key=2), child_proc_h (key=3) to keeper's single Port!
+                // Bind con_k (key=1), ctl_k (key=2), child_proc_h (key=3) to overseer's single Port!
                 a0 = sc.SYS_PORT_BIND
                 a1 := r_a
                 a2 := r_b
@@ -3678,7 +3678,7 @@ _start:
                 mem32[t0 + st.HandleGrant.dst_slot] = t1:32
                 movi @t1, typ.RIGHT_ALL
                 mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                t1 = 0                                  // dup net_h so keeper keeps it for respawn!
+                t1 = 0                                  // dup net_h so overseer keeps it for respawn!
                 mem32[t0 + st.HandleGrant.flags] = t1:32
                 mem32[t0 + st.HandleGrant.pad] = t1:32
 
@@ -4820,7 +4820,7 @@ _start:
     // inspects FaultRecord on crash and auto-respawns!
     // =========================================================================
     align 4
-    keeper_send_reply:
+    overseer_send_reply:
         // arg0 = cstr_ptr, arg1 = optional handle to GRANT_MOVE (0 = none)
         do
             let s @ abi.s0, gh @ abi.s1, n @ abi.s2
@@ -4883,7 +4883,7 @@ _start:
                 t1 = 0
                 mem64[t0] = t1
 
-                // Create keeper's single supervision Port!
+                // Create overseer's single supervision Port!
                 a0 = sc.SYS_PORT_CREATE
                 movi @a1, H_ROOT_JOB
                 a2 = 16
@@ -4919,7 +4919,7 @@ _start:
                 addr @a2, quota_buf
                 invoke usys.u_syscall5
 
-                // 2. Control ChannelEnd pair: [keeper_ctl, shell_ctl]
+                // 2. Control ChannelEnd pair: [overseer_ctl, shell_ctl]
                 a0 = sc.SYS_CHAN_CREATE
                 movi @a1, H_ROOT_JOB
                 a2 = 8
@@ -4927,7 +4927,7 @@ _start:
                 addr @a4, m5_ends
                 invoke usys.u_syscall5
                 addr @t0, m5_ends
-                r_b = mem64[t0 + 0]                     // keeper_ctl
+                r_b = mem64[t0 + 0]                     // overseer_ctl
                 r_c = mem64[t0 + 8]                     // shell_ctl -> GRANT_MOVE to Slot 3!
                 addr @t0, k_ctl_h
                 mem64[t0] = r_b
@@ -4951,7 +4951,7 @@ _start:
                 mem32[t0 + st.HandleGrant.dst_slot] = t1:32
                 movi @t1, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_WAIT | typ.RIGHT_DUP | typ.RIGHT_INSPECT
                 mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                t1 = 0                                  // dup so keeper retains H_CONSOLE!
+                t1 = 0                                  // dup so overseer retains H_CONSOLE!
                 mem32[t0 + st.HandleGrant.flags] = t1:32
                 mem32[t0 + st.HandleGrant.pad] = t1:32
 
@@ -4978,7 +4978,7 @@ _start:
                 addr @t0, k_proc_h
                 mem64[t0] = r0
 
-                // Bind shell_proc (key=1) & keeper_ctl (key=2) onto keeper's single Port!
+                // Bind shell_proc (key=1) & overseer_ctl (key=2) onto overseer's single Port!
                 a0 = sc.SYS_PORT_BIND
                 a1 := pt_h
                 addr @t0, k_proc_h
@@ -5012,7 +5012,7 @@ _start:
                 r_d = mem64[t0 + ipc.PortEvent.user_key]
 
                 if r_d == 2 then
-                    // Drain plain-English control messages on keeper_ctl!
+                    // Drain plain-English control messages on overseer_ctl!
                 .drain_ctl:
                     addr @t0, k_chan_desc
                     addr @t1, k_msg_buf
@@ -5044,7 +5044,7 @@ _start:
                     // Match first char: 's'=status, 'p'/'h'=power off/halt, 'a'=ask <rng|blk>
                     t1 = mem8[t0 + 0]
                     if t1 == 's' then
-                        // Build "pid1=keeper shell=ready restarts=<digit>\n"
+                        // Build "pid1=overseer shell=ready restarts=<digit>\n"
                         addr @a0, msg_k_st_pre
                         addr @a1, k_rep_buf
                         r_c = 0
@@ -5068,7 +5068,7 @@ _start:
                         mem8[a1 + r_c] = t1
                         addr @a0, k_rep_buf
                         a1 = 0
-                        invoke keeper_send_reply
+                        invoke overseer_send_reply
                     elseif t1 == 'p' then
                         addr @a0, msg_k_poff
                         invoke log_cstr
@@ -5096,11 +5096,11 @@ _start:
                             if r1 == err.OK then
                                 addr @a0, msg_k_ok_rng
                                 a1 := r0
-                                invoke keeper_send_reply
+                                invoke overseer_send_reply
                             else
                                 addr @a0, msg_k_unavail
                                 a1 = 0
-                                invoke keeper_send_reply
+                                invoke overseer_send_reply
                             end
                         elseif t1 == 'b' then
                             a0 = sc.SYS_DEV_OPEN
@@ -5110,21 +5110,21 @@ _start:
                             if r1 == err.OK then
                                 addr @a0, msg_k_ok_blk
                                 a1 := r0
-                                invoke keeper_send_reply
+                                invoke overseer_send_reply
                             else
                                 addr @a0, msg_k_unavail
                                 a1 = 0
-                                invoke keeper_send_reply
+                                invoke overseer_send_reply
                             end
                         else
                             addr @a0, msg_k_unknown
                             a1 = 0
-                            invoke keeper_send_reply
+                            invoke overseer_send_reply
                         end
                     else
                         addr @a0, msg_k_unknown
                         a1 = 0
-                        invoke keeper_send_reply
+                        invoke overseer_send_reply
                     end
                     goto .drain_ctl
                 end

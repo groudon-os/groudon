@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Automated Interactive Console Groundwork Test (make test-console).
-Boots Groudon with initrd and NO --ktest flag -> PID 1 keeper -> shell.gex,
+Boots Groudon with initrd and NO --ktest flag -> PID 1 overseer -> shell.gex,
 drives live stdin commands (help, status, crash -> auto-respawn, status, halt),
 and verifies event-driven Console RX, ChannelEnd control protocol, FaultRecord
 recovery, and clean VM shutdown (rc=33).
@@ -52,21 +52,21 @@ def main() -> int:
         if not ok:
             raise RuntimeError("did not reach initial groudon> prompt")
 
-        # 1. Test `status` (ChannelEnd round-trip to PID 1 keeper, restarts=0)
+        # 1. Test `status` (ChannelEnd round-trip to PID 1 overseer, restarts=0)
         p.stdin.write(b"status\n")
         p.stdin.flush()
-        ok, out = read_until(fd, "pid1=keeper shell=ready restarts=0", out, timeout=5.0)
+        ok, out = read_until(fd, "pid1=overseer shell=ready restarts=0", out, timeout=5.0)
         if not ok:
             raise RuntimeError("status command did not report restarts=0")
 
-        # 2. Test `crash` -> FaultRecord capture + keeper auto-respawn -> fresh prompt!
+        # 2. Test `crash` -> FaultRecord capture + overseer auto-respawn -> fresh prompt!
         p.stdin.write(b"crash\n")
         p.stdin.flush()
-        ok, out = read_until(fd, "[keeper] shell crashed (fault); respawning...", out, timeout=5.0)
+        ok, out = read_until(fd, "[overseer] shell crashed (fault); respawning...", out, timeout=5.0)
         if not ok:
-            raise RuntimeError("keeper did not report shell crash & respawn")
+            raise RuntimeError("overseer did not report shell crash & respawn")
         # Wait for the respawned shell's banner + prompt
-        marker_pos = out.rfind("[keeper] shell crashed (fault); respawning...") + 1
+        marker_pos = out.rfind("[overseer] shell crashed (fault); respawning...") + 1
         while "groudon> " not in out[marker_pos:]:
             r, _, _ = select.select([fd], [], [], 0.2)
             if r:
@@ -80,11 +80,11 @@ def main() -> int:
         # 3. Verify `status` now reports restarts=1!
         p.stdin.write(b"status\n")
         p.stdin.flush()
-        ok, out = read_until(fd, "pid1=keeper shell=ready restarts=1", out, timeout=5.0)
+        ok, out = read_until(fd, "pid1=overseer shell=ready restarts=1", out, timeout=5.0)
         if not ok:
             raise RuntimeError("respawned shell did not report restarts=1")
 
-        # 4. Clean shutdown via `halt` -> keeper powers off VM cleanly (rc=33)!
+        # 4. Clean shutdown via `halt` -> overseer powers off VM cleanly (rc=33)!
         p.stdin.write(b"halt\n")
         p.stdin.flush()
         rc = p.wait(timeout=5.0)
@@ -93,7 +93,7 @@ def main() -> int:
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         if rc != 33:
             raise RuntimeError(f"expected clean exit rc=33, got rc={rc}")
-        print(f"[CONSOLE PASS] x86_64 ({elapsed_ms:.1f} ms, rc={rc}): event-driven serial RX + keeper ChannelEnd + FaultRecord crash-respawn + clean halt OK!")
+        print(f"[CONSOLE PASS] x86_64 ({elapsed_ms:.1f} ms, rc={rc}): event-driven serial RX + overseer ChannelEnd + FaultRecord crash-respawn + clean halt OK!")
         for line in out.replace("\r", "").strip().splitlines():
             print(f"  | {line}")
         return 0

@@ -21,7 +21,7 @@ def align_up(n: int, a: int) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", "--output", required=True, type=Path)
-    ap.add_argument("entries", nargs="+", help="NAME=PATH pairs (e.g. keeper.gex=build/x64/keeper.gex)")
+    ap.add_argument("entries", nargs="+", help="NAME=PATH pairs (e.g. overseer.gex=build/x64/overseer.gex)")
     args = ap.parse_args()
 
     members: list[tuple[bytes, bytes]] = []

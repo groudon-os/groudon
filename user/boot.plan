@@ -1,4 +1,4 @@
-# /boot.plan — Groudon bare-metal PID 1 (keeper) boot plan (Spec 12)
+# /boot.plan — Groudon bare-metal PID 1 (overseer) boot plan (Spec 12)
 service m4_check
   program /m4_check.gex
   memory 64M
