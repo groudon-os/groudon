@@ -278,7 +278,7 @@ region text
     contract timer_read_hw_id
         inputs    none
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.ret0, abi.t0
+        clobbers  abi.arg0, abi.ret0, abi.t0, flags
         stack_max 0
         stack_net 0
     end

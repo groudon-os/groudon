@@ -26,9 +26,11 @@ import "l1/traps.asm" as traps
 import "l1/tlb.asm" as tlb
 import "l1/timer.asm" as timer
 import "l1/lock.asm" as lock_hal
+import "l1/smp.asm" as smp_hal
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
+import "l3/smp_stress.asm" as smp_core
 import "l5/kmain.asm" as kmain_mod
 import "l5/ktest.asm" as ktest_mod
 
@@ -44,7 +46,7 @@ if_arch aarch64
         inputs    abi.arg0
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
-        stack_max 640
+        stack_max 896
         stack_net 0
         noreturn
         raw_entry
@@ -54,7 +56,7 @@ elseif_arch x86
         inputs    abi.arg0
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
-        stack_max 640
+        stack_max 896
         stack_net 0
         noreturn
         raw_entry
@@ -95,6 +97,7 @@ end
 
 emit kmain_mod.text
 emit ktest_mod.text
+emit smp_core.text
 emit pmm.text
 emit vmm.text
 emit heap.text
@@ -110,6 +113,7 @@ emit traps.text
 emit tlb.text
 emit timer.text
 emit lock_hal.text
+emit smp_hal.text
 emit mmio.text
 end
 
@@ -120,6 +124,7 @@ emit kmain_mod.rodata
 emit ktest_mod.rodata
 emit serial.rodata
 emit uacc.rodata
+emit smp_hal.rodata
 end
 
 // ---- Segment 2 (SEG_RW): Initialized .data + zero-file-cost nobits .bss ----
@@ -139,4 +144,5 @@ emit lock_hal.bss
 emit pmm.bss
 emit vmm.bss
 emit heap.bss
+emit smp_core.bss
 end

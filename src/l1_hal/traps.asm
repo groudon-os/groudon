@@ -63,7 +63,7 @@ region text
     contract traps_load_ap
         inputs    none
         outputs   none
-        clobbers  abi.arg0
+        clobbers  abi.arg0, flags
         stack_max 0
         stack_net 0
     end

@@ -1038,7 +1038,7 @@ region text
     contract vmm_unmap_low_tramp
         inputs    cpu
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
         stack_max 96
         stack_net 0
     end

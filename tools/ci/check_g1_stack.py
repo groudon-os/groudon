@@ -16,8 +16,8 @@ G1_LIMIT_BYTES = 12288
 TRAPFRAME_SIZES = {"sysv_x64": 192, "aapcs64": 304}
 
 FOREGROUND_ROOTS = {
-    "sysv_x64": ("kmain_mod.kmain_init", "ktest_mod.ktest_main"),
-    "aapcs64": ("kmain_mod.kmain_init", "ktest_mod.ktest_main"),
+    "sysv_x64": ("kmain_mod.kmain_init", "ktest_mod.ktest_main", "smp_core.ap_entry_high"),
+    "aapcs64": ("kmain_mod.kmain_init", "ktest_mod.ktest_main", "smp_core.ap_entry_high"),
 }
 IRQ_TRAP_ROOTS = {
     "sysv_x64": ("traps.x64_trap_common",),
@@ -41,7 +41,7 @@ def main() -> int:
 
     proc = subprocess.run(
         [
-            args.kyogre, "check", "--emit", "gex", "--prune", "--no-simd",
+            args.kyogre, "check", "--emit", "gex", "--prune", "--no-simd", "-I", "build",
             "--target", "sysv_x64,aapcs64", "--contracts", args.spine,
         ],
         cwd=ROOT,

@@ -15,6 +15,7 @@ import "l1/timer.asm" as timer
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
+import "l3/smp_stress.asm" as smp_core
 
 if_arch x86
     bits 64
@@ -70,6 +71,16 @@ name_timer_irq:
     byte "timer_irq_accuracy_1ms", 0
 name_uefi_gop:
     byte "uefi_boot_and_gop_audit", 0
+name_smp_online:
+    byte "smp_all_cpus_online_500ms", 0
+name_spinlock_100k:
+    byte "spinlock_100k_and_order_check", 0
+name_pmm_mag_100k:
+    byte "pmm_magazine_smp_100k", 0
+name_tlb_ipi:
+    byte "tlb_shootdown_and_resched_ipi", 0
+name_pin_torture:
+    byte "pin_clobber_under_irq_4cpu", 0
 end
 
 region text
@@ -144,6 +155,10 @@ region text
                             end
                             if c2:32 == '2' then
                                 r0 = tt.KTEST_SUITE_M2
+                                ret
+                            end
+                            if c2:32 == '3' then
+                                r0 = tt.KTEST_SUITE_M3
                                 ret
                             end
                         end
@@ -864,7 +879,7 @@ if_arch aarch64
     contract ktest_main
         inputs    abi.arg0, abi.arg1, cpu
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
         stack_max 512
         stack_net 0
         noreturn
@@ -873,7 +888,7 @@ elseif_arch x86
     contract ktest_main
         inputs    abi.arg0, abi.arg1, cpu
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
         stack_max 512
         stack_net 0
         noreturn
@@ -998,6 +1013,40 @@ end
                     invoke test_uefi_boot_and_gop_audit
                     a1 := r0
                     addr @a0, name_uefi_gop
+                    a2 := sum_p
+                    invoke run_one_case
+                end
+
+                // Cases 8..12: M3 4-core SMP, Ticket SpinLock, Magazines, TLB Shootdown & Pin-Clobber Torture
+                if suite == tt.KTEST_SUITE_M3 then
+                    a0 := boot
+                    invoke smp_core.test_smp_online_and_g3
+                    a1 := r0
+                    addr @a0, name_smp_online
+                    a2 := sum_p
+                    invoke run_one_case
+
+                    invoke smp_core.test_spinlock_100k_and_order
+                    a1 := r0
+                    addr @a0, name_spinlock_100k
+                    a2 := sum_p
+                    invoke run_one_case
+
+                    invoke smp_core.test_pmm_magazine_smp_100k
+                    a1 := r0
+                    addr @a0, name_pmm_mag_100k
+                    a2 := sum_p
+                    invoke run_one_case
+
+                    invoke smp_core.test_tlb_shootdown_and_resched_ipi
+                    a1 := r0
+                    addr @a0, name_tlb_ipi
+                    a2 := sum_p
+                    invoke run_one_case
+
+                    invoke smp_core.test_pin_clobber_under_irq_4cpu
+                    a1 := r0
+                    addr @a0, name_pin_torture
                     a2 := sum_p
                     invoke run_one_case
                 end

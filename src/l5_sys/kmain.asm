@@ -14,6 +14,7 @@ import "l1/timer.asm" as timer
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
+import "l3/smp_stress.asm" as smp_core
 
 if_arch x86
     bits 64
@@ -52,7 +53,7 @@ region text
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   abi.ret0, abi.ret1, cpu
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 512
+        stack_max 768
         stack_net 0
     end
     kmain_init:
@@ -291,6 +292,10 @@ region text
                 if r0 ~= err.OK then
                     goto .mm_fail
                 end
+
+                // 13. Discover & bring up secondary CPUs (ACPI MADT / FDT /cpus -> INIT-SIPI-SIPI / PSCI CPU_ON)
+                a0 := boot
+                invoke smp_core.smp_bringup_all
 
                 r0 := bflags
                 r1 := bbase

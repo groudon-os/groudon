@@ -9,6 +9,7 @@ BUILD_DIR   ?= build
 
 KERNEL_X64   := $(BUILD_DIR)/groudon-x64.gex
 KERNEL_ARM64 := $(BUILD_DIR)/groudon-arm64.gex
+AP_TRAMP_X64 := $(BUILD_DIR)/ap_tramp16_x64.bin
 PVH_X64      := $(BUILD_DIR)/groudon-pvh.elf
 IMG_ARM64    := $(BUILD_DIR)/Image
 UEFI_X64     := $(BUILD_DIR)/BOOTX64.EFI
@@ -20,7 +21,7 @@ OVMF_VARS    ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 AAVMF_CODE   ?= /usr/share/AAVMF/AAVMF_CODE.fd
 AAVMF_VARS   ?= /usr/share/AAVMF/AAVMF_VARS.fd
 
-.PHONY: all kernel direct uefi check lint wx test-m0 test-m0-neg test-m1 test-m2 clean
+.PHONY: all kernel direct uefi check lint wx test-m0 test-m0-neg test-m1 test-m2 test-m3 clean
 
 all: kernel direct uefi
 
@@ -30,13 +31,16 @@ $(BUILD_DIR):
 # ---- Kernel Higher-Half W^X GEX1 Images (L0..L5 via src/spine.asm) ----
 kernel: $(KERNEL_X64) $(KERNEL_ARM64)
 
-$(KERNEL_X64): src/spine.asm $(wildcard src/l*/*.asm src/l*/*/*.asm) | $(BUILD_DIR)
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune \
+$(AP_TRAMP_X64): boot/common/ap_tramp16_x64.asm | $(BUILD_DIR)
+	$(KYOGRE) build --target sysv_x64 --emit bin -o $@ $<
+
+$(KERNEL_X64): src/spine.asm $(AP_TRAMP_X64) $(wildcard src/l*/*.asm src/l*/*/*.asm) | $(BUILD_DIR)
+	$(KYOGRE) build --emit gex --target sysv_x64 --prune -I $(BUILD_DIR) \
 		-g $(BUILD_DIR)/groudon-x64.defogger -m $(BUILD_DIR)/groudon-x64.map -d $(BUILD_DIR)/groudon-x64.d \
 		-o $@ $<
 
-$(KERNEL_ARM64): src/spine.asm $(wildcard src/l*/*.asm src/l*/*/*.asm) | $(BUILD_DIR)
-	$(KYOGRE) build --emit gex --target aapcs64 --prune \
+$(KERNEL_ARM64): src/spine.asm $(AP_TRAMP_X64) $(wildcard src/l*/*.asm src/l*/*/*.asm) | $(BUILD_DIR)
+	$(KYOGRE) build --emit gex --target aapcs64 --prune -I $(BUILD_DIR) \
 		-g $(BUILD_DIR)/groudon-arm64.defogger -m $(BUILD_DIR)/groudon-arm64.map -d $(BUILD_DIR)/groudon-arm64.d \
 		-o $@ $<
 
@@ -118,6 +122,19 @@ test-m2: check uefi
 			--esp $(ESP_ARM64) --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
 	else \
 		echo "[WARN] $(QEMU_ARM64) or $(AAVMF_CODE) not installed on host; BOOTAA64.EFI PE32+ & contract proofs PASSED (runtime skipped)"; \
+	fi
+
+# ---- Milestone M3 4-Core SMP, Ticket Locks, Magazines, TLB Shootdown & Pin-Clobber Torture ----
+test-m3: check direct
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --smp 4 --mem 256M --timeout 15 \
+		--append=--ktest=m3 --expect "[KTEST-RESULT] PASS passed=12 failed=0"
+	@if command -v $(QEMU_ARM64) >/dev/null 2>&1; then \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --cpu max --smp 4 --mem 256M --timeout 15 \
+			--append=--ktest=m3 --expect "[KTEST-RESULT] PASS passed=12 failed=0"; \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --cpu cortex-a72 --smp 4 --mem 256M --timeout 15 \
+			--append=--ktest=m3 --expect "[KTEST-RESULT] PASS passed=12 failed=0"; \
+	else \
+		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5 static & SMP contract proofs PASSED (runtime skipped)"; \
 	fi
 
 clean:

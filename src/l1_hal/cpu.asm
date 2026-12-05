@@ -314,7 +314,7 @@ end
     contract cpu_get_local
         inputs    abi.arg0
         outputs   abi.ret0
-        clobbers  abi.ret0, abi.t0
+        clobbers  abi.ret0, abi.t0, flags
         stack_max 0
         stack_net 0
     end
@@ -363,24 +363,26 @@ end
 
             if_arch x86
                 // Zero 104-byte per-AP TSS at ap_priv_va + 0 and wire rsp0 + distinct IST1..IST3
-                mov rdi, @in_priv
+                // Note: @in_priv is rcx on sysv_x64 — save it to r11 before `mov ecx, 13; rep stosq`!
+                mov r11, @in_priv
+                mov rdi, r11
                 xor eax, eax
                 mov ecx, 13
                 rep stosq
-                mov qword [@in_priv + 4], @in_kst           // rsp0
-                lea rax, [@in_priv + 0x2000]
-                mov qword [@in_priv + 36], rax              // ist1 (#DF top)
-                lea rax, [@in_priv + 0x3000]
-                mov qword [@in_priv + 44], rax              // ist2 (NMI top)
-                lea rax, [@in_priv + 0x4000]
-                mov qword [@in_priv + 52], rax              // ist3 (#MC top)
-                mov word [@in_priv + 102], 104
-                mov qword [@base + tt.CpuLocal.arch_tss_or_gicr], @in_priv
-                lea rax, [@in_priv + 0x1000]
+                mov qword [r11 + 4], @in_kst                // rsp0
+                lea rax, [r11 + 0x2000]
+                mov qword [r11 + 36], rax                   // ist1 (#DF top)
+                lea rax, [r11 + 0x3000]
+                mov qword [r11 + 44], rax                   // ist2 (NMI top)
+                lea rax, [r11 + 0x4000]
+                mov qword [r11 + 52], rax                   // ist3 (#MC top)
+                mov word [r11 + 102], 104
+                mov qword [@base + tt.CpuLocal.arch_tss_or_gicr], r11
+                lea rax, [r11 + 0x1000]
                 mov qword [@base + tt.CpuLocal.arch_ist_stack], rax
 
                 // Populate per-AP GDT at ap_priv_va + 0x100
-                lea rdi, [@in_priv + 0x100]
+                lea rdi, [r11 + 0x100]
                 xor eax, eax
                 mov qword [rdi + 0x00], rax
                 mov rax, 0x00af9b000000ffff                 // 0x08: kcode64
@@ -392,8 +394,8 @@ end
                 mov rax, 0x00affb000000ffff                 // 0x20: ucode64
                 mov qword [rdi + 0x20], rax
 
-                // Available 64-bit TSS descriptor at +0x28 pointing to @in_priv
-                mov rax, @in_priv
+                // Available 64-bit TSS descriptor at +0x28 pointing to r11
+                mov rax, r11
                 mov rcx, rax
                 and rcx, 0xffffff
                 shl rcx, 16
@@ -411,7 +413,7 @@ end
                 mov qword [rdi + 0x30], r10
 
                 // Load per-AP GDTR at ap_priv_va + 0x140
-                lea rax, [@in_priv + 0x140]
+                lea rax, [r11 + 0x140]
                 mov word [rax], 55
                 mov qword [rax + 2], rdi
                 lgdt [rax]
@@ -455,8 +457,8 @@ end
     align 4
     contract cpu_torture_clobber_under_irq
         inputs    abi.arg0, abi.arg1, cpu
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        outputs   abi.ret0, cpu
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
         stack_max 32
         stack_net 0
     end
