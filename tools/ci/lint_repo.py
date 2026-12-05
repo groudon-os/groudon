@@ -32,13 +32,13 @@ PKG_LAYER_MAP = {
 }
 
 LOC_BUDGETS = {
-    "boot": 1800,
+    "boot": 2700,
     "src/l0_abi": 1200,
     "src/l1_hal": 4500,
     "src/l2_mm": 3500,
     "src/l3_core": 5000,
     "src/l4_dev": 11000,
-    "src/l5_sys+spine": 3000,
+    "src/l5_sys+spine": 2100,
 }
 TOTAL_LOC_BUDGET = 30000
 

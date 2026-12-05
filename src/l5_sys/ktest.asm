@@ -68,6 +68,8 @@ name_heap_slab:
     byte "heap_slab_and_arena", 0
 name_timer_irq:
     byte "timer_irq_accuracy_1ms", 0
+name_uefi_gop:
+    byte "uefi_boot_and_gop_audit", 0
 end
 
 region text
@@ -138,6 +140,10 @@ region text
                             end
                             if c2:32 == '1' then
                                 r0 = tt.KTEST_SUITE_M1
+                                ret
+                            end
+                            if c2:32 == '2' then
+                                r0 = tt.KTEST_SUITE_M2
                                 ret
                             end
                         end
@@ -710,6 +716,148 @@ end
             ret
         end
 
+    // test_uefi_boot_and_gop_audit(arg0=boot_va) -> ret0=OK(0) or ERR_INVAL
+    // Verifies M2 UEFI handoff invariants: BOOT_FLAG_UEFI | BOOT_FLAG_FB, valid 32-bpp GOP geometry,
+    // GOP framebuffer excluded from HHDM (vmm_check_ram_pa == 0) & covered by MEM_REGION_FRAMEBUFFER,
+    // and valid ACPI/DTB discovery table pointer.
+    align 4
+    contract test_uefi_boot_and_gop_audit
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    test_uefi_boot_and_gop_audit:
+        do
+            let in_boot @ abi.arg0
+            let boot @ abi.s0, fb_pa @ abi.s1, fb_sz @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                boot = in_boot
+                t0 = mem64[boot + bi.GroudonBootInfo.flags]
+                t1 = bi.BOOT_FLAG_UEFI | bi.BOOT_FLAG_FB
+                a0 = t0
+                a0 &= t1
+                if a0 ~= t1 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+
+                // Verify discovery pointer matches flag
+                a0 = t0
+                a0 &= bi.BOOT_FLAG_ACPI
+                if a0 ~= 0 then
+                    a1 = mem64[boot + bi.GroudonBootInfo.rsdp_phys]
+                    if a1 == 0 then
+                        r0 = err.ERR_INVAL
+                        goto .done
+                    end
+                end
+                a0 = t0
+                a0 &= bi.BOOT_FLAG_DTB
+                if a0 ~= 0 then
+                    a1 = mem64[boot + bi.GroudonBootInfo.dtb_phys]
+                    if a1 == 0 then
+                        r0 = err.ERR_INVAL
+                        goto .done
+                    end
+                end
+
+                // Validate GOP linear framebuffer geometry
+                fb_pa = mem64[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.phys]
+                fb_sz = mem64[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.size]
+                if fb_pa == 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                a0 = fb_pa
+                a0 &= typ.PAGE_OFFSET_MASK
+                if a0 ~= 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                a0:32 = mem32[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.width]
+                a1:32 = mem32[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.height]
+                a2:32 = mem32[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.pitch]
+                t0 = mem16[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.format]
+                t1 = mem16[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.bpp]
+                if a0 == 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                if a1 == 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                if t1 ~= 32 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                if t0 ~= bi.FB_FMT_XRGB8888 then
+                    if t0 ~= bi.FB_FMT_XBGR8888 then
+                        r0 = err.ERR_INVAL
+                        goto .done
+                    end
+                end
+                a3 = a2
+                a3 &= 3
+                if a3 ~= 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                a0 <<= 2
+                if a2 <u a0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                a2 *= a1
+                if a2 >u fb_sz then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+
+                // Verify GOP framebuffer is excluded from Direct-Mappable RAM (never HHDM-mapped)
+                a0 := boot
+                a1 := fb_pa
+                a2 := fb_sz
+                invoke vmm.vmm_check_ram_pa
+                if r0 ~= 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+
+                // Verify mmap contains MEM_REGION_FRAMEBUFFER covering [fb_pa, fb_pa + fb_sz)
+                a0 = mem64[boot + bi.GroudonBootInfo.mmap_phys]
+                movi @t0, typ.GROUDON_HHDM_BASE
+                a0 += t0
+                a1:32 = mem32[boot + bi.GroudonBootInfo.mmap_count]
+                a2 = fb_pa
+                a2 += fb_sz
+                while a1 ~= 0 do
+                    t0:32 = mem32[a0 + bi.GroudonMemRegion.kind]
+                    if t0:32 == bi.MEM_REGION_FRAMEBUFFER then
+                        t0 = mem64[a0 + bi.GroudonMemRegion.base]
+                        t1 = mem64[a0 + bi.GroudonMemRegion.len]
+                        t1 += t0
+                        if fb_pa >=u t0 then
+                            if a2 <=u t1 then
+                                r0 = err.OK
+                                goto .done
+                            end
+                        end
+                    end
+                    a0 += bi.GroudonMemRegion.SIZE
+                    a1 -= 1
+                end
+                r0 = err.ERR_INVAL
+            .done:
+            end
+            ret
+        end
+
     // ktest_main(arg0=boot_va, arg1=boot_flags) -> noreturn
     align 4
 if_arch aarch64
@@ -799,8 +947,8 @@ end
                 a2 := sum_p
                 invoke run_one_case
 
-                // Case 2: cpu_hardening_audit (SMEP/SMAP/WP/NXE/AC=0 or SPAN=0/PAN + pinned CpuLocal)
-                if suite == tt.KTEST_SUITE_M1 then
+                // Case 2..7: Full M1 hardening, PMM, W^X VMM, Heap & Timer suite (runs in m1 and m2)
+                if suite >=u tt.KTEST_SUITE_M1 then
                     invoke cpu_hal.cpu_audit_hardening
                     a1 := r0
                     addr @a0, name_cpu_hardening
@@ -840,6 +988,16 @@ end
                     invoke test_timer_irq_accuracy
                     a1 := r0
                     addr @a0, name_timer_irq
+                    a2 := sum_p
+                    invoke run_one_case
+                end
+
+                // Case 8: uefi_boot_and_gop_audit (runs in m2 UEFI suite)
+                if suite == tt.KTEST_SUITE_M2 then
+                    a0 := boot
+                    invoke test_uefi_boot_and_gop_audit
+                    a1 := r0
+                    addr @a0, name_uefi_gop
                     a2 := sum_p
                     invoke run_one_case
                 end

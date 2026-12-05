@@ -11,10 +11,18 @@ KERNEL_X64   := $(BUILD_DIR)/groudon-x64.gex
 KERNEL_ARM64 := $(BUILD_DIR)/groudon-arm64.gex
 PVH_X64      := $(BUILD_DIR)/groudon-pvh.elf
 IMG_ARM64    := $(BUILD_DIR)/Image
+UEFI_X64     := $(BUILD_DIR)/BOOTX64.EFI
+UEFI_ARM64   := $(BUILD_DIR)/BOOTAA64.EFI
+ESP_X64      := $(BUILD_DIR)/esp-x64
+ESP_ARM64    := $(BUILD_DIR)/esp-arm64
+OVMF_CODE    ?= /usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_VARS    ?= /usr/share/OVMF/OVMF_VARS_4M.fd
+AAVMF_CODE   ?= /usr/share/AAVMF/AAVMF_CODE.fd
+AAVMF_VARS   ?= /usr/share/AAVMF/AAVMF_VARS.fd
 
-.PHONY: all kernel direct check lint wx test-m0 test-m0-neg test-m1 clean
+.PHONY: all kernel direct uefi check lint wx test-m0 test-m0-neg test-m1 test-m2 clean
 
-all: kernel direct
+all: kernel direct uefi
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -42,6 +50,17 @@ $(PVH_X64): boot/direct/x86_64_pvh.asm boot/common/gex_load.asm boot/common/boot
 $(IMG_ARM64): boot/direct/aarch64_fdt.asm boot/common/gex_load.asm boot/common/boot_pt.asm $(KERNEL_ARM64) | $(BUILD_DIR)
 	$(KYOGRE) build --target aapcs64 --emit bin -I $(BUILD_DIR) -D BOOT_INJECT_FAULT=0 \
 		-o $@ -m $(BUILD_DIR)/Image.map -d $(BUILD_DIR)/Image.d $<
+
+# ---- Self-Contained 100% PIC UEFI PE32+ Bootloaders (std/pe64_exe.asm + std/gex.asm) ----
+uefi: $(UEFI_X64) $(UEFI_ARM64)
+
+$(UEFI_X64): boot/uefi/x86_64.asm boot/uefi/uefi_common.asm boot/common/gex_load.asm boot/common/boot_pt.asm | $(BUILD_DIR)
+	$(KYOGRE) build --target sysv_x64 --emit bin \
+		-o $@ -m $(BUILD_DIR)/BOOTX64.map -d $(BUILD_DIR)/BOOTX64.d $<
+
+$(UEFI_ARM64): boot/uefi/aarch64.asm boot/uefi/uefi_common.asm boot/common/gex_load.asm boot/common/boot_pt.asm | $(BUILD_DIR)
+	$(KYOGRE) build --target aapcs64 --emit bin \
+		-o $@ -m $(BUILD_DIR)/BOOTAA64.map -d $(BUILD_DIR)/BOOTAA64.d $<
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -77,6 +96,28 @@ test-m1: check direct
 		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --cpu cortex-a72 --append=--ktest=m1 --expect "[KTEST-RESULT] PASS passed=7 failed=0"; \
 	else \
 		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5 static & GEX1/Image proofs PASSED (runtime skipped)"; \
+	fi
+
+# ---- Milestone M2 UEFI PE32+ Bootloaders & Live OVMF/AAVMF Parity Suite ----
+test-m2: check uefi
+	$(PYTHON) tools/ci/check_pe_uefi.py --arch x86_64 $(UEFI_X64)
+	$(PYTHON) tools/ci/check_pe_uefi.py --arch aarch64 $(UEFI_ARM64)
+	@rm -rf $(ESP_X64) && mkdir -p $(ESP_X64)/EFI/BOOT
+	@cp $(UEFI_X64) $(ESP_X64)/EFI/BOOT/BOOTX64.EFI
+	@cp $(KERNEL_X64) $(ESP_X64)/groudon.gex
+	@printf '%s\n' '--ktest=m2' > $(ESP_X64)/cmdline.txt
+	@cmp -s $(KERNEL_X64) $(ESP_X64)/groudon.gex
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --uefi --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) \
+		--esp $(ESP_X64) --expect "[KTEST-RESULT] PASS passed=8 failed=0"
+	@if command -v $(QEMU_ARM64) >/dev/null 2>&1 && [ -f "$(AAVMF_CODE)" ]; then \
+		rm -rf $(ESP_ARM64) && mkdir -p $(ESP_ARM64)/EFI/BOOT; \
+		cp $(UEFI_ARM64) $(ESP_ARM64)/EFI/BOOT/BOOTAA64.EFI; \
+		cp $(KERNEL_ARM64) $(ESP_ARM64)/groudon.gex; \
+		printf '%s\n' '--ktest=m2' > $(ESP_ARM64)/cmdline.txt; \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --uefi --ovmf-code $(AAVMF_CODE) --ovmf-vars $(AAVMF_VARS) \
+			--esp $(ESP_ARM64) --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
+	else \
+		echo "[WARN] $(QEMU_ARM64) or $(AAVMF_CODE) not installed on host; BOOTAA64.EFI PE32+ & contract proofs PASSED (runtime skipped)"; \
 	fi
 
 clean:

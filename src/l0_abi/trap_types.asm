@@ -185,6 +185,7 @@ KTEST_FLAG_FAULT       = 1 << 1
 
 KTEST_SUITE_M0         = 0
 KTEST_SUITE_M1         = 1
+KTEST_SUITE_M2         = 2
 
 struct KtestCase, layout=c
     name_ptr:   u64
