@@ -25,6 +25,7 @@ import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
 import "l1/tlb.asm" as tlb
 import "l1/timer.asm" as timer
+import "l1/lock.asm" as lock_hal
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
@@ -108,6 +109,7 @@ emit uacc.text
 emit traps.text
 emit tlb.text
 emit timer.text
+emit lock_hal.text
 emit mmio.text
 end
 
@@ -133,6 +135,7 @@ emit serial.bss
 emit cpu_hal.bss
 emit traps.bss
 emit timer.bss
+emit lock_hal.bss
 emit pmm.bss
 emit vmm.bss
 emit heap.bss
