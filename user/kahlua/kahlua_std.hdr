@@ -1,2 +1,0 @@
-// hydro: function kahlua_open_stdlib(vm: *u8)
-// hydro: function kahlua_call_native(vm: *u8, nat_id: u32, base: u32, nargs: u32): i64

@@ -1,0 +1,3 @@
+[submodule "user/kahlua"]
+	path = user/kahlua
+	url = https://github.com/sharkkhq/kahlua.git

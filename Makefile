@@ -110,11 +110,11 @@ $(NETD_ARM64): user/netd/netd.asm user/netd/tcp_core.asm user/lib/groudon_sys.as
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
-$(SHELL_X64): user/shell/shell.asm user/shell/mux_core.asm $(wildcard user/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SHELL_X64): user/shell/shell.asm user/shell/mux_core.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(SHELL_ARM64): user/shell/shell.asm user/shell/mux_core.asm $(wildcard user/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SHELL_ARM64): user/shell/shell.asm user/shell/mux_core.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
@@ -291,7 +291,7 @@ test-console: check direct initrd
 	$(PYTHON) tools/ci/test_console.py
 
 test-kahlua: check direct initrd
-	$(KYOGRE) build --target sysv_x64 -o $(BUILD_DIR)/kahlua_host_test user/kahlua/host_test.asm
+	$(KYOGRE) build --target sysv_x64 -o $(BUILD_DIR)/kahlua_host_test user/kahlua/tests/host_test.asm
 	@chmod +x $(BUILD_DIR)/kahlua_host_test
 	./$(BUILD_DIR)/kahlua_host_test
 	$(PYTHON) tools/ci/test_kahlua_e2e.py

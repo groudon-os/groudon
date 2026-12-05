@@ -18,7 +18,7 @@ import "user/lib/proto_agent.asm" as pagent
 import "std/tui/vt.asm" as vt
 import "std/tui/ansi.asm" as ansi
 import "user/shell/mux_core.asm" as mux
-import "user/kahlua/kahlua_lib.asm" as klua
+import "kahlua/kahlua_lib.asm" as klua
 
 if_arch x86
     bits 64
