@@ -12,7 +12,7 @@ KERNEL_ARM64 := $(BUILD_DIR)/groudon-arm64.gex
 PVH_X64      := $(BUILD_DIR)/groudon-pvh.elf
 IMG_ARM64    := $(BUILD_DIR)/Image
 
-.PHONY: all kernel direct check lint wx test-m0 test-m0-neg clean
+.PHONY: all kernel direct check lint wx test-m0 test-m0-neg test-m1 clean
 
 all: kernel direct
 
@@ -48,7 +48,7 @@ lint:
 	$(PYTHON) tools/ci/lint_repo.py
 
 check: lint kernel
-	$(KYOGRE) check --emit gex --prune --no-simd --target sysv_x64,aapcs64 --contracts src/spine.asm
+	$(PYTHON) tools/ci/check_g1_stack.py --kyogre $(KYOGRE) --spine src/spine.asm
 	$(KYOGRE) check --no-simd --target sysv_x64,aapcs64 --contracts tools/ci/boot_common_check.asm
 	$(MAKE) wx
 
@@ -68,6 +68,16 @@ test-m0: check direct
 
 test-m0-neg: kernel | $(BUILD_DIR)
 	$(PYTHON) tools/ci/test_m0_negative.py --kyogre $(KYOGRE) --build-dir $(BUILD_DIR)
+
+# ---- Milestone M1 Full Suite (PMM, W^X VMM, VM_GUARD_BOTH, Traps/ExFixup, Heap, Timers, G1/G3) ----
+test-m1: check direct
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --append=--ktest=m1 --expect "[KTEST-RESULT] PASS passed=7 failed=0"
+	@if command -v $(QEMU_ARM64) >/dev/null 2>&1; then \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --cpu max --append=--ktest=m1 --expect "[KTEST-RESULT] PASS passed=7 failed=0"; \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --cpu cortex-a72 --append=--ktest=m1 --expect "[KTEST-RESULT] PASS passed=7 failed=0"; \
+	else \
+		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 G0/G1/G3/G5 static & GEX1/Image proofs PASSED (runtime skipped)"; \
+	fi
 
 clean:
 	rm -rf $(BUILD_DIR)

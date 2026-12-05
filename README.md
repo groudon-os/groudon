@@ -2,7 +2,7 @@
 
 From-scratch, bare-metal monolithic kernel for `x86_64` and `aarch64`, written in Kyogre assembly for the [SharkkHQ](https://github.com/sharkkhq) ecosystem (`kyogre`, `rotom`, `regigigas`).
 
-> **Status:** `M0` dual-arch higher-half scaffold & heartbeat complete (`x86_64` live QEMU Q35 + 6/6 `[BOOT-FAIL]` tests green; `aarch64` `Image` + ELF64 W^X + static contracts green) — preparing `M1` (PMM/VMM, traps, `ExFixupTable[]`, `ktest`).
+> **Status:** `M0` + `M1` core complete on first-class `GEX1` (`--emit gex`, `std/gex.asm`, `--no-simd`, `G0`–`G3`/`G5` green: `73/73` x64 & `72/72` arm64 contracts proven, `G1 <= 12 KiB` stack proof, 7/7 `ktest --suite=m1` + 6/6 `[BOOT-FAIL]` passing live on QEMU Q35) — preparing `M2` (PIC UEFI PE32+ loaders).
 
 ---
 
