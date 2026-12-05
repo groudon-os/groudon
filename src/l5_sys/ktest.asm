@@ -291,7 +291,7 @@ region text
         do
             let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1
             let free0 @ abi.s0, pa0 @ abi.s1, pa1 @ abi.s2, pa2 @ abi.s3, res @ abi.s4
-            let exp @ abi.arg2
+            let exp @ abi.t0
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
                 res = err.ERR_INVAL

@@ -596,13 +596,14 @@ region text
                 addr @a2, wstr_cmdline
                 invoke efi_read_file
                 if r0 ~= 0 then
-                    if r1 >u 511 then
-                        r1 = 511
+                    t1 := r1
+                    if t1 >u 511 then
+                        t1 = 511
                     end
                     movi @a2, SCRATCH_CMDLINE_OFF
                     a2 += scratch
                     a3 = 0
-                    while a3 <u r1 do
+                    while a3 <u t1 do
                         t0 = mem8[r0 + a3]
                         if t0 == 10 then
                             break
