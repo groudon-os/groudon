@@ -27,6 +27,7 @@ H_SELF_SPACE    = (1 << 16) | 1
 H_ROOT_JOB      = (1 << 16) | 2
 H_CHECK_IMG     = (1 << 16) | 3
 H_CONSOLE       = (1 << 16) | 4
+H_INITRD        = (1 << 16) | 5
 
 SHARED_WORK_A   = 0
 SHARED_WORK_B   = 8
@@ -69,7 +70,7 @@ msg_m7_3:       byte "[OVERSEER] PASS M7 3/4 smp_toctou_mutator_torture_4cpu\n",
 msg_m7_4:       byte "[OVERSEER] PASS M7 4/4 spsc_ring_vs_submit_batch_2x_benchmark\n", 0
 msg_m7_all:     byte "[OVERSEER] ALL M7 SPSC PORT RING + HYDRO PILOT CHECKS PASSED!\n", 0
 msg_k_online:   byte "[overseer] Groudon PID 1 online (single-Port supervisor)\n", 0
-msg_k_spawn:    byte "[overseer] starting shell in bounded 16 MiB Job\n", 0
+msg_k_spawn:    byte "[overseer] starting shell in bounded 48 MiB Job\n", 0
 msg_k_crash:    byte "[overseer] shell crashed (fault); respawning...\n", 0
 msg_k_clean:    byte "[overseer] shell exited cleanly; powering off\n", 0
 msg_k_poff:     byte "[overseer] powering off\n", 0
@@ -78,6 +79,8 @@ msg_k_ok_rng:   byte "ok rng\n", 0
 msg_k_ok_blk:   byte "ok blk\n", 0
 msg_k_unavail:  byte "unavailable\n", 0
 msg_k_unknown:  byte "unknown verb (try: status, ask rng, ask blk, power off)\n", 0
+str_agent_gex:  byte "agent.gex", 0
+msg_k_agent:    byte "[overseer] isolated agent.gex online (0 console/fs handles)\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0
 str_gfs_beta:   byte "beta.txt", 0
 str_gfs_bad1:   byte "/etc", 0
@@ -95,7 +98,7 @@ end
 region bss, write, nobits, align=16
     quota_buf:  reserve u8[st.JobQuotaDesc.SIZE]
     desc_buf:   reserve u8[st.ProcSpawnDesc.SIZE]
-    grants_buf: reserve u8[2 * st.HandleGrant.SIZE]
+    grants_buf: reserve u8[4 * st.HandleGrant.SIZE]
     frec1_buf:  reserve u8[64]
     frec2_buf:  reserve u8[64]
     digit_buf:  reserve u8[8]
@@ -160,6 +163,11 @@ region bss, write, nobits, align=16
     k_gr_one:   reserve u8[st.HandleGrant.SIZE]
     k_chan_desc: reserve u8[ipc.ChanMsgDesc.SIZE]
     k_h_rx:     reserve u64[8]
+    k_initrd_va: reserve u64
+    k_agent_img: reserve u64
+    k_agent_job: reserve u64
+    k_agent_sh:  reserve u64
+    k_agent_ch:  reserve u64
 end
 
 region text, exec, align=16
@@ -4885,6 +4893,149 @@ _start:
             ret
         end
 
+    // overseer_load_initrd_gex(arg0=name_cstr) -> ret0=sealed_vmo_h (0 if not found)
+    // Maps Slot 5 RO initrd archive, parses GRD1 table, carves & seals a VmObj for the named GEX binary!
+    align 4
+    overseer_load_initrd_gex:
+        do
+            let nm @ abi.s0, iva @ abi.s1, doff @ abi.s2, dsz @ abi.s3, vmo_h @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(psz: u64, dst_va: u64), align 16
+                nm = a0
+                vmo_h = 0
+
+                // 1. Lazily map Slot 5 (H_INITRD) read-only into overseer's VmSpace!
+                addr @t0, k_initrd_va
+                iva = mem64[t0]
+                if iva == 0 then
+                    movi @a0, H_SELF_SPACE
+                    a1 = 0
+                    movi @a2, H_INITRD
+                    a3 = 0
+                    movi @a4, typ.PAGE_SIZE
+                    a5 = mm.VM_PROT_READ
+                    invoke usys.u_sys_vm_map
+                    if r1 ~= err.OK then
+                        goto .done
+                    end
+                    iva := r0
+                    // Check GRD1 magic (0x31445247) & total_bytes (+16)
+                    t0:32 = mem32[iva + 0]
+                    movi @t1, 0x31445247
+                    if t0:32 ~= t1:32 then
+                        goto .done
+                    end
+                    dsz = mem64[iva + 16]               // total_bytes (4 KiB aligned)
+                    // Unmap page 0 & remap full archive RO!
+                    a0 = sc.SYS_VM_UNMAP
+                    movi @a1, H_SELF_SPACE
+                    a2 := iva
+                    movi @a3, typ.PAGE_SIZE
+                    invoke usys.u_syscall5
+                    movi @a0, H_SELF_SPACE
+                    a1 = 0
+                    movi @a2, H_INITRD
+                    a3 = 0
+                    a4 := dsz
+                    a5 = mm.VM_PROT_READ
+                    invoke usys.u_sys_vm_map
+                    if r1 ~= err.OK then
+                        goto .done
+                    end
+                    iva := r0
+                    addr @t0, k_initrd_va
+                    mem64[t0] = iva
+                end
+
+                // 2. Scan Grd1Entry[0..entry_count) (48B each starting at iva + 32)
+                a0:32 = mem32[iva + 8]                  // entry_count
+                a1 = 0
+                while a1 <u a0 do
+                    a2 = a1
+                    a3 = 48
+                    a2 *= a3
+                    a2 += 32
+                    a2 += iva                           // &entry[a1]
+                    a3 = 0
+                    while a3 <u 32 do
+                        t0 = mem8[a2 + a3]
+                        t1 = mem8[nm + a3]
+                        if t0 ~= t1 then
+                            goto .next_ent
+                        end
+                        if t0 == 0 then
+                            doff = mem64[a2 + 32]       // data_off
+                            dsz = mem64[a2 + 40]        // data_size
+                            goto .found_ent
+                        end
+                        a3 += 1
+                    end
+                .next_ent:
+                    a1 += 1
+                end
+                goto .done
+
+            .found_ent:
+                // 3. Create page-rounded VmObj, map RW, copy payload, unmap, and seal RO+X!
+                a2 = dsz
+                movi @t0, typ.PAGE_OFFSET_MASK
+                a2 += t0
+                movi @t0, typ.PAGE_MASK
+                a2 &= t0
+                mem64[stack + frame.psz] = a2
+
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_ROOT_JOB
+                a3 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                vmo_h := r0
+
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                a2 := vmo_h
+                a3 = 0
+                a4 = mem64[stack + frame.psz]
+                a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    vmo_h = 0
+                    goto .done
+                end
+                mem64[stack + frame.dst_va] = r0
+
+                // Copy dsz bytes from iva + doff into dst_va
+                a0 := r0
+                a1 = iva
+                a1 += doff
+                a2 = 0
+                while a2 <u dsz do
+                    t0 = mem8[a1 + a2]
+                    mem8[a0 + a2] = t0
+                    a2 += 1
+                end
+
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, H_SELF_SPACE
+                a2 = mem64[stack + frame.dst_va]
+                a3 = mem64[stack + frame.psz]
+                invoke usys.u_syscall5
+
+                a0 = sc.SYS_VMOBJ_SEAL_EXEC
+                a1 := vmo_h
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    vmo_h = 0
+                end
+            .done:
+                r0 := vmo_h
+            end
+            ret
+        end
+
     align 4
     run_pid1_supervisor:
         do
@@ -4899,6 +5050,18 @@ _start:
                 addr @t0, k_restarts
                 t1 = 0
                 mem64[t0] = t1
+                addr @t0, k_initrd_va
+                mem64[t0] = t1
+                addr @t0, k_agent_img
+                mem64[t0] = t1
+                addr @t0, k_agent_job
+                mem64[t0] = t1
+
+                // Pre-carve & cache sealed agent.gex image from Slot 5 RO initrd!
+                addr @a0, str_agent_gex
+                invoke overseer_load_initrd_gex
+                addr @t0, k_agent_img
+                mem64[t0] = r0
 
                 // Create overseer's single supervision Port!
                 a0 = sc.SYS_PORT_CREATE
@@ -4912,7 +5075,84 @@ _start:
                 addr @a0, msg_k_spawn
                 invoke log_cstr
 
-                // 1. Bounded child Job (16 MiB memory quota)
+                // 0. If agent.gex is cached, spawn isolated agent.gex in its own 16 MiB Job (ZERO console/fs handles!)
+                addr @t0, k_agent_sh
+                t1 = 0
+                mem64[t0] = t1
+                addr @t0, k_agent_img
+                t1 = mem64[t0]
+                if t1 ~= 0 then
+                    a0 = sc.SYS_JOB_CREATE
+                    movi @a1, H_ROOT_JOB
+                    a2 = 0
+                    invoke usys.u_syscall5
+                    addr @t0, k_agent_job
+                    mem64[t0] = r0
+
+                    addr @t0, quota_buf
+                    movi @t1, 16777216                  // 16 MiB cap for agent
+                    mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
+                    t1 = 100
+                    mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
+                    t1 = 32
+                    mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
+                    t1 = 0
+                    mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
+                    mem64[t0 + st.JobQuotaDesc.flags] = t1
+                    a0 = sc.SYS_JOB_SET_QUOTA
+                    addr @t0, k_agent_job
+                    a1 = mem64[t0]
+                    addr @a2, quota_buf
+                    invoke usys.u_syscall5
+
+                    a0 = sc.SYS_CHAN_CREATE
+                    movi @a1, H_ROOT_JOB
+                    a2 = 16
+                    a3 = 0
+                    addr @a4, m5_ends
+                    invoke usys.u_syscall5
+                    addr @t0, m5_ends
+                    r_b = mem64[t0 + 0]                 // shell_ag_end -> shell Slot 5
+                    r_c = mem64[t0 + 8]                 // ag_end       -> agent Slot 3
+                    addr @t0, k_agent_sh
+                    mem64[t0] = r_b
+
+                    addr @t0, grants_buf
+                    mem64[t0 + st.HandleGrant.src_handle] = r_c
+                    t1 = 3
+                    mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                    movi @t1, typ.RIGHT_ALL
+                    mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                    t1 = st.GRANT_MOVE
+                    mem32[t0 + st.HandleGrant.flags] = t1:32
+                    t1 = 0
+                    mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                    addr @t0, desc_buf
+                    addr @t1, grants_buf
+                    mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                    t1 = 1
+                    mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                    t1 = 0
+                    mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                    mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                    movi @t1, 16384
+                    mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+
+                    a0 = sc.SYS_PROC_SPAWN
+                    addr @t0, k_agent_job
+                    a1 = mem64[t0]
+                    addr @t0, k_agent_img
+                    a2 = mem64[t0]
+                    addr @a3, desc_buf
+                    invoke usys.u_syscall5
+                    if r1 == err.OK then
+                        addr @a0, msg_k_agent
+                        invoke log_cstr
+                    end
+                end
+
+                // 1. Bounded child Job for shell.gex (48 MiB memory quota for 4 panes + Kahlua VM!)
                 a0 = sc.SYS_JOB_CREATE
                 movi @a1, H_ROOT_JOB
                 a2 = 0
@@ -4921,7 +5161,7 @@ _start:
                 mem64[t0] = r0
 
                 addr @t0, quota_buf
-                movi @t1, 16777216                      // 16 MiB
+                movi @t1, 50331648                      // 48 MiB
                 mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
                 t1 = 100
                 mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
@@ -4949,7 +5189,7 @@ _start:
                 addr @t0, k_ctl_h
                 mem64[t0] = r_b
 
-                // 3. Pre-wire HandleGrant[2]: Slot 3 = shell_ctl, Slot 4 = H_CONSOLE (full-duplex!)
+                // 3. Pre-wire HandleGrant[2..3]: Slot 3 = shell_ctl, Slot 4 = H_CONSOLE, Slot 5 = agent_ctl!
                 addr @t0, grants_buf
                 mem64[t0 + st.HandleGrant.src_handle] = r_c
                 t1 = 3
@@ -4972,15 +5212,31 @@ _start:
                 mem32[t0 + st.HandleGrant.flags] = t1:32
                 mem32[t0 + st.HandleGrant.pad] = t1:32
 
+                r_d = 2
+                addr @a0, k_agent_sh
+                a1 = mem64[a0]
+                if a1 ~= 0 then
+                    t0 += st.HandleGrant.SIZE
+                    mem64[t0 + st.HandleGrant.src_handle] = a1
+                    t1 = 5
+                    mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                    movi @t1, typ.RIGHT_ALL
+                    mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                    t1 = st.GRANT_MOVE
+                    mem32[t0 + st.HandleGrant.flags] = t1:32
+                    t1 = 0
+                    mem32[t0 + st.HandleGrant.pad] = t1:32
+                    r_d = 3
+                end
+
                 addr @t0, desc_buf
                 addr @t1, grants_buf
                 mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
-                t1 = 2
-                mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                mem32[t0 + st.ProcSpawnDesc.grants_len] = r_d:32
                 t1 = 0
                 mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
                 mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
-                movi @t1, 16384
+                movi @t1, 32768                         // 32 KiB stack for Kahlua + mux!
                 mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
 
                 a0 = sc.SYS_PROC_SPAWN
@@ -5159,6 +5415,19 @@ _start:
                     addr @t0, k_job_h
                     a1 = mem64[t0]
                     invoke usys.u_syscall5
+                    addr @t0, k_agent_job
+                    a1 = mem64[t0]
+                    if a1 ~= 0 then
+                        a0 = sc.SYS_JOB_KILL
+                        invoke usys.u_syscall5
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        addr @t0, k_agent_job
+                        a1 = mem64[t0]
+                        invoke usys.u_syscall5
+                        addr @t0, k_agent_job
+                        t1 = 0
+                        mem64[t0] = t1
+                    end
                     a0 = sc.SYS_HANDLE_CLOSE
                     addr @t0, k_ctl_h
                     a1 = mem64[t0]

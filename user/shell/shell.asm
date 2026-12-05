@@ -7,6 +7,7 @@
 //   Slot 5 = Optional agent.gex ChannelEnd (H_SHELL_AGENT).
 
 import "l0/types.asm" as typ
+import "l0/mm_types.asm" as mm
 import "l0/ipc_types.asm" as ipc
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
@@ -17,6 +18,7 @@ import "user/lib/proto_agent.asm" as pagent
 import "std/tui/vt.asm" as vt
 import "std/tui/ansi.asm" as ansi
 import "user/shell/mux_core.asm" as mux
+import "user/kahlua/kahlua_lib.asm" as klua
 
 if_arch x86
     bits 64
@@ -39,6 +41,15 @@ ESC_DISAMBIG_NS    = 25000000       // 25 ms ESC vs CSI disambiguation
 
 region rodata, alloc, align=8
     msg_banner:     byte "\nGroudon bare-metal console ready. Type 'help' for commands.\n", 0
+    str_nat_mcnt:   byte "mux_count", 0
+    str_nat_mspl:   byte "mux_split", 0
+    str_nat_up:     byte "sys_uptime", 0
+    msg_lua_err:    byte "[kahlua error] ", 0
+    msg_lua_fuel:   byte "[kahlua] fuel limit exceeded\n", 0
+    msg_brk_tc:     byte "[broker] tool_call: ", 0
+    str_tr_pre:     byte "{\"id\":\"t1\",\"ok\":true,\"output\":\"", 0
+    str_tr_suf:     byte "\"}", 0
+    emit klua.rodata
     msg_prompt:     byte "groudon> ", 0
     msg_help:       byte "Commands: help, status, uptime, ask <rng|blk>, history, size <c> <r>,\n"
                     byte "          mux [split v|h | list | focus <id> | close | snap <id> | off],\n"
@@ -139,6 +150,10 @@ region bss, write, nobits, align=16
     mux_back:         reserve u8[4800 * 2]
     mux_lines:        reserve u8[4 * 128]
     mux_hists:        reserve u8[4 * 16 * 128]
+    // Kahlua Lua 5.5 VM state & output capture buffer (heap backed by 256 KiB VmObj!)
+    kahlua_vm:        reserve u8[klua.KAHLUA_VM_SIZE]
+    kahlua_ready:     reserve u64
+    kahlua_out:       reserve u8[1024]
 end
 
 region text, exec, align=16
@@ -691,7 +706,7 @@ region text, exec, align=16
     drain_agent:
         do
             let nbytes @ abi.s0, ai_pid @ abi.s1
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, align 16
                 addr @t0, has_agent
@@ -737,6 +752,100 @@ region text, exec, align=16
                 end
                 ai_pid = r0
                 nbytes -= pagent.AgentFrameHdr.SIZE
+                addr @t0, agent_rx_buf
+                t1 = mem16[t0 + pagent.AgentFrameHdr.kind]
+                if t1 == pagent.AGENT_MSG_TOOL_CALL then
+                    // Trusted Tool Broker: print proposal, execute pane.snapshot, reply AGENT_MSG_TOOL_RESULT!
+                    a0 := ai_pid
+                    addr @a1, msg_brk_tc
+                    invoke pane_out_cstr
+                    if nbytes ~= 0 then
+                        a0 := ai_pid
+                        addr @a1, agent_rx_buf
+                        a1 += pagent.AgentFrameHdr.SIZE
+                        a2 := nbytes
+                        invoke pane_out_bytes
+                    end
+                    a0 := ai_pid
+                    addr @a1, msg_nl
+                    invoke pane_out_cstr
+
+                    // Build AGENT_MSG_TOOL_RESULT with live pane 0 snapshot!
+                    addr @a0, mux_ctx
+                    a1 = 0
+                    addr @a2, snap_buf
+                    a3 = 200
+                    invoke mux.pane_snapshot
+                    nbytes := r0                        // snapshot length
+
+                    // Frame header + JSON {"id":"t1","ok":true,"output":"<escaped>"} in agent_tx_buf
+                    addr @t0, agent_rx_buf
+                    a2:32 = mem32[t0 + pagent.AgentFrameHdr.turn_id]
+                    addr @t0, agent_tx_buf
+                    movi @t1, pagent.AGENT_PROTO_MAGIC
+                    mem32[t0 + pagent.AgentFrameHdr.magic]   = t1:32
+                    t1 = pagent.AGENT_MSG_TOOL_RESULT
+                    mem16[t0 + pagent.AgentFrameHdr.kind]    = t1
+                    t1 = 0
+                    mem16[t0 + pagent.AgentFrameHdr.flags]   = t1
+                    mem32[t0 + pagent.AgentFrameHdr.turn_id] = a2:32
+                    mem32[t0 + pagent.AgentFrameHdr.seq]     = t1:32
+
+                    // Copy JSON prefix into agent_tx_buf + 16
+                    a0 = pagent.AgentFrameHdr.SIZE
+                    addr @a1, str_tr_pre
+                    t1 = 0
+                    while t1 <u 40 do
+                        a2 = mem8[a1 + t1]
+                        if a2 == 0 then
+                            break
+                        end
+                        mem8[t0 + a0] = a2
+                        a0 += 1
+                        t1 += 1
+                    end
+                    // Copy sanitized snapshot bytes (replace CR/LF/quote/backslash with space!)
+                    addr @a1, snap_buf
+                    t1 = 0
+                    while t1 <u nbytes do
+                        if a0 >=u 480 then
+                            break
+                        end
+                        a2 = mem8[a1 + t1]
+                        if a2 <u 32 then
+                            a2 = 32
+                        elseif a2 == 34 then
+                            a2 = 39
+                        elseif a2 == 92 then
+                            a2 = 47
+                        end
+                        mem8[t0 + a0] = a2
+                        a0 += 1
+                        t1 += 1
+                    end
+                    // Append JSON suffix `"}`
+                    a2 = 34
+                    mem8[t0 + a0] = a2
+                    a0 += 1
+                    a2 = 125
+                    mem8[t0 + a0] = a2
+                    a0 += 1
+
+                    addr @t0, chan_desc
+                    addr @t1, agent_tx_buf
+                    mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
+                    mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = a0:32
+                    t1 = 0
+                    mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                    mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                    mem32[t0 + ipc.ChanMsgDesc.flags]       = t1:32
+                    mem32[t0 + ipc.ChanMsgDesc.pad]         = t1:32
+                    a0 = sc.SYS_CHAN_SEND
+                    movi @a1, pcon.H_SHELL_AGENT
+                    addr @a2, chan_desc
+                    invoke usys.u_syscall5
+                    goto .loop
+                end
                 if nbytes ~= 0 then
                     a0 := ai_pid
                     addr @a1, agent_rx_buf
@@ -908,31 +1017,140 @@ region text, exec, align=16
         end
 
     // ========================================================================
-    // Wave-2 Hook Points: Kahlua Lua REPL & AI Agent Broker
+    // Kahlua Lua 5.5 Host Native Dispatcher & Live Eval + AI Agent Broker
     // ========================================================================
+
+    // shell_kahlua_host_dispatch(a0=vm_ptr, a1=native_id, a2=nargs) -> r0=1 (or -1 on err)
+    // Native IDs: 100 = mux_count(), 101 = mux_split(dir), 102 = sys_uptime()
+    align 4
+    shell_kahlua_host_dispatch:
+        do
+            let vm @ abi.s0, nid @ abi.s1, slot @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                vm = a0
+                nid = a1
+                // Compute result slot = vm.stack + ((vm.stack_top - nargs) << 4)
+                t0:32 = mem32[vm + 136]                 // vm.stack_top
+                t0 -= a2                                // base = stack_top - nargs
+                t0 <<= 4                                // * 16 (KVal.SIZE)
+                slot = mem64[vm + 56]                   // vm.stack
+                slot += t0
+
+                if nid == 100 then
+                    // mux_count() -> active pane count
+                    addr @t0, mux_ctx
+                    r0:32 = mem32[t0 + mux.MuxCtx.pane_count]
+                    t0 = 2                              // KVAL_INT
+                    mem32[slot + 0] = t0:32
+                    t0 = 0
+                    mem32[slot + 4] = t0:32
+                    mem64[slot + 8] = r0
+                    r0 = 1
+                elseif nid == 101 then
+                    // mux_split(is_horiz: 0=v, 1=h) -> new pane_id
+                    a2 = 0
+                    if a2 >=u 0 then
+                        t0:32 = mem32[slot + 0]
+                        if t0:32 == 2 then
+                            a2 = mem64[slot + 8]
+                        end
+                    end
+                    addr @a0, mux_ctx
+                    a1 = 0                              // PANE_REPL
+                    invoke mux.mux_split
+                    t0 = 2
+                    mem32[slot + 0] = t0:32
+                    t0 = 0
+                    mem32[slot + 4] = t0:32
+                    mem64[slot + 8] = r0
+                    r0 = 1
+                elseif nid == 102 then
+                    // sys_uptime() -> monotonic ms
+                    invoke uuser.g_clock_mono
+                    a0 := r0
+                    movi @a1, 1000000
+                    invoke uuser.g_udiv_u64
+                    t0 = 2
+                    mem32[slot + 0] = t0:32
+                    t0 = 0
+                    mem32[slot + 4] = t0:32
+                    mem64[slot + 8] = r0
+                    r0 = 1
+                else
+                    r0 = -1
+                end
+            end
+            ret
+        end
 
     // shell_eval_kahlua(arg0=pane_id, arg1=expr_ptr, arg2=expr_len)
     align 4
     shell_eval_kahlua:
         do
-            let pid @ abi.s0, ptr @ abi.s1, n @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+            let pid @ abi.s0, ptr @ abi.s1, n @ abi.s2, out_n @ abi.s3, kerr @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
                 pid = a0
                 ptr = a1
                 n = a2
-                a0 := pid
-                addr @a1, msg_lua_hook
-                invoke pane_out_cstr
-                if n ~= 0 then
-                    a0 := pid
-                    a1 := ptr
-                    a2 := n
-                    invoke pane_out_bytes
+                if n == 0 then
+                    goto .done
                 end
-                a0 := pid
-                addr @a1, msg_nl
-                invoke pane_out_cstr
+                addr @t0, kahlua_ready
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    a0 := pid
+                    addr @a1, msg_lua_err
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                addr @a0, kahlua_vm
+                a1 := ptr
+                a2 := n
+                movi @a3, 200000                        // 200k instruction fuel budget!
+                addr @a4, kahlua_out
+                movi @a5, 1020
+                invoke klua.kahlua_eval
+                out_n := r0
+                kerr := r1
+                // Refresh pid to current active_pane in case Lua called mux_split/focus!
+                addr @t0, mux_ctx
+                pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                if kerr == klua.KAHLUA_ERR_FUEL then
+                    a0 := pid
+                    addr @a1, msg_lua_fuel
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                if kerr ~= klua.KAHLUA_ERR_OK then
+                    a0 := pid
+                    addr @a1, msg_lua_err
+                    invoke pane_out_cstr
+                end
+                if out_n ~= 0 then
+                    a0 := pid
+                    addr @a1, kahlua_out
+                    a2 := out_n
+                    invoke pane_out_bytes
+                    // Ensure trailing newline if Kahlua output didn't end with LF
+                    addr @t0, kahlua_out
+                    t0 += out_n
+                    t0 -= 1
+                    t0 = mem8[t0]
+                    if t0 ~= 10 then
+                        a0 := pid
+                        addr @a1, msg_nl
+                        invoke pane_out_cstr
+                    end
+                elseif kerr ~= klua.KAHLUA_ERR_OK then
+                    a0 := pid
+                    addr @a1, msg_nl
+                    invoke pane_out_cstr
+                end
+            .done:
             end
             ret
         end
@@ -2307,6 +2525,51 @@ _start:
             end
         end
 
+        // 5b. Initialize Kahlua Lua 5.5 VM backed by a 256 KiB VmObj heap!
+        a0 = sc.SYS_VMOBJ_CREATE
+        movi @a1, pcon.H_SLOT_SELF_JOB
+        movi @a2, 262144
+        a3 = 0
+        invoke usys.u_syscall5
+        if r1 == err.OK then
+            movi @a0, pcon.H_SLOT_SELF_SPACE
+            a1 = 0
+            a2 := r0
+            a3 = 0
+            movi @a4, 262144
+            a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+            invoke usys.u_sys_vm_map
+            if r1 == err.OK then
+                addr @a0, kahlua_vm
+                a1 := r0
+                movi @a2, 262144
+                invoke klua.kahlua_init
+                if r0 == 0 then
+                    addr @a0, kahlua_vm
+                    addr @a1, shell_kahlua_host_dispatch
+                    invoke klua.kahlua_set_host_dispatch
+                    addr @a0, kahlua_vm
+                    addr @a1, str_nat_mcnt
+                    a2 = 9
+                    a3 = 100
+                    invoke klua.kahlua_register_native
+                    addr @a0, kahlua_vm
+                    addr @a1, str_nat_mspl
+                    a2 = 9
+                    a3 = 101
+                    invoke klua.kahlua_register_native
+                    addr @a0, kahlua_vm
+                    addr @a1, str_nat_up
+                    a2 = 10
+                    a3 = 102
+                    invoke klua.kahlua_register_native
+                    addr @t0, kahlua_ready
+                    t1 = 1
+                    mem64[t0] = t1
+                end
+            end
+        end
+
         // 5. Wire MuxCtx pointers & initialize 4-pane multiplexer (starts in clean line mode!)
         addr @t0, mux_ctx
         addr @t1, mux_panes
@@ -2409,4 +2672,5 @@ emit uuser.text
 emit vt.text
 emit ansi.text
 emit mux.text
+emit klua.text
 end

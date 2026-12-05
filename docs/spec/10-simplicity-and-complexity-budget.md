@@ -43,10 +43,10 @@ Every commit is checked against the **`G5` Complexity & Sovereignty Gate** (`09-
 | **Boot** | `boot/uefi/` + `boot/direct/` + `boot/common/` | 100% PIC UEFI PE32+ loaders (`BOOTX64.EFI`/`BOOTAA64.EFI`), QEMU CI shims & shared GEX1/PT builders (`x86_64` + `aarch64`) | **`<= 2,700 LOC`** | 9.0% |
 | **`L0`** | `src/l0_abi/` | Frozen ABI structs, constants, 18 canonical errors, syscall numbers (0 bytes emitted) | **`<= 1,200 LOC`** | 4.0% |
 | **`L1`** | `src/l1_hal/` | Dual-arch paging/TLB, traps, APIC/GICv3, timers, `uaccess`, `fpu`, SMP bring-up | **`<= 4,800 LOC`** | 16.0% |
-| **`L2`** | `src/l2_mm/` | PMM buddy + per-CPU magazines, VMM, `VmSpace`/`VmObj`/`DmaBuf`, zero-overcommit, Hydro `port_ring_math` | **`<= 3,500 LOC`** | 11.7% |
-| **`L3`** | `src/l3_core/` | `Job`/`Proc`/`Thread`, `Job`-fair SMP sched, locks/futex, handle table, `Port`/IPC + SPSC rings + full-duplex console | **`<= 9,550 LOC`** | 31.8% |
-| **`L4`** | `src/l4_dev/` | PCIe/IOMMU, VirtIO 1.x suite (batched blk), GOP/display, `DmaBuf`, `GFS`, `initrd` | **`<= 6,350 LOC`** | 21.2% |
-| **`L5`** | `src/l5_sys/` + `src/spine.asm` | Syscall dispatch, `proc_spawn` + `GEX1` loader (`std/gex.asm`), `ktest`/initrd boot, root `src/spine.asm` | **`<= 1,900 LOC`** | 6.3% |
+| **`L2`** | `src/l2_mm/` | PMM buddy + per-CPU magazines, VMM, `VmSpace`/`VmObj`/`DmaBuf`, zero-overcommit, Hydro `port_ring_math` | **`<= 3,400 LOC`** | 11.3% |
+| **`L3`** | `src/l3_core/` | `Job`/`Proc`/`Thread`, `Job`-fair SMP sched, locks/futex, handle table, `Port`/IPC + SPSC rings + full-duplex console + confinement | **`<= 9,730 LOC`** | 32.4% |
+| **`L4`** | `src/l4_dev/` | PCIe/IOMMU, VirtIO 1.x suite (batched blk), GOP/display, `DmaBuf`, `GFS`, `initrd` | **`<= 6,320 LOC`** | 21.1% |
+| **`L5`** | `src/l5_sys/` + `src/spine.asm` | Syscall dispatch, `proc_spawn` + `GEX1` loader (`std/gex.asm`), `ktest`/initrd boot, root `src/spine.asm` | **`<= 1,850 LOC`** | 6.2% |
 | **Total** | **`boot/` + `src/spine.asm` + `src/l0_abi/`–`src/l5_sys/`** | **Complete v0.1 Monolithic Kernel (excl. userspace `netd`, compositor, Rotom, Regigigas)** | **`<= 30,000 LOC`** | **100%** |
 
 > **Zero-Sum Budget Reallocation (`M2` Audit):** `boot/` increased by `+900 LOC` (`1,800 -> 2,700 LOC`) offset one-for-one by `-900 LOC` from `L5` (`3,000 -> 2,100 LOC`), keeping the `30,000 LOC` total ceiling strictly invariant. (1) **Why not userspace:** pre-kernel UEFI PE32+ Boot Services, `ExitBootServices`, and early dual-arch PVH/FDT paging execute before Ring 3 exists. (2) **Offset complexity deleted:** migrating to `GEX1` (`11-gex-executable-format.md`) + Kyogre's freestanding `std/gex.asm` permanently deleted custom ELF64 header/PHDR/relocation parsing from `L5` `proc_spawn` and absorbed explicit `contract ... end` proofs across `boot/common/`. (3) **Automated failure-path proofs:** `check_pe_uefi.py` (`BOOTX64.EFI`/`BOOTAA64.EFI`), `test-m0-neg` (6 `[BOOT-FAIL]` injections), `check_gex_wx.py`, and live OVMF `test-m2` (`8/8` `ktest` cases including `uefi_boot_and_gop_audit`).
@@ -68,10 +68,10 @@ To prevent any single driver or subsystem from silently consuming its parent lay
 const G5_BUDGET_BOOT:       u32 = 2_700
 const G5_BUDGET_L0_ABI:     u32 = 1_200
 const G5_BUDGET_L1_HAL:     u32 = 4_800
-const G5_BUDGET_L2_MM:      u32 = 3_500
-const G5_BUDGET_L3_CORE:    u32 = 9_550
-const G5_BUDGET_L4_DEV:     u32 = 6_350
-const G5_BUDGET_L5_SYS:     u32 = 1_900
+const G5_BUDGET_L2_MM:      u32 = 3_400
+const G5_BUDGET_L3_CORE:    u32 = 9_730
+const G5_BUDGET_L4_DEV:     u32 = 6_320
+const G5_BUDGET_L5_SYS:     u32 = 1_850
 const G5_BUDGET_TOTAL_MAX:  u32 = 30_000
 
 // Structural bounds keeping kernel memory, stacks & queues finite (P0-4 / P0-5)
