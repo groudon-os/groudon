@@ -21,6 +21,8 @@ import "l1/cpu.asm" as cpu_hal
 import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
 import "l1/tlb.asm" as tlb
+import "l2/pmm.asm" as pmm
+import "l2/vmm.asm" as vmm
 import "l5/kmain.asm" as kmain_mod
 import "l5/ktest.asm" as ktest_mod
 
@@ -29,29 +31,45 @@ export _start
 
 // ---- Segment 0 (SEG_RX): Executable .text ----
 region text, exec, align=16
-    contract _start
-        inputs    abi.arg0
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, cpu, flags
-        stack_max 384
-        stack_net 0
-        noreturn
-    end
+kernel_rx_start:
+// Architectural entry: calls contract-proven kmain_init, pivots SP onto VM_GUARD_BOTH slot 0, enters ktest_main.
 _start:
-    do
-        let boot_in @ abi.arg0, boot @ abi.s0
-        let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0
-        frame save abi.lr, abi.s0, align 16
-            boot = boot_in
-            invoke kmain_mod.kmain_init
-            a0 := boot
-            a1 := r0
-            invoke ktest_mod.ktest_main
-        end
-    end
+if_arch x86
+    mov rbx, rdi                            // preserve boot_va
+    lea rsi, [rel kernel_ro_start]
+    lea rdx, [rel kernel_rx_start]
+    sub rsi, rdx                            // arg1 = rx_bytes
+    lea rdx, [rel kernel_rw_start]
+    lea rcx, [rel kernel_ro_start]
+    sub rdx, rcx                            // arg2 = ro_bytes
+    call kmain_mod.kmain_init               // -> rax = boot_flags, rdx = bsp_kstack_top (0xfffff00000005000)
+    mov rsp, rdx                            // pivot onto 16 KiB VM_GUARD_BOTH kernel stack
+    mov rdi, rbx                            // arg0 = boot_va
+    mov rsi, rax                            // arg1 = boot_flags
+    call ktest_mod.ktest_main
+elseif_arch aarch64
+    mov x19, x0                             // preserve boot_va
+    adrp x1, kernel_ro_start
+    add x1, x1, (kernel_ro_start & 0xfff)
+    adrp x2, kernel_rx_start
+    add x2, x2, (kernel_rx_start & 0xfff)
+    sub x1, x1, x2                          // arg1 = rx_bytes
+    adrp x2, kernel_rw_start
+    add x2, x2, (kernel_rw_start & 0xfff)
+    adrp x3, kernel_ro_start
+    add x3, x3, (kernel_ro_start & 0xfff)
+    sub x2, x2, x3                          // arg2 = ro_bytes
+    bl kmain_mod.kmain_init                 // -> x0 = boot_flags, x1 = bsp_kstack_top
+    mov sp, x1                              // pivot onto 16 KiB VM_GUARD_BOTH kernel stack
+    mov x1, x0                              // arg1 = boot_flags
+    mov x0, x19                             // arg0 = boot_va
+    bl ktest_mod.ktest_main
+end
 
 emit kmain_mod.text
 emit ktest_mod.text
+emit pmm.text
+emit vmm.text
 emit serial.text
 emit plat.text
 emit bv.text
@@ -64,6 +82,7 @@ end
 
 // ---- Segment 1 (SEG_RO): Immutable .rodata (page-separated, non-executable) ----
 region rodata, alloc, align=16
+kernel_ro_start:
 emit kmain_mod.rodata
 emit ktest_mod.rodata
 emit serial.rodata
@@ -72,6 +91,7 @@ end
 
 // ---- Segment 2 (SEG_RW): Initialized .data + zero-file-cost nobits .bss ----
 region data, write, align=16
+kernel_rw_start:
 kernel_image_marker:
     qword 0x47524f55444f4e30
 end
@@ -81,4 +101,6 @@ emit kmain_mod.bss
 emit serial.bss
 emit cpu_hal.bss
 emit traps.bss
+emit pmm.bss
+emit vmm.bss
 end

@@ -4,12 +4,15 @@
 import "l0/errors.asm" as err
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
+import "l0/mm_types.asm" as mm
 import "l0/trap_types.asm" as tt
 import "l1/serial.asm" as serial
 import "l1/platform.asm" as plat
 import "l1/cpu.asm" as cpu_hal
 import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
+import "l2/pmm.asm" as pmm
+import "l2/vmm.asm" as vmm
 
 if_arch x86
     bits 64
@@ -55,6 +58,10 @@ name_cpu_hardening:
     byte "cpu_hardening_audit", 0
 name_uaccess_fault:
     byte "uaccess_fault_inject_and_ac0", 0
+name_pmm_buddy:
+    byte "pmm_buddy_coalesce_and_errors", 0
+name_vmm_audit:
+    byte "vmm_wx_hhdm_and_guard_both", 0
 end
 
 region text
@@ -258,6 +265,204 @@ region text
             ret
         end
 
+    // test_pmm_buddy() -> ret0=OK(0) or ERR_INVAL
+    // Exercises order 0..4 alloc/split/coalesce, exact free-count conservation, and error paths.
+    align 4
+    contract test_pmm_buddy
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 192
+        stack_net 0
+    end
+    test_pmm_buddy:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1
+            let free0 @ abi.s0, pa0 @ abi.s1, pa1 @ abi.s2, pa2 @ abi.s3, res @ abi.s4
+            let exp @ abi.arg2
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                res = err.ERR_INVAL
+                invoke pmm.pmm_stats
+                free0 := r0
+                if free0 == 0 then
+                    goto .done
+                end
+
+                // 1. Reject invalid order (> 10) -> ERR_INVAL
+                a0 = 11
+                a1 = 0
+                invoke pmm.pmm_alloc_order
+                exp = err.ERR_INVAL
+                if r1 ~= exp then
+                    goto .done
+                end
+
+                // 2. Allocate 2 order-0 pages + 1 order-4 (64 KiB) block
+                a0 = 0
+                a1 = 0
+                invoke pmm.pmm_alloc_order
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                pa0 := r0
+                a0 = 0
+                a1 = 0
+                invoke pmm.pmm_alloc_order
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                pa1 := r0
+                a0 = 4
+                a1 = 0
+                invoke pmm.pmm_alloc_order
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                pa2 := r0
+
+                // Verify free_pages decremented by exactly 1 + 1 + 16 = 18
+                invoke pmm.pmm_stats
+                exp = free0
+                exp -= 18
+                if r0 ~= exp then
+                    goto .done
+                end
+
+                // 3. Free all 3 blocks & verify coalescing restores exact free0
+                a0 := pa0
+                a1 = 0
+                invoke pmm.pmm_free_order
+                if r0 ~= err.OK then
+                    goto .done
+                end
+                // Double-free must fail with ERR_INVAL!
+                a0 := pa0
+                a1 = 0
+                invoke pmm.pmm_free_order
+                exp = err.ERR_INVAL
+                if r0 ~= exp then
+                    goto .done
+                end
+                // Unaligned free must fail with ERR_INVAL!
+                a0 = pa1
+                a0 += 7
+                a1 = 0
+                invoke pmm.pmm_free_order
+                exp = err.ERR_INVAL
+                if r0 ~= exp then
+                    goto .done
+                end
+                // OOB PA free must fail with ERR_RANGE!
+                movi @a0, 0x00003fff00000000
+                a1 = 0
+                invoke pmm.pmm_free_order
+                exp = err.ERR_RANGE
+                if r0 ~= exp then
+                    goto .done
+                end
+
+                a0 := pa1
+                a1 = 0
+                invoke pmm.pmm_free_order
+                if r0 ~= err.OK then
+                    goto .done
+                end
+                a0 := pa2
+                a1 = 4
+                invoke pmm.pmm_free_order
+                if r0 ~= err.OK then
+                    goto .done
+                end
+
+                invoke pmm.pmm_stats
+                if r0 ~= free0 then
+                    goto .done
+                end
+                res = err.OK
+            .done:
+                r0 := res
+            end
+            ret
+        end
+
+    // test_vmm_audit(arg0=boot_va) -> ret0=OK(0) or ERR_INVAL
+    // Verifies WX map rejection (ERR_INVAL), unaligned map rejection, live G3 PTE W^X & RAM-only HHDM audit,
+    // and deterministic fault on VM_GUARD_BOTH bottom guard page (0xfffff00000000ff8).
+    align 4
+    contract test_vmm_audit
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 256
+        stack_net 0
+    end
+    test_vmm_audit:
+        do
+            let in_boot @ abi.arg0
+            let boot @ abi.s0, res @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0
+
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                boot = in_boot
+                res = err.ERR_INVAL
+
+                // 1. W|X mapping MUST be rejected with ERR_INVAL
+                movi @a0, typ.GROUDON_VMALLOC_BASE
+                movi @a1, 0x200000
+                a2 = mm.VM_PROT_READ | mm.VM_PROT_WRITE | mm.VM_PROT_EXEC
+                a3 = typ.MEM_ATTR_WB
+                invoke vmm.vmm_map_page
+                a1 = err.ERR_INVAL
+                if r0 ~= a1 then
+                    goto .done
+                end
+
+                // 2. Unaligned VA MUST be rejected with ERR_INVAL
+                movi @a0, typ.GROUDON_VMALLOC_BASE
+                a0 += 13
+                movi @a1, 0x200000
+                a2 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                a3 = typ.MEM_ATTR_WB
+                invoke vmm.vmm_map_page
+                a1 = err.ERR_INVAL
+                if r0 ~= a1 then
+                    goto .done
+                end
+
+                // 3. Full live G3 PTE walk over active canonical root
+                a0 := boot
+                invoke vmm.vmm_audit_wx_and_hhdm
+                if r0 ~= err.OK then
+                    goto .done
+                end
+
+                // 4. Probe 4 KiB unmapped bottom guard page of active BSP stack slot 0 -> ERR_FAULT
+                movi @a0, typ.GROUDON_KSTACK_BASE
+                a0 += 0xff8
+                invoke uacc.uaccess_probe_read64
+                a1 = err.ERR_FAULT
+                if r0 ~= a1 then
+                    goto .done
+                end
+
+                // 5. Probe 44 KiB unmapped top guard above slot 0 (+0x5000) -> ERR_FAULT
+                movi @a0, typ.GROUDON_KSTACK_BASE
+                a1 = mm.KSTACK_TOP_OFF
+                a0 += a1
+                invoke uacc.uaccess_probe_read64
+                a1 = err.ERR_FAULT
+                if r0 ~= a1 then
+                    goto .done
+                end
+
+                res = err.OK
+            .done:
+                r0 := res
+            end
+            ret
+        end
+
     // run_one_case(arg0=name_cstr, arg1=err_code, arg2=summary_ptr)
     // Logs structured `[KTEST] PASS|FAIL <name> err=<i32> us=0` and updates KtestSummary.
     align 4
@@ -316,8 +521,8 @@ region text
     contract ktest_main
         inputs    abi.arg0, abi.arg1, cpu
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, flags
-        stack_max 320
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, flags
+        stack_max 512
         stack_net 0
         noreturn
     end
@@ -401,6 +606,21 @@ region text
                     invoke test_uaccess_fault_inject
                     a1 := r0
                     addr @a0, name_uaccess_fault
+                    a2 := sum_p
+                    invoke run_one_case
+
+                    // Case 4: pmm_buddy_coalesce_and_errors
+                    invoke test_pmm_buddy
+                    a1 := r0
+                    addr @a0, name_pmm_buddy
+                    a2 := sum_p
+                    invoke run_one_case
+
+                    // Case 5: vmm_wx_hhdm_and_guard_both (G3 PTE walker + VM_GUARD_BOTH probe)
+                    a0 := boot
+                    invoke test_vmm_audit
+                    a1 := r0
+                    addr @a0, name_vmm_audit
                     a2 := sum_p
                     invoke run_one_case
                 end

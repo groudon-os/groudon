@@ -11,7 +11,7 @@ region text
     contract tlb_flush_page
         inputs    abi.arg0
         outputs   none
-        clobbers  abi.arg0
+        clobbers  abi.arg0, flags
         stack_max 0
         stack_net 0
     end
@@ -98,7 +98,7 @@ region text
     contract tlb_read_kernel_root
         inputs    none
         outputs   abi.ret0
-        clobbers  abi.ret0, flags
+        clobbers  abi.ret0, abi.t0, flags
         stack_max 0
         stack_net 0
     end

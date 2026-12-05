@@ -1,6 +1,7 @@
-// src/l5_sys/kmain.asm — L5 SYS: higher-half kernel early bootstrap & validation
-// Spec: docs/spec/02-boot-and-platform.md §1, §6; 09-bringup-milestones-and-verification.md §3
+// src/l5_sys/kmain.asm — L5 SYS: higher-half kernel early bootstrap (M0/M1 bring-up)
+// Spec: docs/spec/02-boot-and-platform.md §1, §6; 03-memory-and-vmm.md; 04-arch-hal-traps-and-scheduling.md
 
+import "l0/errors.asm" as err
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
 import "l1/serial.asm" as serial
@@ -9,6 +10,8 @@ import "l1/boot_validate.asm" as bv
 import "l1/cpu.asm" as cpu_hal
 import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
+import "l2/pmm.asm" as pmm
+import "l2/vmm.asm" as vmm
 
 if_arch x86
     bits 64
@@ -22,6 +25,8 @@ msg_boot_fail:
     byte "[BOOT-FAIL] code=", 0
 msg_bss_fail:
     byte "[BOOT-FAIL] bss_not_zero\n", 0
+msg_mm_fail:
+    byte "[BOOT-FAIL] mm_init_failed\n", 0
 msg_ktest_fail:
     byte "[KTEST-RESULT] FAIL passed=0 failed=1\n", 0
 end
@@ -31,23 +36,29 @@ region bss, nobits, align=8
 end
 
 region text
-    // kmain_init(arg0=boot_va) -> ret0=boot_flags (exits with [BOOT-FAIL] on contract failure)
+    // kmain_init(arg0=boot_va, arg1=rx_bytes, arg2=ro_bytes) -> (ret0=boot_flags, ret1=bsp_kstack_top)
+    // Brings up early UART, validates GroudonBootInfo v1, installs BSP CpuLocal + GDT/TSS/IST + G3 defenses,
+    // installs IDT/VBAR_EL1 + ExFixupTable[], builds canonical W^X VMM + sparse PageFrame[], seeds PMM buddy,
+    // supplies runtime PT cache, and allocates VM_GUARD_BOTH BSP kernel stack slot 0.
     align 4
     contract kmain_init
-        inputs    abi.arg0
-        outputs   abi.ret0, cpu
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 192
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0, abi.ret1, cpu
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 512
         stack_net 0
     end
     kmain_init:
         do
-            let boot_in @ abi.arg0
-            let boot @ abi.s0, bflags @ abi.s1, errc @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1
+            let boot_in @ abi.arg0, rx_in @ abi.arg1, ro_in @ abi.arg2
+            let boot @ abi.s0, bflags @ abi.s1, bbase @ abi.s2, bused @ abi.s3, cnt @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(rx_sz: u64, ro_sz: u64, p0: u64, p1: u64, p2: u64, p3: u64), align 16
                 boot = boot_in
+                mem64[stack + frame.rx_sz] = rx_in
+                mem64[stack + frame.ro_sz] = ro_in
                 bflags = bi.BOOT_FLAG_PSCI_HVC
 
                 // 1. Safe fallback diagnostic UART before reading boot_info
@@ -71,13 +82,13 @@ region text
                 a0 := boot
                 invoke bv.validate_boot_info
                 if r0 ~= bv.BF_OK then
-                    errc := r0
-                    if errc >u bv.BF_BAD_BOOT_PTR then
+                    bbase := r0
+                    if bbase >u bv.BF_BAD_BOOT_PTR then
                         bflags = mem64[boot + bi.GroudonBootInfo.flags]
                     end
                     addr @a0, msg_boot_fail
                     invoke serial.write_cstr
-                    a0 := errc
+                    a0 := bbase
                     invoke serial.write_hex64
                     addr @a0, msg_nl
                     invoke serial.write_cstr
@@ -109,7 +120,104 @@ region text
                 a1 := r1
                 invoke traps.traps_init_bsp
 
+                // 7. Find pre-buddy bump window & build canonical W^X VMM + sparse PageFrame[] + unmap trampoline
+                a0 := boot
+                invoke pmm.pmm_find_bump_window
+                if r0 == 0 then
+                    goto .mm_fail
+                end
+                bbase := r0
+                a0 := boot
+                a1 := bbase
+                a2 := r1
+                a3 = mem64[stack + frame.rx_sz]
+                a4 = mem64[stack + frame.ro_sz]
+                invoke vmm.vmm_init_kernel
+                if r1 ~= err.OK then
+                    goto .mm_fail
+                end
+                bused := r0
+
+                // 8. Initialize Order 0..10 buddy PMM over remaining USABLE pages
+                a0 := boot
+                a1 := bbase
+                a2 := bused
+                invoke pmm.pmm_init
+                if r0 ~= err.OK then
+                    goto .mm_fail
+                end
+
+                // 9. Supply 16 runtime PT pages from PMM reserve to VMM for kstack/MMIO mappings
+                cnt = 16
+                while cnt ~= 0 do
+                    a0 = 0
+                    a1 = 1
+                    invoke pmm.pmm_alloc_order
+                    if r1 ~= err.OK then
+                        goto .mm_fail
+                    end
+                    a0 := r0
+                    invoke vmm.vmm_supply_pt_page
+                    cnt -= 1
+                end
+
+                // 10. Allocate 4 pages (16 KiB) & map VM_GUARD_BOTH BSP kernel stack slot 0
+                a0 = 0
+                a1 = 1
+                invoke pmm.pmm_alloc_order
+                if r1 ~= err.OK then
+                    goto .mm_fail
+                end
+                mem64[stack + frame.p0] = r0
+                a0 = 0
+                a1 = 1
+                invoke pmm.pmm_alloc_order
+                if r1 ~= err.OK then
+                    goto .mm_fail
+                end
+                mem64[stack + frame.p1] = r0
+                a0 = 0
+                a1 = 1
+                invoke pmm.pmm_alloc_order
+                if r1 ~= err.OK then
+                    goto .mm_fail
+                end
+                mem64[stack + frame.p2] = r0
+                a0 = 0
+                a1 = 1
+                invoke pmm.pmm_alloc_order
+                if r1 ~= err.OK then
+                    goto .mm_fail
+                end
+                mem64[stack + frame.p3] = r0
+
+                a0 = 0
+                a1 = mem64[stack + frame.p0]
+                a2 = mem64[stack + frame.p1]
+                a3 = mem64[stack + frame.p2]
+                a4 = mem64[stack + frame.p3]
+                invoke vmm.vmm_map_kstack_slot
+                if r1 ~= err.OK then
+                    goto .mm_fail
+                end
+                bbase := r0                             // bsp_kstack_top = 0xfffff00000005000
+                a0 := bbase
+                invoke cpu_hal.cpu_set_kstack_top
+
                 r0 := bflags
+                r1 := bbase
+                goto .ok_ret
+
+            .mm_fail:
+                addr @a0, msg_mm_fail
+                invoke serial.write_cstr
+                addr @a0, msg_ktest_fail
+                invoke serial.write_cstr
+                invoke serial.drain
+                a0 = typ.KTEST_EXIT_FAIL
+                a1 := bflags
+                invoke plat.exit_vm
+            .ok_ret:
             end
             ret
         end
