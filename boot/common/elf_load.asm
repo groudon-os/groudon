@@ -38,7 +38,7 @@ region text
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 128
+        stack_max 96
         stack_net 0
     end
     elf_inspect:
@@ -50,58 +50,36 @@ region text
             let entry_ok @ abi.t0, vaddr @ abi.t1
             let res @ abi.ret0
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(entry_va: u64, off_v: u64, fsz: u64, msz: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
                 eptr = in_ptr
                 elen = in_len
                 plan = in_plan
                 movi @kbase, typ.GROUDON_KERNEL_VBASE
+                res = 1
 
                 if elen <u elf.Elf64Ehdr.SIZE then
-                    res = 1
                     goto .done
                 end
-
-                // Check 0x7f 'E' 'L' 'F' (0x464c457f LE)
-                tmp:32 = mem32[eptr]
-                movi @tmp2, 0x464c457f
+                // Check \x7fELF + ELFCLASS64(2) + ELFDATA2LSB(1) + EV_CURRENT(1) + OSABI(0)
+                tmp = mem64[eptr]
+                movi @tmp2, 0x00010102464c457f
+                if tmp ~= tmp2 then
+                    goto .done
+                end
+                // Check ET_EXEC(2) + expected e_machine in one 32-bit load at +0x10
+                tmp:32 = mem32[eptr + elf.Elf64Ehdr.e_type]
+                tmp2:32 = in_mach:32
+                tmp2:32 <<= 16
+                tmp2:32 |= elf.ET_EXEC
                 if tmp:32 ~= tmp2:32 then
-                    res = 2
                     goto .done
                 end
-
-                // ELFCLASS64 (2), ELFDATA2LSB (1), EV_CURRENT (1)
-                tmp = mem8[eptr + 4]
-                if tmp:32 ~= elf.ELFCLASS64 then
-                    res = 3
-                    goto .done
-                end
-                tmp = mem8[eptr + 5]
-                if tmp:32 ~= elf.ELFDATA2LSB then
-                    res = 3
-                    goto .done
-                end
-
-                // ET_EXEC (2) & expected e_machine
-                tmp = mem16[eptr + elf.Elf64Ehdr.e_type]
-                if tmp:32 ~= elf.ET_EXEC then
-                    res = 4
-                    goto .done
-                end
-                tmp = mem16[eptr + elf.Elf64Ehdr.e_machine]
-                if tmp:32 ~= in_mach:32 then
-                    res = 5
-                    goto .done
-                end
-
-                // Verify e_phentsize == 56 and program header table within elf_len
                 tmp = mem16[eptr + elf.Elf64Ehdr.e_phentsize]
                 if tmp:32 ~= elf.Elf64Phdr.SIZE then
-                    res = 6
                     goto .done
                 end
                 phnum = mem16[eptr + elf.Elf64Ehdr.e_phnum]
                 if phnum == 0 then
-                    res = 6
                     goto .done
                 end
                 ph = mem64[eptr + elf.Elf64Ehdr.e_phoff]
@@ -110,16 +88,13 @@ region text
                 tmp *= tmp2
                 tmp += ph
                 if tmp <u ph then
-                    res = 6
                     goto .done
                 end
                 if tmp >u elen then
-                    res = 6
                     goto .done
                 end
 
                 tmp = mem64[eptr + elf.Elf64Ehdr.e_entry]
-                mem64[stack + frame.entry_va] = tmp
                 mem64[plan + ElfLoadPlan.entry_va] = tmp
 
                 ph += eptr
@@ -133,15 +108,12 @@ region text
                     tmp:32 = mem32[ph + elf.Elf64Phdr.p_type]
                     if tmp:32 == elf.PT_LOAD then
                         if scnt >=u ELF_PLAN_MAX_SEGS then
-                            res = 7
                             goto .done
                         end
-                        // Reject RWX
                         tmp:32 = mem32[ph + elf.Elf64Phdr.p_flags]
                         tmp2:32 = tmp:32
-                        tmp2:32 &= 3             // PF_W | PF_X
+                        tmp2:32 &= 3
                         if tmp2:32 == 3 then
-                            res = 8
                             goto .done
                         end
                         mem32[dst + ElfSegPlan.flags] = tmp:32
@@ -150,49 +122,40 @@ region text
 
                         vaddr = mem64[ph + elf.Elf64Phdr.p_vaddr]
                         if vaddr <u kbase then
-                            res = 9
                             goto .done
                         end
+                        mem64[dst + ElfSegPlan.vaddr] = vaddr
                         tmp = mem64[ph + elf.Elf64Phdr.p_offset]
-                        mem64[stack + frame.off_v] = tmp
-
-                        // Offset/vaddr page congruence
+                        mem64[dst + ElfSegPlan.offset] = tmp
                         tmp2 = vaddr
                         tmp2 ~= tmp
                         tmp2 &= typ.PAGE_OFFSET_MASK
                         if tmp2 ~= 0 then
-                            res = 10
                             goto .done
                         end
 
                         tmp = mem64[ph + elf.Elf64Phdr.p_filesz]
                         tmp2 = mem64[ph + elf.Elf64Phdr.p_memsz]
                         if tmp >u tmp2 then
-                            res = 11
                             goto .done
                         end
-                        mem64[stack + frame.fsz] = tmp
-                        mem64[stack + frame.msz] = tmp2
+                        mem64[dst + ElfSegPlan.filesz] = tmp
+                        mem64[dst + ElfSegPlan.memsz] = tmp2
 
-                        // Check file range within elf_len
-                        tmp = mem64[stack + frame.off_v]
-                        tmp2 = mem64[stack + frame.fsz]
-                        tmp2 += tmp
-                        if tmp2 <u tmp then
-                            res = 12
+                        tmp2 = mem64[dst + ElfSegPlan.offset]
+                        tmp += tmp2
+                        if tmp <u tmp2 then
                             goto .done
                         end
-                        if tmp2 >u elen then
-                            res = 12
+                        if tmp >u elen then
                             goto .done
                         end
 
-                        // Check if e_entry lies inside this file-backed RX segment
                         tmp:32 = mem32[dst + ElfSegPlan.flags]
-                        if tmp:32 == 5 then      // PF_R | PF_X
-                            tmp = mem64[stack + frame.entry_va]
+                        if tmp:32 == 5 then
+                            tmp = mem64[plan + ElfLoadPlan.entry_va]
                             if tmp >=u vaddr then
-                                tmp2 = mem64[stack + frame.fsz]
+                                tmp2 = mem64[dst + ElfSegPlan.filesz]
                                 tmp2 += vaddr
                                 if tmp <u tmp2 then
                                     entry_ok = 1
@@ -200,22 +163,13 @@ region text
                             end
                         end
 
-                        // Track max(vaddr - kbase + memsz)
                         tmp = vaddr
                         tmp -= kbase
-                        tmp2 = mem64[stack + frame.msz]
+                        tmp2 = mem64[dst + ElfSegPlan.memsz]
                         tmp += tmp2
                         if tmp >u max_end then
                             max_end = tmp
                         end
-
-                        mem64[dst + ElfSegPlan.vaddr] = vaddr
-                        tmp = mem64[stack + frame.off_v]
-                        mem64[dst + ElfSegPlan.offset] = tmp
-                        tmp = mem64[stack + frame.fsz]
-                        mem64[dst + ElfSegPlan.filesz] = tmp
-                        tmp = mem64[stack + frame.msz]
-                        mem64[dst + ElfSegPlan.memsz] = tmp
 
                         dst += ElfSegPlan.SIZE
                         scnt += 1
@@ -225,15 +179,12 @@ region text
                 until phnum == 0 // advise:ignore repeat-zero-test
 
                 if scnt == 0 then
-                    res = 13
                     goto .done
                 end
                 if entry_ok == 0 then
-                    res = 14
                     goto .done
                 end
 
-                // Page-align kernel_size upward
                 max_end += typ.PAGE_OFFSET_MASK
                 movi @tmp, typ.PAGE_MASK
                 max_end &= tmp
@@ -264,27 +215,23 @@ region text
             let src @ abi.arg3, n @ abi.arg4, bval @ abi.arg5
             let zlen @ abi.t0
 
+            // Copy file-backed bytes, then zero trailing .bss [p_filesz .. p_memsz)
             frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 eptr = in_elf
                 kphys = in_kphys
                 movi @kbase, typ.GROUDON_KERNEL_VBASE
-
                 seg = in_plan
                 cnt:32 = mem32[seg + ElfLoadPlan.seg_count]
                 seg += ElfLoadPlan.segs
-
                 while cnt ~= 0 do
                     dst = mem64[seg + ElfSegPlan.vaddr]
                     dst -= kbase
                     dst += kphys
-
                     src = mem64[seg + ElfSegPlan.offset]
                     src += eptr
                     n = mem64[seg + ElfSegPlan.filesz]
                     zlen = mem64[seg + ElfSegPlan.memsz]
                     zlen -= n
-
-                    // Copy file-backed bytes
                     while n ~= 0 do
                         bval = mem8[src]
                         mem8[dst] = bval
@@ -292,15 +239,12 @@ region text
                         dst += 1
                         n -= 1
                     end
-
-                    // Zero trailing .bss bytes [p_filesz .. p_memsz)
                     bval = 0
                     while zlen ~= 0 do
                         mem8[dst] = bval
                         dst += 1
                         zlen -= 1
                     end
-
                     seg += ElfSegPlan.SIZE
                     cnt -= 1
                 end
@@ -348,43 +292,36 @@ region text
                     if end_v ~= 0 then
                         end_v += base_v
                         if end_v >u base_v then
-                            // Clip direct-mappable RAM at 64 TiB exclusive limit
+                            // Direct-mappable RAM kinds {1,3,6,7}: clip at 64 TiB, trim USABLE to 4 KiB
                             if kind:32 == bi.MEM_REGION_USABLE then
-                                if base_v >=u limit then
-                                    goto .skip_entry
-                                end
-                                if end_v >u limit then
-                                    end_v = limit
-                                end
-                                // Trim USABLE inward to 4 KiB
+                                goto .clip_ram
+                            end
+                            if kind:32 == bi.MEM_REGION_ACPI_RECLAIM then
+                                goto .clip_ram
+                            end
+                            if kind:32 == bi.MEM_REGION_BOOT_RECLAIM then
+                                goto .clip_ram
+                            end
+                            if kind:32 == bi.MEM_REGION_KERNEL_IMAGE then
+                                goto .clip_ram
+                            end
+                            goto .keep_entry
+                        .clip_ram:
+                            if base_v >=u limit then
+                                goto .skip_entry
+                            end
+                            if end_v >u limit then
+                                end_v = limit
+                            end
+                            if kind:32 == bi.MEM_REGION_USABLE then
                                 base_v += typ.PAGE_OFFSET_MASK
                                 base_v &= pmask
                                 end_v &= pmask
                                 if end_v <=u base_v then
                                     goto .skip_entry
                                 end
-                            elseif kind:32 == bi.MEM_REGION_ACPI_RECLAIM then
-                                if base_v >=u limit then
-                                    goto .skip_entry
-                                end
-                                if end_v >u limit then
-                                    end_v = limit
-                                end
-                            elseif kind:32 == bi.MEM_REGION_BOOT_RECLAIM then
-                                if base_v >=u limit then
-                                    goto .skip_entry
-                                end
-                                if end_v >u limit then
-                                    end_v = limit
-                                end
-                            elseif kind:32 == bi.MEM_REGION_KERNEL_IMAGE then
-                                if base_v >=u limit then
-                                    goto .skip_entry
-                                end
-                                if end_v >u limit then
-                                    end_v = limit
-                                end
                             end
+                        .keep_entry:
                             end_v -= base_v
                             mem64[dst + bi.GroudonMemRegion.base] = base_v
                             mem64[dst + bi.GroudonMemRegion.len] = end_v
@@ -415,7 +352,6 @@ region text
                     base_v = mem64[cur + bi.GroudonMemRegion.base]
                     end_v = mem64[cur + bi.GroudonMemRegion.len]
                     flg = mem64[cur + bi.GroudonMemRegion.kind]
-                    mem64[stack + frame.k_base] = base_v
                     mem64[stack + frame.k_len] = end_v
                     mem64[stack + frame.k_meta] = flg
 
@@ -427,7 +363,6 @@ region text
                         if end_v <=u base_v then
                             break
                         end
-                        // Shift cur -> dst
                         mem64[dst + bi.GroudonMemRegion.base] = end_v
                         kind = mem64[cur + bi.GroudonMemRegion.len]
                         mem64[dst + bi.GroudonMemRegion.len] = kind
@@ -449,17 +384,15 @@ region text
                 dst = arr
                 cur = arr
                 cur += bi.GroudonMemRegion.SIZE
-                end_v = 1                        // final count
+                end_v = 1
                 while i <u out_n do
                     base_v = mem64[dst + bi.GroudonMemRegion.base]
                     kind = mem64[dst + bi.GroudonMemRegion.len]
                     base_v += kind
                     kind = mem64[cur + bi.GroudonMemRegion.base]
-                    flg = mem64[dst + bi.GroudonMemRegion.kind]
-                    mem64[stack + frame.k_meta] = flg
                     flg = mem64[cur + bi.GroudonMemRegion.kind]
                     if base_v == kind then
-                        base_v = mem64[stack + frame.k_meta]
+                        base_v = mem64[dst + bi.GroudonMemRegion.kind]
                         if base_v == flg then
                             base_v = mem64[dst + bi.GroudonMemRegion.len]
                             kind = mem64[cur + bi.GroudonMemRegion.len]
@@ -469,12 +402,10 @@ region text
                         end
                     end
                     dst += bi.GroudonMemRegion.SIZE
-                    if dst ~= cur then
-                        mem64[dst + bi.GroudonMemRegion.base] = kind
-                        base_v = mem64[cur + bi.GroudonMemRegion.len]
-                        mem64[dst + bi.GroudonMemRegion.len] = base_v
-                        mem64[dst + bi.GroudonMemRegion.kind] = flg
-                    end
+                    mem64[dst + bi.GroudonMemRegion.base] = kind
+                    base_v = mem64[cur + bi.GroudonMemRegion.len]
+                    mem64[dst + bi.GroudonMemRegion.len] = base_v
+                    mem64[dst + bi.GroudonMemRegion.kind] = flg
                     end_v += 1
                 .next_coal:
                     cur += bi.GroudonMemRegion.SIZE
@@ -534,54 +465,37 @@ region text
                     if ebase >=u cend then
                         goto .next_e
                     end
-
-                    // Case 1: fully covered -> zero length (dropped by normalize)
                     if ebase >=u cbase then
                         if eend <=u cend then
                             tmp = 0
                             mem64[cur + bi.GroudonMemRegion.len] = tmp
-                            goto .next_e
-                        end
-                    end
-
-                    // Case 2: strictly splits into [ebase, cbase) and [cend, eend)
-                    if ebase <u cbase then
-                        if eend >u cend then
-                            // Trim left in place
-                            tmp = cbase
-                            tmp -= ebase
+                        else
+                            mem64[cur + bi.GroudonMemRegion.base] = cend
+                            tmp = eend
+                            tmp -= cend
                             mem64[cur + bi.GroudonMemRegion.len] = tmp
-                            // Append right tail if cap allows
-                            if cnt <u cap then
-                                dst = cnt
-                                tmp = bi.GroudonMemRegion.SIZE
-                                dst *= tmp
-                                dst += arr
-                                mem64[dst + bi.GroudonMemRegion.base] = cend
-                                tmp = eend
-                                tmp -= cend
-                                mem64[dst + bi.GroudonMemRegion.len] = tmp
-                                ekind = mem64[cur + bi.GroudonMemRegion.kind]
-                                mem64[dst + bi.GroudonMemRegion.kind] = ekind
-                                cnt += 1
-                            end
-                            goto .next_e
                         end
-                    end
-
-                    // Case 3: overlaps right side -> trim to [ebase, cbase)
-                    if ebase <u cbase then
-                        tmp = cbase
-                        tmp -= ebase
-                        mem64[cur + bi.GroudonMemRegion.len] = tmp
                         goto .next_e
                     end
-
-                    // Case 4: overlaps left side -> trim to [cend, eend)
-                    mem64[cur + bi.GroudonMemRegion.base] = cend
-                    tmp = eend
-                    tmp -= cend
+                    // ebase < cbase: trim left to [ebase, cbase), and split right tail if eend > cend
+                    tmp = cbase
+                    tmp -= ebase
                     mem64[cur + bi.GroudonMemRegion.len] = tmp
+                    if eend >u cend then
+                        if cnt <u cap then
+                            dst = cnt
+                            tmp = bi.GroudonMemRegion.SIZE
+                            dst *= tmp
+                            dst += arr
+                            mem64[dst + bi.GroudonMemRegion.base] = cend
+                            tmp = eend
+                            tmp -= cend
+                            mem64[dst + bi.GroudonMemRegion.len] = tmp
+                            ekind = mem64[cur + bi.GroudonMemRegion.kind]
+                            mem64[dst + bi.GroudonMemRegion.kind] = ekind
+                            cnt += 1
+                        end
+                    end
 
                 .next_e:
                     cur += bi.GroudonMemRegion.SIZE
@@ -653,6 +567,68 @@ region text
                 cnt -= 1
             end
             res = 0
+            ret
+        end
+
+    // boot_load_kernel(arg0=elf, arg1=elf_len, arg2=mmap, arg3=cnt, arg4=plan, arg5=min_pa)
+    // Returns (ret0=new_mmap_cnt [0 on error], ret1=kernel_phys_base)
+    align 4
+    contract boot_load_kernel
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 256
+        stack_net 0
+    end
+    boot_load_kernel:
+        do
+            let in_elf @ abi.arg0, in_len @ abi.arg1, in_mmap @ abi.arg2
+            let in_cnt @ abi.arg3, in_plan @ abi.arg4, in_min @ abi.arg5
+            let eptr @ abi.s0, mmap @ abi.s1, plan @ abi.s2, cnt @ abi.s3, kphys @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let a4 @ abi.arg4, a5 @ abi.arg5, r0 @ abi.ret0, r1 @ abi.ret1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(min_pa: u64, ksize: u64), align 16
+                eptr = in_elf
+                mmap = in_mmap
+                cnt = in_cnt
+                plan = in_plan
+                mem64[stack + frame.min_pa] = in_min
+
+                a2 = elf.ELF_HOST_MACHINE
+                a3 := plan
+                invoke elf_inspect
+                if r0 ~= 0 then
+                    r0 = 0
+                    r1 = 0
+                    goto .done
+                end
+                a3 = mem64[plan + ElfLoadPlan.kernel_size]
+                mem64[stack + frame.ksize] = a3
+                a0 := mmap
+                a1 := cnt
+                a2 = mem64[stack + frame.min_pa]
+                invoke mmap_find_usable
+                if r0 == 0 then
+                    r1 = 0
+                    goto .done
+                end
+                kphys := r0
+                a0 := eptr
+                a1 := plan
+                a2 := kphys
+                invoke elf_load_segments
+
+                a0 := mmap
+                a1 := cnt
+                a2 = 64
+                a3 := kphys
+                a4 = mem64[stack + frame.ksize]
+                a5 = bi.MEM_REGION_KERNEL_IMAGE
+                invoke mmap_carve
+                r1 := kphys
+            .done:
+            end
             ret
         end
 end
