@@ -1070,4 +1070,85 @@ region text
             end
             ret
         end
+
+    // pmm_alloc_zero_page(arg0=allow_reserve, cpu) -> (ret0=pa, ret1=err)
+    // Allocates an order-0 4 KiB physical page and zeroes all 4096 bytes via HHDM.
+    align 4
+    contract pmm_alloc_zero_page
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 192
+        stack_net 0
+    end
+    pmm_alloc_zero_page:
+        do
+            let in_resv @ abi.arg0
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, align 16
+                a1 := in_resv
+                a0 = 0
+                invoke pmm_alloc_order
+                if r1 == err.OK then
+                    movi @t0, typ.GROUDON_HHDM_BASE
+                    t0 += r0
+                    a0 = t0
+                    t1 = typ.PAGE_SIZE
+                    a0 += t1
+                    t1 = 0
+                    while t0 <u a0 do
+                        mem64[t0] = t1
+                        t0 += 8
+                    end
+                end
+            end
+            ret
+        end
+
+    // pmm_drain_local_mag(cpu) — drain calling CPU's order-0 page magazine back to global buddy pool
+    align 4
+    contract pmm_drain_local_mag
+        inputs    cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 192
+        stack_net 0
+    end
+    pmm_drain_local_mag:
+        do
+            let saved @ abi.s0, pf @ abi.s1, pfn @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                addr @a0, pmm_lock
+                a1 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_take
+                saved := r0
+
+                t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                while t0:32 ~= 0 do
+                    pf = mem64[cpu + tt.CpuLocal.page_mag_head]
+                    t1 = mem64[pf + mm.PageFrame.link_next_or_owner]
+                    mem64[cpu + tt.CpuLocal.page_mag_head] = t1
+                    t0:32 -= 1
+                    mem32[cpu + tt.CpuLocal.page_mag_count] = t0:32
+                    t1 = 0
+                    mem32[pf + mm.PageFrame.flags] = t1:32
+                    movi @t1, typ.GROUDON_PAGEFRAME_BASE
+                    pfn = pf
+                    pfn -= t1
+                    pfn >>= 5
+                    a0 = pfn
+                    a0 <<= typ.PAGE_SHIFT
+                    a1 = 0
+                    invoke pmm_free_order_locked
+                    t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                end
+
+                addr @a0, pmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_release
+            end
+            ret
+        end
 end

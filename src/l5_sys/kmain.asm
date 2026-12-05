@@ -15,6 +15,7 @@ import "l1/fpu.asm" as fpu_hal
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
+import "l2/syspage.asm" as sysp
 import "l3/smp_stress.asm" as smp_core
 
 if_arch x86
@@ -299,6 +300,19 @@ region text
                 // 13. Discover & bring up secondary CPUs (ACPI MADT / FDT /cpus -> INIT-SIPI-SIPI / PSCI CPU_ON)
                 a0 := boot
                 invoke smp_core.smp_bringup_all
+
+                // 14. Allocate and publish RO GroudonSysPage (Cache Line 0 topology + SeqLock clock)
+                a0 = 1
+                invoke pmm.pmm_alloc_zero_page
+                if r1 ~= err.OK then
+                    goto .mm_fail
+                end
+                mem64[stack + frame.p0] = r0
+                invoke smp_core.smp_online_count
+                a1 := r0
+                a0 = mem64[stack + frame.p0]
+                a2 = 0
+                invoke sysp.syspage_init
 
                 r0 := bflags
                 r1 := bbase

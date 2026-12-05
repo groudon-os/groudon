@@ -32,6 +32,7 @@ import "l1/context.asm" as ctx_hal
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
+import "l2/syspage.asm" as sysp
 import "l3/smp_stress.asm" as smp_core
 import "l5/kmain.asm" as kmain_mod
 import "l5/ktest.asm" as ktest_mod
@@ -103,6 +104,7 @@ emit smp_core.text
 emit pmm.text
 emit vmm.text
 emit heap.text
+emit sysp.text
 emit std_arena.text
 emit std_atom.text
 emit std_slab.text
@@ -148,6 +150,7 @@ emit timer.bss
 emit lock_hal.bss
 emit pmm.bss
 emit vmm.bss
+emit sysp.bss
 emit heap.bss
 emit smp_core.bss
 end

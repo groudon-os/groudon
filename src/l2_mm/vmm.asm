@@ -18,6 +18,10 @@ if_arch x86
     VMM_RW_NX_LEAF  = (1 << 0) | (1 << 1) | (1 << 8) | (1 << 63)          // P | W | G | NX
     VMM_UC_LEAF     = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 63)          // P | W | PCD(PAT2=UC) | NX
     VMM_WC_LEAF     = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 63)          // P | W | PWT(PAT1=WC) | NX
+    VMM_USER_TABLE  = (1 << 0) | (1 << 1) | (1 << 2)                      // P | W | U/S
+    VMM_USER_RX     = (1 << 0) | (1 << 2)                                 // P | U/S (nG, exec)
+    VMM_USER_RO     = (1 << 0) | (1 << 2) | (1 << 63)                     // P | U/S | NX (nG)
+    VMM_USER_RW     = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 63)          // P | W | U/S | NX (nG)
     L4_KERN_START   = 256
     L4_HHDM_START   = 272
     L4_HHDM_END     = 400
@@ -31,6 +35,10 @@ elseif_arch aarch64
     VMM_RW_NX_LEAF  = 3 | (0 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54)
     VMM_UC_LEAF     = 3 | (2 << 2) | (0 << 6) | (1 << 10) | (1 << 53) | (1 << 54)
     VMM_WC_LEAF     = 3 | (1 << 2) | (0 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54)
+    VMM_USER_TABLE  = 3
+    VMM_USER_RX     = 3 | (3 << 6) | (3 << 8) | (1 << 10) | (1 << 11) | (1 << 53)
+    VMM_USER_RO     = 3 | (3 << 6) | (3 << 8) | (1 << 10) | (1 << 11) | (1 << 53) | (1 << 54)
+    VMM_USER_RW     = 3 | (1 << 6) | (3 << 8) | (1 << 10) | (1 << 11) | (1 << 53) | (1 << 54)
     L4_KERN_START   = 0
     L4_HHDM_START   = 272
     L4_HHDM_END     = 400
@@ -38,7 +46,7 @@ elseif_arch aarch64
 end
 
 VMM_ADDR_MASK       = 0x0000fffffffff000
-VMM_PT_CACHE_CAP    = 128
+VMM_PT_CACHE_CAP    = 512
 
 region bss, nobits, align=16
     vmm_lock:           reserve u8[lt.SpinLock.SIZE]
@@ -1531,6 +1539,368 @@ region text
                 r0 = err.OK
             .done:
             .done_raw:
+            end
+            ret
+        end
+
+    // vmm_pt_cache_count() -> ret0=cached PT page count
+    align 4
+    contract vmm_pt_cache_count
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.ret0
+        stack_max 0
+        stack_net 0
+    end
+    vmm_pt_cache_count:
+        do
+            let p @ abi.arg0, r0 @ abi.ret0
+            addr @p, vmm_pt_cache_len
+            r0 = mem64[p]
+            ret
+        end
+
+    // vmm_create_user_root(arg0=root_pa, cpu) -> ret0=OK(0)
+    // Zeroes 4 KiB user root and on x86_64 clones canonical upper-half PML4[256..511].
+    align 4
+    contract vmm_create_user_root
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    vmm_create_user_root:
+        do
+            let dst @ abi.arg0, src @ abi.arg1, i @ abi.arg2, z @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            movi @t0, typ.GROUDON_HHDM_BASE
+            dst += t0
+            i = 0
+            z = 0
+            while i <u 512 do
+                mem64[dst + i * 8] = z
+                i += 1
+            end
+
+            z = VMM_HAS_PML4_0
+            if z ~= 0 then
+                addr @t1, vmm_kern_root_pa
+                src = mem64[t1]
+                src += t0
+                i = 256
+                while i <u 512 do
+                    t1 = mem64[src + i * 8]
+                    mem64[dst + i * 8] = t1
+                    i += 1
+                end
+            end
+            r0 = err.OK
+            ret
+        end
+
+    // vmm_ensure_user_table(arg0=tbl_pa, arg1=idx) -> ret0=child_pa (or 0 on OOM)
+    align 4
+    contract vmm_ensure_user_table
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
+        stack_max 48
+        stack_net 0
+    end
+    vmm_ensure_user_table:
+        do
+            let tbl_pa @ abi.arg0, idx @ abi.arg1
+            let s_tbl @ abi.s0, s_idx @ abi.s1, va @ abi.arg2, ent @ abi.ret0, m @ abi.t0, raw @ abi.arg3
+
+            movi @va, typ.GROUDON_HHDM_BASE
+            va += tbl_pa
+            raw = mem64[va + idx * 8]
+            m = raw
+            m &= 1
+            if m ~= 0 then
+                movi @m, VMM_ADDR_MASK
+                ent = raw
+                ent &= m
+                ret
+            end
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                s_tbl = tbl_pa
+                s_idx = idx
+                invoke vmm_alloc_pt_page
+                if ent ~= 0 then
+                    movi @va, typ.GROUDON_HHDM_BASE
+                    va += s_tbl
+                    m = ent
+                    m |= VMM_USER_TABLE
+                    mem64[va + s_idx * 8] = m
+                end
+            end
+            ret
+        end
+
+    // vmm_map_user_page(arg0=root_pa, arg1=va, arg2=pa, arg3=prot, cpu) -> ret0=OK or ERR_INVAL/ERR_OOM
+    // Strict W^X + user-canonical enforcement + nG=1 + PXN=1 + U/S on every level.
+    align 4
+    contract vmm_map_user_page
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 256
+        stack_net 0
+    end
+    vmm_map_user_page:
+        do
+            let in_root @ abi.arg0, in_va @ abi.arg1, in_pa @ abi.arg2, in_prot @ abi.arg3
+            let root @ abi.s0, va @ abi.s1, pa @ abi.s2, flg @ abi.s3, saved @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            t0 = in_va
+            t0 |= in_pa
+            t0 &= typ.PAGE_OFFSET_MASK
+            if t0 ~= 0 then
+                r0 = err.ERR_INVAL
+                ret
+            end
+            // Strict W^X check
+            t0 = in_prot
+            t0 &= mm.VM_PROT_WRITE | mm.VM_PROT_EXEC
+            if t0 == mm.VM_PROT_WRITE | mm.VM_PROT_EXEC then
+                r0 = err.ERR_INVAL
+                ret
+            end
+            if in_prot == 0 then
+                r0 = err.ERR_INVAL
+                ret
+            end
+            // Bounds: [USER_NULL_GUARD_END, USER_SPACE_END) or SYSPAGE_VA (RO only)
+            movi @t0, typ.USER_NULL_GUARD_END
+            if in_va <u t0 then
+                r0 = err.ERR_INVAL
+                ret
+            end
+            movi @t0, typ.SYSPAGE_VA
+            if in_va == t0 then
+                if in_prot ~= mm.VM_PROT_READ then
+                    r0 = err.ERR_INVAL
+                    ret
+                end
+            else
+                movi @t0, typ.USER_SPACE_END
+                if in_va >=u t0 then
+                    r0 = err.ERR_INVAL
+                    ret
+                end
+            end
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                root = in_root
+                va = in_va
+                pa = in_pa
+                if in_prot == mm.VM_PROT_READ | mm.VM_PROT_EXEC then
+                    movi @flg, VMM_USER_RX
+                elseif in_prot == mm.VM_PROT_READ | mm.VM_PROT_WRITE then
+                    movi @flg, VMM_USER_RW
+                else
+                    movi @flg, VMM_USER_RO
+                end
+
+                addr @a0, vmm_lock
+                a1 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_take
+                saved := r0
+
+                a0 := root
+                a1 = va
+                a1 >>= 39
+                a1 &= 0x1ff
+                invoke vmm_ensure_user_table
+                if r0 == 0 then
+                    r0 = err.ERR_OOM
+                    goto .u_rel
+                end
+                a0 := r0
+                a1 = va
+                a1 >>= 30
+                a1 &= 0x1ff
+                invoke vmm_ensure_user_table
+                if r0 == 0 then
+                    r0 = err.ERR_OOM
+                    goto .u_rel
+                end
+                a0 := r0
+                a1 = va
+                a1 >>= 21
+                a1 &= 0x1ff
+                invoke vmm_ensure_user_table
+                if r0 == 0 then
+                    r0 = err.ERR_OOM
+                    goto .u_rel
+                end
+                movi @t0, typ.GROUDON_HHDM_BASE
+                t0 += r0
+                t1 = va
+                t1 >>= 12
+                t1 &= 0x1ff
+                a2 = pa
+                a2 |= flg
+                mem64[t0 + t1 * 8] = a2
+                r0 = err.OK
+            .u_rel:
+                pa := r0
+                addr @a0, vmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_release
+                r0 := pa
+            end
+            ret
+        end
+
+    // vmm_unmap_user_page(arg0=root_pa, arg1=va, cpu) -> ret0=old_pa (0 if not mapped)
+    align 4
+    contract vmm_unmap_user_page
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 128
+        stack_net 0
+    end
+    vmm_unmap_user_page:
+        do
+            let in_root @ abi.arg0, in_va @ abi.arg1
+            let root @ abi.s0, va @ abi.s1, saved @ abi.s2, old_pa @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                root = in_root
+                va = in_va
+                old_pa = 0
+
+                addr @a0, vmm_lock
+                a1 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_take
+                saved := r0
+
+                movi @t0, typ.GROUDON_HHDM_BASE
+                t1 = root
+                t1 += t0
+                a0 = va
+                a0 >>= 39
+                a0 &= 0x1ff
+                a1 = mem64[t1 + a0 * 8]
+                a2 = a1
+                a2 &= 1
+                if a2 == 0 then
+                    goto .un_rel
+                end
+                movi @a2, VMM_ADDR_MASK
+                a1 &= a2
+                t1 = a1
+                t1 += t0
+                a0 = va
+                a0 >>= 30
+                a0 &= 0x1ff
+                a1 = mem64[t1 + a0 * 8]
+                a2 = a1
+                a2 &= 1
+                if a2 == 0 then
+                    goto .un_rel
+                end
+                movi @a2, VMM_ADDR_MASK
+                a1 &= a2
+                t1 = a1
+                t1 += t0
+                a0 = va
+                a0 >>= 21
+                a0 &= 0x1ff
+                a1 = mem64[t1 + a0 * 8]
+                a2 = a1
+                a2 &= 1
+                if a2 == 0 then
+                    goto .un_rel
+                end
+                movi @a2, VMM_ADDR_MASK
+                a1 &= a2
+                t1 = a1
+                t1 += t0
+                a0 = va
+                a0 >>= 12
+                a0 &= 0x1ff
+                a1 = mem64[t1 + a0 * 8]
+                a2 = a1
+                a2 &= 1
+                if a2 ~= 0 then
+                    movi @a2, VMM_ADDR_MASK
+                    old_pa = a1
+                    old_pa &= a2
+                    a2 = 0
+                    mem64[t1 + a0 * 8] = a2
+                    a0 := va
+                    invoke tlb.tlb_flush_page
+                end
+            .un_rel:
+                addr @a0, vmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_release
+                r0 := old_pa
+            end
+            ret
+        end
+
+    // vmm_hhdm_set_ro(arg0=pa, arg1=make_ro, cpu) -> ret0=OK(0)
+    // Downgrades HHDM alias of `pa` to RO+NX when sealing a VmObj for exec (make_ro=1),
+    // or restores RW+NX on teardown (make_ro=0). Caller triggers global TLB shootdown.
+    align 4
+    contract vmm_hhdm_set_ro
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 256
+        stack_net 0
+    end
+    vmm_hhdm_set_ro:
+        do
+            let in_pa @ abi.arg0, in_ro @ abi.arg1
+            let pa @ abi.s0, flg @ abi.s1, saved @ abi.s2, res @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                pa = in_pa
+                if in_ro ~= 0 then
+                    movi @flg, VMM_RO_NX_LEAF
+                else
+                    movi @flg, VMM_RW_NX_LEAF
+                end
+
+                addr @a0, vmm_lock
+                a1 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_take
+                saved := r0
+
+                addr @t0, vmm_kern_root_pa
+                a0 = mem64[t0]
+                movi @a1, typ.GROUDON_HHDM_BASE
+                a1 += pa
+                a2 := pa
+                a3 = typ.PAGE_SIZE
+                a4 := flg
+                invoke vmm_map_raw
+                res := r0
+                if res == err.OK then
+                    movi @a0, typ.GROUDON_HHDM_BASE
+                    a0 += pa
+                    invoke tlb.tlb_flush_page
+                end
+
+                addr @a0, vmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_VMSPACE
+                invoke lck.lock_release
+                r0 := res
             end
             ret
         end
