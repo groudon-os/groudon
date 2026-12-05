@@ -68,6 +68,16 @@ msg_m7_2:       byte "[KEEPER] PASS M7 2/4 ring_monotonic_index_and_midbatch_tai
 msg_m7_3:       byte "[KEEPER] PASS M7 3/4 smp_toctou_mutator_torture_4cpu\n", 0
 msg_m7_4:       byte "[KEEPER] PASS M7 4/4 spsc_ring_vs_submit_batch_2x_benchmark\n", 0
 msg_m7_all:     byte "[KEEPER] ALL M7 SPSC PORT RING + HYDRO PILOT CHECKS PASSED!\n", 0
+msg_k_online:   byte "[keeper] Groudon PID 1 online (single-Port supervisor)\n", 0
+msg_k_spawn:    byte "[keeper] starting shell in bounded 16 MiB Job\n", 0
+msg_k_crash:    byte "[keeper] shell crashed (fault); respawning...\n", 0
+msg_k_clean:    byte "[keeper] shell exited cleanly; powering off\n", 0
+msg_k_poff:     byte "[keeper] powering off\n", 0
+msg_k_st_pre:   byte "pid1=keeper shell=ready restarts=", 0
+msg_k_ok_rng:   byte "ok rng\n", 0
+msg_k_ok_blk:   byte "ok blk\n", 0
+msg_k_unavail:  byte "unavailable\n", 0
+msg_k_unknown:  byte "unknown verb (try: status, ask rng, ask blk, power off)\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0
 str_gfs_beta:   byte "beta.txt", 0
 str_gfs_bad1:   byte "/etc", 0
@@ -140,6 +150,16 @@ region bss, write, nobits, align=16
     m7_ring_ns: reserve u64
     m7_sq_ent:  reserve u8[ipc.IoSubmitEntry.SIZE]
     m7_mut_stk: reserve u8[4096]
+    // PID 1 supervisor (entry_arg == 0) state
+    k_restarts: reserve u64
+    k_job_h:    reserve u64
+    k_proc_h:   reserve u64
+    k_ctl_h:    reserve u64
+    k_msg_buf:  reserve u8[128]
+    k_rep_buf:  reserve u8[128]
+    k_gr_one:   reserve u8[st.HandleGrant.SIZE]
+    k_chan_desc: reserve u8[ipc.ChanMsgDesc.SIZE]
+    k_h_rx:     reserve u64[8]
 end
 
 region text, exec, align=16
@@ -293,6 +313,13 @@ _start:
         addr @a0, msg_boot
         invoke log_cstr
 
+        // If entry_arg == 0 (normal initrd boot, no --ktest flag), run PID 1 supervisor!
+        if r_a == 0 then
+            invoke run_pid1_supervisor
+            a0 = sc.SYS_PROC_EXIT
+            a1 = 0
+            invoke usys.u_syscall5
+        end
         // If entry_arg == 2 (--ktest=m5), jump to full M5 + B4 + Console suite!
         if r_a == 2 then
             invoke run_m5_suite
@@ -4782,6 +4809,373 @@ _start:
                 invoke log_cstr
                 addr @a0, msg_m7_all
                 invoke log_cstr
+            end
+            ret
+        end
+
+    // =========================================================================
+    // PID 1 Bare-Metal Supervisor (entry_arg == 0; Spec 12)
+    // Single-Port event loop: supervises shell.gex in a bounded 16 MiB Job,
+    // serves plain-English verbs over ChannelEnd (status, ask rng/blk, power off),
+    // inspects FaultRecord on crash and auto-respawns!
+    // =========================================================================
+    align 4
+    keeper_send_reply:
+        // arg0 = cstr_ptr, arg1 = optional handle to GRANT_MOVE (0 = none)
+        do
+            let s @ abi.s0, gh @ abi.s1, n @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                s = a0
+                gh = a1
+                n = 0
+                while n <u 120 do
+                    t0 = mem8[s + n]
+                    if t0 == 0 then
+                        break
+                    end
+                    n += 1
+                end
+                addr @t0, k_chan_desc
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = s
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = n:32
+                t1 = 0
+                mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
+                if gh ~= 0 then
+                    addr @a2, k_gr_one
+                    mem64[a2 + st.HandleGrant.src_handle] = gh
+                    mem32[a2 + st.HandleGrant.dst_slot] = t1:32
+                    movi @t1, typ.RIGHT_ALL
+                    mem32[a2 + st.HandleGrant.rights_mask] = t1:32
+                    t1 = st.GRANT_MOVE
+                    mem32[a2 + st.HandleGrant.flags] = t1:32
+                    t1 = 0
+                    mem32[a2 + st.HandleGrant.pad] = t1:32
+                    mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = a2
+                    t1 = 1
+                    mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                else
+                    mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                    mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                end
+                a0 = sc.SYS_CHAN_SEND
+                addr @t1, k_ctl_h
+                a1 = mem64[t1]
+                addr @a2, k_chan_desc
+                invoke usys.u_syscall5
+            end
+            ret
+        end
+
+    align 4
+    run_pid1_supervisor:
+        do
+            let pt_h @ abi.s0, r_b @ abi.s1, r_c @ abi.s2, r_d @ abi.s3, r_e @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                addr @a0, msg_k_online
+                invoke log_cstr
+
+                addr @t0, k_restarts
+                t1 = 0
+                mem64[t0] = t1
+
+                // Create keeper's single supervision Port!
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 16
+                a3 = 0
+                invoke usys.u_syscall5
+                pt_h := r0
+
+            .spawn_shell:
+                addr @a0, msg_k_spawn
+                invoke log_cstr
+
+                // 1. Bounded child Job (16 MiB memory quota)
+                a0 = sc.SYS_JOB_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 0
+                invoke usys.u_syscall5
+                addr @t0, k_job_h
+                mem64[t0] = r0
+
+                addr @t0, quota_buf
+                movi @t1, 16777216                      // 16 MiB
+                mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
+                t1 = 100
+                mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
+                t1 = 64
+                mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
+                t1 = 0
+                mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
+                mem64[t0 + st.JobQuotaDesc.flags] = t1
+                a0 = sc.SYS_JOB_SET_QUOTA
+                addr @t0, k_job_h
+                a1 = mem64[t0]
+                addr @a2, quota_buf
+                invoke usys.u_syscall5
+
+                // 2. Control ChannelEnd pair: [keeper_ctl, shell_ctl]
+                a0 = sc.SYS_CHAN_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 8
+                a3 = 0
+                addr @a4, m5_ends
+                invoke usys.u_syscall5
+                addr @t0, m5_ends
+                r_b = mem64[t0 + 0]                     // keeper_ctl
+                r_c = mem64[t0 + 8]                     // shell_ctl -> GRANT_MOVE to Slot 3!
+                addr @t0, k_ctl_h
+                mem64[t0] = r_b
+
+                // 3. Pre-wire HandleGrant[2]: Slot 3 = shell_ctl, Slot 4 = H_CONSOLE (full-duplex!)
+                addr @t0, grants_buf
+                mem64[t0 + st.HandleGrant.src_handle] = r_c
+                t1 = 3
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                t0 += st.HandleGrant.SIZE
+                movi @t1, H_CONSOLE
+                mem64[t0 + st.HandleGrant.src_handle] = t1
+                t1 = 4
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_WAIT | typ.RIGHT_DUP | typ.RIGHT_INSPECT
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = 0                                  // dup so keeper retains H_CONSOLE!
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                addr @t0, desc_buf
+                addr @t1, grants_buf
+                mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                t1 = 2
+                mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                t1 = 0
+                mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                movi @t1, 16384
+                mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+
+                a0 = sc.SYS_PROC_SPAWN
+                addr @t0, k_job_h
+                a1 = mem64[t0]
+                movi @a2, H_CHECK_IMG                   // Slot 3 = shell.gex!
+                addr @a3, desc_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .sup_exit
+                end
+                addr @t0, k_proc_h
+                mem64[t0] = r0
+
+                // Bind shell_proc (key=1) & keeper_ctl (key=2) onto keeper's single Port!
+                a0 = sc.SYS_PORT_BIND
+                a1 := pt_h
+                addr @t0, k_proc_h
+                a2 = mem64[t0]
+                a3 = ipc.SIG_PROC_TERMINATED
+                a4 = 1
+                a5 = 0
+                invoke usys.u_syscall5
+
+                a0 = sc.SYS_PORT_BIND
+                a1 := pt_h
+                addr @t0, k_ctl_h
+                a2 = mem64[t0]
+                a3 = ipc.SIG_READABLE
+                a4 = 2
+                a5 = 0
+                invoke usys.u_syscall5
+
+                // --- Single-Port Supervision Event Loop ---
+            .sup_loop:
+                a0 = sc.SYS_PORT_WAIT
+                a1 := pt_h
+                addr @a2, m5_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .sup_loop
+                end
+                addr @t0, m5_ev_buf
+                r_d = mem64[t0 + ipc.PortEvent.user_key]
+
+                if r_d == 2 then
+                    // Drain plain-English control messages on keeper_ctl!
+                .drain_ctl:
+                    addr @t0, k_chan_desc
+                    addr @t1, k_msg_buf
+                    mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
+                    t1 = 120
+                    mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                    addr @t1, k_h_rx
+                    mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                    t1 = 8
+                    mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                    t1 = 0
+                    mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
+                    mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
+
+                    a0 = sc.SYS_CHAN_RECV
+                    addr @t0, k_ctl_h
+                    a1 = mem64[t0]
+                    addr @a2, k_chan_desc
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        goto .sup_loop
+                    end
+                    // NUL-terminate received verb using actual byte count in r0!
+                    r_e := r0
+                    addr @t0, k_msg_buf
+                    t1 = 0
+                    mem8[t0 + r_e] = t1
+
+                    // Match first char: 's'=status, 'p'/'h'=power off/halt, 'a'=ask <rng|blk>
+                    t1 = mem8[t0 + 0]
+                    if t1 == 's' then
+                        // Build "pid1=keeper shell=ready restarts=<digit>\n"
+                        addr @a0, msg_k_st_pre
+                        addr @a1, k_rep_buf
+                        r_c = 0
+                        while r_c <u 64 do
+                            t1 = mem8[a0 + r_c]
+                            if t1 == 0 then
+                                break
+                            end
+                            mem8[a1 + r_c] = t1
+                            r_c += 1
+                        end
+                        addr @t0, k_restarts
+                        t1 = mem64[t0]
+                        t1 += '0'
+                        mem8[a1 + r_c] = t1
+                        r_c += 1
+                        t1 = 10
+                        mem8[a1 + r_c] = t1
+                        r_c += 1
+                        t1 = 0
+                        mem8[a1 + r_c] = t1
+                        addr @a0, k_rep_buf
+                        a1 = 0
+                        invoke keeper_send_reply
+                    elseif t1 == 'p' then
+                        addr @a0, msg_k_poff
+                        invoke log_cstr
+                        a0 = sc.SYS_JOB_KILL
+                        addr @t0, k_job_h
+                        a1 = mem64[t0]
+                        invoke usys.u_syscall5
+                        goto .sup_exit
+                    elseif t1 == 'h' then
+                        addr @a0, msg_k_poff
+                        invoke log_cstr
+                        a0 = sc.SYS_JOB_KILL
+                        addr @t0, k_job_h
+                        a1 = mem64[t0]
+                        invoke usys.u_syscall5
+                        goto .sup_exit
+                    elseif t1 == 'a' then
+                        // "ask rng" (byte[4]=='r') or "ask blk" (byte[4]=='b')
+                        t1 = mem8[t0 + 4]
+                        if t1 == 'r' then
+                            a0 = sc.SYS_DEV_OPEN
+                            a1 = devt.DEV_KIND_RNG
+                            a2 = 0
+                            invoke usys.u_syscall5
+                            if r1 == err.OK then
+                                addr @a0, msg_k_ok_rng
+                                a1 := r0
+                                invoke keeper_send_reply
+                            else
+                                addr @a0, msg_k_unavail
+                                a1 = 0
+                                invoke keeper_send_reply
+                            end
+                        elseif t1 == 'b' then
+                            a0 = sc.SYS_DEV_OPEN
+                            a1 = devt.DEV_KIND_BLK
+                            a2 = 0
+                            invoke usys.u_syscall5
+                            if r1 == err.OK then
+                                addr @a0, msg_k_ok_blk
+                                a1 := r0
+                                invoke keeper_send_reply
+                            else
+                                addr @a0, msg_k_unavail
+                                a1 = 0
+                                invoke keeper_send_reply
+                            end
+                        else
+                            addr @a0, msg_k_unknown
+                            a1 = 0
+                            invoke keeper_send_reply
+                        end
+                    else
+                        addr @a0, msg_k_unknown
+                        a1 = 0
+                        invoke keeper_send_reply
+                    end
+                    goto .drain_ctl
+                end
+
+                if r_d == 1 then
+                    // Shell exited or crashed — inspect immutable 64B FaultRecord!
+                    a0 = sc.SYS_PROC_FAULT_INFO
+                    addr @t0, k_proc_h
+                    a1 = mem64[t0]
+                    addr @a2, frec1_buf
+                    invoke usys.u_syscall5
+
+                    // Clean up old Job & handles before deciding exit vs respawn
+                    a0 = sc.SYS_JOB_KILL
+                    addr @t0, k_job_h
+                    a1 = mem64[t0]
+                    invoke usys.u_syscall5
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    addr @t0, k_ctl_h
+                    a1 = mem64[t0]
+                    invoke usys.u_syscall5
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    addr @t0, k_proc_h
+                    a1 = mem64[t0]
+                    invoke usys.u_syscall5
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    addr @t0, k_job_h
+                    a1 = mem64[t0]
+                    invoke usys.u_syscall5
+
+                    addr @t0, frec1_buf
+                    t1:32 = mem32[t0 + tt.FaultRecord.reason]
+                    if t1:32 == tt.FAULT_NONE then
+                        t1:32 = mem32[t0 + tt.FaultRecord.exit_status]
+                        if t1:32 == 0 then
+                            addr @a0, msg_k_clean
+                            invoke log_cstr
+                            goto .sup_exit
+                        end
+                    end
+                    addr @a0, msg_k_crash
+                    invoke log_cstr
+                    addr @t0, k_restarts
+                    t1 = mem64[t0]
+                    t1 += 1
+                    mem64[t0] = t1
+                    goto .spawn_shell
+                end
+                goto .sup_loop
+
+            .sup_exit:
             end
             ret
         end

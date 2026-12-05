@@ -101,6 +101,8 @@ str_m4check_gex:
     byte "m4_check.gex", 0
 str_netd_gex:
     byte "netd.gex", 0
+str_shell_gex:
+    byte "shell.gex", 0
 end
 
 region text
@@ -968,7 +970,11 @@ end
                 klen := r1
 
                 a0 = mem64[stack + frame.mode_s]
-                if a0 >=u 4 then
+                if a0 == 0 then
+                    addr @a0, str_shell_gex
+                elseif a0 == 4 then
+                    addr @a0, str_netd_gex
+                elseif a0 == 5 then
                     addr @a0, str_netd_gex
                 else
                     addr @a0, str_m4check_gex
@@ -1063,7 +1069,25 @@ end
                 suite := r0
 
                 if suite <s 0 then
-                    // Standard M0 heartbeat mode (no --ktest flag)
+                    // If an initrd is attached with no --ktest flag -> normal bare-metal OS boot to PID 1 keeper!
+                    t0 = mem64[boot + bi.GroudonBootInfo.initrd_size]
+                    if t0 ~= 0 then
+                        a0 := boot
+                        invoke dev.dev_init
+                        a0 := boot
+                        a1 = 0                          // mode 0 = interactive PID 1 keeper + shell.gex!
+                        invoke test_m4_ring3_keeper
+                        if r0 == err.OK then
+                            suite = typ.KTEST_EXIT_PASS
+                        else
+                            suite = typ.KTEST_EXIT_FAIL
+                        end
+                        invoke serial.drain
+                        a0 := suite
+                        a1 := bflags
+                        invoke plat.exit_vm
+                    end
+                    // Standard M0 heartbeat mode (no --ktest flag and no initrd)
                     addr @a0, msg_m0_ok
                     invoke serial.write_cstr
                     a0 = mem64[boot + bi.GroudonBootInfo.kernel_phys_base]

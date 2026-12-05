@@ -23,6 +23,8 @@ M4CHK_X64    := $(BUILD_DIR)/x64/m4_check.gex
 M4CHK_ARM64  := $(BUILD_DIR)/arm64/m4_check.gex
 NETD_X64     := $(BUILD_DIR)/x64/netd.gex
 NETD_ARM64   := $(BUILD_DIR)/arm64/netd.gex
+SHELL_X64    := $(BUILD_DIR)/x64/shell.gex
+SHELL_ARM64  := $(BUILD_DIR)/arm64/shell.gex
 INITRD_X64   := $(BUILD_DIR)/initrd-x64.img
 INITRD_ARM64 := $(BUILD_DIR)/initrd-arm64.img
 OVMF_CODE    ?= /usr/share/OVMF/OVMF_CODE_4M.fd
@@ -30,7 +32,7 @@ OVMF_VARS    ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 AAVMF_CODE   ?= /usr/share/AAVMF/AAVMF_CODE.fd
 AAVMF_VARS   ?= /usr/share/AAVMF/AAVMF_VARS.fd
 
-.PHONY: all kernel direct uefi user initrd check lint wx test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all kernel direct uefi user initrd check lint wx run test-console test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd
 
@@ -80,7 +82,7 @@ $(UEFI_ARM64): boot/uefi/aarch64.asm boot/uefi/uefi_common.asm boot/common/gex_l
 		-o $@ -m $(BUILD_DIR)/BOOTAA64.map -d $(BUILD_DIR)/BOOTAA64.d $<
 
 # ---- Ring-3/EL0 PIC GEX1 Userspace Binaries & GRD1 Initrd Archives ----
-user: $(KEEPER_X64) $(KEEPER_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETD_X64) $(NETD_ARM64)
+user: $(KEEPER_X64) $(KEEPER_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETD_X64) $(NETD_ARM64) $(SHELL_X64) $(SHELL_ARM64)
 
 $(KEEPER_X64): user/keeper/keeper.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
@@ -106,19 +108,29 @@ $(NETD_ARM64): user/netd/netd.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
+$(SHELL_X64): user/shell/shell.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/x64
+	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+
+$(SHELL_ARM64): user/shell/shell.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/arm64
+	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(KEEPER_X64) $(M4CHK_X64) $(NETD_X64) user/boot.plan tools/mkinitrd.py
+$(INITRD_X64): $(KEEPER_X64) $(M4CHK_X64) $(NETD_X64) $(SHELL_X64) user/boot.plan tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(KEEPER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETD_X64)
-	$(PYTHON) tools/mkinitrd.py -o $@ keeper.gex=$(KEEPER_X64) m4_check.gex=$(M4CHK_X64) netd.gex=$(NETD_X64) boot.plan=user/boot.plan
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SHELL_X64)
+	$(PYTHON) tools/mkinitrd.py -o $@ keeper.gex=$(KEEPER_X64) m4_check.gex=$(M4CHK_X64) netd.gex=$(NETD_X64) shell.gex=$(SHELL_X64) boot.plan=user/boot.plan
 
-$(INITRD_ARM64): $(KEEPER_ARM64) $(M4CHK_ARM64) $(NETD_ARM64) user/boot.plan tools/mkinitrd.py
+$(INITRD_ARM64): $(KEEPER_ARM64) $(M4CHK_ARM64) $(NETD_ARM64) $(SHELL_ARM64) user/boot.plan tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(KEEPER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETD_ARM64)
-	$(PYTHON) tools/mkinitrd.py -o $@ keeper.gex=$(KEEPER_ARM64) m4_check.gex=$(M4CHK_ARM64) netd.gex=$(NETD_ARM64) boot.plan=user/boot.plan
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SHELL_ARM64)
+	$(PYTHON) tools/mkinitrd.py -o $@ keeper.gex=$(KEEPER_ARM64) m4_check.gex=$(M4CHK_ARM64) netd.gex=$(NETD_ARM64) shell.gex=$(SHELL_ARM64) boot.plan=user/boot.plan
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -261,6 +273,21 @@ test-m7: check direct uefi initrd
 	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --uefi --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) \
 		--esp $(ESP_X64) --disk $(BUILD_DIR)/m7_disk.img --smp 4 --mem 256M --timeout 30 \
 		--expect "[KTEST-RESULT] PASS passed=8 failed=0"
+
+# ---- Interactive Console Groundwork (PID 1 keeper + event-driven serial Console + shell.gex) ----
+test-console: check direct initrd
+	$(PYTHON) tools/ci/test_console.py
+
+run: direct initrd
+	@truncate -s 4M $(BUILD_DIR)/groudon_disk.img
+	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M \
+		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
+		-drive if=none,id=gfs0,format=raw,file=$(BUILD_DIR)/groudon_disk.img,cache=writeback \
+		-device virtio-blk-pci,drive=gfs0,disable-legacy=on \
+		-object rng-random,id=rng0,filename=/dev/urandom \
+		-device virtio-rng-pci,rng=rng0,disable-legacy=on \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+		-serial mon:stdio -display none -no-reboot
 
 clean:
 	rm -rf $(BUILD_DIR)

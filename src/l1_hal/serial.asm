@@ -12,8 +12,10 @@ COM1_DEFAULT_PORT = 0x3f8
 PL011_DR_OFF      = 0x00
 PL011_FR_OFF      = 0x18
 PL011_FR_BUSY     = 0x08
+PL011_FR_RXFE     = 0x10
 PL011_FR_TXFF     = 0x20
 NS16550_LSR_OFF   = 0x05
+NS16550_LSR_DR    = 0x01
 NS16550_LSR_THRE  = 0x20
 NS16550_LSR_TEMT  = 0x40
 
@@ -198,6 +200,79 @@ region text
                 ret
             end
 
+            ret
+        end
+
+    // try_read_byte() -> (ret0=byte, ret1=1 if available else 0) — nonblocking dual-arch UART RX
+    align 4
+    contract try_read_byte
+        inputs    none
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.ret1, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    try_read_byte:
+        do
+            let r0 @ abi.ret0, r1 @ abi.ret1, base @ abi.arg2, ptr @ abi.t0
+
+            addr.near @ptr, uart_kind_cur
+            base:32 = mem32[ptr]
+            if base:32 == bi.UART_KIND_NONE then
+                goto .rx_none
+            end
+            addr.near @ptr, uart_base_cur
+            ptr = mem64[ptr]
+
+            if base:32 == bi.UART_KIND_NS16550_PIO then
+                if_arch x86
+                    mov rdx, @ptr
+                    add rdx, 5              // LSR (+5)
+                    xor eax, eax
+                    in al, dx
+                    test al, 0x01           // DR (Data Ready)
+                    jz .rx_none_x86
+                    mov rdx, @ptr
+                    xor eax, eax
+                    in al, dx
+                    mov edx, 1
+                    ret
+                .rx_none_x86:
+                    xor eax, eax
+                    xor edx, edx
+                    ret
+                elseif_arch aarch64
+                end
+            elseif base:32 == bi.UART_KIND_PL011 then
+                r0:32 = mem32[ptr + PL011_FR_OFF]
+                if_arch aarch64
+                    dmb oshld
+                elseif_arch x86
+                end
+                r0:32 &= PL011_FR_RXFE
+                if r0:32 == 0 then
+                    r0:32 = mem32[ptr + PL011_DR_OFF]
+                    r0 &= 0xff
+                    r1 = 1
+                    ret
+                end
+            elseif base:32 == bi.UART_KIND_NS16550_MMIO then
+                r0 = mem8[ptr + NS16550_LSR_OFF]
+                if_arch aarch64
+                    dmb oshld
+                elseif_arch x86
+                end
+                r0 &= NS16550_LSR_DR
+                if r0 ~= 0 then
+                    r0 = mem8[ptr]
+                    r1 = 1
+                    ret
+                end
+            end
+
+        .rx_none:
+            r0 = 0
+            r1 = 0
             ret
         end
 

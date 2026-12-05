@@ -110,6 +110,9 @@ region bss, nobits, align=16
     spawn_desc_buf:     reserve u8[st.ProcSpawnDesc.SIZE]
     spawn_grants_buf:   reserve u8[64 * st.HandleGrant.SIZE]
     stream_tmp_buf:     reserve u8[256]
+    console_rx_buf:     reserve u8[256]
+    console_rx_head:    reserve u32
+    console_rx_tail:    reserve u32
 end
 
 region text
@@ -2660,12 +2663,12 @@ end
                 invoke lck.lock_take
                 saved := r0
 
-                // Slot 4: Early Console Stream handle (OBJ_STREAM, CONSOLE_STREAM_IDX)
+                // Slot 4: Full-Duplex Console ByteStream handle (OBJ_BYTE_STREAM, CONSOLE_STREAM_IDX)
                 a0 = 1
                 a1 = 4
                 a2 = typ.OBJ_BYTE_STREAM
                 a3 = CONSOLE_STREAM_IDX
-                movi @a4, typ.RIGHT_WRITE | typ.RIGHT_DUP | typ.RIGHT_TRANSFER | typ.RIGHT_INSPECT
+                movi @a4, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_WAIT | typ.RIGHT_DUP | typ.RIGHT_TRANSFER | typ.RIGHT_INSPECT
                 invoke core_handle_alloc_at_locked
 
                 // Slot 3: Sealed VmObj holding child GEX binary (if provided)
@@ -5224,6 +5227,54 @@ end
             ret
         end
 
+    // core_console_poll_rx_ipc_locked(cpu) — caller holds ipc_lock(5); drains hardware UART RX into console_rx_buf & signals SIG_READABLE!
+    align 4
+    contract core_console_poll_rx_ipc_locked
+        inputs    cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 256
+        stack_net 0
+    end
+    core_console_poll_rx_ipc_locked:
+        do
+            let got @ abi.s0, bch @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                got = 0
+            .rx_drain:
+                invoke serial.try_read_byte
+                if r1 == 0 then
+                    goto .rx_done
+                end
+                bch := r0
+                addr @t0, console_rx_head
+                a0:32 = mem32[t0]
+                addr @t1, console_rx_tail
+                a1:32 = mem32[t1]
+                a2 = a0
+                a2 -= a1
+                if a2 <u 256 then
+                    a1 = a0
+                    a1 &= 255
+                    addr @t1, console_rx_buf
+                    mem8[t1 + a1] = bch
+                    a0:32 += 1
+                    mem32[t0] = a0:32
+                    got = 1
+                end
+                goto .rx_drain
+            .rx_done:
+                if got ~= 0 then
+                    a0 = typ.OBJ_BYTE_STREAM
+                    a1 = CONSOLE_STREAM_IDX
+                    a2 = ipc.SIG_READABLE
+                    invoke core_port_notify_ipc_locked
+                end
+            end
+            ret
+        end
+
     // core_port_notify_ipc_locked(arg0=target_kind, arg1=target_idx, arg2=sig_mask, cpu) — caller holds ipc_lock(5)
     align 4
     contract core_port_notify_ipc_locked
@@ -6109,7 +6160,17 @@ end
                         end
                     end
                 elseif tk == typ.OBJ_BYTE_STREAM then
-                    if tidx >=u 2 then
+                    if tidx == CONSOLE_STREAM_IDX then
+                        invoke core_console_poll_rx_ipc_locked
+                        a2 = ipc.SIG_WRITABLE
+                        addr @t0, console_rx_head
+                        a0:32 = mem32[t0]
+                        addr @t0, console_rx_tail
+                        a1:32 = mem32[t0]
+                        if a0:32 ~= a1:32 then
+                            a2 |= ipc.SIG_READABLE
+                        end
+                    elseif tidx >=u 2 then
                         t0 = tidx
                         movi @t1, ipc.StreamEndRec.SIZE
                         t0 *= t1
@@ -8207,7 +8268,16 @@ end
                     addr_stack @a0, frame.sbuf
                     t0 = 0
                     mem8[a0 + ulen] = t0
+                    addr @a0, ipc_lock
+                    a1 = lt.LOCK_RANK_PORT
+                    invoke lck.lock_take
+                    saved := r0
+                    addr_stack @a0, frame.sbuf
                     invoke serial.write_cstr
+                    addr @a0, ipc_lock
+                    a1 := saved
+                    a2 = lt.LOCK_RANK_PORT
+                    invoke lck.lock_release
                     r0 := ulen
                     r1 = err.OK
                     goto .done
@@ -8359,7 +8429,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 352
+        stack_max 448
         stack_net 0
     end
     core_sys_stream_read:
@@ -8398,6 +8468,61 @@ end
                 if t0 ~= err.OK then
                     r0 = 0
                     r1 := t0
+                    goto .done
+                end
+                if idx == CONSOLE_STREAM_IDX then
+                    if ulen == 0 then
+                        r0 = 0
+                        r1 = err.OK
+                        goto .done
+                    end
+                    if ulen >u 256 then
+                        ulen = 256
+                    end
+                    addr @a0, ipc_lock
+                    a1 = lt.LOCK_RANK_PORT
+                    invoke lck.lock_take
+                    saved := r0
+                    invoke core_console_poll_rx_ipc_locked
+                    addr @t0, console_rx_head
+                    a0:32 = mem32[t0]
+                    addr @t0, console_rx_tail
+                    a1:32 = mem32[t0]
+                    rd = 0
+                    while a1:32 ~= a0:32 do
+                        if rd >=u ulen then
+                            break
+                        end
+                        a2 = a1
+                        a2 &= 255
+                        addr @t1, console_rx_buf
+                        t1 = mem8[t1 + a2]
+                        addr @a3, stream_tmp_buf
+                        mem8[a3 + rd] = t1
+                        a1:32 += 1
+                        rd += 1
+                    end
+                    mem32[t0] = a1:32
+                    addr @a0, ipc_lock
+                    a1 := saved
+                    a2 = lt.LOCK_RANK_PORT
+                    invoke lck.lock_release
+                    if rd == 0 then
+                        r0 = 0
+                        r1 = err.ERR_AGAIN
+                        goto .done
+                    end
+                    a0 := ubuf
+                    addr @a1, stream_tmp_buf
+                    a2 := rd
+                    invoke uacc.copy_to_user
+                    if r0 ~= err.OK then
+                        r0 = 0
+                        r1 = err.ERR_FAULT
+                    else
+                        r0 := rd
+                        r1 = err.OK
+                    end
                     goto .done
                 end
                 if idx <u 2 then
@@ -8765,9 +8890,19 @@ end
     end
     core_call_dev_poll:
         do
-            let t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, align 16
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, locals(sv: u64), align 16
                 invoke core_drain_dev_teardowns
+                // Poll hardware UART RX under ipc_lock(5) so Port waiters on H_CONSOLE wake promptly!
+                addr @a0, ipc_lock
+                a1 = lt.LOCK_RANK_PORT
+                invoke lck.lock_take
+                mem64[stack + frame.sv] = r0
+                invoke core_console_poll_rx_ipc_locked
+                addr @a0, ipc_lock
+                a1 = mem64[stack + frame.sv]
+                a2 = lt.LOCK_RANK_PORT
+                invoke lck.lock_release
                 addr @t0, dev_cb_ptr
                 t1 = mem64[t0]
                 if t1 ~= 0 then
