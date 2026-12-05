@@ -20,7 +20,7 @@ FOREGROUND_ROOTS = {
     "aapcs64": ("kmain_mod.kmain_init", "ktest_mod.ktest_main", "smp_core.ap_entry_high"),
 }
 IRQ_TRAP_ROOTS = {
-    "sysv_x64": ("traps.x64_trap_common",),
+    "sysv_x64": ("traps.x64_trap_common", "traps.x64_syscall_entry"),
     "aapcs64": ("traps.a64_vec_spx_sync", "traps.a64_vec_spx_irq"),
 }
 

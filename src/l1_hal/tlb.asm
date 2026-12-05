@@ -114,4 +114,62 @@ region text
             end
             ret
         end
+
+    // tlb_switch_user_root(arg0=root_pa, arg1=asid) — activate user VmSpace (CR3 on x64, TTBR0_EL1 + EPD0=0 on arm64)
+    // Pass root_pa == 0 on aarch64 to disable TTBR0 walks (EPD0 = 1) for kernel-only / idle threads.
+    align 4
+    contract tlb_switch_user_root
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    tlb_switch_user_root:
+        do
+            if_arch x86
+                mov cr3, rdi
+            elseif_arch aarch64
+                cbz x0, .dis_u
+                lsl x9, x1, 48
+                orr x9, x9, x0
+                dsb ishst
+                msr ttbr0_el1, x9
+                mrs x9, tcr_el1
+                bic x9, x9, (1 << 7)                    // EPD0 = 0 (enable TTBR0 user walks)
+                msr tcr_el1, x9
+                isb
+                ret
+            .dis_u:
+                mrs x9, tcr_el1
+                orr x9, x9, (1 << 7)                    // EPD0 = 1 (disable TTBR0 walks)
+                msr tcr_el1, x9
+                isb
+            end
+            ret
+        end
+
+    // tlb_flush_user_asid(arg0=asid) — invalidate all user TLB entries for ASID (arm64) / reload CR3 (x64)
+    align 4
+    contract tlb_flush_user_asid
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    tlb_flush_user_asid:
+        do
+            if_arch x86
+                mov r10, cr3
+                mov cr3, r10
+            elseif_arch aarch64
+                dsb ishst
+                lsl x9, x0, 48
+                tlbi aside1is, x9
+                dsb ish
+                isb
+            end
+            ret
+        end
 end

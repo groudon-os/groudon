@@ -254,6 +254,181 @@ region text
             ret
         end
 
+    // timer_arm_oneshot_ns(arg0=ns) — nanosecond-granular local one-shot timer (min 1 tick, never 0)
+    align 4
+    contract timer_arm_oneshot_ns
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.ret1, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    timer_arm_oneshot_ns:
+        do
+            let ns @ abi.arg0, tpm @ abi.arg1, base @ abi.arg2, tmp @ abi.t0
+            addr @base, timer_ticks_per_ms
+            tpm = mem64[base]
+            if_arch x86
+                // ticks = (ns * ticks_per_ms + 999_999) / 1_000_000 (clamped >= 1, <= 0xFFFFFFFF)
+                mov rax, @ns
+                mul @tpm
+                add rax, 999999
+                adc rdx, 0
+                mov @tmp, 1000000
+                div @tmp
+                test rax, rax
+                jnz .x64_ns_nz
+                mov eax, 1
+            .x64_ns_nz:
+                mov @tmp, 0xffffffff
+                cmp rax, @tmp
+                jbe .x64_ns_ok
+                mov rax, @tmp
+            .x64_ns_ok:
+                lea @base, [rel timer_ctrl_va]
+                mov @base, qword [@base]
+                mov dword [@base + 0x380], eax
+            elseif_arch aarch64
+                // ticks = (ns * ticks_per_ms + 999_999) / 1_000_000 (minimum 1)
+                mul x9, @ns, @tpm
+                movz x10, 0x423f
+                movk x10, 0x000f, lsl 16                // 999_999
+                add x9, x9, x10
+                add x10, x10, 1                         // 1_000_000
+                udiv x9, x9, x10
+                cbnz x9, .a64_ns_nz
+                mov x9, 1
+            .a64_ns_nz:
+                isb
+                mrs @tmp, cntvct_el0
+                add @tmp, @tmp, x9
+                msr cntv_cval_el0, @tmp
+                mov @tmp, 1
+                msr cntv_ctl_el0, @tmp
+                isb
+            end
+            ret
+        end
+
+    // timer_calibrate_syspage(arg0=out_cal_u64x4) -> ret0=flags (SYSPAGE_CLOCK_USERSPACE_SAFE or 0)
+    // Writes [tsc_or_cnt_base, mono_base_ns, clock_mult, clock_shift] to out_cal_u64x4 (4 u64s).
+    align 4
+    contract timer_calibrate_syspage
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 32
+        stack_net 0
+    end
+    timer_calibrate_syspage:
+        do
+            let out @ abi.arg0
+            if_arch x86
+                push rbx
+                mov r8, @out
+                // Check Invariant TSC (CPUID 0x80000007 EDX bit 8)
+                mov eax, 0x80000000
+                cpuid
+                cmp eax, 0x80000007
+                jb .x64_cal_no
+                mov eax, 0x80000007
+                cpuid
+                test edx, (1 << 8)
+                jz .x64_cal_no
+
+                // Calibrate TSC over 2 ms using HPET
+                lea r9, [rel timer_aux_va]
+                mov r9, qword [r9]
+                lea r10, [rel hpet_ns_per_tick]
+                mov r10, qword [r10]
+                mov r11, qword [r9 + 0xf0]              // hpet_start
+                lfence
+                rdtsc
+                shl rdx, 32
+                or rax, rdx
+                mov rbx, rax                            // tsc_start
+                // Target = hpet_start + (2_000_000 / hpet_ns_per_tick)
+                mov eax, 2000000
+                xor edx, edx
+                div r10
+                add rax, r11
+                mov rcx, rax                            // hpet_target
+            .x64_cal_wait:
+                mov rsi, qword [r9 + 0xf0]
+                cmp rsi, rcx
+                jb .x64_cal_wait
+                lfence
+                rdtsc
+                shl rdx, 32
+                or rax, rdx
+                sub rax, rbx                            // dtsc
+                test rax, rax
+                jz .x64_cal_no
+                sub rsi, r11
+                imul rsi, r10                           // dns = dhpet * ns_per_tick
+                // mult = (dns << 24) / dtsc, shift = 24
+                mov rcx, rax
+                mov rax, rsi
+                mov rdx, rsi
+                shl rax, 24
+                shr rdx, 40
+                div rcx
+                mov rbx, rax                            // save clock_mult in rbx
+                // Record snapshot at end of calibration
+                mov r11, qword [r9 + 0xf0]
+                imul r11, r10                           // mono_base_ns
+                lfence
+                rdtsc
+                shl rdx, 32
+                or rax, rdx
+                mov qword [r8 + 0], rax                 // tsc_base
+                mov qword [r8 + 8], r11                 // mono_base_ns
+                mov qword [r8 + 16], rbx                // clock_mult
+                mov qword [r8 + 24], 24                 // clock_shift
+                pop rbx
+                mov eax, 1                              // SYSPAGE_CLOCK_USERSPACE_SAFE
+                ret
+            .x64_cal_no:
+                pop rbx
+                xor eax, eax
+                ret
+            elseif_arch aarch64
+                // Enable EL0 virtual counter access (CNTKCTL_EL1.EL0VCTEN = bit 1)
+                mrs x9, cntkctl_el1
+                orr x9, x9, 2
+                msr cntkctl_el1, x9
+                isb
+                mrs x1, cntfrq_el0
+                cbz x1, .a64_cal_no
+                // mult = (1_000_000_000 << 24) / cntfrq_el0, shift = 24
+                movz x2, 0xca00
+                movk x2, 0x3b9a, lsl 16                 // 1_000_000_000
+                lsl x2, x2, 24
+                udiv x3, x2, x1                         // clock_mult
+                isb
+                mrs x4, cntvct_el0                      // cnt_base
+                // mono_base_ns = (cnt_base / freq) * 1e9 + ((cnt_base % freq) * 1e9) / freq
+                udiv x5, x4, x1
+                msub x9, x5, x1, x4
+                movz x10, 0xca00
+                movk x10, 0x3b9a, lsl 16
+                mul x5, x5, x10
+                mul x9, x9, x10
+                udiv x9, x9, x1
+                add x5, x5, x9
+                str x4, [x0, 0]                         // cnt_base
+                str x5, [x0, 8]                         // mono_base_ns
+                str x3, [x0, 16]                        // clock_mult
+                mov x9, 24
+                str x9, [x0, 24]                        // clock_shift
+                mov x0, 1                               // SYSPAGE_CLOCK_USERSPACE_SAFE
+                ret
+            .a64_cal_no:
+                mov x0, 0
+                ret
+            end
+        end
+
     // timer_wait_irq() — put CPU in low-power halt until next interrupt fires
     align 4
     contract timer_wait_irq

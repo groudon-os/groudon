@@ -4,6 +4,7 @@
 import "l0/types.asm" as typ
 import "l0/trap_types.asm" as tt
 import "l0/lock_types.asm" as lt
+import "l0/sys_types.asm" as st
 
 if_arch x86
     bits 64
@@ -17,6 +18,7 @@ region bss, nobits, align=16
     last_fault_pc:   reserve u64
     timer_eoi_va:    reserve u64
     tlb_req_ptr:     reserve u64
+    trap_cb_ptr:     reserve u64
 if_arch x86
     idt_table:       reserve u8[256 * 16]
     idtr_kern:       reserve u8[16]
@@ -24,6 +26,61 @@ end
 end
 
 region text
+    // traps_set_callbacks(arg0=cb_tbl_ptr) — register verified L3/L5 TrapCallbacks table
+    align 4
+    contract traps_set_callbacks
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg1
+        stack_max 0
+        stack_net 0
+    end
+    traps_set_callbacks:
+        do
+            let ptr @ abi.arg0, p @ abi.arg1
+            addr @p, trap_cb_ptr
+            mem64[p] = ptr
+            ret
+        end
+
+    // traps_init_syscall() — program IA32_EFER.SCE, STAR, LSTAR, FMASK on x86_64 (no-op on arm64)
+    // Must be called on BSP and every AP before entering Ring 3.
+    align 4
+    contract traps_init_syscall
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, flags
+        stack_max 0
+        stack_net 0
+    end
+    traps_init_syscall:
+        do
+            if_arch x86
+                // Enable IA32_EFER.SCE (bit 0) preserving NXE (bit 11) and LME (bit 8)
+                mov ecx, 0xc0000080
+                rdmsr
+                or eax, 1
+                wrmsr
+                // IA32_STAR: [63:48]=0x10 (sysretq SS=0x1B, CS=0x23), [47:32]=0x08 (syscall CS=0x08, SS=0x10)
+                mov ecx, 0xc0000081
+                xor eax, eax
+                mov edx, 0x00100008
+                wrmsr
+                // IA32_LSTAR = x64_syscall_entry
+                mov ecx, 0xc0000082
+                lea rax, [rel x64_syscall_entry]
+                mov rdx, rax
+                shr rdx, 32
+                wrmsr
+                // IA32_FMASK: clear IF|DF|TF|AC|NT|IOPL (0x47700)
+                mov ecx, 0xc0000084
+                mov eax, 0x00047700
+                xor edx, edx
+                wrmsr
+            elseif_arch aarch64
+            end
+            ret
+        end
     // traps_set_timer_eoi_va(arg0=lapic_base_va) — configure x86_64 LAPIC MMIO base for EOI
     align 4
     contract traps_set_timer_eoi_va
@@ -105,8 +162,8 @@ region text
     contract trap_dispatch
         inputs    abi.arg0, cpu
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 96
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 768
         stack_net 0
     end
     trap_dispatch:
@@ -135,6 +192,7 @@ region text
                     cmp @t0, tt.VEC_TIMER_X64
                     jne .x64_chk_tlb
                     inc qword [@cpu + tt.CpuLocal.tick_count]
+                    inc dword [@cpu + tt.CpuLocal.need_resched]
                     jmp .x64_irq_eoi
                 .x64_chk_tlb:
                     cmp @t0, tt.VEC_TLB_SHOOTDOWN_X64
@@ -157,6 +215,15 @@ region text
                     dec @mid
                     jmp .x64_tlb_pg
                 .x64_tlb_all:
+                    mov @pc, cr4
+                    test @pc, 0x80
+                    jz .x64_tlb_cr3
+                    mov @mid, @pc
+                    and @mid, ~0x80
+                    mov cr4, @mid
+                    mov cr4, @pc
+                    jmp .x64_tlb_ack
+                .x64_tlb_cr3:
                     mov @pc, cr3
                     mov cr3, @pc
                 .x64_tlb_ack:
@@ -164,12 +231,13 @@ region text
                     jmp .x64_irq_eoi
                 .x64_chk_resched:
                     cmp @t0, tt.VEC_RESCHED_X64
+                    je .x64_mark_resched
+                    cmp @t0, tt.VEC_PROC_HALT_X64
                     jne .x64_chk_halt
+                .x64_mark_resched:
                     inc dword [@cpu + tt.CpuLocal.need_resched]
                     jmp .x64_irq_eoi
                 .x64_chk_halt:
-                    cmp @t0, tt.VEC_PROC_HALT_X64
-                    je .x64_do_halt
                     cmp @t0, tt.VEC_PANIC_HALT_X64
                     jne .x64_irq_eoi
                 .x64_do_halt:
@@ -198,6 +266,9 @@ region text
                     ldr @t1, [@cpu, tt.CpuLocal.tick_count]
                     add @t1, @t1, 1
                     str @t1, [@cpu, tt.CpuLocal.tick_count]
+                    ldr @t1:32, [@cpu, tt.CpuLocal.need_resched]
+                    add @t1:32, @t1:32, 1
+                    str @t1:32, [@cpu, tt.CpuLocal.need_resched]
                     // Mask virtual timer PPI before EOI to prevent IRQ storm
                     mov @t1, 3
                     msr cntv_ctl_el0, @t1
@@ -217,14 +288,15 @@ region text
                     b .a64_irq_eoi
                 .a64_chk_resched:
                     cmp @t0:32, tt.SGI_RESCHED_A64
+                    b.eq .a64_mark_resched
+                    cmp @t0:32, tt.SGI_PROC_HALT_A64
                     b.ne .a64_chk_halt
+                .a64_mark_resched:
                     ldr @t1:32, [@cpu, tt.CpuLocal.need_resched]
                     add @t1:32, @t1:32, 1
                     str @t1:32, [@cpu, tt.CpuLocal.need_resched]
                     b .a64_irq_eoi
                 .a64_chk_halt:
-                    cmp @t0:32, tt.SGI_PROC_HALT_A64
-                    b.eq .a64_do_halt
                     cmp @t0:32, tt.SGI_PANIC_HALT_A64
                     b.ne .a64_irq_eoi
                 .a64_do_halt:
@@ -243,10 +315,138 @@ region text
                 t1:32 = mem32[cpu + tt.CpuLocal.irq_depth]
                 t1:32 -= 1
                 mem32[cpu + tt.CpuLocal.irq_depth] = t1:32
+
+                // Post-EOI safe preemption check (only when preempt_count == 0 and need_resched != 0)
+                t1:32 = mem32[cpu + tt.CpuLocal.preempt_count]
+                if t1:32 == 0 then
+                    t1:32 = mem32[cpu + tt.CpuLocal.need_resched]
+                    if t1:32 ~= 0 then
+                        addr @tbl, trap_cb_ptr
+                        tbl = mem64[tbl]
+                        if tbl ~= 0 then
+                            t0 = mem64[tbl + st.TrapCallbacks.on_sched_tick]
+                            if t0 ~= 0 then
+                                if_arch x86
+                                    push rbp
+                                    call @t0 // advise:contract st.cb_sched_tick_fn
+                                    pop rbp
+                                elseif_arch aarch64
+                                    stp x29, x30, [sp, -16]!
+                                    blr @t0 // advise:contract st.cb_sched_tick_fn
+                                    ldp x29, x30, [sp], 16
+                                end
+                            end
+                        end
+                    end
+                end
                 ret
             end
 
-            // Synchronous exception: extract fault PC & fault address
+            // Check for user-mode (Ring 3 / EL0) synchronous exception -> route to on_user_fault callback!
+            t0 = 0
+            if_arch x86
+                mov @t1, qword [@tf + tt.TrapFrameX64.cs]
+                and @t1, 3
+                cmp @t1, 3
+                jne .not_user_exc
+                mov @t0, 1
+            .not_user_exc:
+            elseif_arch aarch64
+                ldr @t1, [@tf, tt.TrapFrameArm64.spsr_el1]
+                and @t1, @t1, 0xf
+                cbnz @t1, .not_user_exc
+                mov @t0, 1
+            .not_user_exc:
+            end
+            if t0 ~= 0 then
+                addr @tbl, trap_cb_ptr
+                tbl = mem64[tbl]
+                if tbl ~= 0 then
+                    t1 = mem64[tbl + st.TrapCallbacks.on_user_fault]
+                    if t1 ~= 0 then
+                        if_arch x86
+                            // Translate x86_64 vector -> FaultRecord.reason
+                            mov r9, @tf
+                            mov rax, qword [r9 + tt.TrapFrameX64.vector]
+                            mov rdi, tt.FAULT_GENERAL
+                            cmp rax, 14
+                            jne .u_not_pf
+                            mov rdi, tt.FAULT_PAGE_UNMAPPED
+                            test qword [r9 + tt.TrapFrameX64.err_code], 1
+                            jz .u_got_reason
+                            mov rdi, tt.FAULT_PAGE_PERM
+                            jmp .u_got_reason
+                        .u_not_pf:
+                            cmp rax, 6
+                            jne .u_not_ud
+                            mov rdi, tt.FAULT_ILLEGAL_INSN
+                            jmp .u_got_reason
+                        .u_not_ud:
+                            cmp rax, 0
+                            je .u_arith
+                            cmp rax, 19
+                            jne .u_not_ar
+                        .u_arith:
+                            mov rdi, tt.FAULT_ARITH
+                            jmp .u_got_reason
+                        .u_not_ar:
+                            cmp rax, 17
+                            jne .u_got_reason
+                            mov rdi, tt.FAULT_ALIGN
+                        .u_got_reason:
+                            mov rsi, qword [r9 + tt.TrapFrameX64.cr2]
+                            mov rdx, qword [r9 + tt.TrapFrameX64.rip]
+                            mov rcx, qword [r9 + tt.TrapFrameX64.rsp]
+                            mov r8, rax
+                            shl r8, 32
+                            or r8, qword [r9 + tt.TrapFrameX64.err_code]
+                            push rbp
+                            call @t1 // advise:contract st.cb_user_fault_fn
+                            pop rbp
+                            ret
+                        elseif_arch aarch64
+                            mov x5, @tf
+                            ldr x4, [x5, tt.TrapFrameArm64.esr_el1]
+                            lsr x9, x4, 26
+                            mov x0, tt.FAULT_GENERAL
+                            cmp x9, 0x24                    // Data Abort from EL0
+                            b.eq .a64_u_abrt
+                            cmp x9, 0x20                    // Insn Abort from EL0
+                            b.ne .a64_u_not_ab
+                        .a64_u_abrt:
+                            and x9, x4, 0x3f
+                            and x9, x9, 0x3c
+                            mov x0, tt.FAULT_PAGE_UNMAPPED
+                            cmp x9, 0x0c                    // Permission fault (0x0c..0x0f)
+                            b.ne .a64_u_got
+                            mov x0, tt.FAULT_PAGE_PERM
+                            b .a64_u_got
+                        .a64_u_not_ab:
+                            cmp x9, 0x00
+                            b.ne .a64_u_not_ill
+                            mov x0, tt.FAULT_ILLEGAL_INSN
+                            b .a64_u_got
+                        .a64_u_not_ill:
+                            cmp x9, 0x22
+                            b.eq .a64_u_al
+                            cmp x9, 0x26
+                            b.ne .a64_u_got
+                        .a64_u_al:
+                            mov x0, tt.FAULT_ALIGN
+                        .a64_u_got:
+                            ldr x1, [x5, tt.TrapFrameArm64.far_el1]
+                            ldr x2, [x5, tt.TrapFrameArm64.elr_el1]
+                            ldr x3, [x5, tt.TrapFrameArm64.sp_el0]
+                            stp x29, x30, [sp, -16]!
+                            blr @t1 // advise:contract st.cb_user_fault_fn
+                            ldp x29, x30, [sp], 16
+                            ret
+                        end
+                    end
+                end
+            end
+
+            // Synchronous kernel exception: extract fault PC & fault address
             if_arch x86
                 mov @pc, qword [@tf + tt.TrapFrameX64.rip]
                 mov @r0, qword [@tf + tt.TrapFrameX64.cr2]
@@ -325,8 +525,8 @@ if_arch x86
     contract x64_trap_common
         inputs    none
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, cpu, flags
-        stack_max 352
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, flags
+        stack_max 1024
         stack_net -24
         naked
     end
@@ -388,11 +588,178 @@ if_arch x86
     .no_swap_out:
         iretq
 
+    // ---- x86_64 SYSCALL / SYSRETQ Fast Path ----
+    // Entry: rax=sys_num, rdi/rsi/rdx/r10/r8/r9=arg0..5, rcx=user RIP, r11=user RFLAGS, IF=0 (FMASK)
+    align 16
+    contract x64_syscall_entry
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, flags
+        stack_max 1536
+        stack_net 0
+        naked
+    end
+    x64_syscall_entry:
+        swapgs
+        mov qword [gs:tt.CpuLocal.scratch_rsp], rsp     // save user RSP
+        mov rsp, qword [gs:tt.CpuLocal.kstack_top] // advise:stack-reset
+
+        // Build complete 192-byte TrapFrameX64 on thread kernel stack (16B aligned)
+        push 0x1b                                       // ss (udata64 | 3)
+        push qword [gs:tt.CpuLocal.scratch_rsp]         // user rsp (safely saved per-thread!)
+        push r11                                        // user rflags
+        push 0x23                                       // cs (ucode64 | 3)
+        push rcx                                        // user rip
+        push 0                                          // err_code
+        push 0x100                                      // vector = 0x100 (syscall)
+        push tt.TRAP_KIND_SYSCALL                       // flags
+        push 0                                          // cr2
+        push rdi
+        push rsi
+        push rdx
+        push rcx
+        push rax
+        push r8
+        push r9
+        push r10
+        push r11
+        push rbx
+        push rbp
+        push r12
+        push r13
+        push r14
+        push r15
+
+        // Mandatory reload of pinned r15 = &CpuLocal[cpu_id]; enable IRQs during syscall handling
+        mov r15, qword [gs:tt.CpuLocal.self_va] // advise:ignore pin-clobber
+        inc qword [r15 + tt.CpuLocal.syscall_count]
+        sti
+
+        // Dispatch via verified callback on_syscall(arg0=sys_num, arg1=tf_ptr, cpu) -> (ret0, ret1)
+        lea r11, [rel trap_cb_ptr]
+        mov r11, qword [r11]
+        test r11, r11
+        jz .x64_sys_nosys
+        mov r11, qword [r11 + st.TrapCallbacks.on_syscall]
+        test r11, r11
+        jz .x64_sys_nosys
+        mov rdi, qword [rsp + tt.TrapFrameX64.rax]
+        mov rsi, rsp
+        call r11 // advise:contract st.cb_syscall_fn
+        mov qword [rsp + tt.TrapFrameX64.rax], rax
+        mov qword [rsp + tt.TrapFrameX64.rdx], rdx
+        jmp .x64_sys_exit
+
+    .x64_sys_nosys:
+        xor eax, eax
+        mov qword [rsp + tt.TrapFrameX64.rax], rax
+        mov rax, -16                                    // ERR_UNSUPPORTED
+        mov qword [rsp + tt.TrapFrameX64.rdx], rax
+
+    .x64_sys_exit:
+        cli
+        // Check deferred reschedule before returning to Ring 3
+        cmp dword [r15 + tt.CpuLocal.need_resched], 0
+        je .x64_sys_canon
+        lea r11, [rel trap_cb_ptr]
+        mov r11, qword [r11]
+        test r11, r11
+        jz .x64_sys_canon
+        mov r11, qword [r11 + st.TrapCallbacks.on_resched]
+        test r11, r11
+        jz .x64_sys_canon
+        call r11 // advise:contract st.cb_sched_tick_fn
+        cli
+
+    .x64_sys_canon:
+        // Validate canonical lower-half user RIP (rcx) and user RSP (CVE-2012-0217 defense!)
+        mov rcx, qword [rsp + tt.TrapFrameX64.rip]
+        mov r10, rcx
+        shr r10, 47
+        test r10, r10
+        jnz .x64_sys_badret
+        mov r10, qword [rsp + tt.TrapFrameX64.rsp]
+        shr r10, 47
+        test r10, r10
+        jnz .x64_sys_badret
+
+        // Sanitize returned RFLAGS in r11: IF=1, bit1=1, clear IOPL/NT/TF/DF/AC
+        mov r11, qword [rsp + tt.TrapFrameX64.rflags]
+        and r11, ~0x00047700
+        or r11, 0x0202
+        mov qword [rsp + tt.TrapFrameX64.r11], r11
+        mov qword [rsp + tt.TrapFrameX64.rcx], rcx
+
+        pop r15 // advise:ignore pin-clobber
+        pop r14
+        pop r13
+        pop r12
+        pop rbp
+        pop rbx
+        pop r11
+        pop r10
+        pop r9
+        pop r8
+        pop rax
+        pop rcx
+        pop rdx
+        pop rsi
+        pop rdi
+        // Restore user RSP (offset 0xB0 - 0x78 = 56)
+        mov rsp, qword [rsp + 56] // advise:stack-reset 0
+        swapgs
+        sysretq
+
+    .x64_sys_badret:
+        // Non-canonical return target -> route to on_user_fault with FAULT_GENERAL
+        lea r11, [rel trap_cb_ptr]
+        mov r11, qword [r11]
+        test r11, r11
+        jz .x64_sys_halt
+        mov r11, qword [r11 + st.TrapCallbacks.on_user_fault]
+        test r11, r11
+        jz .x64_sys_halt
+        mov edi, tt.FAULT_GENERAL
+        xor esi, esi
+        mov rdx, qword [rsp + tt.TrapFrameX64.rip]
+        mov rcx, qword [rsp + tt.TrapFrameX64.rsp]
+        xor r8d, r8d
+        call r11 // advise:contract st.cb_user_fault_fn
+    .x64_sys_halt:
+        hlt
+        jmp .x64_sys_halt
+
     // Per-vector minimal entry trampolines (pushed: err_code [if synthetic], vector, flags)
     align 16
     x64_exc_noerr:
         push 0                                          // synthetic err_code
-        push 0                                          // vector=0 generic
+        push 0                                          // vector=0 (#DE / generic)
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_ud:
+        push 0
+        push 6
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_ss:
+        push 12                                         // hardware already pushed err_code
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_ac:
+        push 17                                         // hardware already pushed err_code
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_xf:
+        push 0
+        push 19
         push tt.TRAP_KIND_EXC
         jmp x64_trap_common
 
@@ -528,10 +895,10 @@ elseif_arch aarch64
         align 128
         b a64_vec_fatal
         align 128
-        // Lower EL AArch64 (4 x 128B: M4 userspace)
-        b a64_vec_fatal
+        // Lower EL AArch64 (4 x 128B: EL0 Sync +0x400 -> a64_vec_spx_sync, EL0 IRQ +0x480 -> a64_vec_spx_irq)
+        b a64_vec_spx_sync
         align 128
-        b a64_vec_fatal
+        b a64_vec_spx_irq
         align 128
         b a64_vec_fatal
         align 128
@@ -553,8 +920,8 @@ elseif_arch aarch64
     contract a64_vec_spx_sync
         inputs    none
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, cpu, flags
-        stack_max 448
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, flags
+        stack_max 1536
         stack_net 0
         naked
     end
@@ -585,20 +952,69 @@ elseif_arch aarch64
         stp x2, x3, [sp, tt.TrapFrameArm64.spsr_el1]
         str x4, [sp, tt.TrapFrameArm64.far_el1]
         str wzr, [sp, tt.TrapFrameArm64.irq_id]
+        mrs x28, tpidr_el1 // advise:ignore pin-clobber
+
+        // If EL0 (spsr_el1 & 0xF == 0) AND ESR_EL1.EC == 0x15 (SVC64) with imm16 == 0 -> syscall fast path
+        tst x2, 0xf
+        b.ne .a64_sync_exc
+        lsr x9, x3, 26
+        cmp x9, 0x15
+        b.ne .a64_sync_exc
+        and x9, x3, 0xffff
+        cbnz x9, .a64_sync_exc
+        mov w0, tt.TRAP_KIND_SYSCALL
+        str w0, [sp, tt.TrapFrameArm64.flags]
+        ldr x9, [x28, tt.CpuLocal.syscall_count]
+        add x9, x9, 1
+        str x9, [x28, tt.CpuLocal.syscall_count]
+        msr daifclr, 0x2                                // unmask IRQs during syscall
+
+        adrp x9, trap_cb_ptr
+        add x9, x9, (trap_cb_ptr & 0xfff)
+        ldr x9, [x9]
+        cbz x9, .a64_sys_nosys
+        ldr x9, [x9, st.TrapCallbacks.on_syscall]
+        cbz x9, .a64_sys_nosys
+        ldr x0, [sp, 64]                                // x8 = sys_num
+        mov x1, sp                                      // tf_ptr
+        blr x9 // advise:contract st.cb_syscall_fn
+        stp x0, x1, [sp, 0]                             // return tuple (ret0=x0, ret1=x1)
+        b .a64_el0_ret
+
+    .a64_sys_nosys:
+        mov x0, 0
+        mov x1, -16
+        stp x0, x1, [sp, 0]
+        b .a64_el0_ret
+
+    .a64_sync_exc:
         mov w0, tt.TRAP_KIND_EXC
         str w0, [sp, tt.TrapFrameArm64.flags]
-        // Mandatory reload invariant
-        mrs x28, tpidr_el1 // advise:ignore pin-clobber
         mov x0, sp
         bl trap_dispatch
+    .a64_el0_ret:
+        msr daifset, 0xf
+        ldr x2, [sp, tt.TrapFrameArm64.spsr_el1]
+        tst x2, 0xf
+        b.ne a64_trap_ret
+        ldr w9, [x28, tt.CpuLocal.need_resched]
+        cbz w9, a64_trap_ret
+        adrp x9, trap_cb_ptr
+        add x9, x9, (trap_cb_ptr & 0xfff)
+        ldr x9, [x9]
+        cbz x9, a64_trap_ret
+        ldr x9, [x9, st.TrapCallbacks.on_resched]
+        cbz x9, a64_trap_ret
+        blr x9 // advise:contract st.cb_sched_tick_fn
+        msr daifset, 0xf
         b a64_trap_ret
 
     align 4
     contract a64_vec_spx_irq
         inputs    none
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, cpu, flags
-        stack_max 448
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, flags
+        stack_max 1152
         stack_net 0
         naked
     end
@@ -704,9 +1120,19 @@ end
                     mov edx, 2                          // IST2 = NMI
                     call x64_set_idt_gate
 
+                    mov edi, 6
+                    lea rsi, [rel x64_exc_ud]
+                    xor edx, edx
+                    call x64_set_idt_gate
+
                     mov edi, 8
                     lea rsi, [rel x64_exc_df]
                     mov edx, 1                          // IST1 = #DF
+                    call x64_set_idt_gate
+
+                    mov edi, 12
+                    lea rsi, [rel x64_exc_ss]
+                    xor edx, edx
                     call x64_set_idt_gate
 
                     mov edi, 13
@@ -719,9 +1145,19 @@ end
                     xor edx, edx
                     call x64_set_idt_gate
 
+                    mov edi, 17
+                    lea rsi, [rel x64_exc_ac]
+                    xor edx, edx
+                    call x64_set_idt_gate
+
                     mov edi, 18
                     lea rsi, [rel x64_exc_mc]
                     mov edx, 3                          // IST3 = #MC
+                    call x64_set_idt_gate
+
+                    mov edi, 19
+                    lea rsi, [rel x64_exc_xf]
+                    xor edx, edx
                     call x64_set_idt_gate
 
                     // Wire local timer IRQ (vec 32), SMP IPIs (240..243), and spurious IRQ (255)

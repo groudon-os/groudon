@@ -11,6 +11,7 @@ import "l1/cpu.asm" as cpu_hal
 import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
 import "l1/timer.asm" as timer
+import "l1/fpu.asm" as fpu_hal
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
@@ -122,11 +123,13 @@ region text
                 invoke cpu_hal.cpu_init_bsp
                 invoke cpu_hal.cpu_enable_hardening
 
-                // 6. Install IDT / VBAR_EL1 with static sorted ExFixupTable[] (IRQs remain masked)
+                // 6. Install IDT / VBAR_EL1 with static sorted ExFixupTable[], FPU & SYSCALL MSRs (IRQs masked)
                 invoke uacc.uaccess_fixup_info
                 a0 := r0
                 a1 := r1
                 invoke traps.traps_init_bsp
+                invoke fpu_hal.fpu_init_cpu
+                invoke traps.traps_init_syscall
 
                 // 7. Find pre-buddy bump window & build canonical W^X VMM + sparse PageFrame[] + unmap trampoline
                 a0 := boot

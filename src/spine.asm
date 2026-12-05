@@ -27,6 +27,8 @@ import "l1/tlb.asm" as tlb
 import "l1/timer.asm" as timer
 import "l1/lock.asm" as lock_hal
 import "l1/smp.asm" as smp_hal
+import "l1/fpu.asm" as fpu_hal
+import "l1/context.asm" as ctx_hal
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
@@ -114,6 +116,9 @@ emit tlb.text
 emit timer.text
 emit lock_hal.text
 emit smp_hal.text
+emit fpu_hal.text
+emit fpu_hal.fpu_simd
+emit ctx_hal.text
 emit mmio.text
 end
 
