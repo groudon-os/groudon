@@ -97,6 +97,8 @@ str_keeper_gex:
     byte "keeper.gex", 0
 str_m4check_gex:
     byte "m4_check.gex", 0
+str_netd_gex:
+    byte "netd.gex", 0
 end
 
 region text
@@ -186,6 +188,18 @@ region text
                                 ret
                             end
                             if c2:32 == '6' then
+                                c1 += 1
+                                if c1 <u clen then
+                                    c2 = mem8[cmd + c1]
+                                    if c2:32 == 'a' then
+                                        r0 = tt.KTEST_SUITE_M6A
+                                        ret
+                                    end
+                                    if c2:32 == 'b' then
+                                        r0 = tt.KTEST_SUITE_M6B
+                                        ret
+                                    end
+                                end
                                 r0 = tt.KTEST_SUITE_M6
                                 ret
                             end
@@ -947,7 +961,12 @@ end
                 kva := r0
                 klen := r1
 
-                addr @a0, str_m4check_gex
+                a0 = mem64[stack + frame.mode_s]
+                if a0 >=u 4 then
+                    addr @a0, str_netd_gex
+                else
+                    addr @a0, str_m4check_gex
+                end
                 invoke initrd.initrd_find
                 cva := r0
                 clen := r1
@@ -1223,6 +1242,26 @@ end
                         end
                     end
                     addr @a0, name_m6_b5_pmm
+                    a2 := sum_p
+                    invoke run_one_case
+                elseif suite == tt.KTEST_SUITE_M6A then
+                    a0 := boot
+                    invoke dev.dev_init
+                    a0 := boot
+                    a1 = 4
+                    invoke test_m4_ring3_keeper
+                    a1 := r0
+                    addr @a0, name_m6_dev
+                    a2 := sum_p
+                    invoke run_one_case
+                elseif suite == tt.KTEST_SUITE_M6B then
+                    a0 := boot
+                    invoke dev.dev_init
+                    a0 := boot
+                    a1 = 5
+                    invoke test_m4_ring3_keeper
+                    a1 := r0
+                    addr @a0, name_m6_dev
                     a2 := sum_p
                     invoke run_one_case
                 end

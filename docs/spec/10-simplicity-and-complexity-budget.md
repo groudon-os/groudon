@@ -42,14 +42,16 @@ Every commit is checked against the **`G5` Complexity & Sovereignty Gate** (`09-
 | :---: | :--- | :--- | :---: | :---: |
 | **Boot** | `boot/uefi/` + `boot/direct/` + `boot/common/` | 100% PIC UEFI PE32+ loaders (`BOOTX64.EFI`/`BOOTAA64.EFI`), QEMU CI shims & shared GEX1/PT builders (`x86_64` + `aarch64`) | **`<= 2,700 LOC`** | 9.0% |
 | **`L0`** | `src/l0_abi/` | Frozen ABI structs, constants, 18 canonical errors, syscall numbers (0 bytes emitted) | **`<= 1,200 LOC`** | 4.0% |
-| **`L1`** | `src/l1_hal/` | Dual-arch paging/TLB, traps, APIC/GICv3, timers, `uaccess`, `fpu`, SMP bring-up | **`<= 4,500 LOC`** | 15.0% |
+| **`L1`** | `src/l1_hal/` | Dual-arch paging/TLB, traps, APIC/GICv3, timers, `uaccess`, `fpu`, SMP bring-up | **`<= 5,000 LOC`** | 16.7% |
 | **`L2`** | `src/l2_mm/` | PMM buddy + per-CPU magazines, VMM, `VmSpace`/`VmObj`/`DmaBuf`, zero-overcommit | **`<= 3,500 LOC`** | 11.7% |
-| **`L3`** | `src/l3_core/` | `Job`/`Proc`/`Thread`, `Job`-fair SMP sched, locks/futex, handle table, `Port`/IPC | **`<= 5,000 LOC`** | 16.7% |
-| **`L4`** | `src/l4_dev/` | PCIe/IOMMU, VirtIO 1.x suite, NVMe, xHCI/HID, GOP/display, fixed RDNA compute, `GFS`, `initrd` | **`<= 11,000 LOC`** | 36.7% |
+| **`L3`** | `src/l3_core/` | `Job`/`Proc`/`Thread`, `Job`-fair SMP sched, locks/futex, handle table, `Port`/IPC | **`<= 9,000 LOC`** | 30.0% |
+| **`L4`** | `src/l4_dev/` | PCIe/IOMMU, VirtIO 1.x suite, GOP/display, `DmaBuf`, `GFS`, `initrd` | **`<= 6,500 LOC`** | 21.7% |
 | **`L5`** | `src/l5_sys/` + `src/spine.asm` | Syscall dispatch, `proc_spawn` + `GEX1` loader (`std/gex.asm`), `ktest`, root `src/spine.asm` | **`<= 2,100 LOC`** | 7.0% |
 | **Total** | **`boot/` + `src/spine.asm` + `src/l0_abi/`–`src/l5_sys/`** | **Complete v0.1 Monolithic Kernel (excl. userspace `netd`, compositor, Rotom, Regigigas)** | **`<= 30,000 LOC`** | **100%** |
 
 > **Zero-Sum Budget Reallocation (`M2` Audit):** `boot/` increased by `+900 LOC` (`1,800 -> 2,700 LOC`) offset one-for-one by `-900 LOC` from `L5` (`3,000 -> 2,100 LOC`), keeping the `30,000 LOC` total ceiling strictly invariant. (1) **Why not userspace:** pre-kernel UEFI PE32+ Boot Services, `ExitBootServices`, and early dual-arch PVH/FDT paging execute before Ring 3 exists. (2) **Offset complexity deleted:** migrating to `GEX1` (`11-gex-executable-format.md`) + Kyogre's freestanding `std/gex.asm` permanently deleted custom ELF64 header/PHDR/relocation parsing from `L5` `proc_spawn` and absorbed explicit `contract ... end` proofs across `boot/common/`. (3) **Automated failure-path proofs:** `check_pe_uefi.py` (`BOOTX64.EFI`/`BOOTAA64.EFI`), `test-m0-neg` (6 `[BOOT-FAIL]` injections), `check_gex_wx.py`, and live OVMF `test-m2` (`8/8` `ktest` cases including `uefi_boot_and_gop_audit`).
+>
+> **Zero-Sum Budget Reallocation (`M5`–`M6` Audit):** `L1` (`4,500 -> 5,000 LOC`, `+500`) and `L3` (`5,000 -> 9,000 LOC`, `+4,000`) were offset one-for-one by `-4,500 LOC` from `L4` (`11,000 -> 6,500 LOC`), keeping the `30,000 LOC` total ceiling strictly invariant (`28,163 / 30,000 LOC` at M6 closure). (1) **Why not userspace:** `L1` absorbed verified dual-arch `pio_{read,write}32`, `dma_cache_sync`, and strict contract annotations; `L3` absorbed full `VmObj`/`VmSpace` zero-overcommit, `GEX1` Ring-3/EL0 loader, `GroudonSysPage`, `Port`/`PortTimer`/`ChannelEnd`/`ByteStream` zero-drop CQ reservation, and verified L3->L4 bridge callbacks. (2) **Offset complexity deleted:** `L4` unified PCIe ECAM/Type-1 + Modern VirtIO 1.x (`blk`/`rng`/`gpu`/`net`) + UEFI GOP + `DmaBuf`/`B5` quarantine + crash-safe CoW `GFS`/`B2` + `DisplayLease`/`B1` + `port_submit_batch` into a single `5,830 LOC` portable module while keeping TCP/IP (`netd`) and compositing strictly in userspace. (3) **Automated failure-path proofs:** `test-m0`..`test-m6` (`B1`/`B2`/`B3`/`B4`/`B5`), dual-boot Direct PVH + OVMF UEFI, and rootless 2-guest `test_m6_net.py` (`netd` crash-restart).
 
 ### 2.1 High-Weight Layer Sub-Budgets (`L1`, `L3`, `L4`)
 
@@ -57,18 +59,18 @@ To prevent any single driver or subsystem from silently consuming its parent lay
 
 | Layer | Subsystem Breakdown (Advisory Targets Summing to Layer Ceiling) |
 | :---: | :--- |
-| **`L1` (`<= 4,500`)** | `x86_64` HAL (`<= 2,100`: paging/PCID, GDT/IDT/TSS, LAPIC/IOAPIC, `uaccess`/`fpu`, INIT-SIPI) · `aarch64` HAL (`<= 2,000`: TTBR/ASID, `VBAR_EL1`, GICv3/ITS, `ldtr`/`sttr`, PSCI) · shared HAL glue (`<= 400`) |
-| **`L3` (`<= 5,000`)** | `Job`/`Proc`/`Thread` lifecycle & quotas (`<= 1,300`) · `Job`-fair SMP scheduler & `CpuLocal` (`<= 1,200`) · `SpinLock`/`WaitQueue`/futex (`<= 700`) · handle table & attenuation (`<= 600`) · `Port`/`ChannelEnd`/`ByteStream` (`<= 1,200`) |
-| **`L4` (`<= 11,000`)** | PCIe ECAM/MSI-X + VT-d/AMD-Vi/SMMUv3 (`<= 1,800`) · VirtIO 1.x PCI suite (`<= 2,200`) · NVMe + `BlockVolume` (`<= 1,600`) · xHCI + USB HID/input (`<= 1,800`) · GOP/display + fixed RDNA compute (`<= 1,900`) · `GFS` + `tmpfs` + `initrd.lz4` (`<= 1,700`) |
+| **`L1` (`<= 5,000`)** | `x86_64` HAL (`<= 2,350`: paging/PCID, GDT/IDT/TSS, LAPIC/IOAPIC, `uaccess`/`fpu`, PIO/DMA, INIT-SIPI) · `aarch64` HAL (`<= 2,250`: TTBR/ASID, `VBAR_EL1`, GICv3/ITS, `ldtr`/`sttr`, cache-sync, PSCI) · shared HAL glue (`<= 400`) |
+| **`L3` (`<= 9,000`)** | `Job`/`Proc`/`Thread` + `GEX1` loader (`<= 2,400`) · `VmObj`/`VmSpace` + `SysPage` (`<= 1,800`) · `Job`-fair SMP sched + `smp_stress` (`<= 1,800`) · locks/futex/handles (`<= 1,200`) · `Port`/`ChannelEnd`/`ByteStream` + L3->L4 bridge (`<= 1,800`) |
+| **`L4` (`<= 6,500`)** | PCIe ECAM/Type-1 + Modern VirtIO 1.x (`blk`/`rng`/`gpu`/`net`, `<= 1,600`) · `DmaBuf`/`B5` + `Device` + `port_submit_batch` (`<= 1,500`) · `GFS` CoW transactional FS/`B2` (`<= 1,900`) · GOP/Display/Input/`B1` + `initrd` (`<= 1,500`) |
 
 ```kyogre
 // Canonical G5 LOC ceilings & kernel hard bounds (enforced in CI gate G5)
 const G5_BUDGET_BOOT:       u32 = 2_700
 const G5_BUDGET_L0_ABI:     u32 = 1_200
-const G5_BUDGET_L1_HAL:     u32 = 4_500
+const G5_BUDGET_L1_HAL:     u32 = 5_000
 const G5_BUDGET_L2_MM:      u32 = 3_500
-const G5_BUDGET_L3_CORE:    u32 = 5_000
-const G5_BUDGET_L4_DEV:     u32 = 11_000
+const G5_BUDGET_L3_CORE:    u32 = 9_000
+const G5_BUDGET_L4_DEV:     u32 = 6_500
 const G5_BUDGET_L5_SYS:     u32 = 2_100
 const G5_BUDGET_TOTAL_MAX:  u32 = 30_000
 

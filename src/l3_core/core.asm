@@ -1854,7 +1854,7 @@ if_arch aarch64
         inputs    cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
-        stack_max 448
+        stack_max 576
         stack_net 0
     end
 elseif_arch x86
@@ -1862,7 +1862,7 @@ elseif_arch x86
         inputs    cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 448
+        stack_max 576
         stack_net 0
     end
 end
@@ -1888,6 +1888,7 @@ end
                 if t1:32 ~= st.PROC_ALIVE then
                     goto .pid1_done
                 end
+                invoke core_call_dev_poll
                 invoke core_sched_resched
                 // Re-check PID 1 & arm bounded 4 ms wakeup timer before hlt/wfi (zero lost-wakeup!)
                 addr @t0, procs_pool

@@ -55,6 +55,7 @@ VIRTQ_AVAIL_IDX_OFF      = 0x402
 VIRTQ_AVAIL_RING_OFF     = 0x404
 VIRTQ_USED_OFF           = 0x800
 VIRTQ_USED_IDX_OFF       = 0x802
+VIRTQ_USED_RING_OFF      = 0x804
 VIRTQ_DESC_F_NEXT        = 1
 VIRTQ_DESC_F_WRITE       = 2
 
@@ -183,6 +184,17 @@ struct DispBacking, layout=c
 end
 assert DispBacking.SIZE == 32
 
+MAX_NET_RX_SLOTS         = 8
+struct NetRxSlot, layout=c
+    in_use:       u32                       // +0x00
+    owner_proc:   u32                       // +0x04
+    port_idx:     u32                       // +0x08
+    head_desc:    u32                       // +0x0C (slot * 2)
+    user_key:     u64                       // +0x10
+    req_id:       u64                       // +0x18
+end
+assert NetRxSlot.SIZE == 32
+
 region rodata
     str_dev_blk:  byte "[DEV] Modern VirtIO-Blk online (cap_sectors=", 0
     str_dev_rng:  byte "[DEV] Modern VirtIO-Rng online\n", 0
@@ -236,6 +248,7 @@ region bss, nobits, align=64
     in_ovf_pending:    reserve u32
     in_key_bitmap:     reserve u32[7]
     disp_backings:     reserve u8[MAX_DISP_BACKINGS * DispBacking.SIZE]
+    net_rx_slots:      reserve u8[MAX_NET_RX_SLOTS * NetRxSlot.SIZE]
 end
 
 region text
@@ -1524,6 +1537,24 @@ end
                     i += 1
                 end
 
+                // Clear any pending VirtIO-Net RX slots owned by this dying process (clean netd crash-restart!)
+                i = 0
+                while i <u MAX_NET_RX_SLOTS do
+                    rec = i
+                    rec <<= 5
+                    addr @t0, net_rx_slots
+                    rec += t0
+                    t0:32 = mem32[rec + NetRxSlot.in_use]
+                    if t0:32 ~= 0 then
+                        t0:32 = mem32[rec + NetRxSlot.owner_proc]
+                        if t0:32 == pidx:32 then
+                            t0 = 0
+                            mem32[rec + NetRxSlot.in_use] = t0:32
+                        end
+                    end
+                    i += 1
+                end
+
                 addr @a0, dev_lock
                 a1 := saved
                 a2 = lt.LOCK_RANK_PROC
@@ -1532,17 +1563,116 @@ end
             ret
         end
 
-    // dev_poll_all(cpu) — matches devt.cb_dev_poll_fn (expanded in Commit 4 for VirtIO-Net RX!)
+    // dev_poll_all(cpu) — matches lt.cb_dev_poll_fn (drains VirtIO-Net Q0 RX completions into Ports!)
     align 4
     contract dev_poll_all
         inputs    cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 64
+        stack_max 352
         stack_net 0
     end
     dev_poll_all:
         do
+            let dr @ abi.s0, qva @ abi.s1, saved @ abi.s2, uid @ abi.s3, ulen @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            addr @t0, dev_net_idx
+            t0:32 = mem32[t0]
+            if t0:32 == 0 then
+                ret
+            end
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ev: u8[64], pt_s: u64), align 16
+                addr @t0, dev_net_idx
+                dr:32 = mem32[t0]
+                movi @t1, DevRec.SIZE
+                dr *= t1
+                addr @t1, devs_pool
+                dr += t1
+                qva = mem64[dr + DevRec.q0_va]
+
+                addr @a0, dev_lock
+                a1 = lt.LOCK_RANK_PROC
+                invoke lck.lock_take
+                saved := r0
+
+            .net_rx_loop:
+                if_arch aarch64
+                    dmb oshld
+                elseif_arch x86
+                    lfence
+                end
+                t0 = qva
+                t0 += VIRTQ_USED_IDX_OFF
+                t1 = mem16[t0]                          // current hardware used.idx
+                a0:32 = mem32[dr + DevRec.q0_last_used]
+                if t1 == a0 then
+                    goto .net_done
+                end
+                // Read used.ring[last_used % 64] = {id: u32, len: u32}
+                a1 = a0
+                a1 &= (VIRTQ_SIZE - 1)
+                a1 <<= 3                                // * 8
+                t0 = qva
+                t0 += VIRTQ_USED_RING_OFF
+                uid:32 = mem32[t0 + a1]
+                a1 += 4
+                ulen:32 = mem32[t0 + a1]
+                a0 += 1
+                a0 &= 0xffff
+                mem32[dr + DevRec.q0_last_used] = a0:32
+
+                // Match NetRxSlot with head_desc == uid
+                a0 = 0
+                while a0 <u MAX_NET_RX_SLOTS do
+                    t0 = a0
+                    t0 <<= 5
+                    addr @t1, net_rx_slots
+                    t0 += t1
+                    t1:32 = mem32[t0 + NetRxSlot.in_use]
+                    if t1:32 ~= 0 then
+                        t1:32 = mem32[t0 + NetRxSlot.head_desc]
+                        if t1:32 == uid:32 then
+                            t1 = 0
+                            mem32[t0 + NetRxSlot.in_use] = t1:32
+                            a1:32 = mem32[t0 + NetRxSlot.port_idx]
+                            mem64[stack + frame.pt_s] = a1
+                            // Build 64B PORT_EV_COMPLETE with payload len = max(0, ulen - 12)!
+                            addr_stack @a1, frame.ev
+                            a2 = 0
+                            while a2 <u 64 do
+                                mem64[a1 + a2] = t1
+                                a2 += 8
+                            end
+                            t1 = mem64[t0 + NetRxSlot.user_key]
+                            mem64[a1 + ipc.PortEvent.user_key] = t1
+                            t1 = mem64[t0 + NetRxSlot.req_id]
+                            mem64[a1 + ipc.PortEvent.req_id] = t1
+                            t1 = ipc.PORT_EV_COMPLETE
+                            mem16[a1 + ipc.PortEvent.kind] = t1
+                            if ulen >=u 12 then
+                                ulen -= 12
+                            else
+                                ulen = 0
+                            end
+                            mem64[a1 + ipc.PortEvent.result0] = ulen
+                            // Post into Port (rank 5 > dev_lock rank 2 -> strict ascending lock order!)
+                            a0 = mem64[stack + frame.pt_s]
+                            a2 = 1
+                            invoke core.core_port_post_reserved_ev
+                            break
+                        end
+                    end
+                    a0 += 1
+                end
+                goto .net_rx_loop
+
+            .net_done:
+                addr @a0, dev_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PROC
+                invoke lck.lock_release
+            end
             ret
         end
 
@@ -2513,6 +2643,10 @@ end
                         a2 = typ.RIGHT_WRITE
                     elseif t1 == ipc.IO_OP_PRESENT then
                         a2 = typ.RIGHT_WRITE
+                    elseif t1 == ipc.IO_OP_NET_TX then
+                        a2 = typ.RIGHT_WRITE
+                    elseif t1 == ipc.IO_OP_NET_RX then
+                        a2 = typ.RIGHT_READ
                     else
                         r0 = err.ERR_UNSUPPORTED
                         goto .batch_err
@@ -2524,7 +2658,7 @@ end
                     end
                     sidx := r0
 
-                    // Fast route for IO_OP_PRESENT (2-credit Display PresentEndpoint!)
+                    // Fast route for IO_OP_PRESENT / IO_OP_NET_TX / IO_OP_NET_RX!
                     addr_stack @t0, frame.ent
                     t1 = mem16[t0 + ipc.IoSubmitEntry.opcode]
                     if t1 == ipc.IO_OP_PRESENT then
@@ -2532,6 +2666,24 @@ end
                         a1 := sidx
                         addr_stack @a2, frame.ent
                         invoke disp_submit_present
+                        if r0 ~= err.OK then
+                            goto .batch_err
+                        end
+                        goto .next_ent
+                    elseif t1 == ipc.IO_OP_NET_TX then
+                        a0 := pt_i
+                        a1 := sidx
+                        addr_stack @a2, frame.ent
+                        invoke net_submit_op
+                        if r0 ~= err.OK then
+                            goto .batch_err
+                        end
+                        goto .next_ent
+                    elseif t1 == ipc.IO_OP_NET_RX then
+                        a0 := pt_i
+                        a1 := sidx
+                        addr_stack @a2, frame.ent
+                        invoke net_submit_op
                         if r0 ~= err.OK then
                             goto .batch_err
                         end
@@ -5843,6 +5995,322 @@ end
                 mem32[t0] = t1:32
                 addr @t0, in_ovf_pending
                 mem32[t0] = t1:32
+            end
+            ret
+        end
+
+    // =========================================================================
+    // Modern VirtIO-Net 1.x NetQueue (IO_OP_NET_TX on Q1, Async IO_OP_NET_RX on Q0)
+    // =========================================================================
+
+    // net_submit_op(arg0=pt_i, arg1=sidx, arg2=ent_ptr, cpu) -> ret0=err
+    align 4
+    contract net_submit_op
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 384
+        stack_net 0
+    end
+    net_submit_op:
+        do
+            let in_pt @ abi.arg0, in_si @ abi.arg1, in_ep @ abi.arg2
+            let pt_i @ abi.s0, sidx @ abi.s1, ent @ abi.s2, dma_i @ abi.s3, rid @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ev: u8[64], saved: u64, dr_s: u64, fpa: u64, flen: u64, pidx_s: u64, io_e: u64), align 16
+                pt_i = in_pt
+                sidx = in_si
+                ent = in_ep
+
+                // 1. Resolve DmaBuf handle BEFORE dev_lock
+                a0 = mem64[ent + ipc.IoSubmitEntry.buf_handle]
+                a1 = typ.OBJ_DMABUF
+                a2 = 0
+                invoke core.core_handle_resolve_cur
+                if r1 ~= err.OK then
+                    r0 := r1
+                    goto .done
+                end
+                dma_i := r0
+
+                invoke core.core_cur_proc_job_idx
+                mem64[stack + frame.pidx_s] = r0
+
+                // 2. Reserve 1 CQ credit upfront on Port
+                a0 := pt_i
+                a1 = 1
+                a2 = mem64[ent + ipc.IoSubmitEntry.req_id]
+                invoke core.core_port_reserve_credits
+                if r1 ~= err.OK then
+                    r0 := r1
+                    goto .done
+                end
+                rid := r0
+
+                // 3. Validate DmaBuf slice & resolve DevRec under dev_lock
+                addr @a0, dev_lock
+                a1 = lt.LOCK_RANK_PROC
+                invoke lck.lock_take
+                mem64[stack + frame.saved] = r0
+
+                a0 := sidx
+                invoke dev_resolve_session_locked
+                if r1 ~= err.OK then
+                    mem64[stack + frame.io_e] = r1
+                    goto .tx_post
+                end
+                mem64[stack + frame.dr_s] = r0
+
+                // Compute physical address of frame slice inside DmaBuf (single page <= 2048 B Ethernet frame)
+                t0 = dma_i
+                t0 <<= 6
+                addr @t1, dmabufs_pool
+                t0 += t1
+                a0 = mem64[ent + ipc.IoSubmitEntry.buf_off]
+                a1 = mem64[ent + ipc.IoSubmitEntry.len]
+                if a1 == 0 then
+                    t0 = err.ERR_INVAL
+                    mem64[stack + frame.io_e] = t0
+                    goto .tx_post
+                end
+                if a1 >u 2048 then
+                    t0 = err.ERR_RANGE
+                    mem64[stack + frame.io_e] = t0
+                    goto .tx_post
+                end
+                a2 = mem64[t0 + DmaBufRec.len_bytes]
+                if a0 >u a2 then
+                    t0 = err.ERR_RANGE
+                    mem64[stack + frame.io_e] = t0
+                    goto .tx_post
+                end
+                a2 -= a0
+                if a1 >u a2 then
+                    t0 = err.ERR_RANGE
+                    mem64[stack + frame.io_e] = t0
+                    goto .tx_post
+                end
+                mem64[stack + frame.flen] = a1
+                a2 = a0
+                a2 >>= typ.PAGE_SHIFT
+                a1 = mem64[t0 + DmaBufRec.start_page]
+                a2 += a1
+                t1 = mem64[t0 + DmaBufRec.pages_pa_va]
+                t1 = mem64[t1 + a2 * 8]
+                a0 &= typ.PAGE_OFFSET_MASK
+                t1 += a0
+                mem64[stack + frame.fpa] = t1
+
+                t0 = mem16[ent + ipc.IoSubmitEntry.opcode]
+                if t0 == ipc.IO_OP_NET_RX then
+                    goto .do_net_rx
+                end
+
+                // ---- IO_OP_NET_TX: Submit 2-desc chain on VirtIO-Net Q1 (TX) & wait used.idx ----
+                t0 = mem64[stack + frame.dr_s]
+                // Zero 12-byte virtio_net_hdr at scratch_va[0..16)
+                t1 = mem64[t0 + DevRec.scratch_va]
+                a0 = 0
+                mem64[t1 + 0] = a0
+                mem64[t1 + 8] = a0
+
+                a1 = mem64[t0 + DevRec.q1_va]
+                // desc[0]: 12B virtio_net_hdr
+                t1 = mem64[t0 + DevRec.scratch_pa]
+                mem64[a1 + 0] = t1
+                t1 = 12
+                mem32[a1 + 8] = t1:32
+                t1 = VIRTQ_DESC_F_NEXT
+                mem16[a1 + 12] = t1
+                t1 = 1
+                mem16[a1 + 14] = t1
+                // desc[1]: Ethernet frame in DmaBuf
+                t1 = mem64[stack + frame.fpa]
+                mem64[a1 + 16] = t1
+                t1 = mem64[stack + frame.flen]
+                mem32[a1 + 24] = t1:32
+                t1 = 0
+                mem16[a1 + 28] = t1
+                mem16[a1 + 30] = t1
+
+                // Publish avail.ring[q1_avail_idx % 64] = 0 & advance avail.idx
+                a0:32 = mem32[t0 + DevRec.q1_avail_idx]
+                a2 = a0
+                a2 &= (VIRTQ_SIZE - 1)
+                t1 = a1
+                t1 += VIRTQ_AVAIL_RING_OFF
+                r0 = 0
+                mem16[t1 + a2 * 2] = r0
+                if_arch aarch64
+                    dmb oshst
+                elseif_arch x86
+                    sfence
+                end
+                a0 += 1
+                mem32[t0 + DevRec.q1_avail_idx] = a0:32
+                t1 = a1
+                t1 += VIRTQ_AVAIL_IDX_OFF
+                mem16[t1] = a0
+
+                // Ring Q1 doorbell (notify_va + q1_notify * notify_mult, value = 1)
+                a0:32 = mem32[t0 + DevRec.q1_notify]
+                a2:32 = mem32[t0 + DevRec.notify_mult]
+                a0 *= a2
+                t1 = mem64[t0 + DevRec.notify_va]
+                a0 += t1
+                a1 = 1
+                invoke mmio.mmio_write16
+
+                // Poll Q1 used.idx until TX completes
+                t0 = mem64[stack + frame.dr_s]
+                a0:32 = mem32[t0 + DevRec.q1_last_used]
+                a0 += 1
+                a0 &= 0xffff
+                a1 = mem64[t0 + DevRec.q1_va]
+                a2 = 0
+                movi @a3, 50000
+                while a2 <u a3 do
+                    if_arch aarch64
+                        dmb oshld
+                    elseif_arch x86
+                        lfence
+                    end
+                    t1 = a1
+                    t1 += VIRTQ_USED_IDX_OFF
+                    t1 = mem16[t1]
+                    if t1 == a0 then
+                        mem32[t0 + DevRec.q1_last_used] = a0:32
+                        t1 = err.OK
+                        mem64[stack + frame.io_e] = t1
+                        goto .tx_post
+                    end
+                    a2 += 1
+                end
+                t1 = err.ERR_TIMED_OUT
+                mem64[stack + frame.io_e] = t1
+
+            .tx_post:
+                addr @a0, dev_lock
+                a1 = mem64[stack + frame.saved]
+                a2 = lt.LOCK_RANK_PROC
+                invoke lck.lock_release
+
+                addr_stack @a1, frame.ev
+                a2 = 0
+                t1 = 0
+                while a2 <u 64 do
+                    mem64[a1 + a2] = t1
+                    a2 += 8
+                end
+                t1 = mem64[ent + ipc.IoSubmitEntry.user_key]
+                mem64[a1 + ipc.PortEvent.user_key] = t1
+                mem64[a1 + ipc.PortEvent.req_id] = rid
+                t1 = ipc.PORT_EV_COMPLETE
+                mem16[a1 + ipc.PortEvent.kind] = t1
+                t1 = mem64[stack + frame.io_e]
+                mem32[a1 + ipc.PortEvent.status] = t1:32
+                if t1 == err.OK then
+                    t1 = mem64[stack + frame.flen]
+                    mem64[a1 + ipc.PortEvent.result0] = t1
+                end
+                a0 := pt_i
+                a2 = 1
+                invoke core.core_port_post_reserved_ev
+                r0 = err.OK
+                goto .done
+
+            .do_net_rx:
+                // ---- IO_OP_NET_RX: Post async 2-desc buffer on Q0 (completed by dev_poll_all!) ----
+                a0 = 0
+                while a0 <u MAX_NET_RX_SLOTS do
+                    t0 = a0
+                    t0 <<= 5
+                    addr @t1, net_rx_slots
+                    t0 += t1
+                    t1:32 = mem32[t0 + NetRxSlot.in_use]
+                    if t1:32 == 0 then
+                        t1 = 1
+                        mem32[t0 + NetRxSlot.in_use] = t1:32
+                        t1 = mem64[stack + frame.pidx_s]
+                        mem32[t0 + NetRxSlot.owner_proc] = t1:32
+                        mem32[t0 + NetRxSlot.port_idx] = pt_i:32
+                        a1 = a0
+                        a1 <<= 1                        // head_desc = slot * 2
+                        mem32[t0 + NetRxSlot.head_desc] = a1:32
+                        t1 = mem64[ent + ipc.IoSubmitEntry.user_key]
+                        mem64[t0 + NetRxSlot.user_key] = t1
+                        mem64[t0 + NetRxSlot.req_id] = rid
+
+                        // Populate desc[head_desc] (12B hdr) & desc[head_desc+1] (DmaBuf) on Q0!
+                        // Use a3/a4/a5/t0/t1 to avoid any x86/arm64 r0/r1 alias with a0/a1/a2!
+                        t0 = mem64[stack + frame.dr_s]
+                        t1 = mem64[t0 + DevRec.q0_va]
+                        a2 = a1
+                        a2 <<= 4                        // desc byte off
+                        a2 += t1
+                        a3 = mem64[t0 + DevRec.scratch_pa]
+                        a3 += 0x100
+                        a4 = a0
+                        a4 <<= 4
+                        a3 += a4
+                        mem64[a2 + 0] = a3              // hdr PA
+                        a3 = 12
+                        mem32[a2 + 8] = a3:32
+                        a3 = VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE
+                        mem16[a2 + 12] = a3
+                        a3 = a1
+                        a3 += 1
+                        mem16[a2 + 14] = a3             // next = head_desc + 1
+
+                        a3 = mem64[stack + frame.fpa]
+                        mem64[a2 + 16] = a3
+                        a3 = mem64[stack + frame.flen]
+                        mem32[a2 + 24] = a3:32
+                        a3 = VIRTQ_DESC_F_WRITE
+                        mem16[a2 + 28] = a3
+                        a3 = 0
+                        mem16[a2 + 30] = a3
+
+                        // Publish avail.ring[q0_avail_idx % 64] = head_desc & ring Q0 doorbell!
+                        a0:32 = mem32[t0 + DevRec.q0_avail_idx]
+                        a2 = a0
+                        a2 &= (VIRTQ_SIZE - 1)
+                        a3 = t1
+                        a3 += VIRTQ_AVAIL_RING_OFF
+                        mem16[a3 + a2 * 2] = a1
+                        if_arch aarch64
+                            dmb oshst
+                        elseif_arch x86
+                            sfence
+                        end
+                        a0 += 1
+                        mem32[t0 + DevRec.q0_avail_idx] = a0:32
+                        a3 = t1
+                        a3 += VIRTQ_AVAIL_IDX_OFF
+                        mem16[a3] = a0
+
+                        a0:32 = mem32[t0 + DevRec.q0_notify]
+                        a2:32 = mem32[t0 + DevRec.notify_mult]
+                        a0 *= a2
+                        t1 = mem64[t0 + DevRec.notify_va]
+                        a0 += t1
+                        a1 = 0                          // queue 0 (RX)
+                        invoke mmio.mmio_write16
+
+                        addr @a0, dev_lock
+                        a1 = mem64[stack + frame.saved]
+                        a2 = lt.LOCK_RANK_PROC
+                        invoke lck.lock_release
+                        r0 = err.OK
+                        goto .done
+                    end
+                    a0 += 1
+                end
+                t1 = err.ERR_AGAIN
+                mem64[stack + frame.io_e] = t1
+                goto .tx_post
+            .done:
             end
             ret
         end

@@ -59,6 +59,10 @@ msg_m6_5:       byte "[KEEPER] PASS M6 5/7 display_2credit_honest_fb_and_input_o
 msg_m6_6:       byte "[KEEPER] PASS M6 6/7 b1_2window_compositor_and_lease_revoke\n", 0
 msg_m6_7:       byte "[KEEPER] PASS M6 7/7 b5_wedge_quarantine_on_proc_kill\n", 0
 msg_m6_all:     byte "[KEEPER] ALL M6 STORAGE + DISPLAY + B1/B2/B5 CHECKS PASSED!\n", 0
+msg_neta_1:     byte "[KEEPER-A] PASS 1/3 netd_online_and_rt1_udp_received\n", 0
+msg_neta_2:     byte "[KEEPER-A] PASS 2/3 netd_killed_bytestream_aborted_err_peer_closed\n", 0
+msg_neta_3:     byte "[KEEPER-A] PASS 3/3 netd_restarted_and_rt2_tcp_received\n", 0
+msg_netb_ok:    byte "[KEEPER-B] PASS netd_client_arp_rt1_and_post_restart_rt2\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0
 str_gfs_beta:   byte "beta.txt", 0
 str_gfs_bad1:   byte "/etc", 0
@@ -278,9 +282,23 @@ _start:
             a1 = 0
             invoke usys.u_syscall5
         end
-        // If entry_arg == 3 (--ktest=m6), jump to M6 VirtIO + DmaBuf + GFS + Display + Net suite!
+        // If entry_arg == 3 (--ktest=m6), jump to M6 VirtIO + DmaBuf + GFS + Display + B1/B2/B5 suite!
         if r_a == 3 then
             invoke run_m6_suite
+            a0 = sc.SYS_PROC_EXIT
+            a1 = 0
+            invoke usys.u_syscall5
+        end
+        // If entry_arg == 4 (--ktest=m6a), Guest A netd server + crash-restart supervisor!
+        if r_a == 4 then
+            invoke run_m6_net_guest_a
+            a0 = sc.SYS_PROC_EXIT
+            a1 = 0
+            invoke usys.u_syscall5
+        end
+        // If entry_arg == 5 (--ktest=m6b), Guest B netd client supervisor!
+        if r_a == 5 then
+            invoke run_m6_net_guest_b
             a0 = sc.SYS_PROC_EXIT
             a1 = 0
             invoke usys.u_syscall5
@@ -3562,6 +3580,332 @@ _start:
                 addr @a0, msg_m6_7
                 invoke log_cstr
                 addr @a0, msg_m6_all
+                invoke log_cstr
+            end
+            ret
+        end
+
+    // =========================================================================
+    // run_m6_net_guest_a() — Guest A (10.0.2.1): Supervises netd, verifies
+    //   Round-Trip #1, proc_kills netd -> verifies STREAM_ABORT ERR_PEER_CLOSED,
+    //   respawns fresh netd & verifies Round-Trip #2!
+    // =========================================================================
+    align 4
+    run_m6_net_guest_a:
+        do
+            let r_a @ abi.s0, r_b @ abi.s1, r_c @ abi.s2, r_d @ abi.s3, r_e @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                // Open VirtIO-Net device
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_NET
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'N'
+                    invoke fail_step
+                end
+                r_a := r0                               // net_h
+
+                // --- Instance #1 of netd ---
+                a0 = sc.SYS_STREAM_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = typ.PAGE_SIZE
+                a3 = 0
+                addr @a4, m5_ends
+                invoke usys.u_syscall5
+                addr @t0, m5_ends
+                r_b = mem64[t0 + 0]                     // app_end1
+                r_c = mem64[t0 + 8]                     // netd_end1 -> GRANT_MOVE to Slot 4!
+
+                addr @t0, grants_buf
+                mem64[t0 + st.HandleGrant.src_handle] = r_a
+                t1 = 3
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = 0                                  // dup net_h so keeper keeps it for respawn!
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                t0 += st.HandleGrant.SIZE
+                mem64[t0 + st.HandleGrant.src_handle] = r_c
+                t1 = 4
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                addr @t0, desc_buf
+                addr @t1, grants_buf
+                mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                t1 = 2
+                mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                t1 = 0
+                mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                t1 = 1                                  // netd role = 1 (Guest A Server!)
+                mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                movi @t1, 16384
+                mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+
+                a0 = sc.SYS_PROC_SPAWN
+                movi @a1, H_ROOT_JOB
+                movi @a2, H_CHECK_IMG                   // Slot 3 = netd.gex in mode >= 4!
+                addr @a3, desc_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'N'
+                    invoke fail_step
+                end
+                r_d := r0                               // netd1_h
+
+                // Wait for Round-Trip #1 payload ("GROUDON-NETD-1!") forwarded over ByteStream!
+            .na_wait1:
+                a0 = sc.SYS_STREAM_READ
+                a1 := r_b
+                addr @a2, m5_rx_buf
+                a3 = 64
+                invoke usys.u_syscall5
+                t1 = err.ERR_AGAIN
+                if r1 == t1 then
+                    a0 = sc.SYS_THREAD_YIELD
+                    invoke usys.u_syscall5
+                    goto .na_wait1
+                end
+                if r1 ~= err.OK then
+                    a0 = 'N'
+                    invoke fail_step
+                end
+                addr @t0, m5_rx_buf
+                t1 = mem8[t0 + 13]                      // '1' in "GROUDON-NETD-1!"
+                if t1 ~= '1' then
+                    a0 = 'N'
+                    invoke fail_step
+                end
+                addr @a0, msg_neta_1
+                invoke log_cstr
+
+                // Wait 40 ms so netd1 finishes echoing RT1 reply back to Guest B, then KILL netd1!
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 8
+                a3 = 0
+                invoke usys.u_syscall5
+                r_e := r0                               // timer port
+                a0 = sc.SYS_CLOCK_MONOTONIC
+                invoke usys.u_syscall5
+                movi @t0, 40000000
+                a2 = r0
+                a2 += t0
+                a0 = sc.SYS_PORT_TIMER
+                a1 := r_e
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_e
+                addr @a2, m5_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+
+                a0 = sc.SYS_PROC_KILL
+                a1 := r_d
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'N'
+                    invoke fail_step
+                end
+
+                // Verify abrupt kill caused STREAM_ABORT -> immediate ERR_PEER_CLOSED on app_end1!
+                a0 = sc.SYS_STREAM_READ
+                a1 := r_b
+                addr @a2, m5_rx_buf
+                a3 = 64
+                invoke usys.u_syscall5
+                t1 = err.ERR_PEER_CLOSED
+                if r1 ~= t1 then
+                    a0 = 'A'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_b
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_d
+                invoke usys.u_syscall5
+                addr @a0, msg_neta_2
+                invoke log_cstr
+
+                // --- Instance #2 of netd (Clean Restart!) ---
+                a0 = sc.SYS_STREAM_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = typ.PAGE_SIZE
+                a3 = 0
+                addr @a4, m5_ends
+                invoke usys.u_syscall5
+                addr @t0, m5_ends
+                r_b = mem64[t0 + 0]                     // app_end2
+                r_c = mem64[t0 + 8]                     // netd_end2 -> GRANT_MOVE to Slot 4!
+
+                addr @t0, grants_buf
+                t0 += st.HandleGrant.SIZE
+                mem64[t0 + st.HandleGrant.src_handle] = r_c
+
+                a0 = sc.SYS_PROC_SPAWN
+                movi @a1, H_ROOT_JOB
+                movi @a2, H_CHECK_IMG
+                addr @a3, desc_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'R'
+                    invoke fail_step
+                end
+                r_d := r0                               // netd2_h
+
+                // Wait for Round-Trip #2 payload ("GROUDON-NETD-2!") from Guest B via restarted netd!
+            .na_wait2:
+                a0 = sc.SYS_STREAM_READ
+                a1 := r_b
+                addr @a2, m5_rx_buf
+                a3 = 64
+                invoke usys.u_syscall5
+                t1 = err.ERR_AGAIN
+                if r1 == t1 then
+                    a0 = sc.SYS_THREAD_YIELD
+                    invoke usys.u_syscall5
+                    goto .na_wait2
+                end
+                addr @t0, m5_rx_buf
+                t1 = mem8[t0 + 13]                      // '2' in "GROUDON-NETD-2!"
+                if t1 ~= '2' then
+                    a0 = 'R'
+                    invoke fail_step
+                end
+
+                // Wait 80 ms so netd2 finishes echoing RT2 reply back to Guest B before exiting!
+                a0 = sc.SYS_CLOCK_MONOTONIC
+                invoke usys.u_syscall5
+                movi @t0, 80000000
+                a2 = r0
+                a2 += t0
+                a0 = sc.SYS_PORT_TIMER
+                a1 := r_e
+                a3 = 2
+                a4 = 0
+                invoke usys.u_syscall5
+                a0 = sc.SYS_PORT_WAIT
+                a1 := r_e
+                addr @a2, m5_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+
+                a0 = sc.SYS_PROC_KILL
+                a1 := r_d
+                invoke usys.u_syscall5
+                addr @a0, msg_neta_3
+                invoke log_cstr
+            end
+            ret
+        end
+
+    // =========================================================================
+    // run_m6_net_guest_b() — Guest B (10.0.2.2): Spawns client netd & verifies
+    //   ARP + Round-Trip #1 (UDP) + Round-Trip #2 (TCP post-restart)!
+    // =========================================================================
+    align 4
+    run_m6_net_guest_b:
+        do
+            let r_a @ abi.s0, r_b @ abi.s1, r_c @ abi.s2, r_d @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_NET
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'B'
+                    invoke fail_step
+                end
+                r_a := r0
+
+                a0 = sc.SYS_STREAM_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = typ.PAGE_SIZE
+                a3 = 0
+                addr @a4, m5_ends
+                invoke usys.u_syscall5
+                addr @t0, m5_ends
+                r_b = mem64[t0 + 0]
+                r_c = mem64[t0 + 8]
+
+                addr @t0, grants_buf
+                mem64[t0 + st.HandleGrant.src_handle] = r_a
+                t1 = 3
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                t0 += st.HandleGrant.SIZE
+                mem64[t0 + st.HandleGrant.src_handle] = r_c
+                t1 = 4
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                addr @t0, desc_buf
+                addr @t1, grants_buf
+                mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                t1 = 2
+                mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                t1 = 0
+                mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                t1 = 2                                  // netd role = 2 (Guest B Client!)
+                mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                movi @t1, 16384
+                mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+
+                a0 = sc.SYS_PROC_SPAWN
+                movi @a1, H_ROOT_JOB
+                movi @a2, H_CHECK_IMG
+                addr @a3, desc_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = 'B'
+                    invoke fail_step
+                end
+                r_d := r0
+
+                a0 := r_d
+                addr @a1, frec1_buf
+                invoke wait_proc_done
+                addr @t0, frec1_buf
+                t1:32 = mem32[t0 + tt.FaultRecord.reason]
+                if t1:32 ~= tt.FAULT_NONE then
+                    a0 = 'B'
+                    invoke fail_step
+                end
+                t1:32 = mem32[t0 + tt.FaultRecord.exit_status]
+                if t1:32 ~= 0 then
+                    a0 = 'B'
+                    invoke fail_step
+                end
+                addr @a0, msg_netb_ok
                 invoke log_cstr
             end
             ret

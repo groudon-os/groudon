@@ -128,6 +128,7 @@ end
                 elseif num == sc.SYS_THREAD_EXIT then
                     invoke core.core_sys_thread_exit
                 elseif num == sc.SYS_THREAD_YIELD then
+                    invoke dev.dev_poll_all
                     invoke core.core_sched_resched
                     r0 = 0
                     r1 = err.OK
