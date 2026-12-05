@@ -262,7 +262,7 @@ region text
 
                     cur += bi.GroudonMemRegion.SIZE
                     cnt -= 1
-                until cnt == 0 // advise:ignore repeat-zero-test
+                until cnt == 0
 
                 if cov ~= 3 then
                     res = BF_BOOT_PTR_UNCOVERED

@@ -1,13 +1,14 @@
 // boot/direct/aarch64_fdt.asm — Fast QEMU virt Linux ARM64 Image direct-boot shim
-// Embeds build/groudon-arm64.elf via incbin, parses FDT, drops EL2->EL1 if needed,
-// builds RAM-only HHDM + W^X kernel + Device-nGnRnE UART fixmap + 1-page TTBR0 trampoline
-// via shared portable boot_pt.asm, populates GroudonBootInfo v1, and enters kmain(x0).
-// Spec: docs/spec/02-boot-and-platform.md §2.2
+// Embeds build/groudon-arm64.gex via incbin, parses FDT, drops EL2->EL1 if needed,
+// validates & loads GEX1 via std/gex.asm, builds RAM-only HHDM + W^X kernel + Device-nGnRnE UART fixmap
+// + 1-page TTBR0 trampoline via boot_pt.asm, populates GroudonBootInfo v1, and enters kmain(x0).
+// Spec: docs/spec/02-boot-and-platform.md §2.2, 11-gex-executable-format.md
 
-import "std/abi/elf64.asm" as elf
+import "std/hash/crc32c.asm" as crc
+import "std/gex.asm" as sgex
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
-import "boot/common/elf_load.asm" as el
+import "boot/common/gex_load.asm" as gl
 import "boot/common/boot_pt.asm" as bpt
 
 org 0
@@ -40,7 +41,7 @@ a64_entry:
     msr daifset, 0xf
     mov x19, x0
 
-    // Drop EL2 -> EL1h when firmware enters at EL2
+    // Drop EL2 -> EL1h when firmware enters at EL2 (using named EL2/EL1 sysregs)
     mrs x1, currentel
     ubfx x1, x1, 2, 2
     cmp x1, 2
@@ -48,9 +49,9 @@ a64_entry:
     mov x1, 0x80000000
     msr hcr_el2, x1
     mov x1, 3
-    msr s3_4_c14_c1_0, x1
-    msr s3_4_c14_c0_3, xzr
-    msr s3_4_c1_c1_2, xzr
+    msr cnthctl_el2, x1
+    msr cntvoff_el2, xzr
+    msr cptr_el2, xzr
     movz x1, 0x0800
     movk x1, 0x30d0, lsl 16
     msr sctlr_el1, x1
@@ -66,7 +67,7 @@ a64_entry:
 .at_el1:
     adr x1, boot_stack_top
     mov sp, x1
-    msr s3_0_c1_c0_2, xzr                   // CPACR_EL1 = 0 (trap FP/SIMD in M0)
+    msr cpacr_el1, xzr                      // trap FP/SIMD in M0
     isb
 
     adr x1, img_file_end
@@ -86,7 +87,9 @@ a64_entry:
     wfi
     b .halt
 
-emit el.text
+emit crc.text
+emit sgex.text
+emit gl.text
 emit bpt.text
 
 // ---- Minimal Read-Only Big-Endian FDT Scanner ----
@@ -364,7 +367,7 @@ a64_main:
             end
             addr.near @a0, boot_mmap
             a1 := r0
-            invoke el.mmap_normalize
+            invoke gl.mmap_normalize
             cnt := r0
 
             // Carve shim+BSS & DTB -> BOOT_RECLAIM
@@ -378,7 +381,7 @@ a64_main:
             movi @t0, typ.PAGE_MASK
             a4 &= t0
             a5 = bi.MEM_REGION_BOOT_RECLAIM
-            invoke el.mmap_carve
+            invoke gl.mmap_carve
             cnt := r0
 
             addr.near @a0, boot_mmap
@@ -394,29 +397,31 @@ a64_main:
             a4 &= t0
             a4 -= a3
             a5 = bi.MEM_REGION_BOOT_RECLAIM
-            invoke el.mmap_carve
+            invoke gl.mmap_carve
             cnt := r0
 
-            // Inspect, allocate, load ELF64 W^X segments, and carve KERNEL_IMAGE
-            addr.near @a0, embedded_kernel_elf
-            movi @a1, embedded_kernel_elf_end - embedded_kernel_elf
+            // Validate & load embedded GEX1 kernel via std/gex.asm, and carve KERNEL_IMAGE
+            addr.near @a0, embedded_kernel_gex
+            movi @a1, embedded_kernel_gex_end - embedded_kernel_gex
             addr.near @a2, boot_mmap
             a3 := cnt
-            addr.near @a4, elf_plan
+            addr.near @a4, gex_info
             addr.near @a5, img_mem_end
             a5 += typ.PAGE_OFFSET_MASK
             movi @t0, typ.PAGE_MASK
             a5 &= t0
-            invoke el.boot_load_kernel
+            invoke gl.gex_load_kernel
             if r0 == 0 then
                 goto .fail
             end
             cnt := r0
             kphys := r1
-            addr.near @a0, elf_plan
-            a1 = mem64[a0 + el.ElfLoadPlan.kernel_size]
+            addr.near @a0, gex_info
+            a1 = mem64[a0 + sgex.GexInfo.image_span]
             mem64[stack + frame.ksize] = a1
-            a1 = mem64[a0 + el.ElfLoadPlan.entry_va]
+            a1 = mem64[a0 + sgex.GexInfo.image_base]
+            t0 = mem64[a0 + sgex.GexInfo.entry_rva]
+            a1 += t0
             mem64[stack + frame.entry_va] = a1
 
             // Build TTBR0 (1-page trampoline) & TTBR1 (HHDM + W^X kernel + Device UART fixmap)
@@ -441,7 +446,7 @@ a64_main:
 
             addr.near @a0, pt_pool_desc
             a1 := ttbr1
-            addr.near @a2, elf_plan
+            addr.near @a2, embedded_kernel_gex
             a3 := kphys
             invoke bpt.pt_map_kernel
 
@@ -540,10 +545,13 @@ handoff_trampoline:
     br x2
 assert ($ - handoff_trampoline_page) <= 4096
 
+align 8
+emit crc.rodata
+
 align 4096
-embedded_kernel_elf:
-    incbin "groudon-arm64.elf"
-embedded_kernel_elf_end:
+embedded_kernel_gex:
+    incbin "groudon-arm64.gex"
+embedded_kernel_gex_end:
 
 align 8
 img_file_end:
@@ -557,7 +565,7 @@ region a64_bss, nobits, align=4096
     high_kstack_top: reserve u8[0]
     pt_pool_desc:    reserve u8[16]
     boot_info:       reserve u8[192]
-    elf_plan:        reserve u8[184]
+    gex_info:        reserve u8[128]
     boot_mmap:       reserve u8[BOOT_MMAP_CAP * 24]
     boot_cmdline:    reserve u8[512]
     img_mem_end:     reserve u8[0]

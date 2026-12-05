@@ -1,13 +1,15 @@
 // boot/direct/x86_64_pvh.asm — Fast QEMU Q35 PVH direct-boot shim
-// Embeds build/groudon-x64.elf via incbin, loads its W^X PT_LOAD segments,
+// Embeds build/groudon-x64.gex via incbin, validates & loads GEX1 via std/gex.asm,
 // builds RAM-only HHDM + W^X kernel + 1-page identity trampoline via boot_pt.asm,
 // populates GroudonBootInfo v1, and enters higher-half kmain(rdi = hhdm + boot_pa).
-// Spec: docs/spec/02-boot-and-platform.md §2.2
+// Spec: docs/spec/02-boot-and-platform.md §2.2, 11-gex-executable-format.md
 
 import "std/abi/elf64.asm" as elf
+import "std/hash/crc32c.asm" as crc
+import "std/gex.asm" as sgex
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
-import "boot/common/elf_load.asm" as el
+import "boot/common/gex_load.asm" as gl
 import "boot/common/boot_pt.asm" as bpt
 
 org 0x100000
@@ -113,7 +115,9 @@ pvh_entry64:
     hlt
     jmp .hang
 
-emit el.text
+emit crc.text
+emit sgex.text
+emit gl.text
 emit bpt.text
 
 align 16
@@ -184,7 +188,7 @@ pvh_main64:
 
             addr.near @a0, boot_mmap
             a1 := cnt
-            invoke el.mmap_normalize
+            invoke gl.mmap_normalize
             cnt := r0
 
             // Carve [0, 4K) -> RESERVED, shim+BSS -> BOOT_RECLAIM
@@ -194,7 +198,7 @@ pvh_main64:
             a3 = 0
             a4 = typ.PAGE_SIZE
             a5 = bi.MEM_REGION_RESERVED
-            invoke el.mmap_carve
+            invoke gl.mmap_carve
             cnt := r0
 
             addr.near @a0, boot_mmap
@@ -207,10 +211,10 @@ pvh_main64:
             movi @t0, typ.PAGE_MASK
             a4 &= t0
             a5 = bi.MEM_REGION_BOOT_RECLAIM
-            invoke el.mmap_carve
+            invoke gl.mmap_carve
             cnt := r0
 
-    // Carve initrd module[0] & copy bounded cmdline if present
+            // Carve initrd module[0] & copy bounded cmdline if present
             a0:32 = mem32[hvm + 12]
             if a0:32 ~= 0 then
                 a1 = mem64[hvm + 16]
@@ -233,7 +237,7 @@ pvh_main64:
                         a1 := cnt
                         a2 = BOOT_MMAP_CAP
                         a5 = bi.MEM_REGION_BOOT_RECLAIM
-                        invoke el.mmap_carve
+                        invoke gl.mmap_carve
                         cnt := r0
                     end
                 end
@@ -257,26 +261,28 @@ pvh_main64:
                 end
             end
 
-            // Inspect, allocate, load ELF64 W^X segments, and carve KERNEL_IMAGE
-            addr.near @a0, embedded_kernel_elf
-            movi @a1, embedded_kernel_elf_end - embedded_kernel_elf
+            // Validate & load embedded GEX1 kernel via std/gex.asm, and carve KERNEL_IMAGE
+            addr.near @a0, embedded_kernel_gex
+            movi @a1, embedded_kernel_gex_end - embedded_kernel_gex
             addr.near @a2, boot_mmap
             a3 := cnt
-            addr.near @a4, elf_plan
+            addr.near @a4, gex_info
             addr.near @a5, pvh_mem_end
             a5 += typ.PAGE_OFFSET_MASK
             movi @t0, typ.PAGE_MASK
             a5 &= t0
-            invoke el.boot_load_kernel
+            invoke gl.gex_load_kernel
             if r0 == 0 then
                 goto .fail
             end
             cnt := r0
             kphys := r1
-            addr.near @a0, elf_plan
-            a1 = mem64[a0 + el.ElfLoadPlan.kernel_size]
+            addr.near @a0, gex_info
+            a1 = mem64[a0 + sgex.GexInfo.image_span]
             mem64[stack + frame.ksize] = a1
-            a1 = mem64[a0 + el.ElfLoadPlan.entry_va]
+            a1 = mem64[a0 + sgex.GexInfo.image_base]
+            t0 = mem64[a0 + sgex.GexInfo.entry_rva]
+            a1 += t0
             mem64[stack + frame.entry_va] = a1
 
             // Build final 4-level page tables via shared portable boot_pt.asm
@@ -295,7 +301,7 @@ pvh_main64:
 
             addr.near @a0, pt_pool_desc
             a1 := pml4
-            addr.near @a2, elf_plan
+            addr.near @a2, embedded_kernel_gex
             a3 := kphys
             invoke bpt.pt_map_kernel
 
@@ -376,10 +382,13 @@ gdt64_desc:
     qword gdt64
 assert ($ - handoff_trampoline_page) <= 4096
 
+align 8
+emit crc.rodata
+
 align 4096
-embedded_kernel_elf:
-    incbin "groudon-x64.elf"
-embedded_kernel_elf_end:
+embedded_kernel_gex:
+    incbin "groudon-x64.gex"
+embedded_kernel_gex_end:
 pvh_file_end:
 
 region pvh_bss, nobits, align=4096
@@ -392,7 +401,7 @@ region pvh_bss, nobits, align=4096
     high_kstack_top: reserve u8[0]
     pt_pool_desc:    reserve u8[16]
     boot_info:       reserve u8[192]
-    elf_plan:        reserve u8[184]
+    gex_info:        reserve u8[128]
     boot_mmap:       reserve u8[BOOT_MMAP_CAP * 24]
     boot_cmdline:    reserve u8[512]
     pvh_mem_end:     reserve u8[0]

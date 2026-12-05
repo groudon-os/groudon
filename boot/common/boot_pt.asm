@@ -1,9 +1,9 @@
 // boot/common/boot_pt.asm — Portable 4-level (48-bit, 4 KiB / 2 MiB) W^X page-table builder
 // Shared identically across x86_64 and aarch64 boot adapters (M0 direct shims & M2 UEFI).
 
+import "std/abi/gex.asm" as gex
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
-import "boot/common/elf_load.asm" as el
 
 if_arch x86
     bits 64
@@ -259,7 +259,8 @@ region text
             ret
         end
 
-    // pt_map_kernel(arg0=pool, arg1=root_pa, arg2=plan_ptr, arg3=kphys)
+    // pt_map_kernel(arg0=pool, arg1=root_pa, arg2=gex_ptr, arg3=kphys)
+    // Walks validated GexSegment[0..seg_count), mapping strict W^X at higher-half VA + W^X-safe HHDM aliases.
     align 4
     contract pt_map_kernel
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
@@ -270,7 +271,7 @@ region text
     end
     pt_map_kernel:
         do
-            let in_pool @ abi.arg0, in_root @ abi.arg1, in_plan @ abi.arg2, in_kphys @ abi.arg3
+            let in_pool @ abi.arg0, in_root @ abi.arg1, in_gex @ abi.arg2, in_kphys @ abi.arg3
             let pool @ abi.s0, root @ abi.s1, seg @ abi.s2, rem @ abi.s3, kphys @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let flg @ abi.t0, hflg @ abi.t1
@@ -279,31 +280,27 @@ region text
                 pool = in_pool
                 root = in_root
                 kphys = in_kphys
-                rem:32 = mem32[in_plan + el.ElfLoadPlan.seg_count]
-                seg = in_plan
-                seg += el.ElfLoadPlan.segs
+                rem = mem8[in_gex + gex.GexHeader.seg_count]
+                seg = in_gex
+                seg += gex.GexHeader.SIZE
 
                 while rem ~= 0 do
-                    a2 = mem64[seg + el.ElfSegPlan.vaddr]
-                    movi @flg, typ.GROUDON_KERNEL_VBASE
-                    a3 = a2
-                    a3 -= flg
-                    a3 += kphys
-                    a4 = mem64[seg + el.ElfSegPlan.memsz]
-                    a4 += typ.PAGE_OFFSET_MASK
-                    movi @flg, typ.PAGE_MASK
-                    a4 &= flg
+                    a3 = mem64[seg + gex.GexSegment.vaddr_rva]
+                    movi @a2, typ.GROUDON_KERNEL_VBASE
+                    a2 += a3                        // higher-half VA
+                    a3 += kphys                     // backing PA
+                    a4 = mem64[seg + gex.GexSegment.mem_size]
                     mem64[stack + frame.seg_pa] = a3
                     mem64[stack + frame.seg_len] = a4
 
-                    flg:32 = mem32[seg + el.ElfSegPlan.flags]
-                    if flg:32 == 5 then
+                    flg = mem8[seg + gex.GexSegment.kind]
+                    if flg == gex.SEG_RX then
                         movi @a5, PT_RX_LEAF
                         movi @hflg, PT_RO_NX_LEAF
-                    elseif flg:32 == 6 then
+                    elseif flg == gex.SEG_RW then
                         movi @a5, PT_RW_NX_LEAF
                         movi @hflg, PT_RW_NX_LEAF
-                    else
+                    else                            // SEG_RO or SEG_RO_REL
                         movi @a5, PT_RO_NX_LEAF
                         movi @hflg, PT_RO_NX_LEAF
                     end
@@ -322,7 +319,7 @@ region text
                     a5 = mem64[stack + frame.hhdm_flg]
                     invoke pt_map_range
 
-                    seg += el.ElfSegPlan.SIZE
+                    seg += gex.GexSegment.SIZE
                     rem -= 1
                 end
             end
