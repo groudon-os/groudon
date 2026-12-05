@@ -1,0 +1,328 @@
+// src/l5_sys/ktest.asm — L5 SYS: static in-kernel ktest registry & --ktest cmdline runner
+// Spec: docs/spec/09-bringup-milestones-and-verification.md §5.1
+
+import "l0/errors.asm" as err
+import "l0/types.asm" as typ
+import "l0/boot_info.asm" as bi
+import "l0/trap_types.asm" as tt
+import "l1/serial.asm" as serial
+import "l1/platform.asm" as plat
+
+if_arch x86
+    bits 64
+end
+
+// Test case IDs (direct static dispatch preserves 100% whole-program --contracts proofs)
+KTEST_ID_BOOT_INFO_SANITY = 1
+
+region rodata
+    align 8
+if_arch x86
+msg_m0_ok:
+    byte "[GROUDON] M0 OK arch=x86_64 kphys=", 0
+elseif_arch aarch64
+msg_m0_ok:
+    byte "[GROUDON] M0 OK arch=aarch64 kphys=", 0
+end
+msg_ksize:
+    byte " ksize=", 0
+msg_mmap:
+    byte " mmap=", 0
+msg_nl:
+    byte "\n", 0
+msg_ktest_pass_line:
+    byte "[KTEST] PASS ", 0
+msg_ktest_fail_line:
+    byte "[KTEST] FAIL ", 0
+msg_err_eq:
+    byte " err=", 0
+msg_us_eq:
+    byte " us=", 0
+msg_res_pass:
+    byte "[KTEST-RESULT] PASS passed=", 0
+msg_res_fail:
+    byte "[KTEST-RESULT] FAIL passed=", 0
+msg_failed_eq:
+    byte " failed=", 0
+str_ktest_tok:
+    byte "--ktest", 0
+name_boot_sanity:
+    byte "boot_info_sanity", 0
+end
+
+region text
+    // cmdline_find_ktest(arg0=cmd_va, arg1=cmd_len) -> ret0=-1 (no --ktest), 0 (m0/all), 1 (m1)
+    align 4
+    contract cmdline_find_ktest
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    cmdline_find_ktest:
+        do
+            let cmd @ abi.arg0, clen @ abi.arg1
+            let i @ abi.arg2, j @ abi.arg3, tok @ abi.arg4
+            let r0 @ abi.ret0, c1 @ abi.t0, c2 @ abi.t1
+
+            if cmd == 0 then
+                r0 = -1
+                ret
+            end
+            if clen <u 7 then
+                r0 = -1
+                ret
+            end
+            addr @tok, str_ktest_tok
+            i = 0
+            while i <u clen do
+                // Check remaining length >= 7
+                c1 = clen
+                c1 -= i
+                if c1 <u 7 then
+                    break
+                end
+                // Match "--ktest"
+                j = 0
+                while j <u 7 do
+                    c1 = i
+                    c1 += j
+                    c1 = mem8[cmd + c1]
+                    c2 = mem8[tok + j]
+                    if c1:32 ~= c2:32 then
+                        break
+                    end
+                    j += 1
+                end
+                if j == 7 then
+                    // Check for "=m1" or "=m0" or end/space
+                    c1 = i
+                    c1 += 7
+                    if c1 >=u clen then
+                        r0 = tt.KTEST_SUITE_M1
+                        ret
+                    end
+                    c2 = mem8[cmd + c1]
+                    if c2:32 == ' ' then
+                        r0 = tt.KTEST_SUITE_M1
+                        ret
+                    end
+                    if c2:32 == '=' then
+                        c1 += 2
+                        if c1 <u clen then
+                            c2 = mem8[cmd + c1]
+                            if c2:32 == '0' then
+                                r0 = tt.KTEST_SUITE_M0
+                                ret
+                            end
+                            if c2:32 == '1' then
+                                r0 = tt.KTEST_SUITE_M1
+                                ret
+                            end
+                        end
+                    end
+                end
+                i += 1
+            end
+            r0 = -1
+            ret
+        end
+
+    // test_boot_info_sanity(arg0=boot_va) -> ret0=OK(0) or ERR_INVAL
+    align 4
+    contract test_boot_info_sanity
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.arg1, abi.ret0, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    test_boot_info_sanity:
+        do
+            let boot @ abi.arg0, tmp @ abi.arg1, r0 @ abi.ret0, m @ abi.t0
+            tmp = mem64[boot + bi.GroudonBootInfo.magic]
+            movi @m, bi.GROUDON_BOOT_MAGIC
+            if tmp ~= m then
+                r0 = err.ERR_INVAL
+                ret
+            end
+            tmp:32 = mem32[boot + bi.GroudonBootInfo.mmap_count]
+            if tmp:32 == 0 then
+                r0 = err.ERR_INVAL
+                ret
+            end
+            r0 = err.OK
+            ret
+        end
+
+    // run_one_case(arg0=name_cstr, arg1=err_code, arg2=summary_ptr)
+    // Logs structured `[KTEST] PASS|FAIL <name> err=<i32> us=0` and updates KtestSummary.
+    align 4
+    contract run_one_case
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
+        stack_max 160
+        stack_net 0
+    end
+    run_one_case:
+        do
+            let in_name @ abi.arg0, in_err @ abi.arg1, in_sum @ abi.arg2
+            let name_s @ abi.s0, err_s @ abi.s1, sum_s @ abi.s2
+            let a0 @ abi.arg0, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                name_s = in_name
+                err_s = in_err
+                sum_s = in_sum
+
+                t0:32 = mem32[sum_s + tt.KtestSummary.total_run]
+                t0:32 += 1
+                mem32[sum_s + tt.KtestSummary.total_run] = t0:32
+
+                if err_s == err.OK then
+                    t0:32 = mem32[sum_s + tt.KtestSummary.passed]
+                    t0:32 += 1
+                    mem32[sum_s + tt.KtestSummary.passed] = t0:32
+                    addr @a0, msg_ktest_pass_line
+                else
+                    t0:32 = mem32[sum_s + tt.KtestSummary.failed]
+                    t0:32 += 1
+                    mem32[sum_s + tt.KtestSummary.failed] = t0:32
+                    addr @a0, msg_ktest_fail_line
+                end
+                invoke serial.write_cstr
+                a0 := name_s
+                invoke serial.write_cstr
+                addr @a0, msg_err_eq
+                invoke serial.write_cstr
+                a0 := err_s
+                invoke serial.write_i64_dec
+                addr @a0, msg_us_eq
+                invoke serial.write_cstr
+                a0 = 0
+                invoke serial.write_i64_dec
+                addr @a0, msg_nl
+                invoke serial.write_cstr
+            end
+            ret
+        end
+
+    // ktest_main(arg0=boot_va, arg1=boot_flags) -> noreturn
+    align 4
+    contract ktest_main
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, flags
+        stack_max 320
+        stack_net 0
+        noreturn
+    end
+    ktest_main:
+        do
+            let in_boot @ abi.arg0, in_flags @ abi.arg1
+            let boot @ abi.s0, bflags @ abi.s1, suite @ abi.s2, sum_p @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(sum: tt.KtestSummary), align 16
+                boot = in_boot
+                bflags = in_flags
+
+                // Check cmdline for --ktest[=m0|m1]
+                a0 = mem64[boot + bi.GroudonBootInfo.cmdline_phys]
+                a1 = mem64[boot + bi.GroudonBootInfo.cmdline_len]
+                if a0 ~= 0 then
+                    movi @t0, typ.GROUDON_HHDM_BASE
+                    a0 += t0
+                end
+                invoke cmdline_find_ktest
+                suite := r0
+
+                if suite <s 0 then
+                    // Standard M0 heartbeat mode (no --ktest flag)
+                    addr @a0, msg_m0_ok
+                    invoke serial.write_cstr
+                    a0 = mem64[boot + bi.GroudonBootInfo.kernel_phys_base]
+                    invoke serial.write_hex64
+                    addr @a0, msg_ksize
+                    invoke serial.write_cstr
+                    a0 = mem64[boot + bi.GroudonBootInfo.kernel_size]
+                    invoke serial.write_hex64
+                    addr @a0, msg_mmap
+                    invoke serial.write_cstr
+                    a0:32 = mem32[boot + bi.GroudonBootInfo.mmap_count]
+                    invoke serial.write_hex64
+                    addr @a0, msg_nl
+                    invoke serial.write_cstr
+                    addr @a0, msg_res_pass
+                    invoke serial.write_cstr
+                    a0 = 1
+                    invoke serial.write_i64_dec
+                    addr @a0, msg_failed_eq
+                    invoke serial.write_cstr
+                    a0 = 0
+                    invoke serial.write_i64_dec
+                    addr @a0, msg_nl
+                    invoke serial.write_cstr
+                    invoke serial.drain
+                    a0 = typ.KTEST_EXIT_PASS
+                    a1 := bflags
+                    invoke plat.exit_vm
+                end
+
+                // Zero KtestSummary (32 bytes)
+                addr_stack @sum_p, frame.sum
+                t0 = 0
+                mem64[sum_p + 0] = t0
+                mem64[sum_p + 8] = t0
+                mem64[sum_p + 16] = t0
+                mem64[sum_p + 24] = t0
+
+                // Case 1: boot_info_sanity (runs in m0 and m1 suites)
+                a0 := boot
+                invoke test_boot_info_sanity
+                a1 := r0
+                addr @a0, name_boot_sanity
+                a2 := sum_p
+                invoke run_one_case
+
+                // Emit final [KTEST-RESULT] PASS|FAIL passed=N failed=M
+                t0:32 = mem32[sum_p + tt.KtestSummary.failed]
+                a1:32 = mem32[sum_p + tt.KtestSummary.total_run]
+                if t0:32 == 0 then
+                    if a1:32 ~= 0 then
+                        addr @a0, msg_res_pass
+                        invoke serial.write_cstr
+                        a0:32 = mem32[sum_p + tt.KtestSummary.passed]
+                        invoke serial.write_i64_dec
+                        addr @a0, msg_failed_eq
+                        invoke serial.write_cstr
+                        a0 = 0
+                        invoke serial.write_i64_dec
+                        addr @a0, msg_nl
+                        invoke serial.write_cstr
+                        invoke serial.drain
+                        a0 = typ.KTEST_EXIT_PASS
+                        a1 := bflags
+                        invoke plat.exit_vm
+                    end
+                end
+
+                addr @a0, msg_res_fail
+                invoke serial.write_cstr
+                a0:32 = mem32[sum_p + tt.KtestSummary.passed]
+                invoke serial.write_i64_dec
+                addr @a0, msg_failed_eq
+                invoke serial.write_cstr
+                a0:32 = mem32[sum_p + tt.KtestSummary.failed]
+                invoke serial.write_i64_dec
+                addr @a0, msg_nl
+                invoke serial.write_cstr
+                invoke serial.drain
+                a0 = typ.KTEST_EXIT_FAIL
+                a1 := bflags
+                invoke plat.exit_vm
+            end
+        end
+end

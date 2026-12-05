@@ -18,6 +18,7 @@ import "l1/serial.asm" as serial
 import "l1/platform.asm" as plat
 import "l1/boot_validate.asm" as bv
 import "l5/kmain.asm" as kmain_mod
+import "l5/ktest.asm" as ktest_mod
 
 org typ.GROUDON_KERNEL_VBASE
 export _start
@@ -27,17 +28,26 @@ region text, exec, align=16
     contract _start
         inputs    abi.arg0
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.lr, flags
-        stack_max 192
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, abi.s0, abi.s1, abi.s2, abi.s3, abi.lr, flags
+        stack_max 384
         stack_net 0
         noreturn
     end
 _start:
     do
-        tail_invoke kmain_mod.kmain
+        let boot_in @ abi.arg0, boot @ abi.s0
+        let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0
+        frame save abi.lr, abi.s0, align 16
+            boot = boot_in
+            invoke kmain_mod.kmain_init
+            a0 := boot
+            a1 := r0
+            invoke ktest_mod.ktest_main
+        end
     end
 
 emit kmain_mod.text
+emit ktest_mod.text
 emit serial.text
 emit plat.text
 emit bv.text
@@ -47,6 +57,7 @@ end
 // ---- Segment 1 (SEG_RO): Immutable .rodata (page-separated, non-executable) ----
 region rodata, alloc, align=16
 emit kmain_mod.rodata
+emit ktest_mod.rodata
 emit serial.rodata
 end
 

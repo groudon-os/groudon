@@ -261,6 +261,56 @@ region text
             ret
         end
 
+    // write_i64_dec(arg0=val) — write signed 64-bit decimal integer
+    align 4
+    contract write_i64_dec
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
+        stack_max 96
+        stack_net 0
+    end
+    write_i64_dec:
+        do
+            let in_v @ abi.arg0
+            let val @ abi.s0, idx @ abi.s1, p @ abi.s2
+            let cbyte @ abi.arg0, q @ abi.arg1, r @ abi.arg2, ten @ abi.arg3
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(buf: u8[24]), align 16
+                val = in_v
+                if val <s 0 then
+                    cbyte = '-'
+                    invoke putc
+                    val = -val
+                end
+                addr_stack @p, frame.buf
+                idx = 0
+                repeat
+                    if_arch x86
+                        mov rax, @val
+                        xor edx, edx
+                        mov ecx, 10
+                        div rcx
+                        mov @val, rax
+                        add dl, '0'
+                    elseif_arch aarch64
+                        mov @ten, 10
+                        udiv @q, @val, @ten
+                        msub @r, @q, @ten, @val
+                        mov @val, @q
+                        add @r, @r, '0'
+                    end
+                    mem8[p + idx] = r
+                    idx += 1
+                until val == 0
+                repeat
+                    idx -= 1
+                    cbyte = mem8[p + idx]
+                    invoke putc
+                until idx == 0
+            end
+            ret
+        end
+
     // drain() — wait until UART transmitter shift register is empty
     align 4
     contract drain
