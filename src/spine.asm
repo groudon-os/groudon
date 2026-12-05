@@ -22,6 +22,7 @@ import "l1/cpu.asm" as cpu_hal
 import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
 import "l1/tlb.asm" as tlb
+import "l1/timer.asm" as timer
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
@@ -81,6 +82,7 @@ emit cpu_hal.text
 emit uacc.text
 emit traps.text
 emit tlb.text
+emit timer.text
 emit mmio.text
 end
 
@@ -105,6 +107,7 @@ emit kmain_mod.bss
 emit serial.bss
 emit cpu_hal.bss
 emit traps.bss
+emit timer.bss
 emit pmm.bss
 emit vmm.bss
 emit heap.bss

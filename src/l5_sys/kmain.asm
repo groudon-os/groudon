@@ -10,12 +10,18 @@ import "l1/boot_validate.asm" as bv
 import "l1/cpu.asm" as cpu_hal
 import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
+import "l1/timer.asm" as timer
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
 
 if_arch x86
     bits 64
+    TIMER_CTRL_MMIO_LEN = 0x1000
+    TIMER_AUX_MMIO_LEN  = 0x1000
+elseif_arch aarch64
+    TIMER_CTRL_MMIO_LEN = 0x10000
+    TIMER_AUX_MMIO_LEN  = 0x20000
 end
 
 region rodata
@@ -229,6 +235,53 @@ region text
                 a1 = 64
                 a3 = typ.PAGE_SIZE
                 invoke heap.kslab_init
+                if r0 ~= err.OK then
+                    goto .mm_fail
+                end
+
+                // 12. Map interrupt controller & local timer MMIO (UC) via VMM and initialize timer HAL
+                // Supply 4 more PT pages if needed for MMIO mappings
+                cnt = 4
+                while cnt ~= 0 do
+                    a0 = 0
+                    a1 = 1
+                    invoke pmm.pmm_alloc_order
+                    if r1 ~= err.OK then
+                        goto .mm_fail
+                    end
+                    a0 := r0
+                    invoke vmm.vmm_supply_pt_page
+                    cnt -= 1
+                end
+
+                invoke timer.timer_hw_addrs
+                mem64[stack + frame.p0] = r0            // ctrl_pa (LAPIC / GICD)
+                mem64[stack + frame.p1] = r1            // aux_pa  (HPET / GICR)
+
+                a0 = mem64[stack + frame.p0]
+                movi @a1, TIMER_CTRL_MMIO_LEN
+                a2 = typ.MEM_ATTR_UC
+                invoke vmm.vmm_map_mmio
+                if r1 ~= err.OK then
+                    goto .mm_fail
+                end
+                mem64[stack + frame.p2] = r0            // ctrl_va
+
+                a0 = mem64[stack + frame.p1]
+                movi @a1, TIMER_AUX_MMIO_LEN
+                a2 = typ.MEM_ATTR_UC
+                invoke vmm.vmm_map_mmio
+                if r1 ~= err.OK then
+                    goto .mm_fail
+                end
+                mem64[stack + frame.p3] = r0            // aux_va
+
+                a0 = mem64[stack + frame.p2]
+                invoke traps.traps_set_timer_eoi_va
+
+                a0 = mem64[stack + frame.p2]
+                a1 = mem64[stack + frame.p3]
+                invoke timer.timer_init
                 if r0 ~= err.OK then
                     goto .mm_fail
                 end

@@ -11,6 +11,7 @@ import "l1/platform.asm" as plat
 import "l1/cpu.asm" as cpu_hal
 import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
+import "l1/timer.asm" as timer
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
@@ -65,6 +66,8 @@ name_vmm_audit:
     byte "vmm_wx_hhdm_and_guard_both", 0
 name_heap_slab:
     byte "heap_slab_and_arena", 0
+name_timer_irq:
+    byte "timer_irq_accuracy_1ms", 0
 end
 
 region text
@@ -577,6 +580,83 @@ end
             ret
         end
 
+    // test_timer_irq_accuracy() -> ret0=OK(0) or ERR_TIMED_OUT/ERR_INVAL
+    // Arms 5 consecutive 2 ms one-shot timer IRQs, verifies exact tick count, irq_depth == 0,
+    // and +/- 1 ms accuracy against monotonic HPET / CNTVCT_EL0.
+    align 4
+    contract test_timer_irq_accuracy
+        inputs    cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    test_timer_irq_accuracy:
+        do
+            let a0 @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let start_ticks @ abi.s0, cur_ticks @ abi.s1, iter @ abi.s2, ns0 @ abi.s3, res @ abi.s4
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                res = err.ERR_INVAL
+                start_ticks = mem64[cpu + tt.CpuLocal.tick_count]
+                cur_ticks = start_ticks
+                invoke cpu_hal.irq_enable
+
+                iter = 5
+                while iter ~= 0 do
+                    invoke timer.timer_now_ns
+                    ns0 := r0
+                    a0 = 2                              // 2 ms one-shot
+                    invoke timer.timer_arm_oneshot_ms
+
+                    // Wait until tick_count advances
+                    repeat
+                        invoke timer.timer_wait_irq
+                        t0 = mem64[cpu + tt.CpuLocal.tick_count]
+                    until t0 >u cur_ticks
+                    cur_ticks = t0
+
+                    // Verify irq_depth returned cleanly to 0
+                    t1:32 = mem32[cpu + tt.CpuLocal.irq_depth]
+                    if t1:32 ~= 0 then
+                        goto .fail
+                    end
+
+                    // Verify elapsed time in [1 ms, 3 ms] (2 ms +/- 1 ms)
+                    invoke timer.timer_now_ns
+                    if r0 <=u ns0 then
+                        goto .fail
+                    end
+                    t0 = r0
+                    t0 -= ns0
+                    movi @t1, 1000000                   // 1 ms lower bound
+                    if t0 <u t1 then
+                        goto .fail
+                    end
+                    movi @t1, 3000000                   // 3 ms upper bound
+                    if t0 >u t1 then
+                        goto .fail
+                    end
+
+                    iter -= 1
+                end
+
+                invoke cpu_hal.irq_disable
+                // Verify exact 5 ticks delivered (zero storm, zero missed)
+                t0 = mem64[cpu + tt.CpuLocal.tick_count]
+                t0 -= start_ticks
+                if t0 == 5 then
+                    res = err.OK
+                end
+                goto .done
+            .fail:
+                invoke cpu_hal.irq_disable
+            .done:
+                r0 := res
+            end
+            ret
+        end
+
     // run_one_case(arg0=name_cstr, arg1=err_code, arg2=summary_ptr)
     // Logs structured `[KTEST] PASS|FAIL <name> err=<i32> us=0` and updates KtestSummary.
     align 4
@@ -753,6 +833,13 @@ end
                     invoke test_heap_slab_and_arena
                     a1 := r0
                     addr @a0, name_heap_slab
+                    a2 := sum_p
+                    invoke run_one_case
+
+                    // Case 7: timer_irq_accuracy_1ms (LAPIC+HPET / GICv3+CNTV +/- 1 ms)
+                    invoke test_timer_irq_accuracy
+                    a1 := r0
+                    addr @a0, name_timer_irq
                     a2 := sum_p
                     invoke run_one_case
                 end
