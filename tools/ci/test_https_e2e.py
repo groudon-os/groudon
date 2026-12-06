@@ -79,9 +79,16 @@ def generate_test_pki(tmpdir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path,
         "subjectAltName=DNS:groudon.test\n"
     )
     subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(ca_key)], check=True, stderr=subprocess.DEVNULL)
+    ca_csr = tmpdir / "ca.csr"
+    ca_ext = tmpdir / "ca.ext"
+    ca_ext.write_text("basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n")
     subprocess.run([
-        "openssl", "req", "-x509", "-new", "-key", str(ca_key), "-sha256", "-days", "365",
-        "-subj", "/CN=Groudon E2E Test CA", "-out", str(ca_crt),
+        "openssl", "req", "-new", "-key", str(ca_key), "-subj", "/CN=Groudon E2E Test CA", "-out", str(ca_csr),
+    ], check=True, stderr=subprocess.DEVNULL)
+    subprocess.run([
+        "openssl", "x509", "-req", "-in", str(ca_csr), "-signkey", str(ca_key), "-sha256",
+        "-not_before", "20260101000000Z", "-not_after", "20280101000000Z",
+        "-extfile", str(ca_ext), "-out", str(ca_crt),
     ], check=True, stderr=subprocess.DEVNULL)
     subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(srv_key)], check=True, stderr=subprocess.DEVNULL)
     subprocess.run([
@@ -89,7 +96,9 @@ def generate_test_pki(tmpdir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path,
     ], check=True, stderr=subprocess.DEVNULL)
     subprocess.run([
         "openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
-        "-CAcreateserial", "-out", str(srv_crt), "-days", "365", "-sha256", "-extfile", str(ext_cfg),
+        "-CAcreateserial", "-out", str(srv_crt), "-sha256",
+        "-not_before", "20260101000000Z", "-not_after", "20280101000000Z",
+        "-extfile", str(ext_cfg),
     ], check=True, stderr=subprocess.DEVNULL)
     return ca_crt, srv_crt, srv_key
 
