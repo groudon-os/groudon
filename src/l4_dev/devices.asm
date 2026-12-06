@@ -38,6 +38,15 @@ PCI_DEV_NET_MODERN       = 0x1041
 PCI_DEV_BLK_MODERN       = 0x1042
 PCI_DEV_RNG_MODERN       = 0x1044
 PCI_DEV_GPU_MODERN       = 0x1050
+PCI_DEV_INPUT_MODERN     = 0x1052
+
+VIRTIO_INPUT_CFG_EV_BITS = 0x11
+EV_SYN                   = 0
+EV_KEY                   = 1
+SYN_DROPPED              = 3
+IN_RING_CAP              = 64
+IN_RING_MASK             = 63
+IN_READ_MAX              = 8
 
 VIRTIO_CAP_COMMON_CFG    = 1
 VIRTIO_CAP_NOTIFY_CFG    = 2
@@ -64,7 +73,7 @@ VIRTIO_BLK_T_OUT         = 1
 VIRTIO_BLK_T_FLUSH       = 4
 VIRTIO_BLK_T_DISCARD     = 11
 
-MAX_DEV_SLOTS            = 8                // 1..7 (idx 0 unused)
+MAX_DEV_SLOTS            = 12               // 1..11 (idx 0 unused)
 MAX_DMABUFS              = 32
 MAX_DEV_SESSIONS         = 32               // per-open handle session recording lease_epoch!
 
@@ -201,7 +210,28 @@ region rodata
     str_dev_net:  byte "[DEV] Modern VirtIO-Net online\n", 0
     str_dev_gpu:  byte "[DEV] Modern VirtIO-GPU online\n", 0
     str_dev_gop:  byte "[DEV] UEFI GOP Display online\n", 0
+    str_dev_vin:  byte "[DEV] Modern VirtIO-Input keyboard online\n", 0
+    str_dev_ps2:  byte "[DEV] PS/2 i8042 keyboard online\n", 0
     str_rparen:   byte ")\n", 0
+
+    // Linux evdev keycode (0..127) -> USB HID Keyboard/Keypad Usage Page 0x07 (0 = unmapped)
+    evdev_to_hid_tbl:
+        byte 0x00, 0x29, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23
+        byte 0x24, 0x25, 0x26, 0x27, 0x2d, 0x2e, 0x2a, 0x2b
+        byte 0x14, 0x1a, 0x08, 0x15, 0x17, 0x1c, 0x18, 0x0c
+        byte 0x12, 0x13, 0x2f, 0x30, 0x28, 0xe0, 0x04, 0x16
+        byte 0x07, 0x09, 0x0a, 0x0b, 0x0d, 0x0e, 0x0f, 0x33
+        byte 0x34, 0x35, 0xe1, 0x31, 0x1d, 0x1b, 0x06, 0x19
+        byte 0x05, 0x11, 0x10, 0x36, 0x37, 0x38, 0xe5, 0x55
+        byte 0xe2, 0x2c, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e
+        byte 0x3f, 0x40, 0x41, 0x42, 0x43, 0x53, 0x47, 0x5f
+        byte 0x60, 0x61, 0x56, 0x5c, 0x5d, 0x5e, 0x57, 0x59
+        byte 0x5a, 0x5b, 0x62, 0x63, 0x00, 0x00, 0x64, 0x44
+        byte 0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        byte 0x58, 0xe4, 0x54, 0x46, 0xe6, 0x00, 0x4a, 0x52
+        byte 0x4b, 0x50, 0x4f, 0x4d, 0x51, 0x4e, 0x49, 0x4c
+        byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        byte 0x00, 0x00, 0x00, 0x00, 0x00, 0xe3, 0xe7, 0x00
 end
 
 region bss, nobits, align=64
@@ -214,6 +244,10 @@ region bss, nobits, align=64
     dev_net_idx:       reserve u32
     dev_disp_idx:      reserve u32
     dev_in_idx:        reserve u32
+    dev_vin_idx:       reserve u32          // VirtIO-Input keyboard backend DevRec idx (0 if none)
+    ps2_present:       reserve u32          // 1 if x86 i8042 PS/2 keyboard initialized
+    ps2_e0:            reserve u32          // 1 if previous PS/2 byte was 0xE0
+    ps2_e1_rem:        reserve u32          // remaining bytes to swallow in 0xE1 Pause sequence
     dev_last_quar_pa:  reserve u64          // records last quarantined PA for B5 verification
     devs_pool:         reserve u8[MAX_DEV_SLOTS * DevRec.SIZE]
     sessions_pool:     reserve u8[MAX_DEV_SESSIONS * DevSession.SIZE]
@@ -249,7 +283,14 @@ region bss, nobits, align=64
     in_btn_mask:       reserve u32
     in_mods:           reserve u32
     in_ovf_pending:    reserve u32
+    in_mod_bits:       reserve u32          // private L/R modifier bits 0..7 + CapsLock bit 8
+    in_seq:            reserve u64
+    in_ring_head:      reserve u32
+    in_ring_tail:      reserve u32
     in_key_bitmap:     reserve u32[7]
+    in_src_bm0:        reserve u32[7]       // per-source held HID bitmap: VirtIO-Input
+    in_src_bm1:        reserve u32[7]       // per-source held HID bitmap: PS/2 i8042
+    in_ring:           reserve u8[IN_RING_CAP * devt.InputEvent.SIZE]
     disp_backings:     reserve u8[MAX_DISP_BACKINGS * DispBacking.SIZE]
     net_rx_slots:      reserve u8[MAX_NET_RX_SLOTS * NetRxSlot.SIZE]
 end
@@ -534,7 +575,7 @@ end
                 a1 := qi
                 invoke mmio.mmio_write16
 
-                // Read max queue_size (+0x18); fail if 0
+                // Read max queue_size (+0x18); fail if 0, clamp to VIRTQ_SIZE (64) so e.g. VirtIO-RNG (max=8) works!
                 a0 = cva
                 a0 += 0x18
                 invoke mmio.mmio_read16
@@ -542,11 +583,14 @@ end
                     r0 = err.ERR_UNSUPPORTED
                     goto .done
                 end
+                if r0 >u VIRTQ_SIZE then
+                    r0 = VIRTQ_SIZE
+                end
 
-                // Program queue_size = VIRTQ_SIZE (64)
+                // Program queue_size = min(max_size, VIRTQ_SIZE)
+                a1 := r0
                 a0 = cva
                 a0 += 0x18
-                a1 = VIRTQ_SIZE
                 invoke mmio.mmio_write16
 
                 // Allocate 1 zeroed PMM page for desc+avail+used
@@ -761,6 +805,37 @@ end
                     goto .done
                 end
 
+                // For VirtIO-Input (0x1052), verify keyboard capability via EV_BITS(EV_KEY) bit 30 (KEY_A)!
+                if dkind == devt.DEV_KIND_INPUT then
+                    t1 = mem64[dr + DevRec.devcfg_va]
+                    if t1 == 0 then
+                        r0 = 0
+                        goto .done
+                    end
+                    a0 := t1
+                    a1 = VIRTIO_INPUT_CFG_EV_BITS
+                    invoke mmio.mmio_write8
+                    a0 = mem64[dr + DevRec.devcfg_va]
+                    a0 += 1
+                    a1 = EV_KEY
+                    invoke mmio.mmio_write8
+                    a0 = mem64[dr + DevRec.devcfg_va]
+                    a0 += 2
+                    invoke mmio.mmio_read8
+                    if r0 <u 4 then
+                        r0 = 0
+                        goto .done
+                    end
+                    a0 = mem64[dr + DevRec.devcfg_va]
+                    a0 += 11                            // bitmap byte 3 -> keys 24..31, bit 6 = KEY_A(30)
+                    invoke mmio.mmio_read8
+                    r0 &= (1 << 6)
+                    if r0 == 0 then
+                        r0 = 0
+                        goto .done
+                    end
+                end
+
                 // Modern VirtIO 1.x Init Sequence:
                 // 1. Reset status = 0 and observe 0
                 a0 = t0
@@ -878,6 +953,43 @@ end
                 t0 += r0
                 mem64[dr + DevRec.scratch_va] = t0
 
+                // For VirtIO-Input: pre-post all 64 writable 8-byte event descriptors in Q0 BEFORE DRIVER_OK!
+                if dkind == devt.DEV_KIND_INPUT then
+                    a2 = mem64[dr + DevRec.q0_va]
+                    a0 = 0
+                    while a0 <u VIRTQ_SIZE do
+                        t0 = a0
+                        t0 <<= 4                        // desc[i] offset = i * 16
+                        t0 += a2
+                        t1 = a0
+                        t1 <<= 3                        // scratch_pa + i * 8
+                        a1 = mem64[dr + DevRec.scratch_pa]
+                        a1 += t1
+                        mem64[t0 + 0] = a1
+                        a1 = 8
+                        mem32[t0 + 8] = a1:32
+                        a1 = VIRTQ_DESC_F_WRITE
+                        mem16[t0 + 12] = a1
+                        a1 = 0
+                        mem16[t0 + 14] = a1
+                        t0 = a0
+                        t0 <<= 1
+                        t0 += VIRTQ_AVAIL_RING_OFF
+                        mem16[a2 + t0] = a0
+                        a0 += 1
+                    end
+                    if_arch aarch64
+                        dsb oshst
+                    elseif_arch x86
+                        sfence
+                    end
+                    t0 = VIRTQ_SIZE
+                    mem16[a2 + VIRTQ_AVAIL_IDX_OFF] = t0
+                    mem32[dr + DevRec.q0_avail_idx] = t0:32
+                    t0 = 0
+                    mem32[dr + DevRec.q0_last_used] = t0:32
+                end
+
                 // 7. Set DRIVER_OK
                 a0 = mem64[dr + DevRec.common_va]
                 a0 += 0x14
@@ -951,6 +1063,21 @@ end
                     addr @a0, dev_disp_idx
                     mem32[a0] = didx:32
                     addr @a0, str_dev_gpu
+                    invoke serial.write_cstr
+                elseif dkind == devt.DEV_KIND_INPUT then
+                    // Kick Q0 so host device can start delivering keyboard events immediately!
+                    a0 = mem64[dr + DevRec.notify_va]
+                    t0:32 = mem32[dr + DevRec.q0_notify]
+                    a0 += t0
+                    a1 = 0
+                    invoke mmio.mmio_write16
+                    addr @t1, dev_vin_idx
+                    t1:32 = mem32[t1]
+                    if t1:32 == 0 then
+                        addr @a0, dev_vin_idx
+                        mem32[a0] = didx:32
+                    end
+                    addr @a0, str_dev_vin
                     invoke serial.write_cstr
                 end
 
@@ -1041,6 +1168,10 @@ end
                         if t1 == t0 then
                             a1 = devt.DEV_KIND_DISPLAY
                         end
+                        movi @t0, PCI_DEV_INPUT_MODERN
+                        if t1 == t0 then
+                            a1 = devt.DEV_KIND_INPUT
+                        end
                         if a1 ~= 0 then
                             a0 := pdev
                             a2 := vd
@@ -1121,6 +1252,9 @@ end
                     addr @t0, dev_in_idx
                     mem32[t0] = pdev:32
                 end
+
+                // Probe & initialize x86 PS/2 i8042 keyboard safely (no-op on aarch64 or when i8042=off!)
+                invoke ps2_kbd_init
             end
             ret
         end
@@ -1822,7 +1956,7 @@ end
         inputs    cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 352
+        stack_max 384
         stack_net 0
     end
     dev_poll_all:
@@ -1830,24 +1964,38 @@ end
             let dr @ abi.s0, qva @ abi.s1, saved @ abi.s2, uid @ abi.s3, ulen @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
+            // Fast exit only when NEITHER VirtIO-Net NOR VirtIO-Input NOR PS/2 keyboard is active!
             addr @t0, dev_net_idx
-            t0:32 = mem32[t0]
-            if t0:32 == 0 then
+            a0:32 = mem32[t0]
+            addr @t0, dev_vin_idx
+            a1:32 = mem32[t0]
+            a0 |= a1
+            addr @t0, ps2_present
+            a1:32 = mem32[t0]
+            a0 |= a1
+            if a0 == 0 then
                 ret
             end
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ev: u8[64], pt_s: u64), align 16
+                addr @a0, dev_lock
+                a1 = lt.LOCK_RANK_PROC
+                invoke lck.lock_take
+                saved := r0
+
+                // 1. Poll physical keyboard sources (VirtIO-Input + x86 PS/2 i8042)
+                invoke dev_poll_input_locked
+
+                // 2. Poll VirtIO-Net async RX queue if NIC is present
                 addr @t0, dev_net_idx
                 dr:32 = mem32[t0]
+                if dr:32 == 0 then
+                    goto .net_done
+                end
                 movi @t1, DevRec.SIZE
                 dr *= t1
                 addr @t1, devs_pool
                 dr += t1
                 qva = mem64[dr + DevRec.q0_va]
-
-                addr @a0, dev_lock
-                a1 = lt.LOCK_RANK_PROC
-                invoke lck.lock_take
-                saved := r0
 
             .net_rx_loop:
                 if_arch aarch64
@@ -2473,7 +2621,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 640
+        stack_max 1024
         stack_net 0
     end
     dev_sys_control:
@@ -2482,7 +2630,7 @@ end
             let op @ abi.s0, ca0 @ abi.s1, ca1 @ abi.s2, sidx @ abi.s3, saved @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(res_v: u64, res_e: u64, dr_s: u64, aux_s: u64, tmp: u8[64]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(res_v: u64, res_e: u64, dr_s: u64, aux_s: u64, tmp: u8[384]), align 16
                 op = in_op
                 ca0 = in_a0
                 ca1 = in_a1
@@ -2548,6 +2696,8 @@ end
                 if op <=u devt.DEV_OP_PRESENT_IMPORT_BACKING then
                     a1 = devt.DEV_KIND_DISPLAY
                 elseif op == devt.DEV_OP_INPUT_SNAPSHOT then
+                    a1 = devt.DEV_KIND_INPUT
+                elseif op == devt.DEV_OP_INPUT_READ then
                     a1 = devt.DEV_KIND_INPUT
                 elseif op == devt.DEV_OP_RNG_READ then
                     a1 = devt.DEV_KIND_RNG
@@ -2657,13 +2807,39 @@ end
                     t0 = err.OK
                     mem64[stack + frame.res_e] = t0
                 elseif op == devt.DEV_OP_INPUT_SNAPSHOT then
-                    // Copy 48B InputOverflowSnapshot into stack frame.tmp, ack epoch if ca1 == in_epoch!
+                    // Copy 48B InputOverflowSnapshot into stack frame.tmp; ack happens ONLY after copy_to_user == OK!
                     addr_stack @a0, frame.tmp
-                    a1 := ca1
+                    a1 = 0                              // peek only; defer ack until post-copyout!
                     invoke input_build_snapshot_locked
                     mem64[stack + frame.res_v] = r0
                     t0 = err.OK
                     mem64[stack + frame.res_e] = t0
+                elseif op == devt.DEV_OP_INPUT_READ then
+                    // Single lease-holder consumer: require active lease on DEV_KIND_INPUT session!
+                    t0 = sidx
+                    t0 <<= 5                            // DevSession.SIZE = 32
+                    addr @a0, sessions_pool
+                    t0 += a0
+                    a0:32 = mem32[t0 + DevSession.has_lease]
+                    if a0:32 == 0 then
+                        t0 = err.ERR_ACCESS
+                        mem64[stack + frame.res_e] = t0
+                    elseif ca1 == 0 then
+                        t0 = err.ERR_INVAL
+                        mem64[stack + frame.res_e] = t0
+                    else
+                        // Opportunistically poll input hardware before draining so latency is minimal!
+                        invoke dev_poll_input_locked
+                        addr_stack @a0, frame.tmp
+                        a1 := ca1
+                        if a1 >u IN_READ_MAX then
+                            a1 = IN_READ_MAX
+                        end
+                        invoke input_peek_ring_locked
+                        mem64[stack + frame.res_v] = r0
+                        t0 = err.OK
+                        mem64[stack + frame.res_e] = t0
+                    end
                 elseif op <=u devt.DEV_OP_GFS_REMOUNT then
                     if op >=u devt.DEV_OP_GFS_MOUNT then
                         a0 := t1
@@ -2705,6 +2881,47 @@ end
                         r1 := r0
                         r0 = 0
                         goto .done
+                    end
+                    // Post-copyout ack: clear in_paused/in_ovf_pending ONLY after user buffer received snapshot!
+                    t0 = mem64[stack + frame.res_v]
+                    if ca1 == t0 then
+                        if t0 ~= 0 then
+                            addr @a0, dev_lock
+                            a1 = lt.LOCK_RANK_PROC
+                            invoke lck.lock_take
+                            saved := r0
+                            a0 := ca1
+                            invoke input_ack_snapshot_locked
+                            addr @a0, dev_lock
+                            a1 := saved
+                            a2 = lt.LOCK_RANK_PROC
+                            invoke lck.lock_release
+                        end
+                    end
+                elseif op == devt.DEV_OP_INPUT_READ then
+                    a2 = mem64[stack + frame.res_v]
+                    if a2 ~= 0 then
+                        t0 = devt.InputEvent.SIZE
+                        a2 *= t0
+                        a0 := ca0
+                        addr_stack @a1, frame.tmp
+                        invoke uacc.copy_to_user
+                        if r0 ~= err.OK then
+                            r1 := r0
+                            r0 = 0
+                            goto .done
+                        end
+                        // Advance tail ONLY after copy_to_user succeeded (zero lost events on EFAULT!)
+                        addr @a0, dev_lock
+                        a1 = lt.LOCK_RANK_PROC
+                        invoke lck.lock_take
+                        saved := r0
+                        a0 = mem64[stack + frame.res_v]
+                        invoke input_advance_tail_locked
+                        addr @a0, dev_lock
+                        a1 := saved
+                        a2 = lt.LOCK_RANK_PROC
+                        invoke lck.lock_release
                     end
                 elseif op == devt.DEV_OP_GFS_MOUNT then
                     // Allocate root OBJ_DIR handle outside dev_lock!
@@ -6768,13 +6985,854 @@ end
             ret
         end
 
+    // ps2_kbd_init() — Safe x86 PS/2 i8042 keyboard probe & init (no-op on aarch64 or when i8042=off!)
+    align 4
+    contract ps2_kbd_init
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 64
+        stack_net 0
+    end
+    ps2_kbd_init:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            if_arch x86
+                // 1. Check controller presence: 0xFF means no i8042 (e.g. -machine q35,i8042=off)
+                xor eax, eax
+                in al, 0x64
+                cmp al, 0xff
+                je .no_ps2
+
+                // 2. Bounded flush of any stale OBF bytes (up to 32)
+                mov ecx, 32
+            .fl0:
+                in al, 0x64
+                cmp al, 0xff
+                je .no_ps2
+                test al, 1
+                jz .fl0_done
+                in al, 0x60
+                dec ecx
+                jnz .fl0
+            .fl0_done:
+
+                // 3. Disable AUX mouse port (0xA7), enable keyboard port (0xAE)
+                mov ecx, 4096
+            .w1:
+                in al, 0x64
+                test al, 2
+                jz .w1_ok
+                dec ecx
+                jnz .w1
+                jmp .no_ps2
+            .w1_ok:
+                mov al, 0xa7
+                out 0x64, al
+
+                mov ecx, 4096
+            .w2:
+                in al, 0x64
+                test al, 2
+                jz .w2_ok
+                dec ecx
+                jnz .w2
+                jmp .no_ps2
+            .w2_ok:
+                mov al, 0xae
+                out 0x64, al
+
+                // 4. Read config byte (0x20), clear IRQ1/IRQ12 (bits 0..1), ensure Set-1 translation (bit 6), write back (0x60)
+                mov ecx, 4096
+            .w3:
+                in al, 0x64
+                test al, 2
+                jz .w3_ok
+                dec ecx
+                jnz .w3
+                jmp .no_ps2
+            .w3_ok:
+                mov al, 0x20
+                out 0x64, al
+
+                mov ecx, 4096
+            .r1:
+                in al, 0x64
+                test al, 1
+                jnz .r1_ok
+                dec ecx
+                jnz .r1
+                jmp .no_ps2
+            .r1_ok:
+                in al, 0x60
+                and al, 0xfc                            // clear IRQ1 & IRQ12 (we poll cleanly)
+                or al, 0x40                             // ensure Set-1 scancode translation
+                mov r10d, eax                           // save config byte in r10d
+
+                mov ecx, 4096
+            .w4:
+                in al, 0x64
+                test al, 2
+                jz .w4_ok
+                dec ecx
+                jnz .w4
+                jmp .no_ps2
+            .w4_ok:
+                mov al, 0x60
+                out 0x64, al
+
+                mov ecx, 4096
+            .w5:
+                in al, 0x64
+                test al, 2
+                jz .w5_ok
+                dec ecx
+                jnz .w5
+                jmp .no_ps2
+            .w5_ok:
+                mov eax, r10d
+                out 0x60, al
+
+                // 5. Final flush of up to 32 bytes
+                mov ecx, 32
+            .fl1:
+                in al, 0x64
+                test al, 1
+                jz .fl1_done
+                in al, 0x60
+                dec ecx
+                jnz .fl1
+            .fl1_done:
+                lea r10, [rip + ps2_present]
+                mov dword [r10], 1
+            .no_ps2:
+            elseif_arch aarch64
+                nop
+            end
+            frame save abi.lr, align 16
+                addr @t0, ps2_present
+                t0:32 = mem32[t0]
+                if t0:32 ~= 0 then
+                    addr @a0, str_dev_ps2
+                    invoke serial.write_cstr
+                end
+            end
+            ret
+        end
+
+    // input_recompute_mods_locked() — recomputes public in_mods from private in_mod_bits
+    align 4
+    contract input_recompute_mods_locked
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    input_recompute_mods_locked:
+        do
+            let a0 @ abi.arg0, t0 @ abi.t0, t1 @ abi.t1
+            addr @t0, in_mod_bits
+            t0:32 = mem32[t0]
+            t1 = 0
+            // Shift (bits 0..1)
+            a0 = t0
+            a0 &= 0x03
+            if a0 ~= 0 then
+                t1 |= devt.MOD_SHIFT
+            end
+            // CapsLock (bit 8)
+            a0 = t0
+            a0 &= 0x100
+            if a0 ~= 0 then
+                t1 |= devt.MOD_CAPS
+            end
+            // Ctrl (bits 2..3)
+            a0 = t0
+            a0 &= 0x0c
+            if a0 ~= 0 then
+                t1 |= devt.MOD_CTRL
+            end
+            // Alt (bits 4..5)
+            a0 = t0
+            a0 &= 0x30
+            if a0 ~= 0 then
+                t1 |= devt.MOD_ALT
+            end
+            // Super (bits 6..7)
+            a0 = t0
+            a0 &= 0xc0
+            if a0 ~= 0 then
+                t1 |= devt.MOD_SUPER
+            end
+            addr @t0, in_mods
+            mem32[t0] = t1:32
+            ret
+        end
+
+    // input_enqueue_ovf_locked() — writes IN_OVERFLOW_RESET into reserved 64th ring slot if room exists
+    align 4
+    contract input_enqueue_ovf_locked
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    input_enqueue_ovf_locked:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
+            addr @t0, in_ring_head
+            a0:32 = mem32[t0]
+            addr @t1, in_ring_tail
+            a1:32 = mem32[t1]
+            a2 = a0
+            a2 += 1
+            a2 &= IN_RING_MASK
+            if a2 == a1 then
+                // Ring completely full (64/64); IN_OVERFLOW_RESET already present
+                ret
+            end
+            // Slot offset = a0 * 48
+            t0 = a0
+            t1 = devt.InputEvent.SIZE
+            t0 *= t1
+            addr @t1, in_ring
+            t0 += t1
+            a1 = 0
+            mem64[t0 + devt.InputEvent.timestamp_ns] = a1
+            addr @t1, in_seq
+            a1 = mem64[t1]
+            a1 += 1
+            mem64[t1] = a1
+            mem64[t0 + devt.InputEvent.seq] = a1
+            a1 = devt.IN_OVERFLOW_RESET
+            mem16[t0 + devt.InputEvent.kind] = a1
+            a1 = 0
+            mem16[t0 + devt.InputEvent.flags] = a1
+            addr @t1, in_mods
+            a1:32 = mem32[t1]
+            mem32[t0 + devt.InputEvent.mods] = a1:32
+            a1 = 0
+            mem32[t0 + devt.InputEvent.device_id] = a1:32
+            addr @t1, in_btn_mask
+            a1:32 = mem32[t1]
+            mem32[t0 + devt.InputEvent.code] = a1:32
+            addr @t1, in_epoch
+            a1 = mem64[t1]
+            mem32[t0 + devt.InputEvent.a] = a1:32
+            a1 >>= 32
+            mem32[t0 + devt.InputEvent.b] = a1:32
+            a1 = 0
+            mem32[t0 + devt.InputEvent.c] = a1:32
+            addr @t1, in_dropped
+            a1:32 = mem32[t1]
+            mem32[t0 + devt.InputEvent.d] = a1:32
+            addr @t0, in_ring_head
+            mem32[t0] = a2:32
+            ret
+        end
+
+    // input_post_evdev_locked(arg0=src_id(0=virtio,1=ps2), arg1=evdev_code, arg2=val(0=up,1=down,2=rep))
+    align 4
+    contract input_post_evdev_locked
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 64
+        stack_net 0
+    end
+    input_post_evdev_locked:
+        do
+            let in_src @ abi.arg0, in_ev @ abi.arg1, in_val @ abi.arg2
+            let src @ abi.s0, hid @ abi.s1, flg @ abi.s2, val_s @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            if in_ev >=u 128 then
+                ret
+            end
+            addr @t0, evdev_to_hid_tbl
+            t1 = mem8[t0 + in_ev]
+            if t1 == 0 then
+                ret
+            end
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                src = in_src
+                hid = t1
+                val_s = in_val
+                flg = 0
+
+                // Case 1: Modifier key (USB HID 0xE0..0xE7)
+                if hid >=u 0xe0 then
+                    if hid <=u 0xe7 then
+                        // Map 0xE0..0xE7 -> bit in in_mod_bits: E0=2, E1=0, E2=4, E3=6, E4=3, E5=1, E6=5, E7=7
+                        t0 = 0
+                        if hid == 0xe1 then
+                            t0 = 0x01
+                        elseif hid == 0xe5 then
+                            t0 = 0x02
+                        elseif hid == 0xe0 then
+                            t0 = 0x04
+                        elseif hid == 0xe4 then
+                            t0 = 0x08
+                        elseif hid == 0xe2 then
+                            t0 = 0x10
+                        elseif hid == 0xe6 then
+                            t0 = 0x20
+                        elseif hid == 0xe3 then
+                            t0 = 0x40
+                        elseif hid == 0xe7 then
+                            t0 = 0x80
+                        end
+                        addr @a0, in_mod_bits
+                        t1:32 = mem32[a0]
+                        a1 = t1
+                        a1 &= t0
+                        if val_s == 0 then
+                            if a1 == 0 then
+                                goto .done              // never emit UP for unpressed modifier
+                            end
+                            t1 -= t0
+                            mem32[a0] = t1:32
+                            flg = devt.KEY_UP
+                        else
+                            if a1 ~= 0 then
+                                flg = devt.KEY_REPEAT
+                            else
+                                t1 |= t0
+                                mem32[a0] = t1:32
+                                flg = devt.KEY_DOWN
+                            end
+                        end
+                        invoke input_recompute_mods_locked
+                        goto .enqueue
+                    end
+                    goto .done
+                end
+
+                // Case 2: Regular key (USB HID usage 1..223) — track per-source + merged 224-bit bitmap!
+                t0 = hid
+                t0 >>= 5                                // word idx 0..6
+                t1 = hid
+                t1 &= 31
+                a2 = 1                                  // bit mask in a2 (rdx on x64, x2 on arm64; never rcx!)
+                if_arch x86
+                    mov ecx, @t1:32
+                    shl @a2, cl
+                elseif_arch aarch64
+                    lsl @a2, @a2, @t1
+                end
+                if src == 0 then
+                    addr @a0, in_src_bm0
+                else
+                    addr @a0, in_src_bm1
+                end
+                a1:32 = mem32[a0 + t0 * 4]
+                t1 = a1
+                t1 &= a2
+                if val_s == 0 then
+                    if t1 == 0 then
+                        goto .done                      // never emit UP for key not held on this source
+                    end
+                    a1 -= a2
+                    mem32[a0 + t0 * 4] = a1:32
+                    flg = devt.KEY_UP
+                else
+                    if t1 ~= 0 then
+                        flg = devt.KEY_REPEAT           // already held -> repeat (never re-toggle CapsLock!)
+                    else
+                        a1 |= a2
+                        mem32[a0 + t0 * 4] = a1:32
+                        flg = devt.KEY_DOWN
+                        if hid == 0x39 then             // CapsLock first press toggles MOD_CAPS!
+                            addr @a0, in_mod_bits
+                            t1:32 = mem32[a0]
+                            a2 = t1
+                            a2 &= 0x100
+                            if a2 ~= 0 then
+                                t1 -= 0x100
+                            else
+                                t1 += 0x100
+                            end
+                            mem32[a0] = t1:32
+                            invoke input_recompute_mods_locked
+                        end
+                    end
+                end
+                // Recompute merged authoritative word in_key_bitmap[w] = in_src_bm0[w] | in_src_bm1[w]
+                t0 = hid
+                t0 >>= 5
+                addr @a0, in_src_bm0
+                a1:32 = mem32[a0 + t0 * 4]
+                addr @a0, in_src_bm1
+                t1:32 = mem32[a0 + t0 * 4]
+                a1 |= t1
+                addr @a0, in_key_bitmap
+                mem32[a0 + t0 * 4] = a1:32
+
+            .enqueue:
+                // If ring is paused (overflow pending), keep updating authoritative state above & count dropped!
+                addr @t0, in_paused
+                t1:32 = mem32[t0]
+                if t1:32 ~= 0 then
+                    addr @t0, in_dropped
+                    t1:32 = mem32[t0]
+                    t1:32 += 1
+                    mem32[t0] = t1:32
+                    goto .done
+                end
+
+                // Check usable capacity (63 usable slots; 64th slot reserved for IN_OVERFLOW_RESET!)
+                addr @t0, in_ring_head
+                a0:32 = mem32[t0]
+                addr @t1, in_ring_tail
+                a1:32 = mem32[t1]
+                a2 = a0
+                a2 -= a1
+                a2 &= IN_RING_MASK
+                if a2 >=u (IN_RING_CAP - 1) then
+                    addr @t0, in_epoch
+                    t1 = mem64[t0]
+                    t1 += 1
+                    mem64[t0] = t1
+                    addr @t0, in_dropped
+                    t1:32 = mem32[t0]
+                    t1:32 += 1
+                    mem32[t0] = t1:32
+                    t1 = 1
+                    addr @t0, in_paused
+                    mem32[t0] = t1:32
+                    addr @t0, in_ovf_pending
+                    mem32[t0] = t1:32
+                    invoke input_enqueue_ovf_locked
+                    goto .done
+                end
+
+                // Write 48B InputEvent into in_ring[head * 48]
+                t0 = a0
+                t1 = devt.InputEvent.SIZE
+                t0 *= t1
+                addr @t1, in_ring
+                t0 += t1
+                a1 = 0
+                mem64[t0 + devt.InputEvent.timestamp_ns] = a1
+                addr @t1, in_seq
+                a1 = mem64[t1]
+                a1 += 1
+                mem64[t1] = a1
+                mem64[t0 + devt.InputEvent.seq] = a1
+                a1 = devt.IN_KEY
+                mem16[t0 + devt.InputEvent.kind] = a1
+                mem16[t0 + devt.InputEvent.flags] = flg
+                addr @t1, in_mods
+                a1:32 = mem32[t1]
+                mem32[t0 + devt.InputEvent.mods] = a1:32
+                a1 = src
+                a1 += 1                                 // device_id: 1=virtio-kbd, 2=ps2
+                mem32[t0 + devt.InputEvent.device_id] = a1:32
+                a1 = devt.HID_PAGE_KEYBOARD
+                a1 <<= 16
+                a1 |= hid                               // canonical USB HID (page << 16) | usage!
+                mem32[t0 + devt.InputEvent.code] = a1:32
+                a1 = 0
+                mem32[t0 + devt.InputEvent.a] = a1:32
+                mem32[t0 + devt.InputEvent.b] = a1:32
+                mem32[t0 + devt.InputEvent.c] = a1:32
+                mem32[t0 + devt.InputEvent.d] = a1:32
+
+                a0 += 1
+                a0 &= IN_RING_MASK
+                addr @t0, in_ring_head
+                mem32[t0] = a0:32
+            .done:
+            end
+            ret
+        end
+
+    // input_peek_ring_locked(arg0=dst_buf, arg1=max_cnt) -> ret0=copied_cnt (does NOT advance tail!)
+    align 4
+    contract input_peek_ring_locked
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    input_peek_ring_locked:
+        do
+            let in_dst @ abi.arg0, maxc @ abi.arg1, head @ abi.arg2, tail @ abi.arg3, dst @ abi.arg4
+            let cnt @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            dst := in_dst
+            addr @t0, in_ring_head
+            head:32 = mem32[t0]
+            addr @t0, in_ring_tail
+            tail:32 = mem32[t0]
+            cnt = 0
+            while cnt <u maxc do
+                if tail == head then
+                    break
+                end
+                t0 = tail
+                t1 = devt.InputEvent.SIZE
+                t0 *= t1
+                addr @t1, in_ring
+                t0 += t1
+                // Copy 48B (6 x u64)
+                t1 = mem64[t0 + 0]
+                mem64[dst + 0] = t1
+                t1 = mem64[t0 + 8]
+                mem64[dst + 8] = t1
+                t1 = mem64[t0 + 16]
+                mem64[dst + 16] = t1
+                t1 = mem64[t0 + 24]
+                mem64[dst + 24] = t1
+                t1 = mem64[t0 + 32]
+                mem64[dst + 32] = t1
+                t1 = mem64[t0 + 40]
+                mem64[dst + 40] = t1
+                dst += devt.InputEvent.SIZE
+                tail += 1
+                tail &= IN_RING_MASK
+                cnt += 1
+            end
+            ret
+        end
+
+    // input_advance_tail_locked(arg0=cnt) — advances in_ring_tail post-copyout (clamped to available)
+    align 4
+    contract input_advance_tail_locked
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    input_advance_tail_locked:
+        do
+            let cnt @ abi.arg0, avail @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
+            addr @t0, in_ring_head
+            avail:32 = mem32[t0]
+            addr @t0, in_ring_tail
+            t1:32 = mem32[t0]
+            avail -= t1
+            avail &= IN_RING_MASK
+            if cnt >u avail then
+                cnt := avail
+            end
+            t1 += cnt
+            t1 &= IN_RING_MASK
+            mem32[t0] = t1:32
+            ret
+        end
+
+    // input_ack_snapshot_locked(arg0=ack_epoch) — resumes ring & purges synthetic injected bits post-copyout
+    align 4
+    contract input_ack_snapshot_locked
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    input_ack_snapshot_locked:
+        do
+            let ack @ abi.arg0, i @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
+            addr @t0, in_epoch
+            t1 = mem64[t0]
+            if ack ~= t1 then
+                ret
+            end
+            t1 = 0
+            addr @t0, in_paused
+            mem32[t0] = t1:32
+            addr @t0, in_ovf_pending
+            mem32[t0] = t1:32
+            addr @t0, in_ring_head
+            mem32[t0] = t1:32
+            addr @t0, in_ring_tail
+            mem32[t0] = t1:32
+            // Rebuild authoritative bitmap strictly from live hardware source bitmaps (clears B1 injected bits!)
+            i = 0
+            while i <u 7 do
+                addr @t0, in_src_bm0
+                t1:32 = mem32[t0 + i * 4]
+                addr @t0, in_src_bm1
+                a2:32 = mem32[t0 + i * 4]
+                t1 |= a2
+                addr @t0, in_key_bitmap
+                mem32[t0 + i * 4] = t1:32
+                i += 1
+            end
+            ret
+        end
+
+    // dev_poll_input_locked() — drains VirtIO-Input Q0 + x86 PS/2 i8042 under dev_lock
+    align 4
+    contract dev_poll_input_locked
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 128
+        stack_net 0
+    end
+    dev_poll_input_locked:
+        do
+            let dr @ abi.s0, qva @ abi.s1, cnt @ abi.s2, aidx @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                // 1. Drain Modern VirtIO-Input keyboard Q0 (bounded to 64 events per poll)
+                addr @t0, dev_vin_idx
+                dr:32 = mem32[t0]
+                if dr:32 ~= 0 then
+                    movi @t1, DevRec.SIZE
+                    dr *= t1
+                    addr @t1, devs_pool
+                    dr += t1
+                    qva = mem64[dr + DevRec.q0_va]
+                    aidx:32 = mem32[dr + DevRec.q0_avail_idx]
+                    cnt = 0
+                    while cnt <u VIRTQ_SIZE do
+                        if_arch aarch64
+                            dmb oshld
+                        elseif_arch x86
+                            lfence
+                        end
+                        t0 = qva
+                        t0 += VIRTQ_USED_IDX_OFF
+                        t1 = mem16[t0]
+                        a0:32 = mem32[dr + DevRec.q0_last_used]
+                        if t1 == a0 then
+                            break
+                        end
+                        a1 = a0
+                        a1 &= (VIRTQ_SIZE - 1)
+                        a1 <<= 3
+                        t0 = qva
+                        t0 += VIRTQ_USED_RING_OFF
+                        a2:32 = mem32[t0 + a1]          // uid
+                        a1 += 4
+                        a3:32 = mem32[t0 + a1]          // ulen
+                        a0 += 1
+                        a0 &= 0xffff
+                        mem32[dr + DevRec.q0_last_used] = a0:32
+
+                        if a2 <u VIRTQ_SIZE then
+                            if a3 >=u 8 then
+                                t0 = a2
+                                t0 <<= 3
+                                t1 = mem64[dr + DevRec.scratch_va]
+                                t0 += t1                // &virtio_input_event { type: u16, code: u16, value: u32 }
+                                a0 = mem16[t0 + 0]      // type
+                                a1 = mem16[t0 + 2]      // code
+                                a3:32 = mem32[t0 + 4]   // value
+                                // Re-post descriptor a2 into avail.ring BEFORE invoking helper (which clobbers a2!)
+                                t0 = aidx
+                                t0 &= (VIRTQ_SIZE - 1)
+                                t0 <<= 1
+                                t0 += VIRTQ_AVAIL_RING_OFF
+                                mem16[qva + t0] = a2
+                                aidx += 1
+                                aidx &= 0xffff
+                                if a0 == EV_KEY then
+                                    if a1 <u 128 then
+                                        a0 = 0          // src 0 = VirtIO-Input
+                                        a2 := a3
+                                        invoke input_post_evdev_locked
+                                    end
+                                elseif a0 == EV_SYN then
+                                    if a1 == SYN_DROPPED then
+                                        a0 = 0
+                                        a1 = 1
+                                        invoke input_inject_sat_locked
+                                    end
+                                end
+                            else
+                                t0 = aidx
+                                t0 &= (VIRTQ_SIZE - 1)
+                                t0 <<= 1
+                                t0 += VIRTQ_AVAIL_RING_OFF
+                                mem16[qva + t0] = a2
+                                aidx += 1
+                                aidx &= 0xffff
+                            end
+                        end
+                        cnt += 1
+                    end
+                    if cnt ~= 0 then
+                        if_arch aarch64
+                            dsb oshst
+                        elseif_arch x86
+                            sfence
+                        end
+                        mem16[qva + VIRTQ_AVAIL_IDX_OFF] = aidx
+                        mem32[dr + DevRec.q0_avail_idx] = aidx:32
+                        a0 = mem64[dr + DevRec.notify_va]
+                        t0:32 = mem32[dr + DevRec.q0_notify]
+                        a0 += t0
+                        a1 = 0
+                        invoke mmio.mmio_write16
+                    end
+                end
+
+                // 2. Drain x86 PS/2 i8042 keyboard FIFO (bounded to 32 bytes per poll; no-op on aarch64!)
+                addr @t0, ps2_present
+                t0:32 = mem32[t0]
+                if t0:32 ~= 0 then
+                    cnt = 0
+                    while cnt <u 32 do
+                        a0 = 0
+                        a1 = 0
+                        if_arch x86
+                            xor eax, eax
+                            in al, 0x64
+                            mov @a0:32, eax
+                            cmp al, 0xff
+                            je .ps2_gone
+                            test al, 1
+                            jz .ps2_empty
+                            in al, 0x60
+                            mov @a1:32, eax
+                            jmp .ps2_got
+                        .ps2_gone:
+                            mov @a0:32, 0xff
+                            jmp .ps2_got
+                        .ps2_empty:
+                            xor @a0:32, @a0:32
+                        .ps2_got:
+                        elseif_arch aarch64
+                            nop
+                        end
+                        if a0 == 0xff then
+                            t1 = 0
+                            addr @t0, ps2_present
+                            mem32[t0] = t1:32
+                            break
+                        end
+                        if a0 == 0 then
+                            break
+                        end
+                        cnt += 1
+                        // Discard AUX (mouse) bytes (status bit 5) so they never wedge keyboard FIFO!
+                        t0 = a0
+                        t0 &= 0x20
+                        if t0 ~= 0 then
+                            continue
+                        end
+                        // Swallow remaining bytes of 6-byte Pause (0xE1) sequence
+                        addr @t0, ps2_e1_rem
+                        t1:32 = mem32[t0]
+                        if t1:32 ~= 0 then
+                            t1:32 -= 1
+                            mem32[t0] = t1:32
+                            continue
+                        end
+                        if a1 == 0xe1 then
+                            t1 = 5
+                            mem32[t0] = t1:32
+                            continue
+                        end
+                        if a1 == 0xe0 then
+                            t1 = 1
+                            addr @t0, ps2_e0
+                            mem32[t0] = t1:32
+                            continue
+                        end
+                        if a1 == 0x00 then
+                            continue
+                        elseif a1 == 0xfa then
+                            continue
+                        elseif a1 == 0xfe then
+                            continue
+                        elseif a1 == 0xaa then
+                            continue
+                        elseif a1 == 0xff then
+                            continue
+                        end
+                        // Decode make/break
+                        a2 = 1                          // DOWN
+                        t0 = a1
+                        t0 &= 0x80
+                        if t0 ~= 0 then
+                            a2 = 0                      // UP
+                            a1 &= 0x7f
+                        end
+                        addr @t0, ps2_e0
+                        t1:32 = mem32[t0]
+                        if t1:32 ~= 0 then
+                            t1 = 0
+                            mem32[t0] = t1:32
+                            // Drop fake-shift sequences (E0 2A / E0 36) so Shift never sticks!
+                            if a1 == 0x2a then
+                                continue
+                            elseif a1 == 0x36 then
+                                continue
+                            end
+                            // Map E0 Set-1 make code -> Linux evdev keycode
+                            t1 = 0
+                            if a1 == 0x1c then
+                                t1 = 96                 // KP_ENTER
+                            elseif a1 == 0x1d then
+                                t1 = 97                 // RCTRL
+                            elseif a1 == 0x35 then
+                                t1 = 98                 // KP_SLASH
+                            elseif a1 == 0x37 then
+                                t1 = 99                 // SYSRQ
+                            elseif a1 == 0x38 then
+                                t1 = 100                // RALT
+                            elseif a1 == 0x47 then
+                                t1 = 102                // HOME
+                            elseif a1 == 0x48 then
+                                t1 = 103                // UP
+                            elseif a1 == 0x49 then
+                                t1 = 104                // PGUP
+                            elseif a1 == 0x4b then
+                                t1 = 105                // LEFT
+                            elseif a1 == 0x4d then
+                                t1 = 106                // RIGHT
+                            elseif a1 == 0x4f then
+                                t1 = 107                // END
+                            elseif a1 == 0x50 then
+                                t1 = 108                // DOWN
+                            elseif a1 == 0x51 then
+                                t1 = 109                // PGDN
+                            elseif a1 == 0x52 then
+                                t1 = 110                // INS
+                            elseif a1 == 0x53 then
+                                t1 = 111                // DEL
+                            elseif a1 == 0x5b then
+                                t1 = 125                // LSUPER
+                            elseif a1 == 0x5c then
+                                t1 = 126                // RSUPER
+                            end
+                            if t1 ~= 0 then
+                                a0 = 1                  // src 1 = PS/2 i8042
+                                a1 := t1
+                                invoke input_post_evdev_locked
+                            end
+                        else
+                            if a1 >=u 1 then
+                                if a1 <=u 0x58 then
+                                    a0 = 1              // src 1 = PS/2 i8042
+                                    invoke input_post_evdev_locked
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            ret
+        end
+
     // input_inject_sat_locked(arg0=hid_usage, arg1=dropped_cnt) -> ret0=new_epoch
     align 4
     contract input_inject_sat_locked
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 0
+        stack_max 32
         stack_net 0
     end
     input_inject_sat_locked:
@@ -6811,10 +7869,16 @@ end
             mem32[t0] = t1:32
             addr @t0, in_ovf_pending
             mem32[t0] = t1:32
+            frame save abi.lr, align 16
+                invoke input_enqueue_ovf_locked
+                addr @t0, in_epoch
+                r0 = mem64[t0]
+            end
             ret
         end
 
     // input_build_snapshot_locked(arg0=dst_48b, arg1=ack_epoch) -> ret0=epoch
+    // Peek-only builder; post-copyout ack is handled by input_ack_snapshot_locked!
     align 4
     contract input_build_snapshot_locked
         inputs    abi.arg0, abi.arg1
@@ -6846,16 +7910,8 @@ end
                 mem32[dst + i * 4] = t1:32
                 i += 1
             end
-            // Read epoch into r0 after all dst writes, and resume clean delivery if ack == epoch!
             addr @t0, in_epoch
             r0 = mem64[t0]
-            if ack == r0 then
-                t1 = 0
-                addr @t0, in_paused
-                mem32[t0] = t1:32
-                addr @t0, in_ovf_pending
-                mem32[t0] = t1:32
-            end
             ret
         end
 

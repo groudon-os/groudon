@@ -10,6 +10,7 @@ DEV_OP_PRESENT_IMPORT_BACKING = 0x03
 DEV_OP_INPUT_SNAPSHOT        = 0x04
 DEV_OP_RNG_READ              = 0x05
 DEV_OP_NET_MAC               = 0x06
+DEV_OP_INPUT_READ            = 0x07
 DEV_OP_GFS_FORMAT            = 0x10
 DEV_OP_GFS_MOUNT             = 0x11
 DEV_OP_GFS_REMOUNT           = 0x12
@@ -57,6 +58,13 @@ IN_POINTER_BTN               = 4
 IN_OVERFLOW_RESET            = 8
 KEY_DOWN                     = 1 << 0
 KEY_UP                       = 1 << 1
+KEY_REPEAT                   = 1 << 2
+MOD_SHIFT                    = 1 << 0
+MOD_CAPS                     = 1 << 1
+MOD_CTRL                     = 1 << 2
+MOD_ALT                      = 1 << 3
+MOD_SUPER                    = 1 << 4
+HID_PAGE_KEYBOARD            = 0x07
 
 // ---- Frozen Wire Structs ----
 struct DevInfo, layout=c

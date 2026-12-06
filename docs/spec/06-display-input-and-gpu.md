@@ -122,17 +122,17 @@ const KEY_UP:     u16 = 1 << 1
 const KEY_REPEAT: u16 = 1 << 2
 
 struct InputEvent {
-    time_ns: u64, // +0x00 monotonic kernel capture timestamp
-    seq:     u64, // +0x08 strictly monotonic per-route sequence number
-    device:  u32, // +0x10 stable logical input device ID (0 = synthetic/seat)
-    mods:    u32, // +0x14 post-transition MOD_* bitmask
-    kind:    u16, // +0x18 IN_* event kind
-    flags:   u16, // +0x1A kind-specific flags (KEY_*, BTN_*, ABS/REL, FOCUS_*)
-    code:    u32, // +0x1C KEY: (hid_page << 16) | hid_usage / BTN: id / TEXT: count / OVERFLOW: btn_mask
-    a:       i32, // +0x20 KEY: UTF-32 or 0 / TEXT: scalar0 / MOVE: dx / WHEEL: dx_120 / RESIZE: w / OVERFLOW: epoch_lo
-    b:       i32, // +0x24 TEXT: scalar1 / MOVE: dy / WHEEL: dy_120 / RESIZE: h / OVERFLOW: epoch_hi
-    c:       i32, // +0x28 TEXT: scalar2 / MOVE: abs_x / RESIZE: scale_milli
-    d:       i32, // +0x2C TEXT: scalar3 / MOVE: abs_y / OVERFLOW: dropped_count
+    timestamp_ns: u64, // +0x00 monotonic kernel capture timestamp
+    seq:          u64, // +0x08 strictly monotonic per-route sequence number
+    kind:         u16, // +0x10 IN_* event kind
+    flags:        u16, // +0x12 kind-specific flags (KEY_*, BTN_*, ABS/REL, FOCUS_*)
+    mods:         u32, // +0x14 post-transition MOD_* bitmask
+    device_id:    u32, // +0x18 stable logical input device ID (0 = synthetic/seat, 1 = virtio-kbd, 2 = ps2)
+    code:         u32, // +0x1C KEY: (hid_page << 16) | hid_usage / BTN: id / TEXT: count / OVERFLOW: btn_mask
+    a:            i32, // +0x20 KEY: UTF-32 or 0 / TEXT: scalar0 / MOVE: dx / WHEEL: dx_120 / RESIZE: w / OVERFLOW: epoch_lo
+    b:            i32, // +0x24 TEXT: scalar1 / MOVE: dy / WHEEL: dy_120 / RESIZE: h / OVERFLOW: epoch_hi
+    c:            i32, // +0x28 TEXT: scalar2 / MOVE: abs_x / RESIZE: scale_milli
+    d:            i32, // +0x2C TEXT: scalar3 / MOVE: abs_y / OVERFLOW: dropped_count
 }
 assert InputEvent.SIZE == 48
 
