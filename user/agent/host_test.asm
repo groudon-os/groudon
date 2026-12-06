@@ -21,7 +21,8 @@ region rodata, alloc, align=8
     s_t5_ok:   byte "[PASS] Test 5: AGENT_MSG_SET_CONFIG + HTTP/1.1 POST request builder\n", 0
     s_t6_ok:   byte "[PASS] Test 6: SET_CONFIG v2 (url/key/CONFIG_ACK/no-leak/CR-LF reject/HTTP hdrs/peek-pop)\n", 0
     s_t7_ok:   byte "[PASS] Test 7: HTTP non-2xx error + premature EOF before [DONE] -> ERROR (not TURN_DONE)\n", 0
-    s_all_ok:  byte "[AGENT-TEST] ALL 7 TESTS PASSED!\n", 0
+    s_t8_ok:   byte "[PASS] Test 8: HTTPS URL/SNI config, bare-IP fail-closed, Host: sni:port, TLS/entropy errors\n", 0
+    s_all_ok:  byte "[AGENT-TEST] ALL 8 TESTS PASSED!\n", 0
     s_fail:    byte "[FAIL] Agent unit test failed at checkpoint!\n", 0
 
     // Test 1A: HTTP/1.1 200 OK chunked SSE response
@@ -138,6 +139,40 @@ region rodata, alloc, align=8
         byte 13, 10
         byte "0", 13, 10, 13, 10
     t7_http_ck_eof_end:
+
+    // Test 8 payloads: HTTPS URL + SNI + bare-IP fail-closed + TLS/entropy error helpers
+    t8_https_dns_cfg:
+        byte "{\"mode\":\"http\",\"url\":\"https://api.example.com/v1/chat/completions\",\"model\":\"gpt-4o\",\"key\":\"sk-tls-secret\"}"
+    t8_https_dns_cfg_end:
+    t8_exp_ack_dns:   byte "mode=https host=api.example.com:443 model=gpt-4o"
+    t8_exp_ack_dns_end:
+    t8_tls_secret:    byte "sk-tls-secret"
+    t8_tls_secret_end:
+    t8_hdr_host_443:  byte "Host: api.example.com", 13, 10
+    t8_hdr_host_443_end:
+
+    t8_https_ip_bad:
+        byte "{\"mode\":\"http\",\"url\":\"https://10.0.2.2:8443/v1\",\"model\":\"gpt-4o\"}"
+    t8_https_ip_bad_end:
+    t8_exp_need_dns:  byte "https requires DNS hostname"
+    t8_exp_need_dns_end:
+
+    t8_https_ip_sni:
+        byte "{\"mode\":\"http\",\"url\":\"https://10.0.2.2:8443/v1\",\"sni\":\"groudon.test\",\"model\":\"gpt-4o\",\"unix_now\":1765000000}"
+    t8_https_ip_sni_end:
+    t8_exp_ack_sni:   byte "mode=https host=10.0.2.2:8443 model=gpt-4o"
+    t8_exp_ack_sni_end:
+    t8_hdr_host_sni:  byte "Host: groudon.test:8443", 13, 10
+    t8_hdr_host_sni_end:
+
+    t8_bad_sni_cfg:
+        byte "{\"mode\":\"http\",\"url\":\"https://10.0.2.2:8443/v1\",\"sni\":\"evil\\r\\nX: 1\",\"model\":\"gpt-4o\"}"
+    t8_bad_sni_cfg_end:
+
+    t8_exp_tls_err:   byte "TLS handshake/record error"
+    t8_exp_tls_err_end:
+    t8_exp_no_ent:    byte "TLS requires hardware entropy"
+    t8_exp_no_ent_end:
 end
 
 region bss, alloc, write, nobits, align=16
@@ -1257,6 +1292,298 @@ _start:
 
     lea rdi, [rel s_t7_ok]
     call linux_write_cstr
+    jmp .test8
+
+.fail_7:
+    mov rdi, 70
+    call linux_fail
+
+    // ========================================================================
+    // TEST 8: HTTPS URL + SNI + Fail-Closed Bare-IPv4 + TLS/Entropy Errors
+    // ========================================================================
+.test8:
+    mov rdi, 1                  // has_netd = 1
+    call reset_agent
+
+    // 8A. https://api.example.com/v1/chat/completions -> use_tls=1, port=443, CONFIG_ACK="mode=https...", no secret leak
+    mov rdi, pag.AGENT_MSG_SET_CONFIG
+    mov rsi, 0
+    lea rdx, [rel t8_https_dns_cfg]
+    lea rcx, [rel t8_https_dns_cfg_end]
+    sub rcx, rdx
+    call make_frame
+
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+    cmp rax, 1
+    jne .fail_8
+
+    lea r12, [rel agent_st]
+    cmp dword [r12 + core.AgentState.provider], core.PROVIDER_HTTP
+    jne .fail_8
+    cmp dword [r12 + core.AgentState.use_tls], 1
+    jne .fail_8
+    cmp dword [r12 + core.AgentState.http_port], 443
+    jne .fail_8
+    cmp dword [r12 + core.AgentState.http_ipv4_be], 0
+    jne .fail_8
+    cmp dword [r12 + core.AgentState.sni_len], 0
+    jne .fail_8
+
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_8
+    mov r12, rax
+    mov r13, rdx
+    cmp word  [r12 + pag.AgentFrameHdr.kind], pag.AGENT_MSG_CONFIG_ACK
+    jne .fail_8
+    cmp dword [r12 + pag.AgentFrameHdr.turn_id], 0
+    jne .fail_8
+    lea rsi, [rel t8_exp_ack_dns]
+    lea rdx, [rel t8_exp_ack_dns_end]
+    sub rdx, rsi
+    lea rax, [rdx + 16]
+    cmp r13, rax
+    jne .fail_8
+    lea rdi, [r12 + 16]
+    call mem_eq
+    cmp rax, 1
+    jne .fail_8
+    // Secret key MUST NOT leak in CONFIG_ACK!
+    lea rdi, [r12 + 16]
+    lea rsi, [r13 - 16]
+    lea rdx, [rel t8_tls_secret]
+    lea rcx, [rel t8_tls_secret_end]
+    sub rcx, rdx
+    call mem_contains
+    test rax, rax
+    jnz .fail_8
+
+    // Prompt on default port 443 -> Host: api.example.com\r\n
+    mov rdi, pag.AGENT_MSG_PROMPT
+    mov rsi, 401
+    lea rdx, [rel t5_prompt]
+    mov rcx, 2
+    call make_frame
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+    lea r12, [rel agent_st]
+    mov r13, qword [r12 + core.AgentState.http_req_len]
+    lea rdi, [rel http_req_buf]
+    mov rsi, r13
+    lea rdx, [rel t8_hdr_host_443]
+    lea rcx, [rel t8_hdr_host_443_end]
+    sub rcx, rdx
+    call mem_contains
+    cmp rax, 1
+    jne .fail_8
+
+    // 8B. Bare IP https://10.0.2.2:8443/v1 WITHOUT "sni" -> REJECTED with AGENT_MSG_ERROR("https requires DNS hostname")
+    mov rdi, pag.AGENT_MSG_SET_CONFIG
+    mov rsi, 0
+    lea rdx, [rel t8_https_ip_bad]
+    lea rcx, [rel t8_https_ip_bad_end]
+    sub rcx, rdx
+    call make_frame
+
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+    test rax, rax
+    jnz .fail_8
+
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_8
+    mov r12, rax
+    mov r13, rdx
+    cmp word  [r12 + pag.AgentFrameHdr.kind], pag.AGENT_MSG_ERROR
+    jne .fail_8
+    cmp dword [r12 + pag.AgentFrameHdr.turn_id], 0
+    jne .fail_8
+    lea rsi, [rel t8_exp_need_dns]
+    lea rdx, [rel t8_exp_need_dns_end]
+    sub rdx, rsi
+    lea rax, [rdx + 16]
+    cmp r13, rax
+    jne .fail_8
+    lea rdi, [r12 + 16]
+    call mem_eq
+    cmp rax, 1
+    jne .fail_8
+
+    // Verify atomic rejection: previous config (port=443) still intact!
+    lea r12, [rel agent_st]
+    cmp dword [r12 + core.AgentState.http_port], 443
+    jne .fail_8
+
+    // 8C. Bare IP https://10.0.2.2:8443/v1 WITH "sni":"groudon.test" -> ACCEPTED with Host: groudon.test:8443
+    mov rdi, pag.AGENT_MSG_SET_CONFIG
+    mov rsi, 0
+    lea rdx, [rel t8_https_ip_sni]
+    lea rcx, [rel t8_https_ip_sni_end]
+    sub rcx, rdx
+    call make_frame
+
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+    cmp rax, 1
+    jne .fail_8
+
+    lea r12, [rel agent_st]
+    cmp dword [r12 + core.AgentState.use_tls], 1
+    jne .fail_8
+    cmp dword [r12 + core.AgentState.http_port], 8443
+    jne .fail_8
+    cmp dword [r12 + core.AgentState.http_ipv4_be], 0x0202000a
+    jne .fail_8
+    cmp dword [r12 + core.AgentState.sni_len], 12
+    jne .fail_8
+    mov rax, 1765000000
+    cmp qword [r12 + core.AgentState.unix_now_override], rax
+    jne .fail_8
+
+    // Pop CONFIG_ACK
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_8
+    mov r12, rax
+    mov r13, rdx
+    cmp word  [r12 + pag.AgentFrameHdr.kind], pag.AGENT_MSG_CONFIG_ACK
+    jne .fail_8
+    lea rsi, [rel t8_exp_ack_sni]
+    lea rdx, [rel t8_exp_ack_sni_end]
+    sub rdx, rsi
+    lea rax, [rdx + 16]
+    cmp r13, rax
+    jne .fail_8
+    lea rdi, [r12 + 16]
+    call mem_eq
+    cmp rax, 1
+    jne .fail_8
+
+    // Prompt -> MUST build HTTP/1.1 request with "Host: groudon.test:8443\r\n"
+    mov rdi, pag.AGENT_MSG_PROMPT
+    mov rsi, 402
+    lea rdx, [rel t5_prompt]
+    mov rcx, 2
+    call make_frame
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+
+    lea r12, [rel agent_st]
+    cmp dword [r12 + core.AgentState.want_net_connect], 1
+    jne .fail_8
+    mov r13, qword [r12 + core.AgentState.http_req_len]
+    lea rdi, [rel http_req_buf]
+    mov rsi, r13
+    lea rdx, [rel t8_hdr_host_sni]
+    lea rcx, [rel t8_hdr_host_sni_end]
+    sub rcx, rdx
+    call mem_contains
+    cmp rax, 1
+    jne .fail_8
+
+    // 8D. agent_on_net_tls_err emits AGENT_MSG_ERROR("TLS handshake/record error")
+    lea rdi, [rel agent_st]
+    call core.agent_on_net_tls_err
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_8
+    mov r12, rax
+    mov r13, rdx
+    cmp word  [r12 + pag.AgentFrameHdr.kind], pag.AGENT_MSG_ERROR
+    jne .fail_8
+    cmp dword [r12 + pag.AgentFrameHdr.turn_id], 402
+    jne .fail_8
+    lea rsi, [rel t8_exp_tls_err]
+    lea rdx, [rel t8_exp_tls_err_end]
+    sub rdx, rsi
+    lea rax, [rdx + 16]
+    cmp r13, rax
+    jne .fail_8
+    lea rdi, [r12 + 16]
+    call mem_eq
+    cmp rax, 1
+    jne .fail_8
+
+    // 8E. agent_on_net_no_entropy emits AGENT_MSG_ERROR("TLS requires hardware entropy")
+    mov rdi, pag.AGENT_MSG_PROMPT
+    mov rsi, 403
+    lea rdx, [rel t5_prompt]
+    mov rcx, 2
+    call make_frame
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+
+    lea rdi, [rel agent_st]
+    call core.agent_on_net_no_entropy
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_8
+    mov r12, rax
+    mov r13, rdx
+    cmp word  [r12 + pag.AgentFrameHdr.kind], pag.AGENT_MSG_ERROR
+    jne .fail_8
+    cmp dword [r12 + pag.AgentFrameHdr.turn_id], 403
+    jne .fail_8
+    lea rsi, [rel t8_exp_no_ent]
+    lea rdx, [rel t8_exp_no_ent_end]
+    sub rdx, rsi
+    lea rax, [rdx + 16]
+    cmp r13, rax
+    jne .fail_8
+    lea rdi, [r12 + 16]
+    call mem_eq
+    cmp rax, 1
+    jne .fail_8
+
+    // 8F. CR/LF injection in "sni" rejected with AGENT_MSG_ERROR("invalid config")
+    mov rdi, pag.AGENT_MSG_SET_CONFIG
+    mov rsi, 0
+    lea rdx, [rel t8_bad_sni_cfg]
+    lea rcx, [rel t8_bad_sni_cfg_end]
+    sub rcx, rdx
+    call make_frame
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+    test rax, rax
+    jnz .fail_8
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_8
+    mov r12, rax
+    cmp word  [r12 + pag.AgentFrameHdr.kind], pag.AGENT_MSG_ERROR
+    jne .fail_8
+    lea rdi, [r12 + 16]
+    lea rsi, [rel t6_exp_inv]
+    lea rdx, [rel t6_exp_inv_end]
+    sub rdx, rsi
+    call mem_eq
+    cmp rax, 1
+    jne .fail_8
+
+    lea rdi, [rel s_t8_ok]
+    call linux_write_cstr
     lea rdi, [rel s_all_ok]
     call linux_write_cstr
 
@@ -1264,8 +1591,8 @@ _start:
     xor rdi, rdi
     syscall
 
-.fail_7:
-    mov rdi, 70
+.fail_8:
+    mov rdi, 80
     call linux_fail
 
 emit sse.text

@@ -46,18 +46,21 @@ SCR_PATH_OFF = 192
 SCR_PATH_CAP = 128
 SCR_KEY_OFF = 320
 SCR_KEY_CAP = 256
-SCR_PREVIEW_OFF = 576
+SCR_SNI_OFF = 576
+SCR_SNI_CAP = 256
+SCR_PREVIEW_OFF = 832
 SCR_PREVIEW_CAP = 192
-SCR_ASST_OFF = 768
-SCR_ASST_CAP = 2304
-SCR_CFGTMP_OFF = 3072
+SCR_ASST_OFF = 1024
+SCR_ASST_CAP = 1792
+SCR_CFGTMP_OFF = 2816
 CFG_TMP_URL_OFF = 0
 CFG_TMP_URL_CAP = 320
 CFG_TMP_HOST_OFF = 320
 CFG_TMP_PATH_OFF = 448
 CFG_TMP_MODEL_OFF = 576
 CFG_TMP_KEY_OFF = 640
-CFG_TMP_KBUF_OFF = 896
+CFG_TMP_SNI_OFF = 896
+CFG_TMP_KBUF_OFF = 1152
 struct ContextEntry, layout=c
     role: u8
     pad0: u8
@@ -97,6 +100,8 @@ struct AgentState, layout=c
     host_len: u32
     path_len: u32
     key_len: u32
+    use_tls: u32
+    sni_len: u32
     turn_active: u32
     active_turn_id: u32
     turn_seq: u32
@@ -119,6 +124,7 @@ struct AgentState, layout=c
     want_timer_cancel: u32
     want_timer_ms: u64
     http_req_len: u64
+    unix_now_override: u64
     ctx_entries_ptr: u64
     ctx_arena_ptr: u64
     tx_slots_ptr: u64
@@ -126,7 +132,7 @@ struct AgentState, layout=c
     http_req_ptr: u64
     scratch_ptr: u64
 end
-assert AgentState.SIZE == 176
+assert AgentState.SIZE == 192
 assert AgentState.provider == 0
 assert AgentState.has_netd == 4
 assert AgentState.http_ipv4_be == 8
@@ -135,34 +141,37 @@ assert AgentState.model_len == 16
 assert AgentState.host_len == 20
 assert AgentState.path_len == 24
 assert AgentState.key_len == 28
-assert AgentState.turn_active == 32
-assert AgentState.active_turn_id == 36
-assert AgentState.turn_seq == 40
-assert AgentState.waiting_tool == 44
-assert AgentState.canceled == 48
-assert AgentState.http_active == 52
-assert AgentState.http_got_delta == 56
-assert AgentState.mock_mode == 60
-assert AgentState.mock_step == 64
-assert AgentState.tool_preview_len == 68
-assert AgentState.asst_accum_len == 72
-assert AgentState.ctx_count == 76
-assert AgentState.ctx_arena_used == 80
-assert AgentState.ctx_compact_count == 84
-assert AgentState.tx_head == 88
-assert AgentState.tx_tail == 92
-assert AgentState.tx_count == 96
-assert AgentState.want_net_connect == 100
-assert AgentState.want_net_abort == 104
-assert AgentState.want_timer_cancel == 108
-assert AgentState.want_timer_ms == 112
-assert AgentState.http_req_len == 120
-assert AgentState.ctx_entries_ptr == 128
-assert AgentState.ctx_arena_ptr == 136
-assert AgentState.tx_slots_ptr == 144
-assert AgentState.tx_lens_ptr == 152
-assert AgentState.http_req_ptr == 160
-assert AgentState.scratch_ptr == 168
+assert AgentState.use_tls == 32
+assert AgentState.sni_len == 36
+assert AgentState.turn_active == 40
+assert AgentState.active_turn_id == 44
+assert AgentState.turn_seq == 48
+assert AgentState.waiting_tool == 52
+assert AgentState.canceled == 56
+assert AgentState.http_active == 60
+assert AgentState.http_got_delta == 64
+assert AgentState.mock_mode == 68
+assert AgentState.mock_step == 72
+assert AgentState.tool_preview_len == 76
+assert AgentState.asst_accum_len == 80
+assert AgentState.ctx_count == 84
+assert AgentState.ctx_arena_used == 88
+assert AgentState.ctx_compact_count == 92
+assert AgentState.tx_head == 96
+assert AgentState.tx_tail == 100
+assert AgentState.tx_count == 104
+assert AgentState.want_net_connect == 108
+assert AgentState.want_net_abort == 112
+assert AgentState.want_timer_cancel == 116
+assert AgentState.want_timer_ms == 120
+assert AgentState.http_req_len == 128
+assert AgentState.unix_now_override == 136
+assert AgentState.ctx_entries_ptr == 144
+assert AgentState.ctx_arena_ptr == 152
+assert AgentState.tx_slots_ptr == 160
+assert AgentState.tx_lens_ptr == 168
+assert AgentState.http_req_ptr == 176
+assert AgentState.scratch_ptr == 184
 
 contract ac_tolower
     inputs    abi.arg0
@@ -308,6 +317,12 @@ contract ac_emit_invalid_cfg
     clobbers  abi.volatile_gp, flags
     stack_net 0
 end
+contract ac_emit_https_dns_err
+    inputs    abi.arg0
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
 contract agent_handle_config
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
@@ -375,6 +390,18 @@ contract agent_on_net_dns_err
     stack_net 0
 end
 contract agent_on_net_connect_err
+    inputs    abi.arg0
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract agent_on_net_tls_err
+    inputs    abi.arg0
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract agent_on_net_no_entropy
     inputs    abi.arg0
     outputs   abi.ret0
     clobbers  abi.volatile_gp, flags
@@ -1391,7 +1418,13 @@ agent_init:
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
-            mem64[t1] = t0
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 116
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
             t0 := r_s0
             t0 += 120
             mem64[stack + frame.e0] = t0
@@ -1401,23 +1434,35 @@ agent_init:
             t0 := r_s0
             t0 += 128
             mem64[stack + frame.e0] = t0
-            t0 := r_s2
+            t0 = 0
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
             t0 := r_s0
             t0 += 136
             mem64[stack + frame.e0] = t0
-            t0 := r_s3
+            t0 = 0
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
             t0 := r_s0
             t0 += 144
             mem64[stack + frame.e0] = t0
-            t0 := r_s4
+            t0 := r_s2
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
             t0 := r_s0
             t0 += 152
+            mem64[stack + frame.e0] = t0
+            t0 := r_s3
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            t0 := r_s0
+            t0 += 160
+            mem64[stack + frame.e0] = t0
+            t0 := r_s4
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            t0 := r_s0
+            t0 += 168
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l5]
             t1 = mem64[stack + frame.e0]
@@ -1637,19 +1682,19 @@ agent_init_bufs:
             r_s3 := a1
             r_s4 := a2
             t0 := r_s1
-            t0 += 160
+            t0 += 176
             mem64[stack + frame.e0] = t0
             t0 := r_s3
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             mem64[stack + frame.e0] = t0
             t0 := r_s4
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
             r_s0 := t0
             t0 := r_s0
@@ -1758,7 +1803,7 @@ agent_init_bufs:
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
             t0 += 64
             r_s2 := t0
@@ -1841,7 +1886,7 @@ agent_init_bufs:
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
             t0 += 192
             mem64[stack + frame.l5] = t0
@@ -1899,7 +1944,7 @@ agent_emit_frame:
             t1 = 0
             if t0 == t1 then
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             t0 = mem32[t0]
             mem64[stack + frame.e0] = t0
             t0 = 8
@@ -1914,7 +1959,7 @@ agent_emit_frame:
             end
             else
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             t0 = mem32[t0]
             t1 = 8
             if t0 >=u t1 then
@@ -1932,11 +1977,11 @@ agent_emit_frame:
             r_s2 := t0
             end
             t0 := r_s0
-            t0 += 92
+            t0 += 100
             t0 = mem32[t0]
             mem64[stack + frame.l7] = t0
             t0 := r_s0
-            t0 += 144
+            t0 += 160
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l7]
@@ -1985,15 +2030,15 @@ agent_emit_frame:
             t0 += 12
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 40
+            t0 += 48
             t0 = mem32[t0]
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 40
+            t0 += 48
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 40
+            t0 += 48
             t0 = mem32[t0]
             t0 += 1
             t0:32 := t0:32
@@ -2016,7 +2061,7 @@ agent_emit_frame:
             t0 := r0
             end
             t0 := r_s0
-            t0 += 152
+            t0 += 168
             t0 = mem64[t0]
             mem64[stack + frame.l11] = t0
             t0 = mem64[stack + frame.l11]
@@ -2042,16 +2087,16 @@ agent_emit_frame:
             mem64[stack + frame.l12] = t0
             end
             t0 := r_s0
-            t0 += 92
+            t0 += 100
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l12]
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             t0 = mem32[t0]
             t0 += 1
             t0:32 := t0:32
@@ -2074,7 +2119,7 @@ agent_peek_tx_frame:
         frame save abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(e0: u64), align 16
             r_s0 := a0
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             t0 = mem32[t0]
             t1 = 0
             if t0 == t1 then
@@ -2086,11 +2131,11 @@ agent_peek_tx_frame:
             goto .ret
             end
             t0 := r_s0
-            t0 += 88
+            t0 += 96
             t0 = mem32[t0]
             r_s1 := t0
             t0 := r_s0
-            t0 += 144
+            t0 += 160
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 := r_s1
@@ -2101,7 +2146,7 @@ agent_peek_tx_frame:
             t0 += t1
             r_s2 := t0
             t0 := r_s0
-            t0 += 152
+            t0 += 168
             t0 = mem64[t0]
             r_s3 := t0
             t0 := r_s3
@@ -2132,7 +2177,7 @@ agent_commit_tx_pop:
         frame save abi.s0, abi.s1, locals(e0: u64), align 16
             r_s0 := a0
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             t0 = mem32[t0]
             t1 = 0
             if t0 == t1 then
@@ -2141,7 +2186,7 @@ agent_commit_tx_pop:
             goto .ret
             end
             t0 := r_s0
-            t0 += 88
+            t0 += 96
             t0 = mem32[t0]
             t0 += 1
             t0:32 := t0:32
@@ -2153,23 +2198,23 @@ agent_commit_tx_pop:
             r_s1 := t0
             end
             t0 := r_s0
-            t0 += 88
+            t0 += 96
             mem64[stack + frame.e0] = t0
             t0 := r_s1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             t0 = mem32[t0]
             t0 -= 1
             t0:32 := t0:32
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             t0 = mem32[t0]
             r0 := t0
         .ret:
@@ -2187,7 +2232,7 @@ agent_pop_tx_frame:
         frame save abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l4: u64, e0: u64), align 16
             r_s0 := a0
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             t0 = mem32[t0]
             t1 = 0
             if t0 == t1 then
@@ -2199,11 +2244,11 @@ agent_pop_tx_frame:
             goto .ret
             end
             t0 := r_s0
-            t0 += 88
+            t0 += 96
             t0 = mem32[t0]
             r_s1 := t0
             t0 := r_s0
-            t0 += 144
+            t0 += 160
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 := r_s1
@@ -2214,7 +2259,7 @@ agent_pop_tx_frame:
             t0 += t1
             r_s3 := t0
             t0 := r_s0
-            t0 += 152
+            t0 += 168
             t0 = mem64[t0]
             r_s4 := t0
             t0 := r_s4
@@ -2236,16 +2281,16 @@ agent_pop_tx_frame:
             r_s2 := t0
             end
             t0 := r_s0
-            t0 += 88
+            t0 += 96
             mem64[stack + frame.e0] = t0
             t0 := r_s2
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 96
+            t0 += 104
             t0 = mem32[t0]
             t0 -= 1
             t0:32 := t0:32
@@ -2674,7 +2719,7 @@ ctx_compact:
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l1: u64, l2: u64, l3: u64, l4: u64, l6: u64, l7: u64, l8: u64, l9: u64, l10: u64, l11: u64, l12: u64, l13: u64, l14: u64, l15: u64, l16: u64, l17: u64, l18: u64, l20: u64, l21: u64, l22: u64, l23: u64, l24: u64, l25: u64, l27: u64, l29: u64, l30: u64, e0: u64), align 16
             r_s0 := a0
             t0 := r_s0
-            t0 += 76
+            t0 += 84
             t0 = mem32[t0]
             mem64[stack + frame.l1] = t0
             t0 = 8
@@ -2707,7 +2752,7 @@ ctx_compact:
             t0:32 := t0:32
             r_s2 := t0
             t0 := r_s0
-            t0 += 128
+            t0 += 144
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 := r_s2
@@ -2747,7 +2792,7 @@ ctx_compact:
             goto .L16
             .L17:
             t0 := r_s0
-            t0 += 136
+            t0 += 152
             t0 = mem64[t0]
             mem64[stack + frame.l9] = t0
             t0 = 0
@@ -2761,7 +2806,7 @@ ctx_compact:
                 goto .L19
             end
             t0 := r_s0
-            t0 += 128
+            t0 += 144
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l11]
@@ -2774,7 +2819,7 @@ ctx_compact:
             t0 = mem64[stack + frame.l12]
             mem64[stack + frame.l13] = t0
             t0 := r_s0
-            t0 += 136
+            t0 += 152
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l13]
@@ -2785,7 +2830,7 @@ ctx_compact:
             t0 += t1
             mem64[stack + frame.l14] = t0
             t0 := r_s0
-            t0 += 160
+            t0 += 176
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l10]
@@ -2825,7 +2870,7 @@ ctx_compact:
             t0 := r0
             mem64[stack + frame.l16] = t0
             t0 := r_s0
-            t0 += 128
+            t0 += 144
             t0 = mem64[t0]
             mem64[stack + frame.l17] = t0
             t0 = mem64[stack + frame.l17]
@@ -2878,7 +2923,7 @@ ctx_compact:
                 goto .L21
             end
             t0 := r_s0
-            t0 += 128
+            t0 += 144
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l21]
@@ -2902,7 +2947,7 @@ ctx_compact:
             t0 = mem32[t0]
             r_s3 := t0
             t0 := r_s0
-            t0 += 128
+            t0 += 144
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l18]
@@ -2950,7 +2995,7 @@ ctx_compact:
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 136
+            t0 += 152
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 := r_s4
@@ -2959,7 +3004,7 @@ ctx_compact:
             t0 += t1
             mem64[stack + frame.l29] = t0
             t0 := r_s0
-            t0 += 160
+            t0 += 176
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l20]
@@ -2996,22 +3041,22 @@ ctx_compact:
             goto .L20
             .L21:
             t0 := r_s0
-            t0 += 76
+            t0 += 84
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l18]
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 80
+            t0 += 88
             mem64[stack + frame.e0] = t0
             t0 := r_s4
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 84
+            t0 += 92
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 84
+            t0 += 92
             t0 = mem32[t0]
             t0 += 1
             t0:32 := t0:32
@@ -3046,7 +3091,7 @@ ctx_append:
             r_s1 := t0
             end
             t0 := r_s0
-            t0 += 80
+            t0 += 88
             t0 = mem32[t0]
             t1 := r_s1
             t0 += t1
@@ -3059,7 +3104,7 @@ ctx_append:
             t0 := r0
             else
             t0 := r_s0
-            t0 += 76
+            t0 += 84
             t0 = mem32[t0]
             t1 = 24
             if t0 >=u t1 then
@@ -3070,7 +3115,7 @@ ctx_append:
             end
             end
             t0 := r_s0
-            t0 += 76
+            t0 += 84
             t0 = mem32[t0]
             t1 = 32
             if t0 >=u t1 then
@@ -3080,7 +3125,7 @@ ctx_append:
             t0 := r0
             end
             t0 := r_s0
-            t0 += 80
+            t0 += 88
             t0 = mem32[t0]
             t1 := r_s1
             t0 += t1
@@ -3090,7 +3135,7 @@ ctx_append:
             movi @t0, 65536
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 80
+            t0 += 88
             t0 = mem32[t0]
             t1 := t0
             t0 = mem64[stack + frame.e0]
@@ -3099,11 +3144,11 @@ ctx_append:
             r_s1 := t0
             end
             t0 := r_s0
-            t0 += 76
+            t0 += 84
             t0 = mem32[t0]
             r_s3 := t0
             t0 := r_s0
-            t0 += 128
+            t0 += 144
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 := r_s3
@@ -3142,7 +3187,7 @@ ctx_append:
             t0 += 8
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 80
+            t0 += 88
             t0 = mem32[t0]
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
@@ -3156,11 +3201,11 @@ ctx_append:
             t1 = 0
             if t0 >u t1 then
             t0 := r_s0
-            t0 += 136
+            t0 += 152
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 80
+            t0 += 88
             t0 = mem32[t0]
             t1 := t0
             t0 = mem64[stack + frame.e0]
@@ -3176,10 +3221,10 @@ ctx_append:
             t0 := r0
             end
             t0 := r_s0
-            t0 += 80
+            t0 += 88
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 80
+            t0 += 88
             t0 = mem32[t0]
             t1 := r_s1
             t0 += t1
@@ -3187,7 +3232,7 @@ ctx_append:
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 76
+            t0 += 84
             mem64[stack + frame.e0] = t0
             t0 := r_s3
             t0 += 1
@@ -3195,7 +3240,7 @@ ctx_append:
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 76
+            t0 += 84
             t0 = mem32[t0]
             r0 := t0
         .ret:
@@ -4092,9 +4137,9 @@ ac_emit_invalid_cfg:
         frame save abi.lr, abi.s0, abi.s1, locals(e0: u64), align 16
             r_s1 := a0
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 3072
+            t0 += 2816
             r_s0 := t0
             t0 := r_s0
             mem64[stack + frame.e0] = t0
@@ -4242,20 +4287,296 @@ ac_emit_invalid_cfg:
     end
 
 align 4
+ac_emit_https_dns_err:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0, r_s1 @ abi.s1
+        frame save abi.lr, abi.s0, abi.s1, locals(e0: u64), align 16
+            r_s1 := a0
+            t0 := r_s1
+            t0 += 184
+            t0 = mem64[t0]
+            t0 += 2816
+            r_s0 := t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 104
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 116
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 2
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 116
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 112
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 4
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 115
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 5
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 32
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 6
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 7
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 8
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 113
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 9
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 117
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 10
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 105
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 11
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 12
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 13
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 115
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 14
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 32
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 15
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 68
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 16
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 78
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 17
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 83
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 18
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 32
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 19
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 104
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 20
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 111
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 21
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 115
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 22
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 116
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 23
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 110
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 24
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 97
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 25
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 109
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 26
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            a0 := t0
+            t0 = 7
+            a1 := t0
+            t0 = 0
+            a2 := t0
+            t0 := r_s0
+            a3 := t0
+            t0 = 27
+            a4 := t0
+            invoke agent_emit_frame
+            t0 := r0
+            t0 = 0
+            r0 := t0
+        .ret:
+        end
+        ret
+    end
+
+align 4
 agent_handle_config:
     do
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l1: u64, l2: u64, l3: u64, l5: u64, l6: u64, l7: u64, l8: u64, l10: u64, l11: u64, l12: u64, l13: u64, l14: u64, l15: u64, l16: u64, l17: u64, l18: u64, l19: u64, l20: u64, l21: u64, l22: u64, l23: u64, l24: u64, l25: u64, l26: u64, l27: u64, l28: u64, l29: u64, l30: u64, l31: u64, l32: u64, l33: u64, l34: u64, l35: u64, l36: u64, l37: u64, l38: u64, l39: u64, l40: u64, e0: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l1: u64, l2: u64, l3: u64, l5: u64, l6: u64, l7: u64, l8: u64, l9: u64, l11: u64, l12: u64, l13: u64, l14: u64, l15: u64, l16: u64, l17: u64, l18: u64, l19: u64, l20: u64, l21: u64, l22: u64, l23: u64, l24: u64, l25: u64, l26: u64, l27: u64, l28: u64, l29: u64, l30: u64, l31: u64, l32: u64, l33: u64, l34: u64, l35: u64, l36: u64, l37: u64, l38: u64, l39: u64, l40: u64, l41: u64, l42: u64, l43: u64, l44: u64, l45: u64, l46: u64, l47: u64, l48: u64, l49: u64, l50: u64, l51: u64, l52: u64, l53: u64, e0: u64), align 16
             r_s0 := a0
             mem64[stack + frame.l1] = a1
             mem64[stack + frame.l2] = a2
             t0 := r_s0
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 3072
+            t0 += 2816
             mem64[stack + frame.l3] = t0
             t0 = mem64[stack + frame.l3]
             r_s3 := t0
@@ -4273,77 +4594,90 @@ agent_handle_config:
             mem64[stack + frame.l8] = t0
             t0 = mem64[stack + frame.l3]
             t0 += 896
-            r_s1 := t0
+            mem64[stack + frame.l9] = t0
+            t0 = mem64[stack + frame.l3]
+            t0 += 1152
+            r_s2 := t0
             t0 := r_s0
-            t0 = mem32[t0]
-            mem64[stack + frame.l10] = t0
-            t0 := r_s0
-            t0 += 8
             t0 = mem32[t0]
             mem64[stack + frame.l11] = t0
             t0 := r_s0
-            t0 += 12
+            t0 += 32
             t0 = mem32[t0]
             mem64[stack + frame.l12] = t0
             t0 := r_s0
-            t0 += 20
+            t0 += 8
             t0 = mem32[t0]
             mem64[stack + frame.l13] = t0
             t0 := r_s0
-            t0 += 24
+            t0 += 12
             t0 = mem32[t0]
             mem64[stack + frame.l14] = t0
             t0 := r_s0
-            t0 += 16
+            t0 += 20
             t0 = mem32[t0]
             mem64[stack + frame.l15] = t0
-            t0 = 0
+            t0 := r_s0
+            t0 += 24
+            t0 = mem32[t0]
             mem64[stack + frame.l16] = t0
-            t0 = mem64[stack + frame.l13]
+            t0 := r_s0
+            t0 += 16
+            t0 = mem32[t0]
+            mem64[stack + frame.l17] = t0
+            t0 = 0
+            mem64[stack + frame.l18] = t0
+            t0 = 0
+            mem64[stack + frame.l19] = t0
+            t0 = 0
+            mem64[stack + frame.l20] = t0
+            t0 = 0
+            mem64[stack + frame.l21] = t0
+            t0 = mem64[stack + frame.l15]
             t1 = 0
             if t0 >u t1 then
             t0 = mem64[stack + frame.l5]
             a0 := t0
             t0 := r_s0
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
             t0 += 64
             a1 := t0
-            t0 = mem64[stack + frame.l13]
+            t0 = mem64[stack + frame.l15]
             a2 := t0
             invoke ac_memcpy
             t0 := r0
             end
-            t0 = mem64[stack + frame.l14]
+            t0 = mem64[stack + frame.l16]
             t1 = 0
             if t0 >u t1 then
             t0 = mem64[stack + frame.l6]
             a0 := t0
             t0 := r_s0
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
             t0 += 192
             a1 := t0
-            t0 = mem64[stack + frame.l14]
+            t0 = mem64[stack + frame.l16]
             a2 := t0
             invoke ac_memcpy
             t0 := r0
             end
-            t0 = mem64[stack + frame.l15]
+            t0 = mem64[stack + frame.l17]
             t1 = 0
             if t0 >u t1 then
             t0 = mem64[stack + frame.l7]
             a0 := t0
             t0 := r_s0
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
             a1 := t0
-            t0 = mem64[stack + frame.l15]
+            t0 = mem64[stack + frame.l17]
             a2 := t0
             invoke ac_memcpy
             t0 := r0
             end
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -4352,7 +4686,7 @@ agent_handle_config:
             t0 = 109
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -4361,7 +4695,7 @@ agent_handle_config:
             t0 = 111
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 2
             t1 = mem64[stack + frame.e0]
@@ -4370,7 +4704,7 @@ agent_handle_config:
             t0 = 100
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 3
             t1 = mem64[stack + frame.e0]
@@ -4383,17 +4717,17 @@ agent_handle_config:
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 := r_s1
+            t0 := r_s2
             a2 := t0
             t0 = 4
             a3 := t0
             invoke ac_find_json_key
             t0 := r0
-            mem64[stack + frame.l17] = t0
-            t0 = mem64[stack + frame.l17]
+            mem64[stack + frame.l22] = t0
+            t0 = mem64[stack + frame.l22]
             t1 = 0
             if t0 <s t1 then
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -4402,7 +4736,7 @@ agent_handle_config:
             t0 = 112
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -4411,7 +4745,7 @@ agent_handle_config:
             t0 = 114
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 2
             t1 = mem64[stack + frame.e0]
@@ -4420,7 +4754,7 @@ agent_handle_config:
             t0 = 111
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 3
             t1 = mem64[stack + frame.e0]
@@ -4429,7 +4763,7 @@ agent_handle_config:
             t0 = 118
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 4
             t1 = mem64[stack + frame.e0]
@@ -4438,7 +4772,7 @@ agent_handle_config:
             t0 = 105
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 5
             t1 = mem64[stack + frame.e0]
@@ -4447,7 +4781,7 @@ agent_handle_config:
             t0 = 100
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 6
             t1 = mem64[stack + frame.e0]
@@ -4456,7 +4790,7 @@ agent_handle_config:
             t0 = 101
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 7
             t1 = mem64[stack + frame.e0]
@@ -4469,22 +4803,22 @@ agent_handle_config:
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 := r_s1
+            t0 := r_s2
             a2 := t0
             t0 = 8
             a3 := t0
             invoke ac_find_json_key
             t0 := r0
-            mem64[stack + frame.l17] = t0
+            mem64[stack + frame.l22] = t0
             end
-            t0 = mem64[stack + frame.l17]
+            t0 = mem64[stack + frame.l22]
             t1 = 0
             if t0 >=s t1 then
             t0 = mem64[stack + frame.l1]
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 = mem64[stack + frame.l17]
+            t0 = mem64[stack + frame.l22]
             a2 := t0
             t0 := r_s3
             a3 := t0
@@ -4492,15 +4826,10 @@ agent_handle_config:
             a4 := t0
             invoke ac_decode_json_str
             t0 := r0
-            mem64[stack + frame.l18] = t0
-            t0 = mem64[stack + frame.l18]
+            mem64[stack + frame.l23] = t0
+            t0 = mem64[stack + frame.l23]
             t1 = 4
-            if t0 ~= t1 then
-            t0 := r_s0
-            a0 := t0
-            invoke ac_emit_invalid_cfg
-            goto .ret
-            end
+            if t0 == t1 then
             t0 := r_s3
             mem64[stack + frame.e0] = t0
             t0 = 0
@@ -4534,7 +4863,9 @@ agent_handle_config:
             t1 = 112
             if t0 == t1 then
             t0 = 1
-            mem64[stack + frame.l10] = t0
+            mem64[stack + frame.l11] = t0
+            t0 = 0
+            mem64[stack + frame.l12] = t0
             else
             t0 := r_s0
             a0 := t0
@@ -4587,7 +4918,9 @@ agent_handle_config:
             t1 = 107
             if t0 == t1 then
             t0 = 0
-            mem64[stack + frame.l10] = t0
+            mem64[stack + frame.l11] = t0
+            t0 = 0
+            mem64[stack + frame.l12] = t0
             else
             t0 := r_s0
             a0 := t0
@@ -4613,8 +4946,95 @@ agent_handle_config:
             goto .ret
             end
             end
+            else
+            t0 = mem64[stack + frame.l23]
+            t1 = 5
+            if t0 == t1 then
+            t0 := r_s3
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem8[t0]
+            t1 = 104
+            if t0 == t1 then
+            t0 := r_s3
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem8[t0]
+            t1 = 116
+            if t0 == t1 then
+            t0 := r_s3
+            mem64[stack + frame.e0] = t0
+            t0 = 2
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem8[t0]
+            t1 = 116
+            if t0 == t1 then
+            t0 := r_s3
+            mem64[stack + frame.e0] = t0
+            t0 = 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem8[t0]
+            t1 = 112
+            if t0 == t1 then
+            t0 := r_s3
+            mem64[stack + frame.e0] = t0
+            t0 = 4
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem8[t0]
+            t1 = 115
+            if t0 == t1 then
+            t0 = 1
+            mem64[stack + frame.l11] = t0
+            t0 = 1
+            mem64[stack + frame.l12] = t0
+            t0 = 1
+            mem64[stack + frame.l21] = t0
+            else
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
             end
-            t0 := r_s1
+            else
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            else
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            else
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            else
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            else
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            end
+            end
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -4623,7 +5043,7 @@ agent_handle_config:
             t0 = 117
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -4632,7 +5052,7 @@ agent_handle_config:
             t0 = 114
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 2
             t1 = mem64[stack + frame.e0]
@@ -4645,21 +5065,21 @@ agent_handle_config:
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 := r_s1
+            t0 := r_s2
             a2 := t0
             t0 = 3
             a3 := t0
             invoke ac_find_json_key
             t0 := r0
-            mem64[stack + frame.l19] = t0
-            t0 = mem64[stack + frame.l19]
+            mem64[stack + frame.l24] = t0
+            t0 = mem64[stack + frame.l24]
             t1 = 0
             if t0 >=s t1 then
             t0 = mem64[stack + frame.l1]
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 = mem64[stack + frame.l19]
+            t0 = mem64[stack + frame.l24]
             a2 := t0
             t0 := r_s3
             a3 := t0
@@ -4667,8 +5087,8 @@ agent_handle_config:
             a4 := t0
             invoke ac_decode_json_str
             t0 := r0
-            mem64[stack + frame.l20] = t0
-            t0 = mem64[stack + frame.l20]
+            mem64[stack + frame.l25] = t0
+            t0 = mem64[stack + frame.l25]
             t1 = 7
             if t0 <=s t1 then
             t0 := r_s0
@@ -4676,8 +5096,8 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l20]
-            mem64[stack + frame.l21] = t0
+            t0 = mem64[stack + frame.l25]
+            mem64[stack + frame.l26] = t0
             t0 := r_s3
             mem64[stack + frame.e0] = t0
             t0 = 0
@@ -4742,6 +5162,8 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
+            t0 = 7
+            mem64[stack + frame.l27] = t0
             t0 := r_s3
             mem64[stack + frame.e0] = t0
             t0 = 4
@@ -4749,12 +5171,7 @@ agent_handle_config:
             t0 += t1
             t0 = mem8[t0]
             t1 = 58
-            if t0 ~= t1 then
-            t0 := r_s0
-            a0 := t0
-            invoke ac_emit_invalid_cfg
-            goto .ret
-            end
+            if t0 == t1 then
             t0 := r_s3
             mem64[stack + frame.e0] = t0
             t0 = 5
@@ -4781,40 +5198,127 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
+            t0 = mem64[stack + frame.l21]
+            t1 = 1
+            if t0 == t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
             t0 = 7
-            mem64[stack + frame.l22] = t0
+            mem64[stack + frame.l27] = t0
+            t0 = 0
+            mem64[stack + frame.l12] = t0
+            t0 = 80
+            mem64[stack + frame.l14] = t0
+            else
+            t0 := r_s3
+            mem64[stack + frame.e0] = t0
+            t0 = 4
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem8[t0]
+            a0 := t0
+            invoke ac_tolower
+            t0 := r0
+            t1 = 115
+            if t0 == t1 then
+            t0 = mem64[stack + frame.l26]
+            t1 = 8
+            if t0 <=u t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            t0 := r_s3
+            mem64[stack + frame.e0] = t0
+            t0 = 5
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem8[t0]
+            t1 = 58
+            if t0 ~= t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            t0 := r_s3
+            mem64[stack + frame.e0] = t0
+            t0 = 6
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem8[t0]
+            t1 = 47
+            if t0 ~= t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            t0 := r_s3
+            mem64[stack + frame.e0] = t0
+            t0 = 7
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem8[t0]
+            t1 = 47
+            if t0 ~= t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            t0 = 8
+            mem64[stack + frame.l27] = t0
+            t0 = 1
+            mem64[stack + frame.l12] = t0
+            t0 = 443
+            mem64[stack + frame.l14] = t0
+            else
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            end
+            t0 = mem64[stack + frame.l27]
+            mem64[stack + frame.l28] = t0
             .L36:
-            t0 = mem64[stack + frame.l22]
-            t1 = mem64[stack + frame.l21]
+            t0 = mem64[stack + frame.l28]
+            t1 = mem64[stack + frame.l26]
             if t0 >=u t1 then
                 goto .L37
             end
             t0 := r_s3
             mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l22]
+            t0 = mem64[stack + frame.l28]
             t1 = mem64[stack + frame.e0]
             t0 += t1
             t0 = mem8[t0]
-            mem64[stack + frame.l23] = t0
-            t0 = mem64[stack + frame.l23]
+            mem64[stack + frame.l29] = t0
+            t0 = mem64[stack + frame.l29]
             t1 = 58
             if t0 == t1 then
             goto .L37
             end
-            t0 = mem64[stack + frame.l23]
+            t0 = mem64[stack + frame.l29]
             t1 = 47
             if t0 == t1 then
             goto .L37
             end
-            t0 = mem64[stack + frame.l22]
+            t0 = mem64[stack + frame.l28]
             t0 += 1
-            mem64[stack + frame.l22] = t0
+            mem64[stack + frame.l28] = t0
             goto .L36
             .L37:
-            t0 = mem64[stack + frame.l22]
-            t0 -= 7
-            mem64[stack + frame.l24] = t0
-            t0 = mem64[stack + frame.l24]
+            t0 = mem64[stack + frame.l28]
+            t1 = mem64[stack + frame.l27]
+            t0 -= t1
+            mem64[stack + frame.l30] = t0
+            t0 = mem64[stack + frame.l30]
             t1 = 0
             if t0 == t1 then
             t0 := r_s0
@@ -4822,7 +5326,7 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l24]
+            t0 = mem64[stack + frame.l30]
             t1 = 128
             if t0 >u t1 then
             t0 := r_s0
@@ -4833,15 +5337,16 @@ agent_handle_config:
             t0 = mem64[stack + frame.l5]
             a0 := t0
             t0 := r_s3
-            t0 += 7
+            t1 = mem64[stack + frame.l27]
+            t0 += t1
             a1 := t0
-            t0 = mem64[stack + frame.l24]
+            t0 = mem64[stack + frame.l30]
             a2 := t0
             invoke ac_memcpy
             t0 := r0
             t0 = mem64[stack + frame.l5]
             a0 := t0
-            t0 = mem64[stack + frame.l24]
+            t0 = mem64[stack + frame.l30]
             a1 := t0
             t0 = 1
             a2 := t0
@@ -4854,57 +5359,55 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l24]
+            t0 = mem64[stack + frame.l30]
             t0:32 := t0:32
-            mem64[stack + frame.l13] = t0
+            mem64[stack + frame.l15] = t0
             t0 = mem64[stack + frame.l5]
             a0 := t0
-            t0 = mem64[stack + frame.l24]
+            t0 = mem64[stack + frame.l30]
             a1 := t0
             invoke ac_parse_ipv4_be
             t0 := r0
-            mem64[stack + frame.l11] = t0
-            t0 = 80
-            mem64[stack + frame.l12] = t0
-            t0 = mem64[stack + frame.l22]
-            mem64[stack + frame.l25] = t0
-            t0 = mem64[stack + frame.l25]
-            t1 = mem64[stack + frame.l21]
+            mem64[stack + frame.l13] = t0
+            t0 = mem64[stack + frame.l28]
+            mem64[stack + frame.l31] = t0
+            t0 = mem64[stack + frame.l31]
+            t1 = mem64[stack + frame.l26]
             if t0 <u t1 then
             t0 := r_s3
             mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l25]
+            t0 = mem64[stack + frame.l31]
             t1 = mem64[stack + frame.e0]
             t0 += t1
             t0 = mem8[t0]
             t1 = 58
             if t0 == t1 then
-            t0 = mem64[stack + frame.l25]
+            t0 = mem64[stack + frame.l31]
             t0 += 1
-            mem64[stack + frame.l25] = t0
+            mem64[stack + frame.l31] = t0
             t0 = 0
-            mem64[stack + frame.l26] = t0
+            mem64[stack + frame.l32] = t0
             t0 = 0
-            mem64[stack + frame.l27] = t0
+            mem64[stack + frame.l33] = t0
             .L38:
-            t0 = mem64[stack + frame.l25]
-            t1 = mem64[stack + frame.l21]
+            t0 = mem64[stack + frame.l31]
+            t1 = mem64[stack + frame.l26]
             if t0 >=u t1 then
                 goto .L39
             end
             t0 := r_s3
             mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l25]
+            t0 = mem64[stack + frame.l31]
             t1 = mem64[stack + frame.e0]
             t0 += t1
             t0 = mem8[t0]
-            mem64[stack + frame.l28] = t0
-            t0 = mem64[stack + frame.l28]
+            mem64[stack + frame.l34] = t0
+            t0 = mem64[stack + frame.l34]
             t1 = 47
             if t0 == t1 then
             goto .L39
             end
-            t0 = mem64[stack + frame.l28]
+            t0 = mem64[stack + frame.l34]
             t1 = 48
             if t0 <u t1 then
             t0 := r_s0
@@ -4912,7 +5415,7 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l28]
+            t0 = mem64[stack + frame.l34]
             t1 = 57
             if t0 >u t1 then
             t0 := r_s0
@@ -4920,12 +5423,12 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l26]
+            t0 = mem64[stack + frame.l32]
             t1 = 10
             t0 *= t1
             t0:32 := t0:32
             mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l28]
+            t0 = mem64[stack + frame.l34]
             t0 -= 48
             t0 = zext8(t0)
             t0:32 := t0:32
@@ -4933,8 +5436,8 @@ agent_handle_config:
             t0 = mem64[stack + frame.e0]
             t0 += t1
             t0:32 := t0:32
-            mem64[stack + frame.l26] = t0
-            t0 = mem64[stack + frame.l26]
+            mem64[stack + frame.l32] = t0
+            t0 = mem64[stack + frame.l32]
             t1 = 65535
             if t0 >u t1 then
             t0 := r_s0
@@ -4943,13 +5446,13 @@ agent_handle_config:
             goto .ret
             end
             t0 = 1
-            mem64[stack + frame.l27] = t0
-            t0 = mem64[stack + frame.l25]
+            mem64[stack + frame.l33] = t0
+            t0 = mem64[stack + frame.l31]
             t0 += 1
-            mem64[stack + frame.l25] = t0
+            mem64[stack + frame.l31] = t0
             goto .L38
             .L39:
-            t0 = mem64[stack + frame.l27]
+            t0 = mem64[stack + frame.l33]
             t1 = 0
             if t0 == t1 then
             t0 := r_s0
@@ -4957,7 +5460,7 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l26]
+            t0 = mem64[stack + frame.l32]
             t1 = 0
             if t0 == t1 then
             t0 := r_s0
@@ -4965,16 +5468,16 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l26]
-            mem64[stack + frame.l12] = t0
+            t0 = mem64[stack + frame.l32]
+            mem64[stack + frame.l14] = t0
             end
             end
-            t0 = mem64[stack + frame.l25]
-            t1 = mem64[stack + frame.l21]
+            t0 = mem64[stack + frame.l31]
+            t1 = mem64[stack + frame.l26]
             if t0 <u t1 then
             t0 := r_s3
             mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l25]
+            t0 = mem64[stack + frame.l31]
             t1 = mem64[stack + frame.e0]
             t0 += t1
             t0 = mem8[t0]
@@ -4985,11 +5488,11 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l21]
-            t1 = mem64[stack + frame.l25]
+            t0 = mem64[stack + frame.l26]
+            t1 = mem64[stack + frame.l31]
             t0 -= t1
-            mem64[stack + frame.l29] = t0
-            t0 = mem64[stack + frame.l29]
+            mem64[stack + frame.l35] = t0
+            t0 = mem64[stack + frame.l35]
             t1 = 128
             if t0 >u t1 then
             t0 := r_s0
@@ -5000,16 +5503,16 @@ agent_handle_config:
             t0 = mem64[stack + frame.l6]
             a0 := t0
             t0 := r_s3
-            t1 = mem64[stack + frame.l25]
+            t1 = mem64[stack + frame.l31]
             t0 += t1
             a1 := t0
-            t0 = mem64[stack + frame.l29]
+            t0 = mem64[stack + frame.l35]
             a2 := t0
             invoke ac_memcpy
             t0 := r0
             t0 = mem64[stack + frame.l6]
             a0 := t0
-            t0 = mem64[stack + frame.l29]
+            t0 = mem64[stack + frame.l35]
             a1 := t0
             t0 = 1
             a2 := t0
@@ -5022,18 +5525,18 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l29]
+            t0 = mem64[stack + frame.l35]
             t0:32 := t0:32
-            mem64[stack + frame.l14] = t0
+            mem64[stack + frame.l16] = t0
             else
             t0 = mem64[stack + frame.l6]
             a0 := t0
             invoke ac_write_default_path
             t0 := r0
-            mem64[stack + frame.l14] = t0
+            mem64[stack + frame.l16] = t0
             end
             else
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -5042,7 +5545,7 @@ agent_handle_config:
             t0 = 104
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -5051,7 +5554,7 @@ agent_handle_config:
             t0 = 111
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 2
             t1 = mem64[stack + frame.e0]
@@ -5060,7 +5563,7 @@ agent_handle_config:
             t0 = 115
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 3
             t1 = mem64[stack + frame.e0]
@@ -5073,21 +5576,21 @@ agent_handle_config:
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 := r_s1
+            t0 := r_s2
             a2 := t0
             t0 = 4
             a3 := t0
             invoke ac_find_json_key
             t0 := r0
-            mem64[stack + frame.l30] = t0
-            t0 = mem64[stack + frame.l30]
+            mem64[stack + frame.l36] = t0
+            t0 = mem64[stack + frame.l36]
             t1 = 0
             if t0 >=s t1 then
             t0 = mem64[stack + frame.l1]
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 = mem64[stack + frame.l30]
+            t0 = mem64[stack + frame.l36]
             a2 := t0
             t0 = mem64[stack + frame.l5]
             a3 := t0
@@ -5095,8 +5598,8 @@ agent_handle_config:
             a4 := t0
             invoke ac_decode_json_str
             t0 := r0
-            mem64[stack + frame.l31] = t0
-            t0 = mem64[stack + frame.l31]
+            mem64[stack + frame.l37] = t0
+            t0 = mem64[stack + frame.l37]
             t1 = 0
             if t0 <=s t1 then
             t0 := r_s0
@@ -5106,7 +5609,7 @@ agent_handle_config:
             end
             t0 = mem64[stack + frame.l5]
             a0 := t0
-            t0 = mem64[stack + frame.l31]
+            t0 = mem64[stack + frame.l37]
             a1 := t0
             t0 = 1
             a2 := t0
@@ -5119,18 +5622,18 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l31]
+            t0 = mem64[stack + frame.l37]
             t0:32 := t0:32
-            mem64[stack + frame.l13] = t0
+            mem64[stack + frame.l15] = t0
             t0 = mem64[stack + frame.l5]
             a0 := t0
-            t0 = mem64[stack + frame.l31]
+            t0 = mem64[stack + frame.l37]
             a1 := t0
             invoke ac_parse_ipv4_be
             t0 := r0
-            mem64[stack + frame.l11] = t0
+            mem64[stack + frame.l13] = t0
             end
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -5139,7 +5642,7 @@ agent_handle_config:
             t0 = 112
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -5148,7 +5651,7 @@ agent_handle_config:
             t0 = 111
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 2
             t1 = mem64[stack + frame.e0]
@@ -5157,7 +5660,7 @@ agent_handle_config:
             t0 = 114
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 3
             t1 = mem64[stack + frame.e0]
@@ -5170,47 +5673,47 @@ agent_handle_config:
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 := r_s1
+            t0 := r_s2
             a2 := t0
             t0 = 4
             a3 := t0
             invoke ac_find_json_key
             t0 := r0
-            mem64[stack + frame.l32] = t0
-            t0 = mem64[stack + frame.l32]
+            mem64[stack + frame.l38] = t0
+            t0 = mem64[stack + frame.l38]
             t1 = 0
             if t0 >=s t1 then
-            t0 = mem64[stack + frame.l32]
-            mem64[stack + frame.l33] = t0
+            t0 = mem64[stack + frame.l38]
+            mem64[stack + frame.l39] = t0
             t0 = 0
-            mem64[stack + frame.l34] = t0
+            mem64[stack + frame.l40] = t0
             t0 = 0
-            mem64[stack + frame.l35] = t0
+            mem64[stack + frame.l41] = t0
             .L40:
-            t0 = mem64[stack + frame.l33]
+            t0 = mem64[stack + frame.l39]
             t1 = mem64[stack + frame.l2]
             if t0 >=u t1 then
                 goto .L41
             end
             t0 = mem64[stack + frame.l1]
             mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l33]
+            t0 = mem64[stack + frame.l39]
             t1 = mem64[stack + frame.e0]
             t0 += t1
             t0 = mem8[t0]
-            mem64[stack + frame.l36] = t0
-            t0 = mem64[stack + frame.l36]
+            mem64[stack + frame.l42] = t0
+            t0 = mem64[stack + frame.l42]
             t1 = 48
             if t0 >=u t1 then
-            t0 = mem64[stack + frame.l36]
+            t0 = mem64[stack + frame.l42]
             t1 = 57
             if t0 <=u t1 then
-            t0 = mem64[stack + frame.l34]
+            t0 = mem64[stack + frame.l40]
             t1 = 10
             t0 *= t1
             t0:32 := t0:32
             mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l36]
+            t0 = mem64[stack + frame.l42]
             t0 -= 48
             t0 = zext8(t0)
             t0:32 := t0:32
@@ -5218,8 +5721,8 @@ agent_handle_config:
             t0 = mem64[stack + frame.e0]
             t0 += t1
             t0:32 := t0:32
-            mem64[stack + frame.l34] = t0
-            t0 = mem64[stack + frame.l34]
+            mem64[stack + frame.l40] = t0
+            t0 = mem64[stack + frame.l40]
             t1 = 65535
             if t0 >u t1 then
             t0 := r_s0
@@ -5228,19 +5731,19 @@ agent_handle_config:
             goto .ret
             end
             t0 = 1
-            mem64[stack + frame.l35] = t0
+            mem64[stack + frame.l41] = t0
             else
             goto .L41
             end
             else
             goto .L41
             end
-            t0 = mem64[stack + frame.l33]
+            t0 = mem64[stack + frame.l39]
             t0 += 1
-            mem64[stack + frame.l33] = t0
+            mem64[stack + frame.l39] = t0
             goto .L40
             .L41:
-            t0 = mem64[stack + frame.l35]
+            t0 = mem64[stack + frame.l41]
             t1 = 0
             if t0 == t1 then
             t0 := r_s0
@@ -5248,7 +5751,7 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l34]
+            t0 = mem64[stack + frame.l40]
             t1 = 0
             if t0 == t1 then
             t0 := r_s0
@@ -5256,11 +5759,11 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l34]
-            mem64[stack + frame.l12] = t0
+            t0 = mem64[stack + frame.l40]
+            mem64[stack + frame.l14] = t0
             end
             end
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -5269,7 +5772,7 @@ agent_handle_config:
             t0 = 109
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -5278,7 +5781,7 @@ agent_handle_config:
             t0 = 111
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 2
             t1 = mem64[stack + frame.e0]
@@ -5287,7 +5790,7 @@ agent_handle_config:
             t0 = 100
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 3
             t1 = mem64[stack + frame.e0]
@@ -5296,7 +5799,7 @@ agent_handle_config:
             t0 = 101
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 4
             t1 = mem64[stack + frame.e0]
@@ -5309,21 +5812,21 @@ agent_handle_config:
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 := r_s1
+            t0 := r_s2
             a2 := t0
             t0 = 5
             a3 := t0
             invoke ac_find_json_key
             t0 := r0
-            mem64[stack + frame.l37] = t0
-            t0 = mem64[stack + frame.l37]
+            mem64[stack + frame.l43] = t0
+            t0 = mem64[stack + frame.l43]
             t1 = 0
             if t0 >=s t1 then
             t0 = mem64[stack + frame.l1]
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 = mem64[stack + frame.l37]
+            t0 = mem64[stack + frame.l43]
             a2 := t0
             t0 = mem64[stack + frame.l7]
             a3 := t0
@@ -5331,8 +5834,8 @@ agent_handle_config:
             a4 := t0
             invoke ac_decode_json_str
             t0 := r0
-            mem64[stack + frame.l38] = t0
-            t0 = mem64[stack + frame.l38]
+            mem64[stack + frame.l44] = t0
+            t0 = mem64[stack + frame.l44]
             t1 = 0
             if t0 <=s t1 then
             t0 := r_s0
@@ -5342,7 +5845,7 @@ agent_handle_config:
             end
             t0 = mem64[stack + frame.l7]
             a0 := t0
-            t0 = mem64[stack + frame.l38]
+            t0 = mem64[stack + frame.l44]
             a1 := t0
             t0 = 0
             a2 := t0
@@ -5355,11 +5858,11 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l38]
+            t0 = mem64[stack + frame.l44]
             t0:32 := t0:32
-            mem64[stack + frame.l15] = t0
+            mem64[stack + frame.l17] = t0
             end
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -5368,7 +5871,7 @@ agent_handle_config:
             t0 = 107
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -5377,7 +5880,7 @@ agent_handle_config:
             t0 = 101
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 2
             t1 = mem64[stack + frame.e0]
@@ -5390,21 +5893,21 @@ agent_handle_config:
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 := r_s1
+            t0 := r_s2
             a2 := t0
             t0 = 3
             a3 := t0
             invoke ac_find_json_key
             t0 := r0
-            mem64[stack + frame.l39] = t0
-            t0 = mem64[stack + frame.l39]
+            mem64[stack + frame.l45] = t0
+            t0 = mem64[stack + frame.l45]
             t1 = 0
             if t0 >=s t1 then
             t0 = mem64[stack + frame.l1]
             a0 := t0
             t0 = mem64[stack + frame.l2]
             a1 := t0
-            t0 = mem64[stack + frame.l39]
+            t0 = mem64[stack + frame.l45]
             a2 := t0
             t0 = mem64[stack + frame.l8]
             a3 := t0
@@ -5412,8 +5915,8 @@ agent_handle_config:
             a4 := t0
             invoke ac_decode_json_str
             t0 := r0
-            mem64[stack + frame.l40] = t0
-            t0 = mem64[stack + frame.l40]
+            mem64[stack + frame.l46] = t0
+            t0 = mem64[stack + frame.l46]
             t1 = 0
             if t0 <s t1 then
             t0 := r_s0
@@ -5421,12 +5924,12 @@ agent_handle_config:
             invoke ac_emit_invalid_cfg
             goto .ret
             end
-            t0 = mem64[stack + frame.l40]
+            t0 = mem64[stack + frame.l46]
             t1 = 0
             if t0 >s t1 then
             t0 = mem64[stack + frame.l8]
             a0 := t0
-            t0 = mem64[stack + frame.l40]
+            t0 = mem64[stack + frame.l46]
             a1 := t0
             t0 = 0
             a2 := t0
@@ -5440,136 +5943,17 @@ agent_handle_config:
             goto .ret
             end
             end
-            t0 = mem64[stack + frame.l40]
+            t0 = mem64[stack + frame.l46]
             t0:32 := t0:32
-            mem64[stack + frame.l16] = t0
+            mem64[stack + frame.l18] = t0
             end
-            t0 = mem64[stack + frame.l10]
-            t1 = 1
-            if t0 == t1 then
-            t0 = mem64[stack + frame.l13]
-            t1 = 0
-            if t0 == t1 then
-            t0 := r_s0
-            a0 := t0
-            invoke ac_emit_invalid_cfg
-            goto .ret
-            end
-            end
-            t0 := r_s0
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l10]
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 := r_s0
-            t0 += 8
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l11]
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 := r_s0
-            t0 += 12
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l12]
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 := r_s0
-            t0 += 20
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l13]
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 := r_s0
-            t0 += 24
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l14]
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 := r_s0
-            t0 += 16
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l15]
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 := r_s0
-            t0 += 28
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l16]
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 = mem64[stack + frame.l13]
-            t1 = 0
-            if t0 >u t1 then
-            t0 := r_s0
-            t0 += 168
-            t0 = mem64[t0]
-            t0 += 64
-            a0 := t0
-            t0 = mem64[stack + frame.l5]
-            a1 := t0
-            t0 = mem64[stack + frame.l13]
-            a2 := t0
-            invoke ac_memcpy
-            t0 := r0
-            end
-            t0 = mem64[stack + frame.l14]
-            t1 = 0
-            if t0 >u t1 then
-            t0 := r_s0
-            t0 += 168
-            t0 = mem64[t0]
-            t0 += 192
-            a0 := t0
-            t0 = mem64[stack + frame.l6]
-            a1 := t0
-            t0 = mem64[stack + frame.l14]
-            a2 := t0
-            invoke ac_memcpy
-            t0 := r0
-            end
-            t0 = mem64[stack + frame.l15]
-            t1 = 0
-            if t0 >u t1 then
-            t0 := r_s0
-            t0 += 168
-            t0 = mem64[t0]
-            a0 := t0
-            t0 = mem64[stack + frame.l7]
-            a1 := t0
-            t0 = mem64[stack + frame.l15]
-            a2 := t0
-            invoke ac_memcpy
-            t0 := r0
-            end
-            t0 = mem64[stack + frame.l16]
-            t1 = 0
-            if t0 >u t1 then
-            t0 := r_s0
-            t0 += 168
-            t0 = mem64[t0]
-            t0 += 320
-            a0 := t0
-            t0 = mem64[stack + frame.l8]
-            a1 := t0
-            t0 = mem64[stack + frame.l16]
-            a2 := t0
-            invoke ac_memcpy
-            t0 := r0
-            end
-            t0 := r_s3
-            r_s2 := t0
-            t0 = 0
-            r_s4 := t0
-            t0 = mem64[stack + frame.l10]
-            t1 = 0
-            if t0 == t1 then
             t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             t0 += t1
             mem64[stack + frame.e0] = t0
-            t0 = 109
+            t0 = 115
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
             t0 := r_s2
@@ -5578,7 +5962,7 @@ agent_handle_config:
             t1 = mem64[stack + frame.e0]
             t0 += t1
             mem64[stack + frame.e0] = t0
-            t0 = 111
+            t0 = 110
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
             t0 := r_s2
@@ -5587,7 +5971,92 @@ agent_handle_config:
             t1 = mem64[stack + frame.e0]
             t0 += t1
             mem64[stack + frame.e0] = t0
-            t0 = 100
+            t0 = 105
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 = mem64[stack + frame.l1]
+            a0 := t0
+            t0 = mem64[stack + frame.l2]
+            a1 := t0
+            t0 := r_s2
+            a2 := t0
+            t0 = 3
+            a3 := t0
+            invoke ac_find_json_key
+            t0 := r0
+            mem64[stack + frame.l47] = t0
+            t0 = mem64[stack + frame.l47]
+            t1 = 0
+            if t0 >=s t1 then
+            t0 = mem64[stack + frame.l1]
+            a0 := t0
+            t0 = mem64[stack + frame.l2]
+            a1 := t0
+            t0 = mem64[stack + frame.l47]
+            a2 := t0
+            t0 = mem64[stack + frame.l9]
+            a3 := t0
+            t0 = 255
+            a4 := t0
+            invoke ac_decode_json_str
+            t0 := r0
+            mem64[stack + frame.l48] = t0
+            t0 = mem64[stack + frame.l48]
+            t1 = 0
+            if t0 <s t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            t0 = mem64[stack + frame.l48]
+            t1 = 0
+            if t0 >s t1 then
+            t0 = mem64[stack + frame.l9]
+            a0 := t0
+            t0 = mem64[stack + frame.l48]
+            a1 := t0
+            t0 = 1
+            a2 := t0
+            invoke ac_has_bad_chars
+            t0 := r0
+            t1 = 0
+            if t0 ~= t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            end
+            t0 = mem64[stack + frame.l48]
+            t0:32 := t0:32
+            mem64[stack + frame.l19] = t0
+            end
+            t0 := r_s2
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 117
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s2
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 110
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s2
+            mem64[stack + frame.e0] = t0
+            t0 = 2
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 105
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
             t0 := r_s2
@@ -5596,7 +6065,7 @@ agent_handle_config:
             t1 = mem64[stack + frame.e0]
             t0 += t1
             mem64[stack + frame.e0] = t0
-            t0 = 101
+            t0 = 120
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
             t0 := r_s2
@@ -5605,7 +6074,7 @@ agent_handle_config:
             t1 = mem64[stack + frame.e0]
             t0 += t1
             mem64[stack + frame.e0] = t0
-            t0 = 61
+            t0 = 95
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
             t0 := r_s2
@@ -5614,7 +6083,7 @@ agent_handle_config:
             t1 = mem64[stack + frame.e0]
             t0 += t1
             mem64[stack + frame.e0] = t0
-            t0 = 109
+            t0 = 110
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
             t0 := r_s2
@@ -5632,10 +6101,354 @@ agent_handle_config:
             t1 = mem64[stack + frame.e0]
             t0 += t1
             mem64[stack + frame.e0] = t0
+            t0 = 119
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 = mem64[stack + frame.l1]
+            a0 := t0
+            t0 = mem64[stack + frame.l2]
+            a1 := t0
+            t0 := r_s2
+            a2 := t0
+            t0 = 8
+            a3 := t0
+            invoke ac_find_json_key
+            t0 := r0
+            mem64[stack + frame.l49] = t0
+            t0 = mem64[stack + frame.l49]
+            t1 = 0
+            if t0 >=s t1 then
+            t0 = mem64[stack + frame.l49]
+            mem64[stack + frame.l50] = t0
+            t0 = 0
+            mem64[stack + frame.l51] = t0
+            t0 = 0
+            mem64[stack + frame.l52] = t0
+            .L42:
+            t0 = mem64[stack + frame.l50]
+            t1 = mem64[stack + frame.l2]
+            if t0 >=u t1 then
+                goto .L43
+            end
+            t0 = mem64[stack + frame.l1]
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l50]
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem8[t0]
+            mem64[stack + frame.l53] = t0
+            t0 = mem64[stack + frame.l53]
+            t1 = 48
+            if t0 >=u t1 then
+            t0 = mem64[stack + frame.l53]
+            t1 = 57
+            if t0 <=u t1 then
+            t0 = mem64[stack + frame.l51]
+            movi @t1, 900000000000000000
+            if t0 >u t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            t0 = mem64[stack + frame.l51]
+            t1 = 10
+            t0 *= t1
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l53]
+            t0 -= 48
+            t0 = zext8(t0)
+            t1 := t0
+            t0 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.l51] = t0
+            t0 = 1
+            mem64[stack + frame.l52] = t0
+            else
+            goto .L43
+            end
+            else
+            goto .L43
+            end
+            t0 = mem64[stack + frame.l50]
+            t0 += 1
+            mem64[stack + frame.l50] = t0
+            goto .L42
+            .L43:
+            t0 = mem64[stack + frame.l52]
+            t1 = 0
+            if t0 == t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            t0 = mem64[stack + frame.l51]
+            t1 = 0
+            if t0 == t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            t0 = mem64[stack + frame.l51]
+            mem64[stack + frame.l20] = t0
+            end
+            t0 = mem64[stack + frame.l11]
+            t1 = 1
+            if t0 == t1 then
+            t0 = mem64[stack + frame.l15]
+            t1 = 0
+            if t0 == t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_invalid_cfg
+            goto .ret
+            end
+            t0 = mem64[stack + frame.l12]
+            t1 = 1
+            if t0 == t1 then
+            t0 = mem64[stack + frame.l19]
+            t1 = 0
+            if t0 == t1 then
+            t0 = mem64[stack + frame.l13]
+            t1 = 0
+            if t0 ~= t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_https_dns_err
+            goto .ret
+            end
+            else
+            t0 = mem64[stack + frame.l9]
+            a0 := t0
+            t0 = mem64[stack + frame.l19]
+            a1 := t0
+            invoke ac_parse_ipv4_be
+            t0 := r0
+            t1 = 0
+            if t0 ~= t1 then
+            t0 := r_s0
+            a0 := t0
+            invoke ac_emit_https_dns_err
+            goto .ret
+            end
+            end
+            end
+            end
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l11]
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 32
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l12]
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 36
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l19]
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 136
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l20]
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            t0 := r_s0
+            t0 += 8
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l13]
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 12
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l14]
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 20
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l15]
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 24
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l16]
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 16
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l17]
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 28
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l18]
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[stack + frame.l15]
+            t1 = 0
+            if t0 >u t1 then
+            t0 := r_s0
+            t0 += 184
+            t0 = mem64[t0]
+            t0 += 64
+            a0 := t0
+            t0 = mem64[stack + frame.l5]
+            a1 := t0
+            t0 = mem64[stack + frame.l15]
+            a2 := t0
+            invoke ac_memcpy
+            t0 := r0
+            end
+            t0 = mem64[stack + frame.l16]
+            t1 = 0
+            if t0 >u t1 then
+            t0 := r_s0
+            t0 += 184
+            t0 = mem64[t0]
+            t0 += 192
+            a0 := t0
+            t0 = mem64[stack + frame.l6]
+            a1 := t0
+            t0 = mem64[stack + frame.l16]
+            a2 := t0
+            invoke ac_memcpy
+            t0 := r0
+            end
+            t0 = mem64[stack + frame.l17]
+            t1 = 0
+            if t0 >u t1 then
+            t0 := r_s0
+            t0 += 184
+            t0 = mem64[t0]
+            a0 := t0
+            t0 = mem64[stack + frame.l7]
+            a1 := t0
+            t0 = mem64[stack + frame.l17]
+            a2 := t0
+            invoke ac_memcpy
+            t0 := r0
+            end
+            t0 = mem64[stack + frame.l18]
+            t1 = 0
+            if t0 >u t1 then
+            t0 := r_s0
+            t0 += 184
+            t0 = mem64[t0]
+            t0 += 320
+            a0 := t0
+            t0 = mem64[stack + frame.l8]
+            a1 := t0
+            t0 = mem64[stack + frame.l18]
+            a2 := t0
+            invoke ac_memcpy
+            t0 := r0
+            end
+            t0 = mem64[stack + frame.l19]
+            t1 = 0
+            if t0 >u t1 then
+            t0 := r_s0
+            t0 += 184
+            t0 = mem64[t0]
+            t0 += 576
+            a0 := t0
+            t0 = mem64[stack + frame.l9]
+            a1 := t0
+            t0 = mem64[stack + frame.l19]
+            a2 := t0
+            invoke ac_memcpy
+            t0 := r0
+            end
+            t0 := r_s3
+            r_s1 := t0
+            t0 = 0
+            r_s4 := t0
+            t0 = mem64[stack + frame.l11]
+            t1 = 0
+            if t0 == t1 then
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 109
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 111
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 2
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 100
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 4
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 61
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 5
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 109
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 6
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 111
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 7
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
             t0 = 99
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 8
             t1 = mem64[stack + frame.e0]
@@ -5647,7 +6460,10 @@ agent_handle_config:
             t0 = 9
             r_s4 := t0
             else
-            t0 := r_s2
+            t0 = mem64[stack + frame.l12]
+            t1 = 1
+            if t0 == t1 then
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -5656,7 +6472,7 @@ agent_handle_config:
             t0 = 109
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -5665,7 +6481,7 @@ agent_handle_config:
             t0 = 111
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 2
             t1 = mem64[stack + frame.e0]
@@ -5674,7 +6490,7 @@ agent_handle_config:
             t0 = 100
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 3
             t1 = mem64[stack + frame.e0]
@@ -5683,7 +6499,7 @@ agent_handle_config:
             t0 = 101
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 4
             t1 = mem64[stack + frame.e0]
@@ -5692,7 +6508,7 @@ agent_handle_config:
             t0 = 61
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 5
             t1 = mem64[stack + frame.e0]
@@ -5701,7 +6517,7 @@ agent_handle_config:
             t0 = 104
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 6
             t1 = mem64[stack + frame.e0]
@@ -5710,7 +6526,7 @@ agent_handle_config:
             t0 = 116
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 7
             t1 = mem64[stack + frame.e0]
@@ -5719,7 +6535,7 @@ agent_handle_config:
             t0 = 116
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 8
             t1 = mem64[stack + frame.e0]
@@ -5728,7 +6544,154 @@ agent_handle_config:
             t0 = 112
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 9
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 115
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 10
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 32
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 11
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 104
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 12
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 111
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 13
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 115
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 14
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 116
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 15
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 61
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 = 16
+            r_s4 := t0
+            else
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 109
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 111
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 2
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 100
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 4
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 61
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 5
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 104
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 6
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 116
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 7
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 116
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            mem64[stack + frame.e0] = t0
+            t0 = 8
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 112
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 9
             t1 = mem64[stack + frame.e0]
@@ -5737,7 +6700,7 @@ agent_handle_config:
             t0 = 32
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 10
             t1 = mem64[stack + frame.e0]
@@ -5746,7 +6709,7 @@ agent_handle_config:
             t0 = 104
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 11
             t1 = mem64[stack + frame.e0]
@@ -5755,7 +6718,7 @@ agent_handle_config:
             t0 = 111
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 12
             t1 = mem64[stack + frame.e0]
@@ -5764,7 +6727,7 @@ agent_handle_config:
             t0 = 115
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 13
             t1 = mem64[stack + frame.e0]
@@ -5773,7 +6736,7 @@ agent_handle_config:
             t0 = 116
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s2
+            t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = 14
             t1 = mem64[stack + frame.e0]
@@ -5784,23 +6747,24 @@ agent_handle_config:
             mem8[t1] = t0
             t0 = 15
             r_s4 := t0
-            t0 := r_s2
+            end
+            t0 := r_s1
             a0 := t0
             t0 := r_s4
             a1 := t0
             t0 = 320
             a2 := t0
             t0 := r_s0
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
             t0 += 64
             a3 := t0
-            t0 = mem64[stack + frame.l13]
+            t0 = mem64[stack + frame.l15]
             a4 := t0
             invoke ac_buf_push_slice
             t0 := r0
             r_s4 := t0
-            t0 := r_s2
+            t0 := r_s1
             a0 := t0
             t0 := r_s4
             a1 := t0
@@ -5811,18 +6775,18 @@ agent_handle_config:
             invoke ac_buf_push_byte
             t0 := r0
             r_s4 := t0
-            t0 := r_s2
+            t0 := r_s1
             a0 := t0
             t0 := r_s4
             a1 := t0
             t0 = 320
             a2 := t0
-            t0 = mem64[stack + frame.l12]
+            t0 = mem64[stack + frame.l14]
             a3 := t0
             invoke ac_buf_push_u64
             t0 := r0
             r_s4 := t0
-            t0 := r_s2
+            t0 := r_s1
             a0 := t0
             t0 := r_s4
             a1 := t0
@@ -5833,7 +6797,7 @@ agent_handle_config:
             invoke ac_buf_push_byte
             t0 := r0
             r_s4 := t0
-            t0 := r_s2
+            t0 := r_s1
             a0 := t0
             t0 := r_s4
             a1 := t0
@@ -5844,7 +6808,7 @@ agent_handle_config:
             invoke ac_buf_push_byte
             t0 := r0
             r_s4 := t0
-            t0 := r_s2
+            t0 := r_s1
             a0 := t0
             t0 := r_s4
             a1 := t0
@@ -5855,7 +6819,7 @@ agent_handle_config:
             invoke ac_buf_push_byte
             t0 := r0
             r_s4 := t0
-            t0 := r_s2
+            t0 := r_s1
             a0 := t0
             t0 := r_s4
             a1 := t0
@@ -5866,7 +6830,7 @@ agent_handle_config:
             invoke ac_buf_push_byte
             t0 := r0
             r_s4 := t0
-            t0 := r_s2
+            t0 := r_s1
             a0 := t0
             t0 := r_s4
             a1 := t0
@@ -5877,7 +6841,7 @@ agent_handle_config:
             invoke ac_buf_push_byte
             t0 := r0
             r_s4 := t0
-            t0 := r_s2
+            t0 := r_s1
             a0 := t0
             t0 := r_s4
             a1 := t0
@@ -5888,7 +6852,7 @@ agent_handle_config:
             invoke ac_buf_push_byte
             t0 := r0
             r_s4 := t0
-            t0 := r_s2
+            t0 := r_s1
             a0 := t0
             t0 := r_s4
             a1 := t0
@@ -5899,17 +6863,17 @@ agent_handle_config:
             invoke ac_buf_push_byte
             t0 := r0
             r_s4 := t0
-            t0 := r_s2
+            t0 := r_s1
             a0 := t0
             t0 := r_s4
             a1 := t0
             t0 = 320
             a2 := t0
             t0 := r_s0
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
             a3 := t0
-            t0 = mem64[stack + frame.l15]
+            t0 = mem64[stack + frame.l17]
             a4 := t0
             invoke ac_buf_push_slice
             t0 := r0
@@ -5921,7 +6885,7 @@ agent_handle_config:
             a1 := t0
             t0 = 0
             a2 := t0
-            t0 := r_s2
+            t0 := r_s1
             a3 := t0
             t0 := r_s4
             a4 := t0
@@ -5945,9 +6909,9 @@ agent_emit_mock_tool:
             r_s1 := a0
             r_s3 := a1
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 768
+            t0 += 1024
             r_s0 := t0
             t0 = 0
             r_s2 := t0
@@ -7754,7 +8718,7 @@ agent_emit_mock_tool:
             t0 = 3
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -7769,7 +8733,7 @@ agent_emit_mock_tool:
             t0 = 3
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -7779,7 +8743,7 @@ agent_emit_mock_tool:
             invoke agent_emit_frame
             t0 := r0
             t0 := r_s1
-            t0 += 44
+            t0 += 52
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -7815,13 +8779,13 @@ agent_start_mock_turn:
             t1 = 1
             if t0 == t1 then
             t0 := r_s0
-            t0 += 60
+            t0 += 68
             mem64[stack + frame.e0] = t0
             t0 = 2
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -7846,13 +8810,13 @@ agent_start_mock_turn:
             t1 = 1
             if t0 == t1 then
             t0 := r_s0
-            t0 += 60
+            t0 += 68
             mem64[stack + frame.e0] = t0
             t0 = 2
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -7877,13 +8841,13 @@ agent_start_mock_turn:
             t1 = 1
             if t0 == t1 then
             t0 := r_s0
-            t0 += 60
+            t0 += 68
             mem64[stack + frame.e0] = t0
             t0 = 3
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -7908,13 +8872,13 @@ agent_start_mock_turn:
             t1 = 1
             if t0 == t1 then
             t0 := r_s0
-            t0 += 60
+            t0 += 68
             mem64[stack + frame.e0] = t0
             t0 = 3
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -7939,13 +8903,13 @@ agent_start_mock_turn:
             t1 = 1
             if t0 == t1 then
             t0 := r_s0
-            t0 += 60
+            t0 += 68
             mem64[stack + frame.e0] = t0
             t0 = 4
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -7970,13 +8934,13 @@ agent_start_mock_turn:
             t1 = 1
             if t0 == t1 then
             t0 := r_s0
-            t0 += 60
+            t0 += 68
             mem64[stack + frame.e0] = t0
             t0 = 4
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -7994,19 +8958,19 @@ agent_start_mock_turn:
             end
             end
             t0 := r_s0
-            t0 += 60
+            t0 += 68
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 112
+            t0 += 120
             mem64[stack + frame.e0] = t0
             t0 = 5
             t1 = mem64[stack + frame.e0]
@@ -8807,11 +9771,11 @@ agent_build_http_req:
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l0: u64, l5: u64, l6: u64, l7: u64, l8: u64, l9: u64, l10: u64, l11: u64, l12: u64, e0: u64), align 16
             mem64[stack + frame.l0] = a0
             t0 = mem64[stack + frame.l0]
-            t0 += 160
+            t0 += 176
             t0 = mem64[t0]
             r_s3 := t0
             t0 = mem64[stack + frame.l0]
-            t0 += 160
+            t0 += 176
             t0 = mem64[t0]
             t0 += 1024
             r_s1 := t0
@@ -8919,7 +9883,7 @@ agent_build_http_req:
             t0 := r_s4
             a2 := t0
             t0 = mem64[stack + frame.l0]
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
             a3 := t0
             t0 = mem64[stack + frame.l0]
@@ -9219,14 +10183,14 @@ agent_build_http_req:
             t0 = 0
             mem64[stack + frame.l5] = t0
             t0 = mem64[stack + frame.l0]
-            t0 += 76
+            t0 += 84
             t0 = mem32[t0]
             mem64[stack + frame.l6] = t0
-            .L42:
+            .L44:
             t0 = mem64[stack + frame.l5]
             t1 = mem64[stack + frame.l6]
             if t0 >=u t1 then
-                goto .L43
+                goto .L45
             end
             t0 = mem64[stack + frame.l5]
             t1 = 0
@@ -9244,7 +10208,7 @@ agent_build_http_req:
             r_s0 := t0
             end
             t0 = mem64[stack + frame.l0]
-            t0 += 128
+            t0 += 144
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l5]
@@ -9762,7 +10726,7 @@ agent_build_http_req:
             r_s0 := t0
             end
             t0 = mem64[stack + frame.l0]
-            t0 += 136
+            t0 += 152
             t0 = mem64[t0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l8]
@@ -9813,8 +10777,8 @@ agent_build_http_req:
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l5] = t0
-            goto .L42
-            .L43:
+            goto .L44
+            .L45:
             t0 := r_s0
             t0 += 12
             t1 := r_s4
@@ -9933,9 +10897,9 @@ agent_build_http_req:
             r_s0 := t0
             end
             t0 = mem64[stack + frame.l0]
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 768
+            t0 += 1024
             mem64[stack + frame.l11] = t0
             t0 = mem64[stack + frame.l11]
             mem64[stack + frame.e0] = t0
@@ -10331,7 +11295,7 @@ agent_build_http_req:
             t0 = mem64[stack + frame.l12]
             a2 := t0
             t0 = mem64[stack + frame.l0]
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
             t0 += 192
             a3 := t0
@@ -10526,6 +11490,16 @@ agent_build_http_req:
             t0 += 6
             r_s2 := t0
             end
+            t0 = mem64[stack + frame.l0]
+            t0 += 32
+            t0 = mem32[t0]
+            t1 = 1
+            if t0 == t1 then
+            t0 = mem64[stack + frame.l0]
+            t0 += 36
+            t0 = mem32[t0]
+            t1 = 0
+            if t0 >u t1 then
             t0 := r_s3
             a0 := t0
             t0 := r_s2
@@ -10533,7 +11507,76 @@ agent_build_http_req:
             t0 = mem64[stack + frame.l12]
             a2 := t0
             t0 = mem64[stack + frame.l0]
-            t0 += 168
+            t0 += 184
+            t0 = mem64[t0]
+            t0 += 576
+            a3 := t0
+            t0 = mem64[stack + frame.l0]
+            t0 += 36
+            t0 = mem32[t0]
+            a4 := t0
+            invoke ac_buf_push_slice
+            t0 := r0
+            r_s2 := t0
+            else
+            t0 := r_s3
+            a0 := t0
+            t0 := r_s2
+            a1 := t0
+            t0 = mem64[stack + frame.l12]
+            a2 := t0
+            t0 = mem64[stack + frame.l0]
+            t0 += 184
+            t0 = mem64[t0]
+            t0 += 64
+            a3 := t0
+            t0 = mem64[stack + frame.l0]
+            t0 += 20
+            t0 = mem32[t0]
+            a4 := t0
+            invoke ac_buf_push_slice
+            t0 := r0
+            r_s2 := t0
+            end
+            t0 = mem64[stack + frame.l0]
+            t0 += 12
+            t0 = mem32[t0]
+            t1 = 443
+            if t0 ~= t1 then
+            t0 := r_s3
+            a0 := t0
+            t0 := r_s2
+            a1 := t0
+            t0 = mem64[stack + frame.l12]
+            a2 := t0
+            t0 = 58
+            a3 := t0
+            invoke ac_buf_push_byte
+            t0 := r0
+            r_s2 := t0
+            t0 := r_s3
+            a0 := t0
+            t0 := r_s2
+            a1 := t0
+            t0 = mem64[stack + frame.l12]
+            a2 := t0
+            t0 = mem64[stack + frame.l0]
+            t0 += 12
+            t0 = mem32[t0]
+            a3 := t0
+            invoke ac_buf_push_u64
+            t0 := r0
+            r_s2 := t0
+            end
+            else
+            t0 := r_s3
+            a0 := t0
+            t0 := r_s2
+            a1 := t0
+            t0 = mem64[stack + frame.l12]
+            a2 := t0
+            t0 = mem64[stack + frame.l0]
+            t0 += 184
             t0 = mem64[t0]
             t0 += 64
             a3 := t0
@@ -10568,6 +11611,7 @@ agent_build_http_req:
             invoke ac_buf_push_u64
             t0 := r0
             r_s2 := t0
+            end
             t0 := r_s3
             a0 := t0
             t0 := r_s2
@@ -11433,7 +12477,7 @@ agent_build_http_req:
             t0 = mem64[stack + frame.l12]
             a2 := t0
             t0 = mem64[stack + frame.l0]
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
             t0 += 320
             a3 := t0
@@ -11885,7 +12929,7 @@ agent_build_http_req:
             t0 += 4
             r_s2 := t0
             t0 = mem64[stack + frame.l0]
-            t0 += 160
+            t0 += 176
             t0 = mem64[t0]
             t1 := r_s2
             t0 += t1
@@ -11897,7 +12941,7 @@ agent_build_http_req:
             invoke ac_memcpy
             t0 := r0
             t0 = mem64[stack + frame.l0]
-            t0 += 120
+            t0 += 128
             mem64[stack + frame.e0] = t0
             t0 := r_s2
             t1 := r_s0
@@ -11905,7 +12949,7 @@ agent_build_http_req:
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
             t0 = mem64[stack + frame.l0]
-            t0 += 120
+            t0 += 128
             t0 = mem64[t0]
             r0 := t0
         .ret:
@@ -11927,31 +12971,31 @@ agent_start_http_turn:
             invoke agent_build_http_req
             t0 := r0
             t0 := r_s0
-            t0 += 52
+            t0 += 60
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 56
+            t0 += 64
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 72
+            t0 += 80
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 100
+            t0 += 108
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 112
+            t0 += 120
             mem64[stack + frame.e0] = t0
             t0 = 30000
             t1 = mem64[stack + frame.e0]
@@ -12021,7 +13065,7 @@ agent_on_shell_frame:
             t1 = 6
             if t0 == t1 then
             t0 := r_s0
-            t0 += 32
+            t0 += 40
             t0 = mem32[t0]
             t1 = 1
             if t0 == t1 then
@@ -12036,7 +13080,7 @@ agent_on_shell_frame:
             t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             t1 := t0
             t0 = mem64[stack + frame.e0]
@@ -12049,61 +13093,61 @@ agent_on_shell_frame:
             t1 = 1
             if t0 == t1 then
             t0 := r_s0
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             mem64[stack + frame.l9] = t0
             t0 := r_s0
-            t0 += 32
+            t0 += 40
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 48
-            mem64[stack + frame.e0] = t0
-            t0 = 1
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 := r_s0
-            t0 += 44
-            mem64[stack + frame.e0] = t0
-            t0 = 0
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 := r_s0
-            t0 += 64
-            mem64[stack + frame.e0] = t0
-            t0 = 0
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 := r_s0
-            t0 += 108
+            t0 += 56
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
             t0 += 52
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 72
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 116
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 60
             t0 = mem32[t0]
             t1 = 1
             if t0 == t1 then
             t0 := r_s0
-            t0 += 52
+            t0 += 60
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 104
+            t0 += 112
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             end
             t0 := r_s0
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 768
+            t0 += 1024
             r_s1 := t0
             t0 := r_s1
             mem64[stack + frame.e0] = t0
@@ -12199,45 +13243,33 @@ agent_on_shell_frame:
             t1 = 1
             if t0 == t1 then
             t0 := r_s0
-            t0 += 52
+            t0 += 60
             t0 = mem32[t0]
             t1 = 1
             if t0 == t1 then
             t0 := r_s0
-            t0 += 52
+            t0 += 60
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 104
+            t0 += 112
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             end
             t0 := r_s0
-            t0 += 108
+            t0 += 116
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 36
+            t0 += 44
             mem64[stack + frame.e0] = t0
             t0 := r_s2
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 := r_s0
-            t0 += 40
-            mem64[stack + frame.e0] = t0
-            t0 = 0
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 := r_s0
-            t0 += 32
-            mem64[stack + frame.e0] = t0
-            t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
@@ -12247,13 +13279,25 @@ agent_on_shell_frame:
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 44
+            t0 += 40
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 56
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 72
+            t0 += 52
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s0
+            t0 += 80
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -12299,7 +13343,7 @@ agent_on_shell_frame:
             t1 = 4
             if t0 == t1 then
             t0 := r_s0
-            t0 += 32
+            t0 += 40
             t0 = mem32[t0]
             t1 = 0
             if t0 == t1 then
@@ -12310,7 +13354,7 @@ agent_on_shell_frame:
             t0 := r_s2
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             t1 := t0
             t0 = mem64[stack + frame.e0]
@@ -12333,7 +13377,7 @@ agent_on_shell_frame:
             invoke ctx_append
             t0 := r0
             t0 := r_s0
-            t0 += 44
+            t0 += 52
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -12365,9 +13409,9 @@ agent_on_shell_frame:
             t1 = 0
             if t0 >u t1 then
             t0 := r_s0
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 576
+            t0 += 832
             a0 := t0
             t0 := r_s3
             a1 := t0
@@ -12377,20 +13421,20 @@ agent_on_shell_frame:
             t0 := r0
             end
             t0 := r_s0
-            t0 += 68
+            t0 += 76
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l11]
             t0:32 := t0:32
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 10
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s0
-            t0 += 112
+            t0 += 120
             mem64[stack + frame.e0] = t0
             t0 = 5
             t1 = mem64[stack + frame.e0]
@@ -12416,7 +13460,7 @@ agent_on_timer:
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(e0: u64), align 16
             r_s1 := a0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             t0 = mem32[t0]
             t1 = 0
             if t0 == t1 then
@@ -12425,7 +13469,7 @@ agent_on_timer:
             goto .ret
             end
             t0 := r_s1
-            t0 += 48
+            t0 += 56
             t0 = mem32[t0]
             t1 = 1
             if t0 == t1 then
@@ -12434,32 +13478,32 @@ agent_on_timer:
             goto .ret
             end
             t0 := r_s1
-            t0 += 52
+            t0 += 60
             t0 = mem32[t0]
             t1 = 1
             if t0 == t1 then
             t0 := r_s1
-            t0 += 52
+            t0 += 60
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 104
+            t0 += 112
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 768
+            t0 += 1024
             r_s2 := t0
             t0 := r_s2
             mem64[stack + frame.e0] = t0
@@ -12574,7 +13618,7 @@ agent_on_timer:
             t0 = 7
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s2
@@ -12588,12 +13632,12 @@ agent_on_timer:
             goto .ret
             end
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 768
+            t0 += 1024
             r_s0 := t0
             t0 := r_s1
-            t0 += 64
+            t0 += 72
             t0 = mem32[t0]
             r_s4 := t0
             t0 := r_s4
@@ -12739,7 +13783,7 @@ agent_on_timer:
             t0 = 2
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -12749,13 +13793,13 @@ agent_on_timer:
             invoke agent_emit_frame
             t0 := r0
             t0 := r_s1
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 2
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 112
+            t0 += 120
             mem64[stack + frame.e0] = t0
             t0 = 5
             t1 = mem64[stack + frame.e0]
@@ -12898,7 +13942,7 @@ agent_on_timer:
             t0 = 2
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -12908,13 +13952,13 @@ agent_on_timer:
             invoke agent_emit_frame
             t0 := r0
             t0 := r_s1
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 3
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 112
+            t0 += 120
             mem64[stack + frame.e0] = t0
             t0 = 5
             t1 = mem64[stack + frame.e0]
@@ -12985,7 +14029,7 @@ agent_on_timer:
             t0 = 2
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -12999,7 +14043,7 @@ agent_on_timer:
             t0 = 2
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -13013,7 +14057,7 @@ agent_on_timer:
             t0 = 5
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -13023,13 +14067,13 @@ agent_on_timer:
             invoke agent_emit_frame
             t0 := r0
             t0 := r_s1
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -13163,7 +14207,7 @@ agent_on_timer:
             t0 = 13
             r_s3 := t0
             t0 := r_s1
-            t0 += 68
+            t0 += 76
             t0 = mem32[t0]
             t1 = 0
             if t0 >u t1 then
@@ -13171,15 +14215,15 @@ agent_on_timer:
             a0 := t0
             t0 := r_s3
             a1 := t0
-            t0 = 2304
+            t0 = 1792
             a2 := t0
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 576
+            t0 += 832
             a3 := t0
             t0 := r_s1
-            t0 += 68
+            t0 += 76
             t0 = mem32[t0]
             a4 := t0
             invoke ac_buf_push_slice
@@ -13191,7 +14235,7 @@ agent_on_timer:
             t0 = 2
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -13205,7 +14249,7 @@ agent_on_timer:
             t0 = 2
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -13220,7 +14264,7 @@ agent_on_timer:
             t0 = 5
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -13230,13 +14274,13 @@ agent_on_timer:
             invoke agent_emit_frame
             t0 := r0
             t0 := r_s1
-            t0 += 64
+            t0 += 72
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -13268,7 +14312,7 @@ agent_on_sse_event:
             r_s3 := a2
             r_s2 := a3
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             t0 = mem32[t0]
             t1 = 0
             if t0 == t1 then
@@ -13277,7 +14321,7 @@ agent_on_sse_event:
             goto .ret
             end
             t0 := r_s1
-            t0 += 48
+            t0 += 56
             t0 = mem32[t0]
             t1 = 1
             if t0 == t1 then
@@ -13286,7 +14330,7 @@ agent_on_sse_event:
             goto .ret
             end
             t0 := r_s1
-            t0 += 52
+            t0 += 60
             t0 = mem32[t0]
             t1 = 0
             if t0 == t1 then
@@ -13298,23 +14342,23 @@ agent_on_sse_event:
             t1 = 1
             if t0 == t1 then
             t0 := r_s1
-            t0 += 56
+            t0 += 64
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 768
+            t0 += 1024
             mem64[stack + frame.l4] = t0
             t0 = mem64[stack + frame.l4]
             a0 := t0
             t0 := r_s1
-            t0 += 72
+            t0 += 80
             t0 = mem32[t0]
             a1 := t0
-            t0 = 2304
+            t0 = 1792
             a2 := t0
             t0 := r_s3
             a3 := t0
@@ -13324,7 +14368,7 @@ agent_on_sse_event:
             t0 := r0
             mem64[stack + frame.l5] = t0
             t0 := r_s1
-            t0 += 72
+            t0 += 80
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l5]
             t0:32 := t0:32
@@ -13335,7 +14379,7 @@ agent_on_sse_event:
             t0 = 2
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s3
@@ -13356,7 +14400,7 @@ agent_on_sse_event:
             t0 = 3
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s3
@@ -13371,7 +14415,7 @@ agent_on_sse_event:
             t0 = 3
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s3
@@ -13381,25 +14425,25 @@ agent_on_sse_event:
             invoke agent_emit_frame
             t0 := r0
             t0 := r_s1
-            t0 += 44
+            t0 += 52
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 52
+            t0 += 60
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 104
+            t0 += 112
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 108
+            t0 += 116
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -13412,7 +14456,7 @@ agent_on_sse_event:
             t1 = 3
             if t0 == t1 then
             t0 := r_s1
-            t0 += 72
+            t0 += 80
             t0 = mem32[t0]
             t1 = 0
             if t0 >u t1 then
@@ -13421,16 +14465,16 @@ agent_on_sse_event:
             t0 = 2
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 768
+            t0 += 1024
             a3 := t0
             t0 := r_s1
-            t0 += 72
+            t0 += 80
             t0 = mem32[t0]
             a4 := t0
             invoke ctx_append
@@ -13441,7 +14485,7 @@ agent_on_sse_event:
             t0 = 5
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s3
@@ -13451,25 +14495,25 @@ agent_on_sse_event:
             invoke agent_emit_frame
             t0 := r0
             t0 := r_s1
-            t0 += 52
+            t0 += 60
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 104
+            t0 += 112
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 108
+            t0 += 116
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -13482,9 +14526,9 @@ agent_on_sse_event:
             movi @t1, 18446744073709551615
             if t0 == t1 then
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 768
+            t0 += 1024
             r_s0 := t0
             t0 := r_s2
             t1 = 100
@@ -13604,7 +14648,7 @@ agent_on_sse_event:
             t0 = 7
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -13739,7 +14783,7 @@ agent_on_sse_event:
             t0 = 7
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -13880,7 +14924,7 @@ agent_on_sse_event:
             t0 = 7
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -13892,25 +14936,25 @@ agent_on_sse_event:
             end
             end
             t0 := r_s1
-            t0 += 52
+            t0 += 60
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 104
+            t0 += 112
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 108
+            t0 += 116
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
@@ -13939,7 +14983,7 @@ agent_on_net_eof:
         frame save abi.lr, abi.s0, abi.s1, locals(e0: u64), align 16
             r_s1 := a0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             t0 = mem32[t0]
             t1 = 0
             if t0 == t1 then
@@ -13948,7 +14992,7 @@ agent_on_net_eof:
             goto .ret
             end
             t0 := r_s1
-            t0 += 52
+            t0 += 60
             t0 = mem32[t0]
             t1 = 0
             if t0 == t1 then
@@ -13957,25 +15001,25 @@ agent_on_net_eof:
             goto .ret
             end
             t0 := r_s1
-            t0 += 52
+            t0 += 60
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 104
+            t0 += 112
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 108
+            t0 += 116
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 44
+            t0 += 52
             t0 = mem32[t0]
             t1 = 1
             if t0 == t1 then
@@ -13984,9 +15028,9 @@ agent_on_net_eof:
             goto .ret
             end
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 768
+            t0 += 1024
             r_s0 := t0
             t0 := r_s0
             mem64[stack + frame.e0] = t0
@@ -14110,7 +15154,7 @@ agent_on_net_eof:
             t0 = 7
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -14120,7 +15164,7 @@ agent_on_net_eof:
             invoke agent_emit_frame
             t0 := r0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -14142,7 +15186,7 @@ agent_on_net_dns_err:
         frame save abi.lr, abi.s0, abi.s1, locals(e0: u64), align 16
             r_s1 := a0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             t0 = mem32[t0]
             t1 = 0
             if t0 == t1 then
@@ -14151,27 +15195,27 @@ agent_on_net_dns_err:
             goto .ret
             end
             t0 := r_s1
-            t0 += 52
+            t0 += 60
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 108
+            t0 += 116
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 768
+            t0 += 1024
             r_s0 := t0
             t0 := r_s0
             mem64[stack + frame.e0] = t0
@@ -14340,7 +15384,7 @@ agent_on_net_dns_err:
             t0 = 7
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
@@ -14366,7 +15410,7 @@ agent_on_net_connect_err:
         frame save abi.lr, abi.s0, abi.s1, locals(e0: u64), align 16
             r_s1 := a0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             t0 = mem32[t0]
             t1 = 0
             if t0 == t1 then
@@ -14375,27 +15419,27 @@ agent_on_net_connect_err:
             goto .ret
             end
             t0 := r_s1
-            t0 += 52
+            t0 += 60
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 32
+            t0 += 40
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 108
+            t0 += 116
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 := r_s1
-            t0 += 168
+            t0 += 184
             t0 = mem64[t0]
-            t0 += 768
+            t0 += 1024
             r_s0 := t0
             t0 := r_s0
             mem64[stack + frame.e0] = t0
@@ -14573,12 +15617,637 @@ agent_on_net_connect_err:
             t0 = 7
             a1 := t0
             t0 := r_s1
-            t0 += 36
+            t0 += 44
             t0 = mem32[t0]
             a2 := t0
             t0 := r_s0
             a3 := t0
             t0 = 19
+            a4 := t0
+            invoke agent_emit_frame
+            t0 := r0
+            t0 = 1
+            r0 := t0
+        .ret:
+        end
+        ret
+    end
+
+align 4
+agent_on_net_tls_err:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0, r_s1 @ abi.s1
+        frame save abi.lr, abi.s0, abi.s1, locals(e0: u64), align 16
+            r_s1 := a0
+            t0 := r_s1
+            t0 += 40
+            t0 = mem32[t0]
+            t1 = 0
+            if t0 == t1 then
+            t0 = 0
+            r0 := t0
+            goto .ret
+            end
+            t0 := r_s1
+            t0 += 60
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s1
+            t0 += 40
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s1
+            t0 += 112
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s1
+            t0 += 116
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s1
+            t0 += 184
+            t0 = mem64[t0]
+            t0 += 1024
+            r_s0 := t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 84
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 76
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 2
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 83
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 32
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 4
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 104
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 5
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 97
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 6
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 110
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 7
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 100
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 8
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 115
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 9
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 104
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 10
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 97
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 11
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 107
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 12
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 13
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 47
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 14
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 15
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 16
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 99
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 17
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 111
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 18
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 19
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 100
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 20
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 32
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 21
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 22
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 23
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 24
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 111
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 25
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            a0 := t0
+            t0 = 7
+            a1 := t0
+            t0 := r_s1
+            t0 += 44
+            t0 = mem32[t0]
+            a2 := t0
+            t0 := r_s0
+            a3 := t0
+            t0 = 26
+            a4 := t0
+            invoke agent_emit_frame
+            t0 := r0
+            t0 = 1
+            r0 := t0
+        .ret:
+        end
+        ret
+    end
+
+align 4
+agent_on_net_no_entropy:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0, r_s1 @ abi.s1
+        frame save abi.lr, abi.s0, abi.s1, locals(e0: u64), align 16
+            r_s1 := a0
+            t0 := r_s1
+            t0 += 40
+            t0 = mem32[t0]
+            t1 = 0
+            if t0 == t1 then
+            t0 = 0
+            r0 := t0
+            goto .ret
+            end
+            t0 := r_s1
+            t0 += 60
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s1
+            t0 += 40
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s1
+            t0 += 116
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s1
+            t0 += 184
+            t0 = mem64[t0]
+            t0 += 1024
+            r_s0 := t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 84
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 76
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 2
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 83
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 32
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 4
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 5
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 6
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 113
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 7
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 117
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 8
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 105
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 9
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 10
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 11
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 115
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 12
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 32
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 13
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 104
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 14
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 97
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 15
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 16
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 100
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 17
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 119
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 18
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 97
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 19
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 20
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 21
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 32
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 22
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 101
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 23
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 110
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 24
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 116
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 25
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 114
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 26
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 111
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 27
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 112
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 28
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 121
+            t1 = mem64[stack + frame.e0]
+            mem8[t1] = t0
+            t0 := r_s1
+            a0 := t0
+            t0 = 7
+            a1 := t0
+            t0 := r_s1
+            t0 += 44
+            t0 = mem32[t0]
+            a2 := t0
+            t0 := r_s0
+            a3 := t0
+            t0 = 29
             a4 := t0
             invoke agent_emit_frame
             t0 := r0

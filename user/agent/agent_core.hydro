@@ -61,9 +61,10 @@ const SSE_EV_ERR: i32        = -1
 //   [64..192)    host_buf      (128 B)
 //   [192..320)   path_buf      (128 B)
 //   [320..576)   key_buf       (256 B)
-//   [576..768)   tool_preview  (192 B)
-//   [768..3072)  asst_accum    (2304 B)
-//   [3072..4096) cfg_tmp       (1024 B: disjoint staging for SET_CONFIG & CONFIG_ACK)
+//   [576..832)   sni_buf       (256 B: optional TLS SNI & Host override)
+//   [832..1024)  tool_preview  (192 B)
+//   [1024..2816) asst_accum    (1792 B)
+//   [2816..4096) cfg_tmp       (1280 B: disjoint staging for SET_CONFIG & CONFIG_ACK)
 const SCR_MODEL_OFF: u64   = 0
 const SCR_MODEL_CAP: u64   = 64
 const SCR_HOST_OFF: u64    = 64
@@ -72,20 +73,23 @@ const SCR_PATH_OFF: u64    = 192
 const SCR_PATH_CAP: u64    = 128
 const SCR_KEY_OFF: u64     = 320
 const SCR_KEY_CAP: u64     = 256
-const SCR_PREVIEW_OFF: u64 = 576
+const SCR_SNI_OFF: u64     = 576
+const SCR_SNI_CAP: u64     = 256
+const SCR_PREVIEW_OFF: u64 = 832
 const SCR_PREVIEW_CAP: u64 = 192
-const SCR_ASST_OFF: u64    = 768
-const SCR_ASST_CAP: u64    = 2304
-const SCR_CFGTMP_OFF: u64  = 3072
+const SCR_ASST_OFF: u64    = 1024
+const SCR_ASST_CAP: u64    = 1792
+const SCR_CFGTMP_OFF: u64  = 2816
 
-// Sub-offsets inside cfg_tmp (1024 B)
+// Sub-offsets inside cfg_tmp (1280 B)
 const CFG_TMP_URL_OFF: u64   = 0      // 320 B (also used for ack/err formatting)
 const CFG_TMP_URL_CAP: u64   = 320
 const CFG_TMP_HOST_OFF: u64  = 320    // 128 B
 const CFG_TMP_PATH_OFF: u64  = 448    // 128 B
 const CFG_TMP_MODEL_OFF: u64 = 576    // 64 B
 const CFG_TMP_KEY_OFF: u64   = 640    // 256 B
-const CFG_TMP_KBUF_OFF: u64  = 896    // 32 B
+const CFG_TMP_SNI_OFF: u64   = 896    // 256 B
+const CFG_TMP_KBUF_OFF: u64  = 1152   // 128 B
 
 struct ContextEntry
     role:    u8
@@ -113,6 +117,8 @@ struct AgentState
     host_len:          u32
     path_len:          u32
     key_len:           u32
+    use_tls:           u32
+    sni_len:           u32
     turn_active:       u32
     active_turn_id:    u32
     turn_seq:          u32
@@ -135,6 +141,7 @@ struct AgentState
     want_timer_cancel: u32
     want_timer_ms:     u64
     http_req_len:      u64
+    unix_now_override: i64
     ctx_entries_ptr:   u64
     ctx_arena_ptr:     u64
     tx_slots_ptr:      u64
@@ -341,6 +348,8 @@ region text
         st.host_len = 0
         st.path_len = 0
         st.key_len = 0
+        st.use_tls = 0
+        st.sni_len = 0
         st.turn_active = 0
         st.active_turn_id = 0
         st.turn_seq = 0
@@ -363,6 +372,7 @@ region text
         st.want_timer_cancel = 0
         st.want_timer_ms = 0
         st.http_req_len = 0
+        st.unix_now_override = 0
         st.ctx_entries_ptr = entries_p as u64
         st.ctx_arena_ptr = arena_p as u64
         st.tx_slots_ptr = tx_p as u64
@@ -871,6 +881,18 @@ region text
         return 0
     end
 
+    function ac_emit_https_dns_err(st: *AgentState): u32
+        local eb: *u8 = (st.scratch_ptr + SCR_CFGTMP_OFF + CFG_TMP_URL_OFF) as *u8
+        // "https requires DNS hostname" (27 B) — fail closed on bare IPv4 HTTPS without SNI!
+        eb[0] = 104  eb[1] = 116  eb[2] = 116  eb[3] = 112  eb[4] = 115  eb[5] = 32
+        eb[6] = 114  eb[7] = 101  eb[8] = 113  eb[9] = 117  eb[10] = 105 eb[11] = 114
+        eb[12] = 101 eb[13] = 115 eb[14] = 32  eb[15] = 68  eb[16] = 78  eb[17] = 83
+        eb[18] = 32  eb[19] = 104 eb[20] = 111 eb[21] = 115 eb[22] = 116 eb[23] = 110
+        eb[24] = 97  eb[25] = 109 eb[26] = 101
+        agent_emit_frame(st, AGENT_MSG_ERROR, 0, eb, 27)
+        return 0
+    end
+
     function agent_handle_config(st: *AgentState, pay: *u8, plen: u64): u32
         local tmp_base: u64 = st.scratch_ptr + SCR_CFGTMP_OFF
         local tmp_url: *u8   = (tmp_base + CFG_TMP_URL_OFF) as *u8
@@ -878,16 +900,21 @@ region text
         local tmp_path: *u8  = (tmp_base + CFG_TMP_PATH_OFF) as *u8
         local tmp_model: *u8 = (tmp_base + CFG_TMP_MODEL_OFF) as *u8
         local tmp_key: *u8   = (tmp_base + CFG_TMP_KEY_OFF) as *u8
+        local tmp_sni: *u8   = (tmp_base + CFG_TMP_SNI_OFF) as *u8
         local kbuf: *u8      = (tmp_base + CFG_TMP_KBUF_OFF) as *u8
 
-        // Start candidate config from current active config (except key_len reset to 0 unless supplied)
+        // Start candidate config from current active config (key/sni/unix_now reset to 0 unless supplied)
         local cand_prov: u32 = st.provider
+        local cand_tls: u32  = st.use_tls
         local cand_ipv4: u32 = st.http_ipv4_be
         local cand_port: u32 = st.http_port
         local cand_hlen: u32 = st.host_len
         local cand_plen: u32 = st.path_len
         local cand_mlen: u32 = st.model_len
         local cand_klen: u32 = 0
+        local cand_sni_len: u32 = 0
+        local cand_unix_now: i64 = 0
+        local mode_explicit_tls: u32 = 0
 
         if cand_hlen > 0 then
             ac_memcpy(tmp_host, (st.scratch_ptr + SCR_HOST_OFF) as *u8, cand_hlen as u64)
@@ -899,7 +926,7 @@ region text
             ac_memcpy(tmp_model, (st.scratch_ptr + SCR_MODEL_OFF) as *u8, cand_mlen as u64)
         end
 
-        // 1. Parse "mode" ("http" | "mock") or legacy "provider"
+        // 1. Parse "mode" ("http" | "https" | "mock") or legacy "provider"
         kbuf[0] = 109 kbuf[1] = 111 kbuf[2] = 100 kbuf[3] = 101 // "mode"
         local mv: i64 = ac_find_json_key(pay, plen, kbuf, 4)
         if mv < 0 then
@@ -909,14 +936,31 @@ region text
         end
         if mv >= 0 then
             local md_n: i64 = ac_decode_json_str(pay, plen, mv as u64, tmp_url, 16)
-            if md_n ~= 4 then
-                return ac_emit_invalid_cfg(st)
-            end
-            if tmp_url[0] == 104 then
-                if tmp_url[1] == 116 then
-                    if tmp_url[2] == 116 then
-                        if tmp_url[3] == 112 then
-                            cand_prov = PROVIDER_HTTP
+            if md_n == 4 then
+                if tmp_url[0] == 104 then
+                    if tmp_url[1] == 116 then
+                        if tmp_url[2] == 116 then
+                            if tmp_url[3] == 112 then
+                                cand_prov = PROVIDER_HTTP
+                                cand_tls = 0
+                            else
+                                return ac_emit_invalid_cfg(st)
+                            end
+                        else
+                            return ac_emit_invalid_cfg(st)
+                        end
+                    else
+                        return ac_emit_invalid_cfg(st)
+                    end
+                elseif tmp_url[0] == 109 then
+                    if tmp_url[1] == 111 then
+                        if tmp_url[2] == 99 then
+                            if tmp_url[3] == 107 then
+                                cand_prov = PROVIDER_MOCK
+                                cand_tls = 0
+                            else
+                                return ac_emit_invalid_cfg(st)
+                            end
                         else
                             return ac_emit_invalid_cfg(st)
                         end
@@ -926,11 +970,21 @@ region text
                 else
                     return ac_emit_invalid_cfg(st)
                 end
-            elseif tmp_url[0] == 109 then
-                if tmp_url[1] == 111 then
-                    if tmp_url[2] == 99 then
-                        if tmp_url[3] == 107 then
-                            cand_prov = PROVIDER_MOCK
+            elseif md_n == 5 then
+                if tmp_url[0] == 104 then
+                    if tmp_url[1] == 116 then
+                        if tmp_url[2] == 116 then
+                            if tmp_url[3] == 112 then
+                                if tmp_url[4] == 115 then
+                                    cand_prov = PROVIDER_HTTP
+                                    cand_tls = 1
+                                    mode_explicit_tls = 1
+                                else
+                                    return ac_emit_invalid_cfg(st)
+                                end
+                            else
+                                return ac_emit_invalid_cfg(st)
+                            end
                         else
                             return ac_emit_invalid_cfg(st)
                         end
@@ -945,7 +999,7 @@ region text
             end
         end
 
-        // 2. Parse "url" ("http://host[:port][/path]") or legacy "host" + "port"
+        // 2. Parse "url" ("http://..." or "https://...") or legacy "host" + "port"
         kbuf[0] = 117 kbuf[1] = 114 kbuf[2] = 108 // "url"
         local uv: i64 = ac_find_json_key(pay, plen, kbuf, 3)
         if uv >= 0 then
@@ -954,39 +1008,59 @@ region text
                 return ac_emit_invalid_cfg(st)
             end
             local ulen: u64 = un as u64
-            // Validate scheme "http://"
+            // Validate scheme "http://" (7 B) or "https://" (8 B)
             if ac_tolower(tmp_url[0]) ~= 104 then return ac_emit_invalid_cfg(st) end // h
             if ac_tolower(tmp_url[1]) ~= 116 then return ac_emit_invalid_cfg(st) end // t
             if ac_tolower(tmp_url[2]) ~= 116 then return ac_emit_invalid_cfg(st) end // t
             if ac_tolower(tmp_url[3]) ~= 112 then return ac_emit_invalid_cfg(st) end // p
-            if tmp_url[4] ~= 58 then return ac_emit_invalid_cfg(st) end              // :
-            if tmp_url[5] ~= 47 then return ac_emit_invalid_cfg(st) end              // /
-            if tmp_url[6] ~= 47 then return ac_emit_invalid_cfg(st) end              // /
+
+            local scheme_len: u64 = 7
+            if tmp_url[4] == 58 then
+                // "http://"
+                if tmp_url[5] ~= 47 then return ac_emit_invalid_cfg(st) end
+                if tmp_url[6] ~= 47 then return ac_emit_invalid_cfg(st) end
+                if mode_explicit_tls == 1 then
+                    return ac_emit_invalid_cfg(st)
+                end
+                scheme_len = 7
+                cand_tls = 0
+                cand_port = 80
+            elseif ac_tolower(tmp_url[4]) == 115 then
+                // "https://"
+                if ulen <= 8 then return ac_emit_invalid_cfg(st) end
+                if tmp_url[5] ~= 58 then return ac_emit_invalid_cfg(st) end
+                if tmp_url[6] ~= 47 then return ac_emit_invalid_cfg(st) end
+                if tmp_url[7] ~= 47 then return ac_emit_invalid_cfg(st) end
+                scheme_len = 8
+                cand_tls = 1
+                cand_port = 443
+            else
+                return ac_emit_invalid_cfg(st)
+            end
 
             // Scan host until ':' or '/' or end
-            local hi: u64 = 7
+            local hi: u64 = scheme_len
             while hi < ulen do
                 local hc: u8 = tmp_url[hi]
                 if hc == 58 then break end // :
                 if hc == 47 then break end // /
                 hi = hi + 1
             end
-            local hlen: u64 = hi - 7
+            local hlen: u64 = hi - scheme_len
             if hlen == 0 then
                 return ac_emit_invalid_cfg(st)
             end
             if hlen > SCR_HOST_CAP then
                 return ac_emit_invalid_cfg(st)
             end
-            ac_memcpy(tmp_host, ((tmp_url as u64) + 7) as *u8, hlen)
+            ac_memcpy(tmp_host, ((tmp_url as u64) + scheme_len) as *u8, hlen)
             if ac_has_bad_chars(tmp_host, hlen, 1) ~= 0 then
                 return ac_emit_invalid_cfg(st)
             end
             cand_hlen = hlen as u32
             cand_ipv4 = ac_parse_ipv4_be(tmp_host, hlen)
 
-            // Parse optional :port (default 80)
-            cand_port = 80
+            // Parse optional :port (default 80 for http, 443 for https)
             local idx: u64 = hi
             if idx < ulen then
                 if tmp_url[idx] == 58 then
@@ -1101,14 +1175,75 @@ region text
             cand_klen = kn as u32
         end
 
+        // 5. Parse optional "sni" (TLS SNI & Host header name; reject CR/LF/control/space; max 255 B)
+        kbuf[0] = 115 kbuf[1] = 110 kbuf[2] = 105 // "sni"
+        local sv: i64 = ac_find_json_key(pay, plen, kbuf, 3)
+        if sv >= 0 then
+            local sn: i64 = ac_decode_json_str(pay, plen, sv as u64, tmp_sni, 255)
+            if sn < 0 then
+                return ac_emit_invalid_cfg(st)
+            end
+            if sn > 0 then
+                if ac_has_bad_chars(tmp_sni, sn as u64, 1) ~= 0 then
+                    return ac_emit_invalid_cfg(st)
+                end
+            end
+            cand_sni_len = sn as u32
+        end
+
+        // 6. Parse optional "unix_now" integer override (for X.509 time validation testing)
+        kbuf[0] = 117 kbuf[1] = 110 kbuf[2] = 105 kbuf[3] = 120
+        kbuf[4] = 95  kbuf[5] = 110 kbuf[6] = 111 kbuf[7] = 119 // "unix_now"
+        local unv: i64 = ac_find_json_key(pay, plen, kbuf, 8)
+        if unv >= 0 then
+            local uo: u64 = unv as u64
+            local uv_num: u64 = 0
+            local any_u: u32 = 0
+            while uo < plen do
+                local uc: u8 = pay[uo]
+                if uc >= 48 then
+                    if uc <= 57 then
+                        if uv_num > 900000000000000000 then
+                            return ac_emit_invalid_cfg(st)
+                        end
+                        uv_num = (uv_num * 10) + ((uc - 48) as u64)
+                        any_u = 1
+                    else
+                        break
+                    end
+                else
+                    break
+                end
+                uo = uo + 1
+            end
+            if any_u == 0 then return ac_emit_invalid_cfg(st) end
+            if uv_num == 0 then return ac_emit_invalid_cfg(st) end
+            cand_unix_now = uv_num as i64
+        end
+
         if cand_prov == PROVIDER_HTTP then
             if cand_hlen == 0 then
                 return ac_emit_invalid_cfg(st)
+            end
+            // Fail closed: HTTPS requires a DNS hostname (either in host or explicit "sni")!
+            if cand_tls == 1 then
+                if cand_sni_len == 0 then
+                    if cand_ipv4 ~= 0 then
+                        return ac_emit_https_dns_err(st)
+                    end
+                else
+                    if ac_parse_ipv4_be(tmp_sni, cand_sni_len as u64) ~= 0 then
+                        return ac_emit_https_dns_err(st)
+                    end
+                end
             end
         end
 
         // Commit validated config atomically
         st.provider = cand_prov
+        st.use_tls = cand_tls
+        st.sni_len = cand_sni_len
+        st.unix_now_override = cand_unix_now
         st.http_ipv4_be = cand_ipv4
         st.http_port = cand_port
         st.host_len = cand_hlen
@@ -1128,6 +1263,9 @@ region text
         if cand_klen > 0 then
             ac_memcpy((st.scratch_ptr + SCR_KEY_OFF) as *u8, tmp_key, cand_klen as u64)
         end
+        if cand_sni_len > 0 then
+            ac_memcpy((st.scratch_ptr + SCR_SNI_OFF) as *u8, tmp_sni, cand_sni_len as u64)
+        end
 
         // Build safe CONFIG_ACK summary (NEVER includes API key!)
         local ack: *u8 = tmp_url
@@ -1138,11 +1276,20 @@ region text
             ack[5] = 109 ack[6] = 111 ack[7] = 99  ack[8] = 107
             ap = 9
         else
-            // "mode=http host=" (15 B)
-            ack[0] = 109 ack[1] = 111 ack[2] = 100 ack[3] = 101 ack[4] = 61
-            ack[5] = 104 ack[6] = 116 ack[7] = 116 ack[8] = 112 ack[9] = 32
-            ack[10] = 104 ack[11] = 111 ack[12] = 115 ack[13] = 116 ack[14] = 61
-            ap = 15
+            if cand_tls == 1 then
+                // "mode=https host=" (16 B)
+                ack[0] = 109  ack[1] = 111  ack[2] = 100  ack[3] = 101  ack[4] = 61
+                ack[5] = 104  ack[6] = 116  ack[7] = 116  ack[8] = 112  ack[9] = 115
+                ack[10] = 32  ack[11] = 104 ack[12] = 111 ack[13] = 115 ack[14] = 116
+                ack[15] = 61
+                ap = 16
+            else
+                // "mode=http host=" (15 B)
+                ack[0] = 109 ack[1] = 111 ack[2] = 100 ack[3] = 101 ack[4] = 61
+                ack[5] = 104 ack[6] = 116 ack[7] = 116 ack[8] = 112 ack[9] = 32
+                ack[10] = 104 ack[11] = 111 ack[12] = 115 ack[13] = 116 ack[14] = 61
+                ap = 15
+            end
             ap = ac_buf_push_slice(ack, ap, CFG_TMP_URL_CAP, (st.scratch_ptr + SCR_HOST_OFF) as *u8, cand_hlen as u64)
             ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 58) // :
             ap = ac_buf_push_u64(ack, ap, CFG_TMP_URL_CAP, cand_port as u64)
@@ -1414,14 +1561,26 @@ region text
             hp = hp + 11
         end
 
-        // "Host: <host>:<port>\r\n"
+        // "Host: <sni-or-host>[:<port>]\r\n"
         if hp + 6 <= hcap then
             req[hp] = 72 req[hp+1] = 111 req[hp+2] = 115 req[hp+3] = 116 req[hp+4] = 58 req[hp+5] = 32
             hp = hp + 6
         end
-        hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_HOST_OFF) as *u8, st.host_len as u64)
-        hp = ac_buf_push_byte(req, hp, hcap, 58) // :
-        hp = ac_buf_push_u64(req, hp, hcap, st.http_port as u64)
+        if st.use_tls == 1 then
+            if st.sni_len > 0 then
+                hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_SNI_OFF) as *u8, st.sni_len as u64)
+            else
+                hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_HOST_OFF) as *u8, st.host_len as u64)
+            end
+            if st.http_port ~= 443 then
+                hp = ac_buf_push_byte(req, hp, hcap, 58) // :
+                hp = ac_buf_push_u64(req, hp, hcap, st.http_port as u64)
+            end
+        else
+            hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_HOST_OFF) as *u8, st.host_len as u64)
+            hp = ac_buf_push_byte(req, hp, hcap, 58) // :
+            hp = ac_buf_push_u64(req, hp, hcap, st.http_port as u64)
+        end
         hp = ac_buf_push_byte(req, hp, hcap, 13)
         hp = ac_buf_push_byte(req, hp, hcap, 10)
 
@@ -1806,6 +1965,43 @@ region text
         eb[10] = 99 eb[11] = 116 eb[12] = 32 eb[13] = 102 eb[14] = 97
         eb[15] = 105 eb[16] = 108 eb[17] = 101 eb[18] = 100
         agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 19)
+        return 1
+    end
+
+    function agent_on_net_tls_err(st: *AgentState): u32
+        if st.turn_active == 0 then
+            return 0
+        end
+        st.http_active = 0
+        st.turn_active = 0
+        st.want_net_abort = 1
+        st.want_timer_cancel = 1
+        local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+        // "TLS handshake/record error" (26 B)
+        eb[0] = 84   eb[1] = 76   eb[2] = 83   eb[3] = 32   eb[4] = 104  eb[5] = 97
+        eb[6] = 110  eb[7] = 100  eb[8] = 115  eb[9] = 104  eb[10] = 97  eb[11] = 107
+        eb[12] = 101 eb[13] = 47  eb[14] = 114 eb[15] = 101 eb[16] = 99  eb[17] = 111
+        eb[18] = 114 eb[19] = 100 eb[20] = 32  eb[21] = 101 eb[22] = 114 eb[23] = 114
+        eb[24] = 111 eb[25] = 114
+        agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 26)
+        return 1
+    end
+
+    function agent_on_net_no_entropy(st: *AgentState): u32
+        if st.turn_active == 0 then
+            return 0
+        end
+        st.http_active = 0
+        st.turn_active = 0
+        st.want_timer_cancel = 1
+        local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+        // "TLS requires hardware entropy" (29 B)
+        eb[0] = 84   eb[1] = 76   eb[2] = 83   eb[3] = 32   eb[4] = 114  eb[5] = 101
+        eb[6] = 113  eb[7] = 117  eb[8] = 105  eb[9] = 114  eb[10] = 101 eb[11] = 115
+        eb[12] = 32  eb[13] = 104 eb[14] = 97  eb[15] = 114 eb[16] = 100 eb[17] = 119
+        eb[18] = 97  eb[19] = 114 eb[20] = 101 eb[21] = 32  eb[22] = 101 eb[23] = 110
+        eb[24] = 116 eb[25] = 114 eb[26] = 111 eb[27] = 112 eb[28] = 121
+        agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 29)
         return 1
     end
 
