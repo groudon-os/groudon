@@ -174,7 +174,7 @@ struct GfsHandleRec, layout=c
 end
 assert GfsHandleRec.SIZE == 16
 
-MAX_DISP_BACKINGS        = 8
+MAX_DISP_BACKINGS        = 16
 struct DispBacking, layout=c
     in_use:       u32                       // +0x00
     vmo_idx:      u32                       // +0x04
@@ -239,6 +239,9 @@ region bss, nobits, align=64
     gfs_path2:         reserve u8[128]
     // Display backing & Input overflow state
     disp_next_bid:     reserve u64
+    disp_gpu_att_pa:   reserve u64
+    disp_gpu_att_va:   reserve u64
+    disp_gpu_att_bid:  reserve u64
     disp_gpu_inited:   reserve u32
     in_paused:         reserve u32
     in_epoch:          reserve u64
@@ -6029,6 +6032,25 @@ end
                 a2 <<= typ.PAGE_SHIFT                   // size_bytes (before touching a1!)
                 a1 := r0                                // pages_pa_va
 
+                // Deduplicate: reuse existing backing if this vmo_idx is already imported
+                t0 = 0
+                while t0 <u MAX_DISP_BACKINGS do
+                    t1 = t0
+                    t1 <<= 5                            // * DispBacking.SIZE (32)
+                    addr @r0, disp_backings
+                    t1 += r0
+                    r0:32 = mem32[t1 + DispBacking.in_use]
+                    if r0:32 ~= 0 then
+                        r0:32 = mem32[t1 + DispBacking.vmo_idx]
+                        if r0:32 == vidx:32 then
+                            r0 = mem64[t1 + DispBacking.backing_id]
+                            r1 = err.OK
+                            goto .done
+                        end
+                    end
+                    t0 += 1
+                end
+
                 t0 = 0
                 while t0 <u MAX_DISP_BACKINGS do
                     t1 = t0
@@ -6098,6 +6120,432 @@ end
                 a0 := dr
                 a1 = 0
                 invoke virtio_q0_kick_and_wait
+            end
+            ret
+        end
+
+    // virtio_gpu_att_cmd_locked(arg0=dr, arg1=req_len, arg2=resp_len) -> ret0=err
+    // Submits req at disp_gpu_att_pa[0..req_len), expects resp at disp_gpu_att_pa + 0x3F00!
+    align 4
+    contract virtio_gpu_att_cmd_locked
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    virtio_gpu_att_cmd_locked:
+        do
+            let in_dr @ abi.arg0, in_rql @ abi.arg1, in_rsl @ abi.arg2
+            let dr @ abi.s0, qva @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                dr = in_dr
+                qva = mem64[dr + DevRec.q0_va]
+                addr @t0, disp_gpu_att_pa
+                t0 = mem64[t0]
+                // desc[0]: request (device-readable, NEXT -> 1)
+                mem64[qva + 0] = t0
+                mem32[qva + 8] = in_rql:32
+                t1 = VIRTQ_DESC_F_NEXT
+                mem16[qva + 12] = t1
+                t1 = 1
+                mem16[qva + 14] = t1
+                // desc[1]: response (device-writable @ disp_gpu_att_pa + 0x3F00)
+                movi @t1, 0x3F00
+                t0 += t1
+                mem64[qva + 16] = t0
+                mem32[qva + 24] = in_rsl:32
+                t1 = VIRTQ_DESC_F_WRITE
+                mem16[qva + 28] = t1
+                t1 = 0
+                mem16[qva + 30] = t1
+
+                a0 := dr
+                a1 = 0
+                invoke virtio_q0_kick_and_wait
+            end
+            ret
+        end
+
+    // disp_gop_blit_locked(arg0=dr, arg1=bk, arg2=preq_ptr)
+    // Multi-page scanline blitter from VMO backing pages into UEFI GOP WC framebuffer.
+    align 4
+    contract disp_gop_blit_locked
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 160
+        stack_net 0
+    end
+    disp_gop_blit_locked:
+        do
+            let in_dr @ abi.arg0, in_bk @ abi.arg1, in_req @ abi.arg2
+            let y @ abi.s0, src_off @ abi.s1, dst_va @ abi.s2, rem @ abi.s3, pages_va @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fb_va: u64, fb_cap: u64, fb_pitch: u64, req_stride: u64, req_boff: u64, row_bytes: u64, copy_h: u64), align 16
+                t0 = mem64[in_dr + DevRec.fb_va]
+                if t0 == 0 then
+                    goto .done
+                end
+                mem64[stack + frame.fb_va] = t0
+                t0 = mem64[in_dr + DevRec.cap_bytes]
+                mem64[stack + frame.fb_cap] = t0
+                t0:32 = mem32[in_dr + DevRec.aux1]          // fb_pitch
+                if t0 == 0 then
+                    goto .done
+                end
+                mem64[stack + frame.fb_pitch] = t0
+                t1:32 = mem32[in_dr + DevRec.aux0]          // fb_h
+                if t1 == 0 then
+                    goto .done
+                end
+
+                pages_va = mem64[in_bk + DispBacking.pages_pa_va]
+
+                // copy_h = min(req.height, fb_h)
+                a3:32 = mem32[in_req + devt.PresentReq.height]
+                if a3 >u t1 then
+                    a3 = t1
+                end
+                mem64[stack + frame.copy_h] = a3
+
+                // req_stride & req_boff
+                a3:32 = mem32[in_req + devt.PresentReq.stride_bytes]
+                mem64[stack + frame.req_stride] = a3
+                t1 = mem64[in_req + devt.PresentReq.byte_offset]
+                mem64[stack + frame.req_boff] = t1
+
+                // row_bytes = min(req.width * 4, fb_w * 4, req.stride_bytes, fb_pitch)
+                t1:32 = mem32[in_req + devt.PresentReq.width]
+                t1 <<= 2
+                if t1 >u a3 then
+                    t1 = a3
+                end
+                if t1 >u t0 then
+                    t1 = t0
+                end
+                a3:32 = mem32[in_dr + DevRec.block_bytes]   // fb_w
+                if a3 ~= 0 then
+                    a3 <<= 2
+                    if t1 >u a3 then
+                        t1 = a3
+                    end
+                end
+                if t1 == 0 then
+                    goto .done
+                end
+                mem64[stack + frame.row_bytes] = t1
+
+                y = 0
+                t0 = mem64[stack + frame.copy_h]
+                while y <u t0 do
+                    // Bounds check: (y + 1) * fb_pitch <= fb_cap
+                    t0 = y
+                    t0 += 1
+                    t1 = mem64[stack + frame.fb_pitch]
+                    t0 *= t1
+                    t1 = mem64[stack + frame.fb_cap]
+                    if t0 >u t1 then
+                        break
+                    end
+
+                    // src_off = req.byte_offset + y * req.stride_bytes
+                    src_off = y
+                    t0 = mem64[stack + frame.req_stride]
+                    src_off *= t0
+                    t0 = mem64[stack + frame.req_boff]
+                    src_off += t0
+
+                    // dst_va = fb_va + y * fb_pitch
+                    dst_va = y
+                    t0 = mem64[stack + frame.fb_pitch]
+                    dst_va *= t0
+                    t0 = mem64[stack + frame.fb_va]
+                    dst_va += t0
+
+                    rem = mem64[stack + frame.row_bytes]
+                    while rem ~= 0 do
+                        a0 = src_off
+                        a0 >>= typ.PAGE_SHIFT               // pg = src_off >> 12
+                        a1 = src_off
+                        a1 &= 4095                          // poff = src_off & 4095
+                        movi @a2, 4096
+                        a2 -= a1                            // 4096 - poff
+                        if rem <u a2 then
+                            a2 = rem
+                        end                                 // a2 = chunk
+
+                        // src_va = GROUDON_HHDM_BASE + pages_pa_va[pg] + poff
+                        a3 = mem64[pages_va + a0 * 8]
+                        movi @t0, typ.GROUDON_HHDM_BASE
+                        a3 += t0
+                        a3 += a1                            // a3 = src_va
+
+                        // Copy chunk bytes (8-byte qword loop, then 1-byte tail)
+                        a0 = 0
+                        a1 = a2
+                        a1 >>= 3
+                        a1 <<= 3
+                        while a0 <u a1 do
+                            t0 = mem64[a3 + a0]
+                            mem64[dst_va + a0] = t0
+                            a0 += 8
+                        end
+                        while a0 <u a2 do
+                            t0 = mem8[a3 + a0]
+                            mem8[dst_va + a0] = t0
+                            a0 += 1
+                        end
+
+                        src_off += a2
+                        dst_va += a2
+                        rem -= a2
+                    end
+
+                    y += 1
+                    t0 = mem64[stack + frame.copy_h]
+                end
+
+                if_arch x86
+                    sfence
+                elseif_arch aarch64
+                    dmb oshst
+                end
+            .done:
+            end
+            ret
+        end
+
+    // disp_gpu_present_locked(arg0=dr, arg1=bk, arg2=preq_ptr, cpu) -> ret0=err
+    // Multi-page VirtIO-GPU 2D backing attachment + TRANSFER_TO_HOST_2D + RESOURCE_FLUSH.
+    align 4
+    contract disp_gpu_present_locked
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 256
+        stack_net 0
+    end
+    disp_gpu_present_locked:
+        do
+            let in_dr @ abi.arg0, in_bk @ abi.arg1, in_req @ abi.arg2
+            let dr @ abi.s0, bk @ abi.s1, req @ abi.s2, gw @ abi.s3, gh @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                dr = in_dr
+                bk = in_bk
+                req = in_req
+
+                // One-time GPU 2D init: alloc 16 KiB attach DMA buffer, CREATE_2D, SET_SCANOUT
+                addr @t0, disp_gpu_inited
+                t1:32 = mem32[t0]
+                if t1:32 == 0 then
+                    a0 = 2                                  // order-2 = 4 contiguous pages (16 KiB)
+                    a1 = 0
+                    invoke pmm.pmm_alloc_order
+                    if r1 ~= err.OK then
+                        r0 := r1
+                        goto .done
+                    end
+                    addr @t0, disp_gpu_att_pa
+                    mem64[t0] = r0
+                    movi @t1, typ.GROUDON_HHDM_BASE
+                    r0 += t1
+                    addr @t0, disp_gpu_att_va
+                    mem64[t0] = r0
+
+                    // 1. RESOURCE_CREATE_2D (0x0101, res_id=1, fmt=2 B8G8R8X8_UNORM, 640x480)
+                    a1 = mem64[dr + DevRec.scratch_va]
+                    a2 = 0
+                    t0 = 0
+                    while a2 <u 64 do
+                        mem64[a1 + a2] = t0
+                        a2 += 8
+                    end
+                    t0 = 0x0101
+                    mem32[a1 + 0] = t0:32
+                    t0 = 1
+                    mem32[a1 + 24] = t0:32                  // resource_id = 1
+                    t0 = 2
+                    mem32[a1 + 28] = t0:32                  // B8G8R8X8_UNORM
+                    t0 = 640
+                    mem32[a1 + 32] = t0:32
+                    t0 = 480
+                    mem32[a1 + 36] = t0:32
+                    a0 := dr
+                    a1 = 40
+                    a2 = 24
+                    invoke virtio_gpu_cmd_locked
+                    if r0 ~= err.OK then
+                        goto .done
+                    end
+
+                    addr @t0, disp_gpu_inited
+                    t1 = 1
+                    mem32[t0] = t1:32
+                end
+
+                // Re-attach backing only when backing_id changes
+                t0 = mem64[bk + DispBacking.backing_id]
+                addr @t1, disp_gpu_att_bid
+                t1 = mem64[t1]
+                if t0 ~= t1 then
+                    if t1 ~= 0 then
+                        // RESOURCE_DETACH_BACKING (0x0107, res_id=1, req_len=32, resp_len=24)
+                        a1 = mem64[dr + DevRec.scratch_va]
+                        a2 = 0
+                        t0 = 0
+                        while a2 <u 64 do
+                            mem64[a1 + a2] = t0
+                            a2 += 8
+                        end
+                        t0 = 0x0107
+                        mem32[a1 + 0] = t0:32
+                        t0 = 1
+                        mem32[a1 + 24] = t0:32              // resource_id = 1
+                        a0 := dr
+                        a1 = 32
+                        a2 = 24
+                        invoke virtio_gpu_cmd_locked
+                        t0 = 0
+                        addr @t1, disp_gpu_att_bid
+                        mem64[t1] = t0
+                        if r0 ~= err.OK then
+                            goto .done
+                        end
+                    end
+
+                    // RESOURCE_ATTACH_BACKING (0x0106) with all backing pages (capped at 1000)
+                    gw = mem64[bk + DispBacking.size_bytes]
+                    gw >>= typ.PAGE_SHIFT                   // npages
+                    movi @t0, 1000
+                    if gw >u t0 then
+                        gw = t0
+                    end
+
+                    addr @t0, disp_gpu_att_va
+                    a1 = mem64[t0]
+                    a2 = 0
+                    t0 = 0
+                    while a2 <u 32 do
+                        mem64[a1 + a2] = t0
+                        a2 += 8
+                    end
+                    t0 = 0x0106
+                    mem32[a1 + 0] = t0:32
+                    t0 = 1
+                    mem32[a1 + 24] = t0:32                  // resource_id = 1
+                    mem32[a1 + 28] = gw:32                  // nr_entries = npages
+
+                    a1 += 32                                // ent = disp_gpu_att_va + 32
+                    gh = mem64[bk + DispBacking.pages_pa_va]
+                    a2 = 0
+                    while a2 <u gw do
+                        t0 = mem64[gh + a2 * 8]             // pages_pa[i]
+                        mem64[a1 + 0] = t0
+                        movi @t0, 4096
+                        mem32[a1 + 8] = t0:32               // length = 4096
+                        t0 = 0
+                        mem32[a1 + 12] = t0:32              // padding = 0
+                        a1 += 16
+                        a2 += 1
+                    end
+
+                    a1 = gw
+                    a1 <<= 4                                // npages * 16
+                    a1 += 32                                // 32 + npages * 16
+                    a0 := dr
+                    a2 = 24
+                    invoke virtio_gpu_att_cmd_locked
+                    if r0 ~= err.OK then
+                        goto .done
+                    end
+
+                    t0 = mem64[bk + DispBacking.backing_id]
+                    addr @t1, disp_gpu_att_bid
+                    mem64[t1] = t0
+
+                    // SET_SCANOUT (0x0103) AFTER RESOURCE_ATTACH_BACKING (VirtIO-GPU requires backing attached first!)
+                    a1 = mem64[dr + DevRec.scratch_va]
+                    a2 = 0
+                    t0 = 0
+                    while a2 <u 64 do
+                        mem64[a1 + a2] = t0
+                        a2 += 8
+                    end
+                    t0 = 0x0103
+                    mem32[a1 + 0] = t0:32
+                    t0 = 640
+                    mem32[a1 + 32] = t0:32
+                    t0 = 480
+                    mem32[a1 + 36] = t0:32
+                    t0 = 1
+                    mem32[a1 + 44] = t0:32                  // resource_id = 1
+                    a0 := dr
+                    a1 = 48
+                    a2 = 24
+                    invoke virtio_gpu_cmd_locked
+                    if r0 ~= err.OK then
+                        goto .done
+                    end
+                end
+
+                // Compute copy_w = min(req.width, 640), copy_h = min(req.height, 480)
+                gw:32 = mem32[req + devt.PresentReq.width]
+                t0 = 640
+                if gw >u t0 then
+                    gw = t0
+                end
+                gh:32 = mem32[req + devt.PresentReq.height]
+                t0 = 480
+                if gh >u t0 then
+                    gh = t0
+                end
+
+                // TRANSFER_TO_HOST_2D (0x0105): rect=(0,0,copy_w,copy_h), offset=req.byte_offset, res_id=1
+                a1 = mem64[dr + DevRec.scratch_va]
+                a2 = 0
+                t0 = 0
+                while a2 <u 64 do
+                    mem64[a1 + a2] = t0
+                    a2 += 8
+                end
+                t0 = 0x0105
+                mem32[a1 + 0] = t0:32
+                mem32[a1 + 32] = gw:32
+                mem32[a1 + 36] = gh:32
+                t0 = mem64[req + devt.PresentReq.byte_offset]
+                mem64[a1 + 40] = t0                         // offset
+                t0 = 1
+                mem32[a1 + 48] = t0:32                      // resource_id = 1
+                a0 := dr
+                a1 = 56
+                a2 = 24
+                invoke virtio_gpu_cmd_locked
+                if r0 ~= err.OK then
+                    goto .done
+                end
+
+                // RESOURCE_FLUSH (0x0104): rect=(0,0,copy_w,copy_h), res_id=1
+                a1 = mem64[dr + DevRec.scratch_va]
+                a2 = 0
+                t0 = 0
+                while a2 <u 64 do
+                    mem64[a1 + a2] = t0
+                    a2 += 8
+                end
+                t0 = 0x0104
+                mem32[a1 + 0] = t0:32
+                mem32[a1 + 32] = gw:32
+                mem32[a1 + 36] = gh:32
+                t0 = 1
+                mem32[a1 + 40] = t0:32                      // resource_id = 1
+                a0 := dr
+                a1 = 48
+                a2 = 24
+                invoke virtio_gpu_cmd_locked
+            .done:
             end
             ret
         end
@@ -6240,143 +6688,24 @@ end
                     goto .rel
                 end
 
-                // Backend A: UEFI GOP linear WC framebuffer (copy first page of pixels into WC fb_va!)
+                // Backend A: UEFI GOP linear WC framebuffer (full multi-page scanline blit!)
                 a0 = mem64[stack + frame.dr_s]
                 a1 = mem64[a0 + DevRec.fb_va]
                 if a1 ~= 0 then
-                    a2 = mem64[t1 + DispBacking.pages_pa_va]
-                    t0 = mem64[a2 + 0]                  // first page PA
-                    movi @a2, typ.GROUDON_HHDM_BASE
-                    t0 += a2                            // src HHDM VA
-                    a2 = 0
-                    movi @t1, 4096
-                    while a2 <u t1 do
-                        r0 = mem64[t0 + a2]
-                        mem64[a1 + a2] = r0
-                        a2 += 8
-                    end
-                    if_arch x86
-                        sfence
-                    elseif_arch aarch64
-                        dmb oshst
-                    end
+                    a1 = mem64[stack + frame.bk_s]
+                    addr_stack @a2, frame.preq
+                    invoke disp_gop_blit_locked
                     t0 = err.OK
                     mem64[stack + frame.io_e] = t0
                     goto .rel
                 end
 
-                // Backend B: VirtIO-GPU 2D (CREATE_2D + SET_SCANOUT once, then ATTACH + TRANSFER + FLUSH!)
+                // Backend B: VirtIO-GPU 2D (full multi-page backing + TRANSFER_TO_HOST_2D + FLUSH!)
                 a1 = mem64[a0 + DevRec.common_va]
                 if a1 ~= 0 then
-                    addr @t0, disp_gpu_inited
-                    t1:32 = mem32[t0]
-                    if t1:32 == 0 then
-                        // 1. RESOURCE_CREATE_2D (0x0101, res_id=1, fmt=2 B8G8R8X8, 640x480)
-                        a1 = mem64[a0 + DevRec.scratch_va]
-                        a2 = 0
-                        t0 = 0
-                        while a2 <u 64 do
-                            mem64[a1 + a2] = t0
-                            a2 += 8
-                        end
-                        t0 = 0x0101
-                        mem32[a1 + 0] = t0:32
-                        t0 = 1
-                        mem32[a1 + 24] = t0:32          // resource_id = 1
-                        t0 = 2
-                        mem32[a1 + 28] = t0:32          // B8G8R8X8_UNORM
-                        t0 = 640
-                        mem32[a1 + 32] = t0:32
-                        t0 = 480
-                        mem32[a1 + 36] = t0:32
-                        a1 = 40
-                        a2 = 24
-                        invoke virtio_gpu_cmd_locked
-                        // 2. SET_SCANOUT (0x0103, 640x480, scanout=0, res_id=1)
-                        a0 = mem64[stack + frame.dr_s]
-                        a1 = mem64[a0 + DevRec.scratch_va]
-                        a2 = 0
-                        t0 = 0
-                        while a2 <u 64 do
-                            mem64[a1 + a2] = t0
-                            a2 += 8
-                        end
-                        t0 = 0x0103
-                        mem32[a1 + 0] = t0:32
-                        t0 = 640
-                        mem32[a1 + 32] = t0:32
-                        t0 = 480
-                        mem32[a1 + 36] = t0:32
-                        t0 = 1
-                        mem32[a1 + 44] = t0:32          // resource_id = 1
-                        a1 = 48
-                        a2 = 24
-                        invoke virtio_gpu_cmd_locked
-                        addr @t0, disp_gpu_inited
-                        t1 = 1
-                        mem32[t0] = t1:32
-                    end
-                    // 3. RESOURCE_ATTACH_BACKING (0x0106) with first backing page + TRANSFER_TO_HOST_2D (0x0105) + FLUSH (0x0104)
-                    a0 = mem64[stack + frame.dr_s]
-                    a1 = mem64[a0 + DevRec.scratch_va]
-                    a2 = 0
-                    t0 = 0
-                    while a2 <u 64 do
-                        mem64[a1 + a2] = t0
-                        a2 += 8
-                    end
-                    t0 = 0x0106
-                    mem32[a1 + 0] = t0:32
-                    t0 = 1
-                    mem32[a1 + 24] = t0:32              // resource_id = 1
-                    mem32[a1 + 28] = t0:32              // nr_entries = 1
-                    t1 = mem64[stack + frame.bk_s]
-                    t0 = mem64[t1 + DispBacking.pages_pa_va]
-                    t0 = mem64[t0 + 0]
-                    mem64[a1 + 32] = t0                 // entry[0].addr
-                    movi @t0, 4096
-                    mem32[a1 + 40] = t0:32              // entry[0].length
-                    a1 = 48
-                    a2 = 24
-                    invoke virtio_gpu_cmd_locked
-
-                    a0 = mem64[stack + frame.dr_s]
-                    a1 = mem64[a0 + DevRec.scratch_va]
-                    a2 = 0
-                    t0 = 0
-                    while a2 <u 64 do
-                        mem64[a1 + a2] = t0
-                        a2 += 8
-                    end
-                    t0 = 0x0105                         // TRANSFER_TO_HOST_2D (32x32 tile within 4096 B page!)
-                    mem32[a1 + 0] = t0:32
-                    t0 = 32
-                    mem32[a1 + 32] = t0:32
-                    mem32[a1 + 36] = t0:32
-                    t0 = 1
-                    mem32[a1 + 48] = t0:32              // resource_id = 1
-                    a1 = 56
-                    a2 = 24
-                    invoke virtio_gpu_cmd_locked
-
-                    a0 = mem64[stack + frame.dr_s]
-                    a1 = mem64[a0 + DevRec.scratch_va]
-                    a2 = 0
-                    t0 = 0
-                    while a2 <u 64 do
-                        mem64[a1 + a2] = t0
-                        a2 += 8
-                    end
-                    t0 = 0x0104                         // RESOURCE_FLUSH
-                    mem32[a1 + 0] = t0:32
-                    t0 = 32
-                    mem32[a1 + 32] = t0:32
-                    mem32[a1 + 36] = t0:32
-                    t0 = 1
-                    mem32[a1 + 40] = t0:32              // resource_id = 1
-                    a1 = 48
-                    a2 = 24
-                    invoke virtio_gpu_cmd_locked
+                    a1 = mem64[stack + frame.bk_s]
+                    addr_stack @a2, frame.preq
+                    invoke disp_gpu_present_locked
                     mem64[stack + frame.io_e] = r0
                     goto .rel
                 end
