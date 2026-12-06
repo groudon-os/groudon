@@ -7190,13 +7190,21 @@ end
                     a0:32 = mem32[t0 + ipc.PortObj.cq_head]
                     a1:32 = mem32[t0 + ipc.PortObj.cq_tail]
                     if a0:32 ~= a1:32 then
-                        a1:32 += 1
-                        mem32[t0 + ipc.PortObj.cq_tail] = a1:32
-
                         addr_stack @a2, frame.ev
                         a3 = mem16[a2 + ipc.PortEvent.kind]
                         if a3 == ipc.PORT_EV_READY then
-                            // Restore persistent binding's 1-slot reservation & clear enqueued flag!
+                            // SMP race guard: if another CPU coalesced new signals while ipc_lock was released, keep queued!
+                            a3 = mem64[stack + frame.slot_s]
+                            a3 <<= 6
+                            t1 = mem64[t0 + ipc.PortObj.cq_va]
+                            t1 += a3
+                            a3 = mem64[t1 + ipc.PortEvent.result0]
+                            a2 = mem64[a2 + ipc.PortEvent.result0]
+                            if a3 ~= a2 then
+                                goto .ev_popped
+                            end
+                            a1:32 += 1
+                            mem32[t0 + ipc.PortObj.cq_tail] = a1:32
                             a0 = 0
                             while a0 <u ipc.MAX_PORT_BINDS do
                                 a2 = a0
@@ -7225,6 +7233,9 @@ end
                                 end
                                 a0 += 1
                             end
+                        else
+                            a1:32 += 1
+                            mem32[t0 + ipc.PortObj.cq_tail] = a1:32
                         end
                     end
                 .ev_popped:

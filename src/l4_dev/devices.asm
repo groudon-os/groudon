@@ -6691,14 +6691,12 @@ end
                 a1 = 1
                 invoke mmio.mmio_write16
 
-                // Poll Q1 used.idx until TX completes
+                // Poll Q1 used.idx until TX completes (compare != old_last_used so a slow host never wedges Q1!)
                 t0 = mem64[stack + frame.dr_s]
                 a0:32 = mem32[t0 + DevRec.q1_last_used]
-                a0 += 1
-                a0 &= 0xffff
                 a1 = mem64[t0 + DevRec.q1_va]
                 a2 = 0
-                movi @a3, 50000
+                movi @a3, 500000
                 while a2 <u a3 do
                     if_arch aarch64
                         dmb oshld
@@ -6708,8 +6706,8 @@ end
                     t1 = a1
                     t1 += VIRTQ_USED_IDX_OFF
                     t1 = mem16[t1]
-                    if t1 == a0 then
-                        mem32[t0 + DevRec.q1_last_used] = a0:32
+                    if t1 ~= a0 then
+                        mem32[t0 + DevRec.q1_last_used] = t1:32
                         t1 = err.OK
                         mem64[stack + frame.io_e] = t1
                         goto .tx_post

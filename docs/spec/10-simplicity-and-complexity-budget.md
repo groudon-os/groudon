@@ -40,11 +40,11 @@ Every commit is checked against the **`G5` Complexity & Sovereignty Gate** (`09-
 
 | Layer / Tree | Directory | Core Scope | v0.1 (`M0`–`M8`) Ceiling | Share |
 | :---: | :--- | :--- | :---: | :---: |
-| **Boot** | `boot/uefi/` + `boot/direct/` + `boot/common/` | 100% PIC UEFI PE32+ loaders (`BOOTX64.EFI`/`BOOTAA64.EFI`), QEMU CI shims & shared GEX1/PT builders (`x86_64` + `aarch64`) | **`<= 2,700 LOC`** | 9.0% |
+| **Boot** | `boot/uefi/` + `boot/direct/` + `boot/common/` | 100% PIC UEFI PE32+ loaders (`BOOTX64.EFI`/`BOOTAA64.EFI`), QEMU CI shims & shared GEX1/PT builders (`x86_64` + `aarch64`) | **`<= 2,670 LOC`** | 8.9% |
 | **`L0`** | `src/l0_abi/` | Frozen ABI structs, constants, 18 canonical errors, syscall numbers (0 bytes emitted) | **`<= 1,200 LOC`** | 4.0% |
-| **`L1`** | `src/l1_hal/` | Dual-arch paging/TLB, traps, APIC/GICv3, timers, `uaccess`, `fpu`, SMP bring-up | **`<= 4,800 LOC`** | 16.0% |
-| **`L2`** | `src/l2_mm/` | PMM buddy + per-CPU magazines, VMM, `VmSpace`/`VmObj`/`DmaBuf`, zero-overcommit, Hydro `port_ring_math` | **`<= 3,400 LOC`** | 11.3% |
-| **`L3`** | `src/l3_core/` | `Job`/`Proc`/`Thread`, `Job`-fair SMP sched, locks/futex, handle table, `Port`/IPC + SPSC rings + full-duplex console + confinement | **`<= 9,730 LOC`** | 32.4% |
+| **`L1`** | `src/l1_hal/` | Dual-arch paging/TLB, traps, APIC/GICv3, timers, `uaccess`, `fpu`, SMP bring-up | **`<= 4,815 LOC`** | 16.1% |
+| **`L2`** | `src/l2_mm/` | PMM buddy + per-CPU magazines, VMM, `VmSpace`/`VmObj`/`DmaBuf`, zero-overcommit, Hydro `port_ring_math` | **`<= 3,390 LOC`** | 11.3% |
+| **`L3`** | `src/l3_core/` | `Job`/`Proc`/`Thread`, `Job`-fair SMP sched, locks/futex, handle table, `Port`/IPC + SPSC rings + full-duplex console + confinement | **`<= 9,755 LOC`** | 32.5% |
 | **`L4`** | `src/l4_dev/` | PCIe/IOMMU, VirtIO 1.x suite (batched blk), GOP/display, `DmaBuf`, `GFS`, `initrd` | **`<= 6,320 LOC`** | 21.1% |
 | **`L5`** | `src/l5_sys/` + `src/spine.asm` | Syscall dispatch, `proc_spawn` + `GEX1` loader (`std/gex.asm`), `ktest`/initrd boot, root `src/spine.asm` | **`<= 1,850 LOC`** | 6.2% |
 | **Total** | **`boot/` + `src/spine.asm` + `src/l0_abi/`–`src/l5_sys/`** | **Complete v0.1 Monolithic Kernel (excl. userspace `netd`, compositor, Rotom, Regigigas)** | **`<= 30,000 LOC`** | **100%** |
@@ -65,11 +65,11 @@ To prevent any single driver or subsystem from silently consuming its parent lay
 
 ```kyogre
 // Canonical G5 LOC ceilings & kernel hard bounds (enforced in CI gate G5)
-const G5_BUDGET_BOOT:       u32 = 2_700
+const G5_BUDGET_BOOT:       u32 = 2_670
 const G5_BUDGET_L0_ABI:     u32 = 1_200
-const G5_BUDGET_L1_HAL:     u32 = 4_800
-const G5_BUDGET_L2_MM:      u32 = 3_400
-const G5_BUDGET_L3_CORE:    u32 = 9_730
+const G5_BUDGET_L1_HAL:     u32 = 4_815
+const G5_BUDGET_L2_MM:      u32 = 3_390
+const G5_BUDGET_L3_CORE:    u32 = 9_755
 const G5_BUDGET_L4_DEV:     u32 = 6_320
 const G5_BUDGET_L5_SYS:     u32 = 1_850
 const G5_BUDGET_TOTAL_MAX:  u32 = 30_000

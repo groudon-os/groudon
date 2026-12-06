@@ -596,9 +596,12 @@ if_arch x86
         pop rdi
         add rsp, 32                                     // discard cr2, flags, vector, err_code
         test qword [rsp + 8], 3
-        jz .no_swap_out
+        jz .kern_ret
         swapgs
-    .no_swap_out:
+        iretq
+    .kern_ret:
+        // Migrated kernel thread MUST keep target CPU's CpuLocal in pinned r15!
+        mov r15, qword [gs:0] // advise:ignore pin-clobber
         iretq
 
     // ---- x86_64 SYSCALL / SYSRETQ Fast Path ----
@@ -1089,6 +1092,12 @@ end
         msr sp_el0, x0
         msr elr_el1, x1
         msr spsr_el1, x2
+        // If returning to EL1 (spsr[3:0] != 0), reload target CPU's CpuLocal into saved x28 slot!
+        tst x2, 0xf
+        b.eq .a64_ret_el0
+        mrs x0, tpidr_el1
+        str x0, [sp, 224]
+    .a64_ret_el0:
         ldp x0, x1, [sp, 0]
         ldp x2, x3, [sp, 16]
         ldp x4, x5, [sp, 32]
