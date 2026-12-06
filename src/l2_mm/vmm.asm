@@ -788,6 +788,27 @@ region text
             ret
         end
 
+    // vmm_get_idle_root_pa() -> ret0=vmm_kern_root_pa (x86_64) or 0 (aarch64 EPD0=1)
+    align 4
+    contract vmm_get_idle_root_pa
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.ret0
+        stack_max 0
+        stack_net 0
+    end
+    vmm_get_idle_root_pa:
+        do
+            let p @ abi.arg0, r0 @ abi.ret0
+            if_arch x86
+                lea @p, [rip + vmm_kern_root_pa]
+                mov @r0, [@p]
+            elseif_arch aarch64
+                mov @r0, 0
+            end
+            ret
+        end
+
     // vmm_map_page(arg0=va, arg1=pa, arg2=prot, arg3=mem_attr, cpu) -> ret0=OK(0) or ERR_INVAL/ERR_OOM
     // Strict W^X: rejects VM_PROT_WRITE | VM_PROT_EXEC with ERR_INVAL before touching any PTE!
     align 4

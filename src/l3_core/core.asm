@@ -72,6 +72,7 @@ region bss, nobits, align=16
     futex_lock:         reserve u8[lt.SpinLock.SIZE]
     sched_lock:         reserve u8[lt.SpinLock.SIZE]
     core_tlb_lock:      reserve u8[lt.SpinLock.SIZE]
+    core_tlb_busy:      reserve u64
     core_tlb_req:       reserve u8[lt.TlbShootdownReq.SIZE]
 
     core_online_cpus:   reserve u64
@@ -175,10 +176,15 @@ region text
                     goto .done
                 end
 
-                addr @a0, core_tlb_lock
-                a1 = lt.LOCK_RANK_CONSOLE
-                invoke lck.lock_take
-                saved := r0
+                // Acquire IRQ-enabled sender gate (never mask IRQs here so concurrent shootdown IPIs service cleanly!)
+            .wait_gate:
+                addr @a0, core_tlb_busy
+                a1 = 1
+                invoke atom.atomic_xchg_u64
+                if r0 ~= 0 then
+                    invoke atom.cpu_relax
+                    goto .wait_gate
+                end
 
                 addr @a0, core_tlb_req
                 invoke traps.traps_set_tlb_req
@@ -220,10 +226,9 @@ region text
                     end
                 end
 
-                addr @a0, core_tlb_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_CONSOLE
-                invoke lck.lock_release
+                addr @a0, core_tlb_busy
+                a1 = 0
+                invoke atom.atomic_store_rel_u64
             .done:
             end
             ret
@@ -870,13 +875,13 @@ region text
                     a1 = 1
                     invoke core_ensure_pt_pages
                     if r0 ~= err.OK then
-                        goto .done
+                        goto .seal_rollback
                     end
                     a0 = mem64[arr + i * 8]
                     a1 = 1
                     invoke vmm.vmm_hhdm_set_ro
                     if r0 ~= err.OK then
-                        goto .done
+                        goto .seal_rollback
                     end
                     movi @a0, typ.GROUDON_HHDM_BASE
                     t0 = mem64[arr + i * 8]
@@ -890,6 +895,18 @@ region text
                 t0 |= mm.VMO_F_SEALED_EXEC
                 mem16[vrec + st.VmObjRec.flags] = t0
                 r0 = err.OK
+                goto .done
+
+            .seal_rollback:
+                // Roll back any already-sealed HHDM pages 0..i-1 so partial OOM never leaves orphaned RO pages!
+                vrec := r0                              // save error code in vrec (dead after rollback)
+                while i ~= 0 do
+                    i -= 1
+                    a0 = mem64[arr + i * 8]
+                    a1 = 0
+                    invoke vmm.vmm_hhdm_set_ro
+                end
+                r0 := vrec
             .done:
             end
             ret
@@ -980,14 +997,9 @@ region text
                 mem64[a0] = a1
                 mem64[t0 + st.VmSpaceRec.id] = a1
                 mem64[t0 + st.VmSpaceRec.root_pa] = root_pa
-                addr @a0, core_next_asid
-                a1 = mem64[a0]
-                a2 = a1
-                a2 += 1
-                if a2 >=u 255 then
-                    a2 = 1
-                end
-                mem64[a0] = a2
+                // Assign unique 1:1 slot ASID (1..MAX_VMSPACES) so live spaces NEVER collide on arm64!
+                a1 = sidx
+                a1 += 1
                 mem32[t0 + st.VmSpaceRec.asid] = a1:32
                 a0 = 0
                 mem32[t0 + st.VmSpaceRec.vma_count] = a0:32
@@ -1813,6 +1825,16 @@ end
                     a2 = mem64[stack + frame.next_ptr]
                     a0 = mem64[a2 + st.ThreadObj.fpu_va]
                     invoke fpu_hal.fpu_restore
+                else
+                    // Switching from user thread to kernel/idle: detach user CR3 / disable TTBR0 so VmSpace can quiesce!
+                    a1 = mem64[stack + frame.prev_ptr]
+                    t0:32 = mem32[a1 + st.ThreadObj.is_user]
+                    if t0:32 ~= 0 then
+                        invoke vmm.vmm_get_idle_root_pa
+                        a0 := r0
+                        a1 = 0
+                        invoke tlb.tlb_switch_user_root
+                    end
                 end
 
                 // Context switch with sched_lock HELD; resumed side / trampoline calls core_sched_finish_switch!
@@ -4381,12 +4403,19 @@ end
                 t1 = st.PROC_ALIVE
                 mem32[t0 + st.ProcObj.state] = t1:32
                 t1:32 = mem32[t0 + st.ProcObj.main_tid]
-                movi @t0, st.ThreadObj.SIZE
-                t1 *= t0
-                addr @t0, threads_pool
-                t1 += t0
-                t0 = st.THREAD_RUNNABLE
-                mem32[t1 + st.ThreadObj.state] = t0:32
+                movi @a1, st.ThreadObj.SIZE
+                t1 *= a1
+                addr @a1, threads_pool
+                t1 += a1
+                // Guard against stale/dead main_tid before marking RUNNABLE
+                a1:32 = mem32[t1 + st.ThreadObj.in_use]
+                if a1:32 ~= 0 then
+                    a1:32 = mem32[t1 + st.ThreadObj.state]
+                    if a1:32 == st.THREAD_BLOCKED then
+                        a1 = st.THREAD_RUNNABLE
+                        mem32[t1 + st.ThreadObj.state] = a1:32
+                    end
+                end
                 res = err.OK
             .rel:
                 addr @a0, core_lock

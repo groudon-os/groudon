@@ -193,7 +193,7 @@ struct DispBacking, layout=c
 end
 assert DispBacking.SIZE == 32
 
-MAX_NET_RX_SLOTS         = 8
+MAX_NET_RX_SLOTS         = 16
 struct NetRxSlot, layout=c
     in_use:       u32                       // +0x00
     owner_proc:   u32                       // +0x04
@@ -293,6 +293,7 @@ region bss, nobits, align=64
     in_ring:           reserve u8[IN_RING_CAP * devt.InputEvent.SIZE]
     disp_backings:     reserve u8[MAX_DISP_BACKINGS * DispBacking.SIZE]
     net_rx_slots:      reserve u8[MAX_NET_RX_SLOTS * NetRxSlot.SIZE]
+    net_rx_dma:        reserve u32[MAX_NET_RX_SLOTS]
 end
 
 region text
@@ -1855,6 +1856,28 @@ end
                 invoke lck.lock_take
                 saved := r0
 
+                // 1. Mark any pending VirtIO-Net RX slots owned by this dying process ORPHANED (in_use=2)
+                //    so their DmaBuf pages remain pinned until the NIC actually returns the descriptor!
+                i = 0
+                while i <u MAX_NET_RX_SLOTS do
+                    rec = i
+                    rec <<= 5
+                    addr @t0, net_rx_slots
+                    rec += t0
+                    t0:32 = mem32[rec + NetRxSlot.in_use]
+                    if t0:32 == 1 then
+                        t0:32 = mem32[rec + NetRxSlot.owner_proc]
+                        if t0:32 == pidx:32 then
+                            t0 = 2                      // orphaned: stays busy until NIC returns head_desc!
+                            mem32[rec + NetRxSlot.in_use] = t0:32
+                            t0 = 0
+                            mem32[rec + NetRxSlot.owner_proc] = t0:32
+                        end
+                    end
+                    i += 1
+                end
+
+                // 2. Unpin/quarantine/orphan DmaBufs owned by this dying process
                 i = 1
                 while i <u MAX_DMABUFS do
                     rec = i
@@ -1862,9 +1885,38 @@ end
                     addr @t0, dmabufs_pool
                     rec += t0
                     t0:32 = mem32[rec + DmaBufRec.in_use]
-                    if t0:32 ~= 0 then
+                    if t0:32 == 1 then
                         t0:32 = mem32[rec + DmaBufRec.owner_proc]
                         if t0:32 == pidx:32 then
+                            // Check if any orphaned NetRxSlot still holds an in-flight descriptor into DmaBuf i!
+                            a0 = 0
+                            a1 = 0
+                            while a0 <u MAX_NET_RX_SLOTS do
+                                t0 = a0
+                                t0 <<= 5
+                                addr @t1, net_rx_slots
+                                t0 += t1
+                                t1:32 = mem32[t0 + NetRxSlot.in_use]
+                                if t1:32 == 2 then
+                                    addr @t1, net_rx_dma
+                                    t1:32 = mem32[t1 + a0 * 4]
+                                    if t1:32 == i:32 then
+                                        a1 = 1
+                                        break
+                                    end
+                                end
+                                a0 += 1
+                            end
+                            if a1 ~= 0 then
+                                // Keep pinned & mark DmaBuf orphaned (in_use=2); dev_poll_all unpins when last RX returns!
+                                t0 = 2
+                                mem32[rec + DmaBufRec.in_use] = t0:32
+                                t0 = 0
+                                mem32[rec + DmaBufRec.owner_proc] = t0:32
+                                i += 1
+                                continue
+                            end
+
                             t0:32 = mem32[rec + DmaBufRec.pinned]
                             if t0:32 ~= 0 then
                                 t0:32 = mem32[rec + DmaBufRec.dev_idx]
@@ -1897,6 +1949,7 @@ end
                                     end
                                     t0 = 0
                                     mem32[rec + DmaBufRec.pinned] = t0:32
+                                    mem32[rec + DmaBufRec.owner_proc] = t0:32
                                 else
                                     // Normal or slow quiesce (if mode==1, spin briefly to emulate reset drain, then unpin!)
                                     if t1:32 == 1 then
@@ -1916,27 +1969,14 @@ end
                                     end
                                     t0 = 0
                                     mem32[rec + DmaBufRec.pinned] = t0:32
+                                    mem32[rec + DmaBufRec.owner_proc] = t0:32
                                     mem32[rec + DmaBufRec.in_use] = t0:32
                                 end
+                            else
+                                t0 = 0
+                                mem32[rec + DmaBufRec.owner_proc] = t0:32
+                                mem32[rec + DmaBufRec.in_use] = t0:32
                             end
-                        end
-                    end
-                    i += 1
-                end
-
-                // Clear any pending VirtIO-Net RX slots owned by this dying process (clean netd crash-restart!)
-                i = 0
-                while i <u MAX_NET_RX_SLOTS do
-                    rec = i
-                    rec <<= 5
-                    addr @t0, net_rx_slots
-                    rec += t0
-                    t0:32 = mem32[rec + NetRxSlot.in_use]
-                    if t0:32 ~= 0 then
-                        t0:32 = mem32[rec + NetRxSlot.owner_proc]
-                        if t0:32 == pidx:32 then
-                            t0 = 0
-                            mem32[rec + NetRxSlot.in_use] = t0:32
                         end
                     end
                     i += 1
@@ -2032,10 +2072,65 @@ end
                     t0 += t1
                     t1:32 = mem32[t0 + NetRxSlot.in_use]
                     if t1:32 ~= 0 then
-                        t1:32 = mem32[t0 + NetRxSlot.head_desc]
-                        if t1:32 == uid:32 then
+                        a2:32 = mem32[t0 + NetRxSlot.head_desc]
+                        if a2:32 == uid:32 then
+                            a2 := t1                    // save state (1=live, 2=orphaned)
                             t1 = 0
                             mem32[t0 + NetRxSlot.in_use] = t1:32
+                            if a2:32 == 2 then
+                                // Orphaned RX descriptor finally returned by NIC: unpin DmaBuf if last ref!
+                                addr @t1, net_rx_dma
+                                uid:32 = mem32[t1 + a0 * 4]
+                                mem32[t1 + a0 * 4] = t0:32  // clear (overwrite below to 0)
+                                t0 = 0
+                                mem32[t1 + a0 * 4] = t0:32
+                                if uid ~= 0 then
+                                    a1 = 0
+                                    a2 = 0
+                                    while a1 <u MAX_NET_RX_SLOTS do
+                                        t0 = a1
+                                        t0 <<= 5
+                                        addr @t1, net_rx_slots
+                                        t0 += t1
+                                        t1:32 = mem32[t0 + NetRxSlot.in_use]
+                                        if t1:32 == 2 then
+                                            addr @t1, net_rx_dma
+                                            t1:32 = mem32[t1 + a1 * 4]
+                                            if t1:32 == uid:32 then
+                                                a2 = 1
+                                                break
+                                            end
+                                        end
+                                        a1 += 1
+                                    end
+                                    if a2 == 0 then
+                                        t0 = uid
+                                        t0 <<= 6
+                                        addr @t1, dmabufs_pool
+                                        t0 += t1
+                                        a1:32 = mem32[t0 + DmaBufRec.in_use]
+                                        if a1:32 == 2 then
+                                            ulen:32 = mem32[t0 + DmaBufRec.num_pages]
+                                            uid := t0   // DmaBufRec*
+                                            a2 = 0
+                                            while a2 <u ulen do
+                                                t0 = mem64[uid + DmaBufRec.pages_pa_va]
+                                                t1 = mem64[uid + DmaBufRec.start_page]
+                                                t1 += a2
+                                                a0 = mem64[t0 + t1 * 8]
+                                                mem64[stack + frame.pt_s] = a2
+                                                invoke pmm.pmm_unpin_frame
+                                                a2 = mem64[stack + frame.pt_s]
+                                                a2 += 1
+                                            end
+                                            t1 = 0
+                                            mem32[uid + DmaBufRec.pinned] = t1:32
+                                            mem32[uid + DmaBufRec.in_use] = t1:32
+                                        end
+                                    end
+                                end
+                                break
+                            end
                             a1:32 = mem32[t0 + NetRxSlot.port_idx]
                             mem64[stack + frame.pt_s] = a1
                             // Build 64B PORT_EV_COMPLETE with payload len = max(0, ulen - 12)!
@@ -8146,6 +8241,8 @@ end
                     if t1:32 == 0 then
                         t1 = 1
                         mem32[t0 + NetRxSlot.in_use] = t1:32
+                        addr @t1, net_rx_dma
+                        mem32[t1 + a0 * 4] = dma_i:32
                         t1 = mem64[stack + frame.pidx_s]
                         mem32[t0 + NetRxSlot.owner_proc] = t1:32
                         mem32[t0 + NetRxSlot.port_idx] = pt_i:32
