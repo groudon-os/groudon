@@ -314,8 +314,9 @@ test-live-llm: check direct initrd
 test-gfs: check direct initrd
 	$(PYTHON) tools/ci/test_gfs_e2e.py
 
-test-tls: check
+test-tls: check direct initrd
 	$(PYTHON) tools/ci/test_tls_host.py
+	$(PYTHON) tools/ci/test_https_e2e.py
 
 run: direct initrd
 	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4; fi

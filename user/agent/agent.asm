@@ -42,7 +42,7 @@ NET_ST_READ    = 4
 NET_ST_TLS_HS  = 5
 
 HTTP_IDLE_TIMEOUT_MS = 30000
-BUILD_UNIX_EPOCH     = 1765000000
+BUILD_UNIX_EPOCH     = 1796600000
 
 region rodata, alloc, align=16
     emit tlss.rodata

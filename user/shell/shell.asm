@@ -110,6 +110,7 @@ region rodata, alloc, align=8
     str_cfg_http1:  byte "{\"mode\":\"http\",\"url\":\"", 0
     str_cfg_http2:  byte "\",\"model\":\"", 0
     str_cfg_http3:  byte "\",\"key\":\"", 0
+    str_cfg_sni:    byte "\",\"sni\":\"", 0
     str_cfg_mock:   byte "{\"mode\":\"mock\"}", 0
     str_ai_redact:  byte "ai config <redacted>", 0
     emit klua.rodata
@@ -3262,12 +3263,37 @@ region text, exec, align=16
                         tok_len = r1
                         addr @a0, agent_tx_buf
                         a1 := wpos
-                        movi @a2, 4094
+                        movi @a2, 4000
                         a3 := ap
                         a3 += pos
                         a4 := tok_len
                         invoke buf_append_json_esc
                         wpos = r0
+
+                        // Token 4: [sni] (optional DNS SNI for HTTPS verification)
+                        a0 := ap
+                        a1 := alen
+                        a2 := pos
+                        a2 += tok_len
+                        invoke next_token
+                        if r1 ~= 0 then
+                            pos = r0
+                            tok_len = r1
+                            addr @a0, agent_tx_buf
+                            a1 := wpos
+                            movi @a2, 4000
+                            addr @a3, str_cfg_sni
+                            invoke buf_append_cstr
+                            wpos = r0
+                            addr @a0, agent_tx_buf
+                            a1 := wpos
+                            movi @a2, 4094
+                            a3 := ap
+                            a3 += pos
+                            a4 := tok_len
+                            invoke buf_append_json_esc
+                            wpos = r0
+                        end
                     end
 
                     addr @a0, agent_tx_buf
