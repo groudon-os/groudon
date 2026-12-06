@@ -363,6 +363,9 @@ test-fbterm: check direct uefi initrd
 test-input: check direct uefi initrd
 	$(PYTHON) tools/ci/test_input_e2e.py
 
+test-reclaim: check direct initrd
+	$(PYTHON) tools/ci/test_reclaim_e2e.py
+
 run: direct initrd
 	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4; fi
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M \

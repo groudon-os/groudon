@@ -32,12 +32,22 @@ if_arch x86
     CORE_TLB_VEC      = tt.VEC_TLB_SHOOTDOWN_X64
     CORE_RESCHED_VEC  = tt.VEC_RESCHED_X64
     CORE_PROCHALT_VEC = tt.VEC_PROC_HALT_X64
+    CORE_USER_L4_END  = 256
+    CORE_HUGE_MASK    = 0x80
+    CORE_HUGE_VAL     = 0x80
 elseif_arch aarch64
     CORE_GEX_ARCH     = gex_abi.GEX_ARCH_ARM64
     CORE_TLB_VEC      = tt.SGI_TLB_SHOOTDOWN_A64
     CORE_RESCHED_VEC  = tt.SGI_RESCHED_A64
     CORE_PROCHALT_VEC = tt.SGI_PROC_HALT_A64
+    CORE_USER_L4_END  = 512
+    CORE_HUGE_MASK    = 2
+    CORE_HUGE_VAL     = 0
 end
+
+CORE_PT_ADDR_MASK  = 0x0000fffffffff000
+REAP_MAX_SPACES    = 4
+REAP_MAX_VMOS      = 16
 
 USER_PIC_BASE      = 0x0000000000400000
 USER_STACK_TOP     = 0x0000000020000000
@@ -83,6 +93,12 @@ region bss, nobits, align=16
     core_pid1_exit:     reserve u64
     dev_cb_ptr:         reserve u64
     dev_teardown_mask:  reserve u64
+    dev_teardown_inprog: reserve u64
+    core_reap_busy:     reserve u64
+    reap_sp_idx:        reserve u32[REAP_MAX_SPACES]
+    reap_sp_asid:       reserve u32[REAP_MAX_SPACES]
+    reap_sp_root:       reserve u64[REAP_MAX_SPACES]
+    reap_vm_idx:        reserve u32[REAP_MAX_VMOS]
 
     cpu_idle_tid:       reserve u32[CORE_MAX_CPUS]
     cpu_cur_tid:        reserve u32[CORE_MAX_CPUS]
@@ -3078,7 +3094,7 @@ end
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 160
+        stack_max 544
         stack_net 0
     end
     core_sys_job_create:
@@ -3091,6 +3107,7 @@ end
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
                 ph = in_ph
                 out_h = 0
+                invoke core_drain_dev_teardowns
                 invoke core_cur_proc_idx
                 pidx := r0
 
@@ -4158,6 +4175,9 @@ end
                 t0 = 0
                 mem64[stack + frame.out_h] = t0
                 mem64[stack + frame.grants_n] = t0
+
+                // Reclaim any dead Procs/Threads/VmSpaces/VmObjs before checking pool quota!
+                invoke core_drain_dev_teardowns
 
                 invoke core_cur_proc_idx
                 caller_p := r0
@@ -9271,7 +9291,717 @@ end
             ret
         end
 
-    // core_drain_dev_teardowns(cpu) — invoke L4 teardown for every pending bit in dev_teardown_mask
+    // core_destroy_user_root(arg0=root_pa, cpu) — Frees all private user PT pages bottom-up (NEVER touches kernel upper half!)
+    align 4
+    contract core_destroy_user_root
+        inputs    abi.arg0, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 256
+        stack_net 0
+    end
+    core_destroy_user_root:
+        do
+            let in_root @ abi.arg0
+            let rpa @ abi.s0, i4 @ abi.s1, l3 @ abi.s2, i3 @ abi.s3, l2 @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
+
+            if in_root == 0 then
+                ret
+            end
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(i2: u64), align 16
+                rpa = in_root
+                i4 = 0
+                while i4 <u CORE_USER_L4_END do
+                    movi @t0, typ.GROUDON_HHDM_BASE
+                    t0 += rpa
+                    t1 = mem64[t0 + i4 * 8]
+                    t0 = t1
+                    t0 &= 1
+                    if t0 ~= 0 then
+                        movi @t0, CORE_PT_ADDR_MASK
+                        l3 = t1
+                        l3 &= t0
+                        i3 = 0
+                        while i3 <u 512 do
+                            movi @t0, typ.GROUDON_HHDM_BASE
+                            t0 += l3
+                            t1 = mem64[t0 + i3 * 8]
+                            t0 = t1
+                            t0 &= 1
+                            if t0 ~= 0 then
+                                movi @t0, CORE_PT_ADDR_MASK
+                                l2 = t1
+                                l2 &= t0
+                                t0 = 0
+                                mem64[stack + frame.i2] = t0
+                                while t0 <u 512 do
+                                    movi @a0, typ.GROUDON_HHDM_BASE
+                                    a0 += l2
+                                    t1 = mem64[a0 + t0 * 8]
+                                    a0 = t1
+                                    a0 &= 1
+                                    if a0 ~= 0 then
+                                        a0 = t1
+                                        a0 &= CORE_HUGE_MASK
+                                        if a0 ~= CORE_HUGE_VAL then
+                                            movi @a0, CORE_PT_ADDR_MASK
+                                            a0 &= t1
+                                            a1 = 0
+                                            invoke pmm.pmm_free_order
+                                        end
+                                    end
+                                    t0 = mem64[stack + frame.i2]
+                                    t0 += 1
+                                    mem64[stack + frame.i2] = t0
+                                end
+                                a0 := l2
+                                a1 = 0
+                                invoke pmm.pmm_free_order
+                            end
+                            i3 += 1
+                        end
+                        a0 := l3
+                        a1 = 0
+                        invoke pmm.pmm_free_order
+                    end
+                    i4 += 1
+                end
+                a0 := rpa
+                a1 = 0
+                invoke pmm.pmm_free_order
+            end
+            ret
+        end
+
+    // core_reap_step(cpu) — Single-instance two-phase SMP deferred reaper (NO spinlocks held by caller!)
+    // Safely recycles ThreadObj (keeping bound kstacks), ProcObj (preserving FaultRecord while ref_count>0),
+    // VmSpace (after idle root detach & ASID flush), VmObj (HHDM unseal + batched global TLB shootdown + PMM free),
+    // and JobObj (iterative parent cascade once ref_count==0 && mem_committed==0 && runnable_cnt==0).
+    align 4
+    contract core_reap_step
+        inputs    cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 352
+        stack_net 0
+    end
+    core_reap_step:
+        do
+            let i @ abi.s0, j @ abi.s1, saved @ abi.s2, sp_n @ abi.s3, vm_n @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(need_sd: u64, sub_sv: u64, p_ptr: u64), align 16
+                // Non-blocking single-instance gate (guards BSS batch arrays & prevents redundant SMP work)
+                addr @a0, core_reap_busy
+                a1 = 1
+                invoke atom.atomic_xchg_u64
+                if r0 ~= 0 then
+                    goto .busy_ret
+                end
+                sp_n = 0
+                vm_n = 0
+                t0 = 0
+                mem64[stack + frame.need_sd] = t0
+
+                // ==== PHASE 1: Scan & detach under core_lock(1) ====
+                addr @a0, core_lock
+                a1 = lt.LOCK_RANK_JOB
+                invoke lck.lock_take
+                saved := r0
+
+                // 1A. Reap THREAD_DEAD threads under sched_lock (proves core_sched_finish_switch completed!)
+                addr @a0, sched_lock
+                a1 = lt.LOCK_RANK_RUNQUEUE
+                invoke lck.lock_take
+                mem64[stack + frame.sub_sv] = r0
+
+                addr @t0, core_online_cpus
+                i = mem64[t0]                           // skip idle slots 0..online_cpus-1
+                while i <u st.MAX_THREADS do
+                    t0 = i
+                    movi @t1, st.ThreadObj.SIZE
+                    t0 *= t1
+                    addr @t1, threads_pool
+                    t0 += t1
+                    a0:32 = mem32[t0 + st.ThreadObj.in_use]
+                    if a0:32 ~= 0 then
+                        a0:32 = mem32[t0 + st.ThreadObj.state]
+                        if a0:32 == st.THREAD_DEAD then
+                            a0:32 = mem32[t0 + st.ThreadObj.on_cpu]
+                            if a0:32 == 0 then
+                                // Verify no CPU still lists tid as cpu_cur_tid[*]
+                                a1 = 0
+                                a2 = 0
+                                addr @t1, core_online_cpus
+                                a3 = mem64[t1]
+                                while a1 <u a3 do
+                                    addr @t1, cpu_cur_tid
+                                    t1:32 = mem32[t1 + a1 * 4]
+                                    if t1:32 == i:32 then
+                                        a2 = 1
+                                        break
+                                    end
+                                    a1 += 1
+                                end
+                                if a2 == 0 then
+                                    a1:32 = mem32[t0 + st.ThreadObj.proc_idx]
+                                    j = a1
+                                    movi @t1, st.ProcObj.SIZE
+                                    j *= t1
+                                    addr @t1, procs_pool
+                                    j += t1
+                                    a2:32 = mem32[j + st.ProcObj.state]
+                                    if a2:32 ~= st.PROC_SUSPENDED then
+                                        a2:32 = mem32[j + st.ProcObj.live_threads]
+                                        if a2:32 ~= 0 then
+                                            a2:32 -= 1
+                                            mem32[j + st.ProcObj.live_threads] = a2:32
+                                        end
+                                        // Recycle ThreadObj slot while preserving permanently bound kstack_top & kstack_slot!
+                                        t1 = 0
+                                        mem32[t0 + st.ThreadObj.in_use] = t1:32
+                                        mem32[t0 + st.ThreadObj.state] = t1:32
+                                        mem32[t0 + st.ThreadObj.proc_idx] = t1:32
+                                        mem32[t0 + st.ThreadObj.job_idx] = t1:32
+                                        mem64[t0 + st.ThreadObj.wake_deadline] = t1
+                                        mem64[t0 + st.ThreadObj.futex_vmo_id] = t1
+                                        mem64[t0 + st.ThreadObj.futex_space_id] = t1
+                                        mem32[t0 + st.ThreadObj.port_wait_idx] = t1:32
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    i += 1
+                end
+
+                addr @a0, sched_lock
+                a1 = mem64[stack + frame.sub_sv]
+                a2 = lt.LOCK_RANK_RUNQUEUE
+                invoke lck.lock_release
+
+                // 1B & 1C. Detach execution resources & reclaim terminal ProcObjs (NEVER PID 1!)
+                i = 2
+                while i <u st.MAX_PROCS do
+                    t0 = i
+                    movi @t1, st.ProcObj.SIZE
+                    t0 *= t1
+                    addr @t1, procs_pool
+                    t0 += t1
+                    mem64[stack + frame.p_ptr] = t0
+                    a0:32 = mem32[t0 + st.ProcObj.state]
+                    if a0:32 == st.PROC_EXITED then
+                        goto .chk_proc
+                    elseif a0:32 == st.PROC_FAULTED then
+                        goto .chk_proc
+                    end
+                    goto .next_proc
+
+                .chk_proc:
+                    // Ensure no pending or in-progress L4 device teardown for pidx `i`!
+                    a1 = 1
+                    if_arch x86
+                        mov ecx, @i:32
+                        shl @a1, cl
+                    elseif_arch aarch64
+                        lsl @a1, @a1, @i
+                    end
+                    addr @t1, dev_teardown_mask
+                    a0 = mem64[t1]
+                    addr @t1, dev_teardown_inprog
+                    t1 = mem64[t1]
+                    a0 |= t1
+                    a0 &= a1
+                    if a0 ~= 0 then
+                        goto .next_proc
+                    end
+
+                    // 1B: Detach VmSpace & drop alive ref once ZERO threads remain for pidx `i`
+                    a0:32 = mem32[t0 + st.ProcObj.pad0]
+                    if a0:32 == 0 then
+                        j = 0
+                        a2 = 0
+                        while j <u st.MAX_THREADS do
+                            t1 = j
+                            movi @a3, st.ThreadObj.SIZE
+                            t1 *= a3
+                            addr @a3, threads_pool
+                            t1 += a3
+                            a3:32 = mem32[t1 + st.ThreadObj.in_use]
+                            if a3:32 ~= 0 then
+                                a3:32 = mem32[t1 + st.ThreadObj.proc_idx]
+                                if a3:32 == i:32 then
+                                    a2 = 1
+                                    break
+                                end
+                            end
+                            j += 1
+                        end
+                        if a2 ~= 0 then
+                            goto .next_proc
+                        end
+                        // All threads of pidx `i` are completely reaped & off-CPU!
+                        t0 = mem64[stack + frame.p_ptr]
+                        a0 = 1
+                        mem32[t0 + st.ProcObj.pad0] = a0:32
+                        a1:32 = mem32[t0 + st.ProcObj.vmspace_idx]
+                        a0 = 0
+                        mem32[t0 + st.ProcObj.vmspace_idx] = a0:32
+                        if a1:32 <u st.MAX_VMSPACES then
+                            t1 = a1
+                            t1 <<= 6
+                            addr @a2, vmspaces_pool
+                            t1 += a2
+                            a2:32 = mem32[t1 + st.VmSpaceRec.ref_count]
+                            if a2:32 ~= 0 then
+                                a2:32 -= 1
+                                mem32[t1 + st.VmSpaceRec.ref_count] = a2:32
+                            end
+                        end
+                        // Drop ProcObj's alive execution ref (if overseer holds k_proc_h, FaultRecord stays readable!)
+                        a2:32 = mem32[t0 + st.ProcObj.ref_count]
+                        if a2:32 ~= 0 then
+                            a2:32 -= 1
+                            mem32[t0 + st.ProcObj.ref_count] = a2:32
+                        end
+                    end
+
+                    // 1C: Reclaim ProcObj slot ONLY once exec detached (pad0==1) AND ref_count == 0!
+                    t0 = mem64[stack + frame.p_ptr]
+                    a0:32 = mem32[t0 + st.ProcObj.ref_count]
+                    if a0:32 == 0 then
+                        // Clear any PortBindRec targeting (OBJ_PROC, i) under ipc_lock(5)!
+                        addr @a0, ipc_lock
+                        a1 = lt.LOCK_RANK_PORT
+                        invoke lck.lock_take
+                        mem64[stack + frame.sub_sv] = r0
+                        j = 0
+                        while j <u ipc.MAX_PORT_BINDS do
+                            t1 = j
+                            movi @a2, ipc.PortBindRec.SIZE
+                            t1 *= a2
+                            addr @a2, binds_pool
+                            t1 += a2
+                            a2:32 = mem32[t1 + ipc.PortBindRec.in_use]
+                            if a2:32 ~= 0 then
+                                a2 = mem16[t1 + ipc.PortBindRec.target_kind]
+                                if a2 == typ.OBJ_PROC then
+                                    a2 = mem16[t1 + ipc.PortBindRec.target_idx]
+                                    if a2 == i then
+                                        a3:32 = mem32[t1 + ipc.PortBindRec.enqueued]
+                                        if a3:32 == 0 then
+                                            // Refund idle bind's reserved CQ credit!
+                                            a2:32 = mem32[t1 + ipc.PortBindRec.port_idx]
+                                            a2 <<= 6
+                                            addr @a3, ports_pool
+                                            a2 += a3
+                                            a3:32 = mem32[a2 + ipc.PortObj.cq_reserved]
+                                            if a3:32 ~= 0 then
+                                                a3:32 -= 1
+                                                mem32[a2 + ipc.PortObj.cq_reserved] = a3:32
+                                            end
+                                        end
+                                        a2 = 0
+                                        mem32[t1 + ipc.PortBindRec.in_use] = a2:32
+                                    end
+                                end
+                            end
+                            j += 1
+                        end
+                        addr @a0, ipc_lock
+                        a1 = mem64[stack + frame.sub_sv]
+                        a2 = lt.LOCK_RANK_PORT
+                        invoke lck.lock_release
+
+                        // Drop ProcObj's Job ref and mark ProcObj slot PROC_UNUSED!
+                        t0 = mem64[stack + frame.p_ptr]
+                        a1:32 = mem32[t0 + st.ProcObj.job_idx]
+                        if a1:32 <u st.MAX_JOBS then
+                            t1 = a1
+                            movi @a2, st.JobObj.SIZE
+                            t1 *= a2
+                            addr @a2, jobs_pool
+                            t1 += a2
+                            a2:32 = mem32[t1 + st.JobObj.ref_count]
+                            if a2:32 ~= 0 then
+                                a2:32 -= 1
+                                mem32[t1 + st.JobObj.ref_count] = a2:32
+                            end
+                        end
+                        a0 = 0
+                        mem32[t0 + st.ProcObj.state] = a0:32
+                        mem64[t0 + st.ProcObj.id] = a0
+                        mem32[t0 + st.ProcObj.pad0] = a0:32
+                        mem32[t0 + st.ProcObj.fault_latched] = a0:32
+                        mem32[t0 + st.ProcObj.job_idx] = a0:32
+                    end
+
+                .next_proc:
+                    i += 1
+                end
+
+                // 1D. Collect dead VmSpaces (in_use==1 && ref_count==0), detaching VMAs & dropping VmObj refs!
+                i = 0
+                while i <u st.MAX_VMSPACES do
+                    if sp_n >=u REAP_MAX_SPACES then
+                        break
+                    end
+                    t0 = i
+                    t0 <<= 6
+                    addr @t1, vmspaces_pool
+                    t0 += t1
+                    a0:32 = mem32[t0 + st.VmSpaceRec.in_use]
+                    if a0:32 == 1 then
+                        a0:32 = mem32[t0 + st.VmSpaceRec.ref_count]
+                        if a0:32 == 0 then
+                            a0 = 2                      // reaping
+                            mem32[t0 + st.VmSpaceRec.in_use] = a0:32
+                            a1:32 = mem32[t0 + st.VmSpaceRec.vma_count]
+                            a0 = 0
+                            mem32[t0 + st.VmSpaceRec.vma_count] = a0:32
+                            mem64[stack + frame.p_ptr] = t0
+
+                            // Drop every VMA's VmObj map_count, write_maps & ref_count!
+                            j = 0
+                            while j <u a1 do
+                                t0 = i
+                                movi @t1, st.MAX_VMAS_PER_SPACE * st.VmaNode.SIZE
+                                t0 *= t1
+                                addr @t1, vmas_pool
+                                t0 += t1
+                                a2 = j
+                                movi @t1, st.VmaNode.SIZE
+                                a2 *= t1
+                                t0 += a2
+                                a2:32 = mem32[t0 + st.VmaNode.vmo_idx]
+                                movi @t1, 0xffffffff
+                                if a2:32 ~= t1:32 then
+                                    if a2:32 <u st.MAX_VMOBJS then
+                                        t1 = a2
+                                        t1 <<= 6
+                                        addr @a3, vmobjs_pool
+                                        t1 += a3
+                                        a3:32 = mem32[t1 + st.VmObjRec.map_count]
+                                        if a3:32 ~= 0 then
+                                            a3:32 -= 1
+                                            mem32[t1 + st.VmObjRec.map_count] = a3:32
+                                        end
+                                        a3:32 = mem32[t0 + st.VmaNode.prot]
+                                        a3 &= mm.VM_PROT_WRITE
+                                        if a3 ~= 0 then
+                                            a3:32 = mem32[t1 + st.VmObjRec.write_maps]
+                                            if a3:32 ~= 0 then
+                                                a3:32 -= 1
+                                                mem32[t1 + st.VmObjRec.write_maps] = a3:32
+                                            end
+                                        end
+                                        a3:32 = mem32[t1 + st.VmObjRec.ref_count]
+                                        if a3:32 ~= 0 then
+                                            a3:32 -= 1
+                                            mem32[t1 + st.VmObjRec.ref_count] = a3:32
+                                        end
+                                    end
+                                end
+                                j += 1
+                            end
+
+                            // Stash for Phase 2 off-lock ASID flush + PT reclamation
+                            t0 = mem64[stack + frame.p_ptr]
+                            addr @t1, reap_sp_idx
+                            mem32[t1 + sp_n * 4] = i:32
+                            a0:32 = mem32[t0 + st.VmSpaceRec.asid]
+                            addr @t1, reap_sp_asid
+                            mem32[t1 + sp_n * 4] = a0:32
+                            a0 = mem64[t0 + st.VmSpaceRec.root_pa]
+                            addr @t1, reap_sp_root
+                            mem64[t1 + sp_n * 8] = a0
+                            sp_n += 1
+                        end
+                    end
+                    i += 1
+                end
+
+                // 1E. Collect dead VmObjs (in_use==1 && ref_count==0 && map_count==0 && !RING_PINNED)!
+                i = 0
+                while i <u st.MAX_VMOBJS do
+                    if vm_n >=u REAP_MAX_VMOS then
+                        break
+                    end
+                    t0 = i
+                    t0 <<= 6
+                    addr @t1, vmobjs_pool
+                    t0 += t1
+                    a0:32 = mem32[t0 + st.VmObjRec.in_use]
+                    if a0:32 == 1 then
+                        a0:32 = mem32[t0 + st.VmObjRec.ref_count]
+                        if a0:32 == 0 then
+                            a0:32 = mem32[t0 + st.VmObjRec.map_count]
+                            if a0:32 == 0 then
+                                a0 = mem16[t0 + st.VmObjRec.flags]
+                                a1 = a0
+                                a1 &= mm.VMO_F_RING_PINNED
+                                if a1 == 0 then
+                                    a1 = 2              // reaping
+                                    mem32[t0 + st.VmObjRec.in_use] = a1:32
+                                    mem64[stack + frame.p_ptr] = t0
+                                    // If VMO_F_SEALED_EXEC: restore HHDM RW+NX BEFORE global shootdown + PMM free!
+                                    a1 = a0
+                                    a1 &= mm.VMO_F_SEALED_EXEC
+                                    if a1 ~= 0 then
+                                        j = 0
+                                        a2 = mem64[t0 + st.VmObjRec.page_count]
+                                        while j <u a2 do
+                                            t0 = mem64[stack + frame.p_ptr]
+                                            t1 = mem64[t0 + st.VmObjRec.pages_pa_va]
+                                            a0 = mem64[t1 + j * 8]
+                                            a1 = 0      // restore RW+NX!
+                                            invoke vmm.vmm_hhdm_set_ro
+                                            t0 = mem64[stack + frame.p_ptr]
+                                            a2 = mem64[t0 + st.VmObjRec.page_count]
+                                            j += 1
+                                        end
+                                        t1 = 1
+                                        mem64[stack + frame.need_sd] = t1
+                                    end
+                                    addr @t1, reap_vm_idx
+                                    mem32[t1 + vm_n * 4] = i:32
+                                    vm_n += 1
+                                end
+                            end
+                        end
+                    end
+                    i += 1
+                end
+
+                // 1F. Reap dead JobObjs (leaf-first iterative cascade, never Root Job 0!)
+                j = 0
+                while j <u 4 do
+                    i = 1
+                    while i <u st.MAX_JOBS do
+                        t0 = i
+                        movi @t1, st.JobObj.SIZE
+                        t0 *= t1
+                        addr @t1, jobs_pool
+                        t0 += t1
+                        a0:32 = mem32[t0 + st.JobObj.in_use]
+                        if a0:32 ~= 0 then
+                            a0:32 = mem32[t0 + st.JobObj.ref_count]
+                            if a0:32 == 0 then
+                                a0 = mem64[t0 + st.JobObj.mem_committed]
+                                if a0 == 0 then
+                                    a0:32 = mem32[t0 + st.JobObj.runnable_cnt]
+                                    if a0:32 == 0 then
+                                        a1:32 = mem32[t0 + st.JobObj.parent_idx]
+                                        if a1:32 <u st.MAX_JOBS then
+                                            t1 = a1
+                                            movi @a2, st.JobObj.SIZE
+                                            t1 *= a2
+                                            addr @a2, jobs_pool
+                                            t1 += a2
+                                            a2:32 = mem32[t1 + st.JobObj.ref_count]
+                                            if a2:32 ~= 0 then
+                                                a2:32 -= 1
+                                                mem32[t1 + st.JobObj.ref_count] = a2:32
+                                            end
+                                        end
+                                        a0 = 0
+                                        mem32[t0 + st.JobObj.in_use] = a0:32
+                                        mem64[t0 + st.JobObj.id] = a0
+                                        mem32[t0 + st.JobObj.parent_idx] = a0:32
+                                    end
+                                end
+                            end
+                        end
+                        i += 1
+                    end
+                    j += 1
+                end
+
+                addr @a0, core_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_JOB
+                invoke lck.lock_release
+
+                // ==== PHASE 2: Off-lock batched TLB shootdown + PT & PMM page freeing ====
+                t0 = mem64[stack + frame.need_sd]
+                if t0 ~= 0 then
+                    invoke core_tlb_shootdown_all
+                end
+
+                i = 0
+                while i <u sp_n do
+                    addr @t0, reap_sp_asid
+                    a0:32 = mem32[t0 + i * 4]
+                    invoke tlb.tlb_flush_user_asid
+                    addr @t0, reap_sp_root
+                    a0 = mem64[t0 + i * 8]
+                    invoke core_destroy_user_root
+                    i += 1
+                end
+
+                i = 0
+                while i <u vm_n do
+                    addr @t0, reap_vm_idx
+                    t0:32 = mem32[t0 + i * 4]
+                    t0 <<= 6
+                    addr @t1, vmobjs_pool
+                    t0 += t1
+                    mem64[stack + frame.p_ptr] = t0
+                    a2 = mem64[t0 + st.VmObjRec.page_count]
+                    j = 0
+                    while j <u a2 do
+                        t0 = mem64[stack + frame.p_ptr]
+                        t1 = mem64[t0 + st.VmObjRec.pages_pa_va]
+                        a0 = mem64[t1 + j * 8]
+                        a1 = 0
+                        invoke pmm.pmm_free_order       // safely skips pinned/quarantined frames!
+                        t0 = mem64[stack + frame.p_ptr]
+                        a2 = mem64[t0 + st.VmObjRec.page_count]
+                        j += 1
+                    end
+                    t0 = mem64[stack + frame.p_ptr]
+                    a0 = mem64[t0 + st.VmObjRec.pages_pa_va]
+                    movi @t1, typ.GROUDON_HHDM_BASE
+                    a0 -= t1
+                    a2 = mem64[t0 + st.VmObjRec.page_count]
+                    if a2 >u 512 then
+                        a1 = 1
+                    else
+                        a1 = 0
+                    end
+                    invoke pmm.pmm_free_order
+                    i += 1
+                end
+
+                // ==== PHASE 3: Finalize slots, uncharge Jobs & run final Job cascade ====
+                t0 = sp_n
+                t0 |= vm_n
+                if t0 ~= 0 then
+                    addr @a0, core_lock
+                    a1 = lt.LOCK_RANK_JOB
+                    invoke lck.lock_take
+                    saved := r0
+
+                    i = 0
+                    while i <u sp_n do
+                        addr @t0, reap_sp_idx
+                        t0:32 = mem32[t0 + i * 4]
+                        t0 <<= 6
+                        addr @t1, vmspaces_pool
+                        t0 += t1
+                        a1:32 = mem32[t0 + st.VmSpaceRec.owner_job_idx]
+                        if a1:32 <u st.MAX_JOBS then
+                            t1 = a1
+                            movi @a2, st.JobObj.SIZE
+                            t1 *= a2
+                            addr @a2, jobs_pool
+                            t1 += a2
+                            a2:32 = mem32[t1 + st.JobObj.ref_count]
+                            if a2:32 ~= 0 then
+                                a2:32 -= 1
+                                mem32[t1 + st.JobObj.ref_count] = a2:32
+                            end
+                        end
+                        a0 = 0
+                        mem32[t0 + st.VmSpaceRec.in_use] = a0:32
+                        mem64[t0 + st.VmSpaceRec.root_pa] = a0
+                        mem64[t0 + st.VmSpaceRec.id] = a0
+                        i += 1
+                    end
+
+                    i = 0
+                    while i <u vm_n do
+                        addr @t0, reap_vm_idx
+                        t0:32 = mem32[t0 + i * 4]
+                        t0 <<= 6
+                        addr @t1, vmobjs_pool
+                        t0 += t1
+                        mem64[stack + frame.p_ptr] = t0
+                        a0:32 = mem32[t0 + st.VmObjRec.owner_job_idx]
+                        a1 = mem64[t0 + st.VmObjRec.size_bytes]
+                        invoke core_job_uncharge_locked
+                        t0 = mem64[stack + frame.p_ptr]
+                        a1:32 = mem32[t0 + st.VmObjRec.owner_job_idx]
+                        if a1:32 <u st.MAX_JOBS then
+                            t1 = a1
+                            movi @a2, st.JobObj.SIZE
+                            t1 *= a2
+                            addr @a2, jobs_pool
+                            t1 += a2
+                            a2:32 = mem32[t1 + st.JobObj.ref_count]
+                            if a2:32 ~= 0 then
+                                a2:32 -= 1
+                                mem32[t1 + st.JobObj.ref_count] = a2:32
+                            end
+                        end
+                        a0 = 0
+                        mem32[t0 + st.VmObjRec.in_use] = a0:32
+                        mem64[t0 + st.VmObjRec.id] = a0
+                        mem64[t0 + st.VmObjRec.pages_pa_va] = a0
+                        mem16[t0 + st.VmObjRec.flags] = a0
+                        i += 1
+                    end
+
+                    // Final Job cascade now that VmSpaces/VmObjs have uncharged & dropped Job refs!
+                    j = 0
+                    while j <u 4 do
+                        i = 1
+                        while i <u st.MAX_JOBS do
+                            t0 = i
+                            movi @t1, st.JobObj.SIZE
+                            t0 *= t1
+                            addr @t1, jobs_pool
+                            t0 += t1
+                            a0:32 = mem32[t0 + st.JobObj.in_use]
+                            if a0:32 ~= 0 then
+                                a0:32 = mem32[t0 + st.JobObj.ref_count]
+                                if a0:32 == 0 then
+                                    a0 = mem64[t0 + st.JobObj.mem_committed]
+                                    if a0 == 0 then
+                                        a0:32 = mem32[t0 + st.JobObj.runnable_cnt]
+                                        if a0:32 == 0 then
+                                            a1:32 = mem32[t0 + st.JobObj.parent_idx]
+                                            if a1:32 <u st.MAX_JOBS then
+                                                t1 = a1
+                                                movi @a2, st.JobObj.SIZE
+                                                t1 *= a2
+                                                addr @a2, jobs_pool
+                                                t1 += a2
+                                                a2:32 = mem32[t1 + st.JobObj.ref_count]
+                                                if a2:32 ~= 0 then
+                                                    a2:32 -= 1
+                                                    mem32[t1 + st.JobObj.ref_count] = a2:32
+                                                end
+                                            end
+                                            a0 = 0
+                                            mem32[t0 + st.JobObj.in_use] = a0:32
+                                            mem64[t0 + st.JobObj.id] = a0
+                                            mem32[t0 + st.JobObj.parent_idx] = a0:32
+                                        end
+                                    end
+                                end
+                            end
+                            i += 1
+                        end
+                        j += 1
+                    end
+
+                    addr @a0, core_lock
+                    a1 := saved
+                    a2 = lt.LOCK_RANK_JOB
+                    invoke lck.lock_release
+                end
+
+                addr @a0, core_reap_busy
+                a1 = 0
+                invoke atom.atomic_store_rel_u64
+            .busy_ret:
+            end
+            ret
+        end
+
+    // core_drain_dev_teardowns(cpu) — atomically claim dev_teardown_mask, invoke L4 teardown, then run deferred reaper!
     align 4
     contract core_drain_dev_teardowns
         inputs    cpu
@@ -9283,13 +10013,16 @@ end
     core_drain_dev_teardowns:
         do
             let mask @ abi.s0, i @ abi.s1
-            let a0 @ abi.arg0, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, align 16
-                addr @t0, dev_teardown_mask
-                mask = mem64[t0]
+                addr @a0, dev_teardown_mask
+                a1 = 0
+                invoke atom.atomic_xchg_u64
+                mask := r0
                 if mask ~= 0 then
-                    t1 = 0
-                    mem64[t0] = t1
+                    addr @a0, dev_teardown_inprog
+                    a1 := mask
+                    invoke atom.atomic_store_rel_u64
                     i = 0
                     while i <u st.MAX_PROCS do
                         t0 = mask
@@ -9301,7 +10034,11 @@ end
                         mask >>= 1
                         i += 1
                     end
+                    addr @a0, dev_teardown_inprog
+                    a1 = 0
+                    invoke atom.atomic_store_rel_u64
                 end
+                invoke core_reap_step
             end
             ret
         end
