@@ -170,13 +170,19 @@ _start:
             a5 := shm
             invoke usys.u_syscall5
 
-            // Inject permanent B5 wedge (mode = 2)!
+            // Confinement (K2): non-PID-1 child MUST be denied DEV_OP_FI_WEDGE (ERR_ACCESS)!
             a0 = sc.SYS_DEV_CONTROL
             a1 := shm
             a2 = devt.DEV_OP_FI_WEDGE
             a3 = 2
             a4 = 0
             invoke usys.u_syscall5
+            t1 = err.ERR_ACCESS
+            if r1 ~= t1 then
+                a0 = sc.SYS_PROC_EXIT
+                a1 = 98
+                invoke usys.u_syscall5
+            end
 
             // Signal overseer "rdy" on Slot 4!
             addr @t0, m5_msg

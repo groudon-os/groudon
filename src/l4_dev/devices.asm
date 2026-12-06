@@ -138,7 +138,7 @@ assert DmaBufRec.SIZE == 64
 // ---- GFS On-Disk Inode (64 bytes; 63 entries fit in 4096 B GfsRootBlock after 64 B hdr) ----
 GFS_MAX_INODES           = 63
 MAX_GFS_TX               = 2
-MAX_GFS_HANDLES          = 32
+MAX_GFS_HANDLES          = 128
 
 struct GfsInode, layout=c
     ino:          u32                       // +0x00 (0 = unused, 1 = root DIR)
@@ -2497,6 +2497,16 @@ end
                 end
                 sidx := r0
 
+                // K2 confinement: GFS admin (0x10..0x13) and fault-injection (0x80+) ops are PID-1-only!
+                if op >=u devt.DEV_OP_GFS_FORMAT then
+                    invoke core.core_cur_proc_job_idx
+                    if r0 ~= 1 then
+                        r0 = 0
+                        r1 = err.ERR_ACCESS
+                        goto .done
+                    end
+                end
+
                 // Pre-resolve VmObj handle BEFORE taking dev_lock(2) (strict lock order: core(1) < dev(2)!)
                 if op == devt.DEV_OP_PRESENT_IMPORT_BACKING then
                     a0 := ca0
@@ -2524,6 +2534,37 @@ end
                 t1 := r0                                // DevRec*
                 mem64[stack + frame.dr_s] = t1
 
+                // K2 device-kind gate: ensure op matches target DevRec.kind!
+                if op == 0 then
+                    t0 = err.ERR_UNSUPPORTED
+                    mem64[stack + frame.res_e] = t0
+                    goto .rel
+                end
+                a0:32 = mem32[t1 + DevRec.kind]
+                a1 = 0
+                if op <=u devt.DEV_OP_PRESENT_IMPORT_BACKING then
+                    a1 = devt.DEV_KIND_DISPLAY
+                elseif op == devt.DEV_OP_INPUT_SNAPSHOT then
+                    a1 = devt.DEV_KIND_INPUT
+                elseif op == devt.DEV_OP_RNG_READ then
+                    a1 = devt.DEV_KIND_RNG
+                elseif op == devt.DEV_OP_NET_MAC then
+                    a1 = devt.DEV_KIND_NET
+                elseif op >=u devt.DEV_OP_GFS_FORMAT then
+                    if op <=u devt.DEV_OP_GFS_UNMOUNT then
+                        a1 = devt.DEV_KIND_BLK
+                    end
+                end
+                if a1 ~= 0 then
+                    if a0 ~= a1 then
+                        t0 = err.ERR_INVAL
+                        mem64[stack + frame.res_e] = t0
+                        goto .rel
+                    end
+                end
+
+                t0 = err.ERR_UNSUPPORTED
+                mem64[stack + frame.res_e] = t0
                 if op == devt.DEV_OP_RNG_READ then
                     // ca0 = out_user_va, ca1 = len (1..64)
                     if ca1 == 0 then
@@ -2570,18 +2611,6 @@ end
                     a0 := t1
                     invoke gfs_format_locked
                     mem64[stack + frame.res_e] = r0
-                elseif op == devt.DEV_OP_GFS_MOUNT then
-                    a0 := t1
-                    a1 = 0                              // fresh mount
-                    invoke gfs_mount_or_remount_locked
-                    mem64[stack + frame.res_v] = r0
-                    mem64[stack + frame.res_e] = r1
-                elseif op == devt.DEV_OP_GFS_REMOUNT then
-                    a0 := t1
-                    a1 = 1                              // remount (B2 crash recovery!)
-                    invoke gfs_mount_or_remount_locked
-                    mem64[stack + frame.res_v] = r0
-                    mem64[stack + frame.res_e] = r1
                 elseif op == devt.DEV_OP_GFS_UNMOUNT then
                     t0 = 0
                     mem32[t1 + DevRec.gfs_mounted] = t0:32
@@ -2598,8 +2627,8 @@ end
                     invoke disp_import_backing_locked
                     mem64[stack + frame.res_v] = r0
                     mem64[stack + frame.res_e] = r1
-                elseif op == devt.DEV_OP_MODESET_TEST then
-                    // ca0 = (width << 32) | height, ca1 = format (1 or 2)
+                elseif op <=u devt.DEV_OP_MODESET_COMMIT then
+                    // MODESET_TEST (1) & MODESET_COMMIT (2): ca0 = (w<<32)|h, ca1 = fmt (1..2)
                     a0 = ca0
                     a0 >>= 32
                     a1 = ca0
@@ -2614,24 +2643,6 @@ end
                         t0 = err.ERR_INVAL
                     elseif ca1 >u 2 then
                         t0 = err.ERR_UNSUPPORTED
-                    end
-                    mem64[stack + frame.res_e] = t0
-                elseif op == devt.DEV_OP_MODESET_COMMIT then
-                    a0 = ca0
-                    a0 >>= 32
-                    a1 = ca0
-                    movi @t0, 0xffffffff
-                    a1 &= t0
-                    if a0 == 0 then
-                        t0 = err.ERR_INVAL
-                    elseif a1 == 0 then
-                        t0 = err.ERR_INVAL
-                    elseif ca1 == 0 then
-                        t0 = err.ERR_INVAL
-                    elseif ca1 >u 2 then
-                        t0 = err.ERR_UNSUPPORTED
-                    else
-                        t0 = err.OK
                     end
                     mem64[stack + frame.res_e] = t0
                 elseif op == devt.DEV_OP_FI_INPUT_SAT then
@@ -2650,9 +2661,15 @@ end
                     mem64[stack + frame.res_v] = r0
                     t0 = err.OK
                     mem64[stack + frame.res_e] = t0
-                else
-                    t0 = err.ERR_UNSUPPORTED
-                    mem64[stack + frame.res_e] = t0
+                elseif op <=u devt.DEV_OP_GFS_REMOUNT then
+                    if op >=u devt.DEV_OP_GFS_MOUNT then
+                        a0 := t1
+                        a1 := op
+                        a1 -= devt.DEV_OP_GFS_MOUNT     // 0=mount, 1=remount
+                        invoke gfs_mount_or_remount_locked
+                        mem64[stack + frame.res_v] = r0
+                        mem64[stack + frame.res_e] = r1
+                    end
                 end
 
             .rel:
@@ -4071,14 +4088,19 @@ end
     contract gfs_alloc_handle_locked
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 0
         stack_net 0
     end
     gfs_alloc_handle_locked:
         do
-            let ino @ abi.arg0, kind @ abi.arg1, rt @ abi.arg2, i @ abi.arg3
+            let ino @ abi.arg0, kind @ abi.arg1, rt @ abi.arg2, i @ abi.arg3, ff @ abi.arg4, kr @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            // K1: single-pass dedup of identical (ino, kind, rights) + first-free tracking
+            kr := rt
+            kr <<= 32
+            kr |= kind
+            ff = 0
             i = 1
             while i <u MAX_GFS_HANDLES do
                 t0 = i
@@ -4087,16 +4109,34 @@ end
                 t0 += t1
                 t1:32 = mem32[t0 + GfsHandleRec.in_use]
                 if t1:32 == 0 then
-                    t1 = 1
-                    mem32[t0 + GfsHandleRec.in_use] = t1:32
-                    mem32[t0 + GfsHandleRec.ino] = ino:32
-                    mem32[t0 + GfsHandleRec.kind] = kind:32
-                    mem32[t0 + GfsHandleRec.rights] = rt:32
-                    r0 := i
-                    r1 = err.OK
-                    ret
+                    if ff == 0 then
+                        ff := i
+                    end
+                else
+                    t1:32 = mem32[t0 + GfsHandleRec.ino]
+                    if t1:32 == ino:32 then
+                        t1 = mem64[t0 + GfsHandleRec.kind]
+                        if t1 == kr then
+                            r0 := i
+                            r1 = err.OK
+                            ret
+                        end
+                    end
                 end
                 i += 1
+            end
+            if ff ~= 0 then
+                t0 = ff
+                t0 <<= 4
+                addr @t1, gfs_handles
+                t0 += t1
+                t1 = 1
+                mem32[t0 + GfsHandleRec.in_use] = t1:32
+                mem32[t0 + GfsHandleRec.ino] = ino:32
+                mem64[t0 + GfsHandleRec.kind] = kr
+                r0 := ff
+                r1 = err.OK
+                ret
             end
             r0 = 0
             r1 = err.ERR_OOM
@@ -5912,26 +5952,7 @@ end
                 a0 = mem64[t0]
                 invoke gfs_page_zero
                 if a2 ~= 0 then
-                    // Pin extent block in gfs_pinned_bm_va so subsequent overwrites never reuse it!
-                    addr @t0, gfs_pinned_bm_va
-                    t0 = mem64[t0]
-                    t1 = a2
-                    t1 >>= 3
-                    t1 += 64
-                    a0 = a2
-                    a0 &= 7
-                    a1 = 1
-                    if_arch x86
-                        mov ecx, @a0:32
-                        shl @a1, cl
-                    elseif_arch aarch64
-                        lsl @a1, @a1, @a0
-                    end
-                    a0 = mem8[t0 + t1]
-                    a0 |= a1
-                    mem8[t0 + t1] = a0
-
-                    // Read 4 KiB extent from disk into gfs_data_va
+                    // Read 4 KiB extent from disk into gfs_data_va (copied into immutable VMO below; no pin needed)
                     addr @t0, gfs_vol_dr
                     a0 = mem64[t0]
                     a1 = VIRTIO_BLK_T_IN

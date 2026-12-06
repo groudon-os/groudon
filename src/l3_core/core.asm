@@ -5895,6 +5895,18 @@ end
                                         a2 = mem16[a1 + ipc.PortBindRec.target_idx]
                                         if a2 == oidx then
                                             mem32[a1 + ipc.PortBindRec.in_use] = t1:32
+                                            a2:32 = mem32[a1 + ipc.PortBindRec.enqueued]
+                                            if a2:32 == 0 then
+                                                a2:32 = mem32[a1 + ipc.PortBindRec.port_idx]
+                                                a2 <<= 6
+                                                addr @t0, ports_pool
+                                                a2 += t0
+                                                t0:32 = mem32[a2 + ipc.PortObj.cq_reserved]
+                                                if t0:32 >u 0 then
+                                                    t0:32 -= 1
+                                                    mem32[a2 + ipc.PortObj.cq_reserved] = t0:32
+                                                end
+                                            end
                                         end
                                     end
                                 end

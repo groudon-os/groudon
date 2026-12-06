@@ -3585,7 +3585,7 @@ _start:
                 mem32[t0 + st.HandleGrant.dst_slot] = t1:32
                 movi @t1, typ.RIGHT_ALL
                 mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                t1 = st.GRANT_MOVE
+                t1 = 0                                  // dup (overseer keeps r_d to arm FI_WEDGE)
                 mem32[t0 + st.HandleGrant.flags] = t1:32
                 t1 = 0
                 mem32[t0 + st.HandleGrant.pad] = t1:32
@@ -3632,6 +3632,18 @@ _start:
                     a0 = sc.SYS_THREAD_YIELD
                     invoke usys.u_syscall5
                     goto .b5_wait_rdy
+                end
+
+                // PID 1 (overseer) arms permanent B5 wedge (mode = 2) on BLK before killing child!
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_d
+                a2 = devt.DEV_OP_FI_WEDGE
+                a3 = 2
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = '3'
+                    invoke fail_step
                 end
 
                 // Kill child -> triggers dev_on_proc_teardown -> offlines BLK & quarantines 2 PFNs!
