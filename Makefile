@@ -110,11 +110,11 @@ $(NETD_ARM64): user/netd/netd.asm user/netd/tcp_core.asm user/lib/groudon_sys.as
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
-$(SHELL_X64): user/shell/shell.asm user/shell/mux_core.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SHELL_X64): user/shell/shell.asm user/shell/mux_core.asm user/shell/fs.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(SHELL_ARM64): user/shell/shell.asm user/shell/mux_core.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SHELL_ARM64): user/shell/shell.asm user/shell/mux_core.asm user/shell/fs.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
@@ -128,21 +128,21 @@ $(AGENT_ARM64): user/agent/agent.asm user/agent/agent_core.asm user/agent/sse.as
 
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETD_X64) $(SHELL_X64) $(AGENT_X64) user/boot.plan tools/mkinitrd.py
+$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETD_X64) $(SHELL_X64) $(AGENT_X64) user/boot.plan user/init.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(OVERSEER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETD_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SHELL_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(AGENT_X64)
-	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) netd.gex=$(NETD_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) boot.plan=user/boot.plan
+	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) netd.gex=$(NETD_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) boot.plan=user/boot.plan init.lua=user/init.lua
 
-$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETD_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) user/boot.plan tools/mkinitrd.py
+$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETD_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) user/boot.plan user/init.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(OVERSEER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETD_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SHELL_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(AGENT_ARM64)
-	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) netd.gex=$(NETD_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) boot.plan=user/boot.plan
+	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) netd.gex=$(NETD_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) boot.plan=user/boot.plan init.lua=user/init.lua
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -311,8 +311,14 @@ test-net-client: check direct initrd
 test-live-llm: check direct initrd
 	$(PYTHON) tools/ci/test_live_llm_e2e.py
 
+test-gfs: check direct initrd
+	$(PYTHON) tools/ci/test_gfs_e2e.py
+
+test-tls: check
+	$(PYTHON) tools/ci/test_tls_host.py
+
 run: direct initrd
-	@truncate -s 4M $(BUILD_DIR)/groudon_disk.img
+	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4; fi
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M \
 		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
 		-drive if=none,id=gfs0,format=raw,file=$(BUILD_DIR)/groudon_disk.img,cache=writeback \

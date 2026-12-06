@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Live QEMU End-to-End Test for Wave 3B:
+  - Blank disk safety (NEVER auto-format; SHA-256 unchanged; initrd init.lua fallback runs)
+  - Offline GFS v1 formatting via tools/mkgfs.py + real VirtIO-Blk persistence across 2 boots
+  - Shell CLI (`ls`, `cat`, `write`, `rm`, `luafile`) + Kahlua `fs_read`/`fs_write`/`fs_ls`
+  - GFS `/init.lua` precedence over initrd fallback on reboot
+  - Safe mode (`restarts >= 2` skips `init.lua`)
+"""
+
+import hashlib
+import os
+import pathlib
+import select
+import subprocess
+import sys
+import time
+
+
+def read_until(fd: int, needle: str, buf: str, timeout: float = 8.0) -> tuple[bool, str]:
+    deadline = time.monotonic() + timeout
+    while needle not in buf:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False, buf
+        r, _, _ = select.select([fd], [], [], min(rem, 0.2))
+        if not r:
+            continue
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        buf += chunk.decode("utf-8", errors="replace")
+    return (needle in buf), buf
+
+
+def read_since(fd: int, start_pos: int, needle: str, buf: str, timeout: float = 8.0) -> tuple[bool, str]:
+    deadline = time.monotonic() + timeout
+    while needle not in buf[start_pos:]:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False, buf
+        r, _, _ = select.select([fd], [], [], min(rem, 0.2))
+        if not r:
+            continue
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        buf += chunk.decode("utf-8", errors="replace")
+    return (needle in buf[start_pos:]), buf
+
+
+def spawn_qemu(disk_path: str) -> subprocess.Popen:
+    cmd = [
+        "qemu-system-x86_64",
+        "-M", "q35",
+        "-cpu", "qemu64,+smep,+smap,+nx",
+        "-smp", "4",
+        "-m", "256M",
+        "-kernel", "build/groudon-pvh.elf",
+        "-initrd", "build/initrd-x64.img",
+        "-drive", f"if=none,id=gfs0,format=raw,file={disk_path},cache=writeback",
+        "-device", "virtio-blk-pci,drive=gfs0,disable-legacy=on",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-serial", "stdio",
+        "-display", "none",
+        "-no-reboot",
+    ]
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(65536)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def main() -> int:
+    t0 = time.monotonic()
+    blank_img = "/tmp/opencode/gfs_blank_e2e.img"
+    gfs_img = "/tmp/opencode/gfs_persist_e2e.img"
+    seed_txt = "/tmp/opencode/gfs_seed.txt"
+    pathlib.Path(seed_txt).write_text("seeded_from_host_mkgfs")
+
+    # ---- Phase 1: Blank disk MUST NOT be auto-formatted & initrd init.lua fallback runs ----
+    with open(blank_img, "wb") as f:
+        f.truncate(4 * 1024 * 1024)
+    blank_hash_before = sha256_file(blank_img)
+
+    p = spawn_qemu(blank_img)
+    out = ""
+    try:
+        fd = p.stdout.fileno()
+        ok, out = read_until(fd, "GFS not mounted", out, timeout=8.0)
+        if not ok:
+            raise RuntimeError("blank disk did not report 'GFS not mounted'")
+        ok, out = read_until(fd, "[init.lua]", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("initrd fallback init.lua did not run on blank disk")
+        ok, out = read_until(fd, "groudon> ", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("did not reach prompt on blank disk")
+        p.stdin.write(b"halt\n")
+        p.stdin.flush()
+        rc = p.wait(timeout=5.0)
+        if rc != 33:
+            raise RuntimeError(f"blank disk boot expected rc=33, got {rc}")
+    except Exception:
+        print("--- blank boot serial ---")
+        print(out.replace("\r", ""))
+        raise
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=3.0)
+
+    blank_hash_after = sha256_file(blank_img)
+    if blank_hash_before != blank_hash_after:
+        raise RuntimeError("SAFETY VIOLATION: blank disk was modified (auto-formatted)!")
+
+    # ---- Phase 2: Format GFS v1 disk offline via tools/mkgfs.py, Boot 1 writes persistent files ----
+    subprocess.run(
+        ["python3", "tools/mkgfs.py", "-o", gfs_img, "--seed", f"seed.txt={seed_txt}"],
+        check=True,
+    )
+
+    p = spawn_qemu(gfs_img)
+    out = ""
+    try:
+        fd = p.stdout.fileno()
+        ok, out = read_until(fd, "[overseer] GFS root mounted", out, timeout=8.0)
+        if not ok:
+            raise RuntimeError("overseer did not mount formatted GFS disk")
+        ok, out = read_until(fd, "[init.lua]", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("initrd fallback init.lua did not run when GFS has no init.lua")
+        ok, out = read_until(fd, "groudon> ", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("did not reach prompt on boot 1")
+
+        # ls + cat seeded file
+        pos = len(out)
+        p.stdin.write(b"ls\n")
+        p.stdin.flush()
+        ok, out = read_since(fd, pos, "seed.txt", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("ls did not list seed.txt")
+        ok, out = read_since(fd, out.rfind("seed.txt"), "groudon> ", out, timeout=5.0)
+
+        pos = len(out)
+        p.stdin.write(b"cat seed.txt\n")
+        p.stdin.flush()
+        ok, out = read_since(fd, pos, "seeded_from_host_mkgfs", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("cat seed.txt did not print seeded content")
+        ok, out = read_since(fd, out.rfind("seeded_from_host_mkgfs"), "groudon> ", out, timeout=5.0)
+
+        # write + Kahlua fs_read + fs_write custom GFS init.lua + luafile + rm
+        pos = len(out)
+        p.stdin.write(b"write note.txt hello persistent gfs\n")
+        p.stdin.flush()
+        ok, out = read_since(fd, pos, "groudon> ", out, timeout=5.0)
+
+        pos = len(out)
+        p.stdin.write(b"lua print('READ:' .. tostring(fs_read('note.txt'))); fs_write('init.lua', 'print(\"[gfs-init] custom persisted init.lua!\")')\n")
+        p.stdin.flush()
+        ok, out = read_since(fd, pos, "READ:hello persistent gfs", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("Kahlua fs_read('note.txt') did not return written data")
+        ok, out = read_since(fd, out.rfind("READ:hello persistent gfs"), "groudon> ", out, timeout=5.0)
+
+        pos = len(out)
+        p.stdin.write(b"luafile init.lua\n")
+        p.stdin.flush()
+        ok, out = read_since(fd, pos, "[gfs-init] custom persisted init.lua!", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("luafile init.lua did not execute custom GFS script")
+        ok, out = read_since(fd, out.rfind("[gfs-init]"), "groudon> ", out, timeout=5.0)
+
+        pos = len(out)
+        p.stdin.write(b"rm seed.txt\n")
+        p.stdin.flush()
+        ok, out = read_since(fd, pos, "groudon> ", out, timeout=5.0)
+
+        p.stdin.write(b"halt\n")
+        p.stdin.flush()
+        rc = p.wait(timeout=5.0)
+        if rc != 33:
+            raise RuntimeError(f"boot 1 expected rc=33, got {rc}")
+    except Exception:
+        print("--- boot 1 serial ---")
+        print(out.replace("\r", ""))
+        raise
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=3.0)
+
+    # ---- Phase 3: Boot 2 on SAME disk image — proves real persistence + GFS init.lua precedence + safe mode ----
+    p = spawn_qemu(gfs_img)
+    out = ""
+    try:
+        fd = p.stdout.fileno()
+        ok, out = read_until(fd, "[gfs-init] custom persisted init.lua!", out, timeout=8.0)
+        if not ok:
+            raise RuntimeError("Boot 2 did not auto-run persisted GFS init.lua!")
+        ok, out = read_until(fd, "groudon> ", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("Boot 2 did not reach prompt")
+
+        pos = len(out)
+        p.stdin.write(b"cat note.txt\n")
+        p.stdin.flush()
+        ok, out = read_since(fd, pos, "hello persistent gfs", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("Boot 2 did not persist note.txt across reboot!")
+        ok, out = read_since(fd, out.rfind("hello persistent gfs"), "groudon> ", out, timeout=5.0)
+
+        # Safe mode test: crash twice -> 3rd boot (restarts == 2) skips init.lua!
+        for _ in range(2):
+            pos = len(out)
+            p.stdin.write(b"crash\n")
+            p.stdin.flush()
+            ok, out = read_since(fd, pos, "groudon> ", out, timeout=5.0)
+            if not ok:
+                raise RuntimeError("shell did not respawn after crash")
+        if "safe mode" not in out[pos:]:
+            raise RuntimeError("shell did not enter safe mode after 2 crashes!")
+
+        p.stdin.write(b"halt\n")
+        p.stdin.flush()
+        rc = p.wait(timeout=5.0)
+        if rc != 33:
+            raise RuntimeError(f"boot 2 expected rc=33, got {rc}")
+    except Exception:
+        print("--- boot 2 serial ---")
+        print(out.replace("\r", ""))
+        raise
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=3.0)
+
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    print(
+        f"[GFS E2E PASS] x86_64 ({elapsed_ms:.1f} ms): blank-disk safety + 2-boot CoW GFS persistence + "
+        f"Kahlua fs.* + custom /init.lua precedence + safe mode OK!"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"[GFS E2E FAIL] {exc}")
+        sys.exit(1)

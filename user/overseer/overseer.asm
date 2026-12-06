@@ -84,8 +84,11 @@ str_verb_halt:  byte "halt", 0
 str_verb_askrng: byte "ask rng", 0
 str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "netd.gex", 0
+str_init_lua:   byte "init.lua", 0
 msg_k_agent:    byte "[overseer] isolated agent.gex online (0 console/fs handles)\n", 0
 msg_k_netd:     byte "[overseer] client netd.gex online (10.0.2.15)\n", 0
+msg_k_gfs_ok:   byte "[overseer] GFS root mounted\n", 0
+msg_k_gfs_eph:  byte "[overseer] GFS not mounted (ephemeral mode)\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0
 str_gfs_beta:   byte "beta.txt", 0
 str_gfs_bad1:   byte "/etc", 0
@@ -179,6 +182,12 @@ region bss, write, nobits, align=16
     k_agent_sh:     reserve u64
     k_net_a_cli:    reserve u64
     k_net_s_cli:    reserve u64
+    k_blk_dev_h:    reserve u64
+    k_gfs_root_h:   reserve u64
+    k_init_lua_h:   reserve u64
+    k_rng_dev_h:    reserve u64
+    k_ent_vmo_h:    reserve u64
+    k_rng_buf:      reserve u8[64]
 end
 
 region text, exec, align=16
@@ -5066,6 +5075,241 @@ _start:
             ret
         end
 
+    // overseer_load_initrd_data_vmo(arg0=name_cstr) -> ret0=data_vmo_h (0 if not found)
+    // Carves a named data file (e.g. "init.lua") from Slot 5 RO initrd (GRD1) into a
+    // page-aligned NX data VmObj (does NOT call SEAL_EXEC).
+    // Data VMO layout (zero-ambiguity exact length header):
+    //   [0x00..0x08)            = u64 byte_len (exact payload length in bytes)
+    //   [0x08..0x08 + byte_len) = raw file bytes (trailing bytes zero-filled)
+    align 4
+    overseer_load_initrd_data_vmo:
+        do
+            let nm @ abi.s0, iva @ abi.s1, doff @ abi.s2, dsz @ abi.s3, vmo_h @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(psz: u64, dst_va: u64), align 16
+                nm = a0
+                vmo_h = 0
+
+                // 1. Lazily map Slot 5 (H_INITRD) read-only into overseer's VmSpace if not yet mapped
+                addr @t0, k_initrd_va
+                iva = mem64[t0]
+                if iva == 0 then
+                    movi @a0, H_SELF_SPACE
+                    a1 = 0
+                    movi @a2, H_INITRD
+                    a3 = 0
+                    movi @a4, typ.PAGE_SIZE
+                    a5 = mm.VM_PROT_READ
+                    invoke usys.u_sys_vm_map
+                    if r1 ~= err.OK then
+                        goto .done
+                    end
+                    iva := r0
+                    t0:32 = mem32[iva + 0]
+                    movi @t1, 0x31445247
+                    if t0:32 ~= t1:32 then
+                        goto .done
+                    end
+                    dsz = mem64[iva + 16]
+                    a0 = sc.SYS_VM_UNMAP
+                    movi @a1, H_SELF_SPACE
+                    a2 := iva
+                    movi @a3, typ.PAGE_SIZE
+                    invoke usys.u_syscall5
+                    movi @a0, H_SELF_SPACE
+                    a1 = 0
+                    movi @a2, H_INITRD
+                    a3 = 0
+                    a4 := dsz
+                    a5 = mm.VM_PROT_READ
+                    invoke usys.u_sys_vm_map
+                    if r1 ~= err.OK then
+                        goto .done
+                    end
+                    iva := r0
+                    addr @t0, k_initrd_va
+                    mem64[t0] = iva
+                end
+
+                // 2. Scan Grd1Entry[0..entry_count) (48B each starting at iva + 32)
+                a0:32 = mem32[iva + 8]
+                a1 = 0
+                while a1 <u a0 do
+                    a2 = a1
+                    a3 = 48
+                    a2 *= a3
+                    a2 += 32
+                    a2 += iva
+                    a3 = 0
+                    while a3 <u 32 do
+                        t0 = mem8[a2 + a3]
+                        t1 = mem8[nm + a3]
+                        if t0 ~= t1 then
+                            goto .next_ent
+                        end
+                        if t0 == 0 then
+                            doff = mem64[a2 + 32]
+                            dsz = mem64[a2 + 40]
+                            goto .found_ent
+                        end
+                        a3 += 1
+                    end
+                .next_ent:
+                    a1 += 1
+                end
+                goto .done
+
+            .found_ent:
+                // 3. Create page_align(dsz + 8) VmObj, map RW, write [0..8)=dsz + [8..8+dsz)=data, unmap (NX!)
+                a2 = dsz
+                a2 += 8
+                movi @t0, typ.PAGE_OFFSET_MASK
+                a2 += t0
+                movi @t0, typ.PAGE_MASK
+                a2 &= t0
+                mem64[stack + frame.psz] = a2
+
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_ROOT_JOB
+                a3 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                vmo_h := r0
+
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                a2 := vmo_h
+                a3 = 0
+                a4 = mem64[stack + frame.psz]
+                a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := vmo_h
+                    invoke usys.u_syscall5
+                    vmo_h = 0
+                    goto .done
+                end
+                mem64[stack + frame.dst_va] = r0
+
+                a0 = mem64[stack + frame.dst_va]
+                mem64[a0 + 0] = dsz
+                a0 += 8
+                a1 = iva
+                a1 += doff
+                a2 = 0
+                while a2 <u dsz do
+                    t0 = mem8[a1 + a2]
+                    mem8[a0 + a2] = t0
+                    a2 += 1
+                end
+
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, H_SELF_SPACE
+                a2 = mem64[stack + frame.dst_va]
+                a3 = mem64[stack + frame.psz]
+                invoke usys.u_syscall5
+            .done:
+                r0 := vmo_h
+            end
+            ret
+        end
+
+    // overseer_make_entropy_vmo(arg0=job_h) -> ret0=vmo_h (0 if RNG unavailable)
+    // Reads 64 hardware random bytes from k_rng_dev_h into a fresh 4096B NX VmObj:
+    //   [0x00..0x08) = u64 64 (valid byte length)
+    //   [0x08..0x48) = 64 hardware random bytes
+    // Immediately zeros k_rng_buf in overseer before returning!
+    align 4
+    overseer_make_entropy_vmo:
+        do
+            let job_h @ abi.s0, vmo_h @ abi.s1, dst_va @ abi.s2, idx @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                job_h = a0
+                vmo_h = 0
+
+                addr @t0, k_rng_dev_h
+                a1 = mem64[t0]
+                if a1 == 0 then
+                    goto .done
+                end
+
+                a0 = sc.SYS_DEV_CONTROL
+                a2 = devt.DEV_OP_RNG_READ
+                addr @a3, k_rng_buf
+                a4 = 64
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .zero_buf
+                end
+                if r0 <u 64 then
+                    goto .zero_buf
+                end
+
+                a0 = sc.SYS_VMOBJ_CREATE
+                a1 := job_h
+                movi @a2, typ.PAGE_SIZE
+                a3 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .zero_buf
+                end
+                vmo_h := r0
+
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                a2 := vmo_h
+                a3 = 0
+                movi @a4, typ.PAGE_SIZE
+                a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := vmo_h
+                    invoke usys.u_syscall5
+                    vmo_h = 0
+                    goto .zero_buf
+                end
+                dst_va := r0
+
+                t0 = 64
+                mem64[dst_va + 0] = t0
+                addr @a1, k_rng_buf
+                a0 = dst_va
+                a0 += 8
+                idx = 0
+                while idx <u 64 do
+                    t0 = mem8[a1 + idx]
+                    mem8[a0 + idx] = t0
+                    idx += 1
+                end
+
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, H_SELF_SPACE
+                a2 := dst_va
+                movi @a3, typ.PAGE_SIZE
+                invoke usys.u_syscall5
+
+            .zero_buf:
+                // Scrub k_rng_buf immediately so overseer retains zero seed bytes!
+                addr @a0, k_rng_buf
+                t1 = 0
+                idx = 0
+                while idx <u 64 do
+                    mem64[a0 + idx] = t1
+                    idx += 8
+                end
+            .done:
+                r0 := vmo_h
+            end
+            ret
+        end
+
     // overseer_close_h(arg0=ptr_to_u64_handle) — closes non-zero handle & clears slot to 0
     align 4
     overseer_close_h:
@@ -5128,6 +5372,8 @@ _start:
                 addr @a0, k_net_a_cli
                 invoke overseer_close_h
                 addr @a0, k_net_s_cli
+                invoke overseer_close_h
+                addr @a0, k_ent_vmo_h
                 invoke overseer_close_h
             end
             ret
@@ -5270,8 +5516,18 @@ _start:
                 mem64[t0] = t1
                 addr @t0, k_net_s_cli
                 mem64[t0] = t1
+                addr @t0, k_blk_dev_h
+                mem64[t0] = t1
+                addr @t0, k_gfs_root_h
+                mem64[t0] = t1
+                addr @t0, k_init_lua_h
+                mem64[t0] = t1
+                addr @t0, k_rng_dev_h
+                mem64[t0] = t1
+                addr @t0, k_ent_vmo_h
+                mem64[t0] = t1
 
-                // Pre-carve & cache sealed agent.gex and netd.gex images from Slot 5 RO initrd!
+                // Pre-carve & cache sealed agent.gex, netd.gex, and NX data VMO init.lua from Slot 5 RO initrd!
                 addr @a0, str_agent_gex
                 invoke overseer_load_initrd_gex
                 addr @t0, k_agent_img_h
@@ -5281,6 +5537,52 @@ _start:
                 invoke overseer_load_initrd_gex
                 addr @t0, k_netd_img_h
                 mem64[t0] = r0
+
+                addr @a0, str_init_lua
+                invoke overseer_load_initrd_data_vmo
+                addr @t0, k_init_lua_h
+                mem64[t0] = r0
+
+                // Open DEV_KIND_BLK ONCE with flags = 0 (non-exclusive; NEVER auto-format!)
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_BLK
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    addr @t0, k_blk_dev_h
+                    mem64[t0] = r0
+                    a0 = sc.SYS_DEV_CONTROL
+                    a1 := r0
+                    a2 = devt.DEV_OP_GFS_MOUNT
+                    a3 = 0
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    if r1 == err.OK then
+                        addr @t0, k_gfs_root_h
+                        mem64[t0] = r0
+                        addr @a0, msg_k_gfs_ok
+                        invoke log_cstr
+                    else
+                        addr @t0, k_gfs_root_h
+                        t1 = 0
+                        mem64[t0] = t1
+                        addr @a0, msg_k_gfs_eph
+                        invoke log_cstr
+                    end
+                else
+                    addr @a0, msg_k_gfs_eph
+                    invoke log_cstr
+                end
+
+                // Open DEV_KIND_RNG ONCE (0 if unavailable -> agent runs without HW entropy seed)
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_RNG
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    addr @t0, k_rng_dev_h
+                    mem64[t0] = r0
+                end
 
                 // Open DEV_KIND_NET ONCE (0 if no NIC present -> degrade gracefully without netd)
                 a0 = sc.SYS_DEV_OPEN
@@ -5532,9 +5834,17 @@ _start:
                     addr @a2, quota_buf
                     invoke usys.u_syscall5
 
-                    // Pre-wire agent HandleGrant[1..2]:
-                    //   Slot 3 = ag_srv    (GRANT_MOVE, RIGHT_ALL)
-                    //   Slot 4 = net_a_cli (GRANT_MOVE, RIGHT_ALL, if netd online)
+                    // Mint fresh 64B hardware entropy RO VMO in agent's Job (zero raw RNG handle!)
+                    addr @t0, k_agent_job_h
+                    a0 = mem64[t0]
+                    invoke overseer_make_entropy_vmo
+                    addr @t0, k_ent_vmo_h
+                    mem64[t0] = r0
+
+                    // Pre-wire agent HandleGrant[1..3]:
+                    //   Slot 3 = ag_srv      (GRANT_MOVE, RIGHT_ALL)
+                    //   Slot 4 = net_a_cli   (GRANT_MOVE, RIGHT_ALL, if netd online)
+                    //   Slot 5 = k_ent_vmo_h (GRANT_MOVE, RIGHT_READ | RIGHT_MAP, if RNG online)
                     addr @t0, grants_buf
                     mem64[t0 + st.HandleGrant.src_handle] = r_c
                     t1 = 3
@@ -5560,7 +5870,23 @@ _start:
                         mem32[t0 + st.HandleGrant.flags] = t1:32
                         t1 = 0
                         mem32[t0 + st.HandleGrant.pad] = t1:32
-                        r_d = 2
+                        r_d += 1
+                    end
+
+                    addr @a0, k_ent_vmo_h
+                    a1 = mem64[a0]
+                    if a1 ~= 0 then
+                        t0 += st.HandleGrant.SIZE
+                        mem64[t0 + st.HandleGrant.src_handle] = a1
+                        t1 = 5
+                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                        movi @t1, typ.RIGHT_READ | typ.RIGHT_MAP
+                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                        t1 = st.GRANT_MOVE
+                        mem32[t0 + st.HandleGrant.flags] = t1:32
+                        t1 = 0
+                        mem32[t0 + st.HandleGrant.pad] = t1:32
+                        r_d += 1
                     end
 
                     addr @t0, desc_buf
@@ -5594,6 +5920,8 @@ _start:
                         addr @t0, k_net_a_cli
                         t1 = 0
                         mem64[t0] = t1                      // moved into agent Slot 4
+                        addr @t0, k_ent_vmo_h
+                        mem64[t0] = t1                      // moved into agent Slot 5
                         addr @a0, msg_k_agent
                         invoke log_cstr
                     else
@@ -5604,6 +5932,8 @@ _start:
                         a1 := r_c
                         invoke usys.u_syscall5
                         addr @a0, k_net_a_cli
+                        invoke overseer_close_h
+                        addr @a0, k_ent_vmo_h
                         invoke overseer_close_h
                         addr @a0, k_agent_job_h
                         addr @a1, k_agent_proc_h
@@ -5661,11 +5991,13 @@ _start:
                 addr @t0, k_ctl_h
                 mem64[t0] = r_b
 
-                // 3. Pre-wire HandleGrant[2..4]:
-                //    Slot 3 = shell_ctl (GRANT_MOVE)
-                //    Slot 4 = H_CONSOLE (GRANT_DUP)
-                //    Slot 5 = ag_cli    (GRANT_MOVE, optional)
-                //    Slot 6 = net_s_cli (GRANT_MOVE, optional)
+                // 3. Pre-wire HandleGrant[2..6]:
+                //    Slot 3 = shell_ctl    (GRANT_MOVE)
+                //    Slot 4 = H_CONSOLE    (GRANT_DUP)
+                //    Slot 5 = ag_cli       (GRANT_MOVE, optional)
+                //    Slot 6 = net_s_cli    (GRANT_MOVE, optional)
+                //    Slot 7 = k_gfs_root_h (GRANT_DUP, optional GFS root DirHandle)
+                //    Slot 8 = k_init_lua_h (GRANT_DUP, optional initrd init.lua RO VMO)
                 addr @t0, grants_buf
                 mem64[t0 + st.HandleGrant.src_handle] = r_c
                 t1 = 3
@@ -5721,12 +6053,44 @@ _start:
                     r_d += 1
                 end
 
+                addr @a0, k_gfs_root_h
+                a1 = mem64[a0]
+                if a1 ~= 0 then
+                    t0 += st.HandleGrant.SIZE
+                    mem64[t0 + st.HandleGrant.src_handle] = a1
+                    t1 = 7
+                    mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                    movi @t1, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_ENUMERATE | typ.RIGHT_FLUSH | typ.RIGHT_INSPECT | typ.RIGHT_WAIT
+                    mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                    t1 = 0                                  // GRANT_DUP (overseer retains k_gfs_root_h across respawns!)
+                    mem32[t0 + st.HandleGrant.flags] = t1:32
+                    mem32[t0 + st.HandleGrant.pad] = t1:32
+                    r_d += 1
+                end
+
+                addr @a0, k_init_lua_h
+                a1 = mem64[a0]
+                if a1 ~= 0 then
+                    t0 += st.HandleGrant.SIZE
+                    mem64[t0 + st.HandleGrant.src_handle] = a1
+                    t1 = 8
+                    mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                    movi @t1, typ.RIGHT_READ | typ.RIGHT_MAP
+                    mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                    t1 = 0                                  // GRANT_DUP (overseer retains k_init_lua_h across respawns!)
+                    mem32[t0 + st.HandleGrant.flags] = t1:32
+                    mem32[t0 + st.HandleGrant.pad] = t1:32
+                    r_d += 1
+                end
+
                 addr @t0, desc_buf
                 addr @t1, grants_buf
                 mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
                 mem32[t0 + st.ProcSpawnDesc.grants_len] = r_d:32
                 t1 = 0
                 mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                addr @a0, k_restarts
+                t1 = mem64[a0]                              // Safe-mode restart count (>=2 skips init.lua!)
                 mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
                 movi @t1, 32768                             // 32 KiB stack for Kahlua + mux!
                 mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
@@ -5956,6 +6320,27 @@ _start:
                     t1 = mem64[t0]
                     t1 += 1
                     mem64[t0] = t1
+
+                    // Remount GFS before respawning shell.gex to clear any orphaned half-staged transactions.
+                    // Note: DEV_OP_GFS_REMOUNT returns (recovered_gen, err) and preserves k_gfs_root_h
+                    // (pinned root DirHandle ino=1) while reloading committed disk state & aborting stale txs.
+                    addr @t0, k_blk_dev_h
+                    a1 = mem64[t0]
+                    if a1 ~= 0 then
+                        addr @t0, k_gfs_root_h
+                        t1 = mem64[t0]
+                        if t1 ~= 0 then
+                            a0 = sc.SYS_DEV_CONTROL
+                            a2 = devt.DEV_OP_GFS_REMOUNT
+                            a3 = 0
+                            a4 = 0
+                            invoke usys.u_syscall5
+                            if r1 ~= err.OK then
+                                addr @a0, k_gfs_root_h
+                                invoke overseer_close_h
+                            end
+                        end
+                    end
                     goto .spawn_shell
                 end
                 goto .sup_loop

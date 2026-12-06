@@ -5,7 +5,9 @@
 //   Slot 3 = overseer Control ChannelEnd (H_SHELL_OVERSEER),
 //   Slot 4 = Full-Duplex Console ByteStream (H_SHELL_CONSOLE),
 //   Slot 5 = Optional agent.gex ChannelEnd (H_SHELL_AGENT),
-//   Slot 6 = Optional netd.gex ChannelEnd (H_SHELL_NETD).
+//   Slot 6 = Optional netd.gex ChannelEnd (H_SHELL_NETD),
+//   Slot 7 = Optional GFS root DirHandle (H_SHELL_GFS_ROOT),
+//   Slot 8 = Optional initrd default init.lua RO VMO (H_SHELL_INIT_LUA).
 
 import "l0/types.asm" as typ
 import "l0/mm_types.asm" as mm
@@ -20,7 +22,9 @@ import "user/lib/proto_netd.asm" as pnet
 import "std/tui/vt.asm" as vt
 import "std/tui/ansi.asm" as ansi
 import "user/shell/mux_core.asm" as mux
+import "user/shell/fs.asm" as gfs
 import "kahlua/kahlua_lib.asm" as klua
+import "kahlua/kahlua_core.asm" as kcore
 
 if_arch x86
     bits 64
@@ -47,27 +51,79 @@ region rodata, alloc, align=8
     str_nat_mcnt:   byte "mux_count", 0
     str_nat_mspl:   byte "mux_split", 0
     str_nat_up:     byte "sys_uptime", 0
+    str_nat_fsls:   byte "fs_ls", 0
+    str_nat_fsrd:   byte "fs_read", 0
+    str_nat_fswr:   byte "fs_write", 0
+    str_nat_fsrm:   byte "fs_rm", 0
+    str_nat_mfoc:   byte "mux_focus", 0
+    str_init_lua:   byte "init.lua", 0
+    msg_safe_mode:  byte "[shell] safe mode (restarts >= 2): skipping init.lua\n", 0
+    msg_init_err:   byte "[init.lua error] ", 0
+    msg_init_fuel:  byte "[init.lua error] fuel limit exceeded\n", 0
+    msg_init_rderr: byte "[init.lua error] read failed\n", 0
     msg_lua_err:    byte "[kahlua error] ", 0
     msg_lua_fuel:   byte "[kahlua] fuel limit exceeded\n", 0
     msg_brk_tc:     byte "[broker] tool_call: ", 0
     str_tr_id_pre:  byte "{\"id\":\"", 0
     str_tr_mid:     byte "\",\"ok\":true,\"output\":\"", 0
+    str_tr_mid_f:   byte "\",\"ok\":false,\"output\":\"", 0
     str_tr_suf:     byte "\"}", 0
+    str_key_id:     byte "id", 0
+    str_key_name:   byte "name", 0
+    str_key_path:   byte "path", 0
+    str_key_cont:   byte "content", 0
+    str_t_snap:     byte "pane.snapshot", 0
+    str_t_fls:      byte "fs.list", 0
+    str_t_frd:      byte "fs.read", 0
+    str_t_fwr:      byte "fs.write", 0
+    str_t_fap:      byte "fs.apply", 0
+    str_brk_deny:   byte "denied: protected or invalid path", 0
+    str_brk_nogfs:  byte "GFS not mounted", 0
+    str_brk_lserr:  byte "fs.list failed", 0
+    str_brk_rderr:  byte "fs.read failed", 0
+    str_brk_wrerr:  byte "fs.write failed", 0
+    str_brk_unk:    byte "unknown tool", 0
+    str_brk_userdn: byte "denied by user", 0
+    str_brk_busy:   byte "confirmation already pending", 0
+    str_brk_nocnt:  byte "missing content", 0
+    str_brk_wr1:    byte "wrote ", 0
+    str_brk_wr2:    byte " B", 0
+    msg_brk_ask1:   byte "\n[broker] ALLOW fs.write '", 0
+    msg_brk_ask2:   byte "' (", 0
+    msg_brk_ask3:   byte " B)? [y/N]: ", 0
+    msg_yes_nl:     byte "yes\n", 0
+    msg_no_nl:      byte "no\n", 0
+    msg_fs_unmnt:   byte "[fs] GFS not mounted\n", 0
+    msg_fs_empty:   byte "(empty)\n", 0
+    msg_cat_usage:  byte "Usage: cat <path>\n", 0
+    msg_wr_usage:   byte "Usage: write <path> <text>\n", 0
+    msg_rm_usage:   byte "Usage: rm <path>\n", 0
+    msg_lf_usage:   byte "Usage: luafile <path>\n", 0
+    msg_fs_ls_err:  byte "[fs] ls error ", 0
+    msg_fs_cat_err: byte "[fs] cat error ", 0
+    msg_fs_wr_err:  byte "[fs] write error ", 0
+    msg_fs_rm_err:  byte "[fs] rm error ", 0
+    msg_fs_lf_err:  byte "[fs] luafile error ", 0
+    msg_fs_wrote1:  byte "[fs] wrote ", 0
+    msg_fs_wrote2:  byte " B to ", 0
+    msg_fs_rm_ok:   byte "[fs] removed ", 0
     str_cfg_http1:  byte "{\"mode\":\"http\",\"url\":\"", 0
     str_cfg_http2:  byte "\",\"model\":\"", 0
     str_cfg_http3:  byte "\",\"key\":\"", 0
     str_cfg_mock:   byte "{\"mode\":\"mock\"}", 0
     str_ai_redact:  byte "ai config <redacted>", 0
     emit klua.rodata
+    emit gfs.rodata
     msg_prompt:     byte "groudon> ", 0
     msg_help:       byte "Commands: help, status, uptime, ask <rng>, history, size <c> <r>,\n"
+                    byte "          ls, cat <path>, write <path> <text>, rm <path>, luafile <path>,\n"
                     byte "          mux [split v|h | list | focus <id> | close | snap <id> | off],\n"
                     byte "          net <status | dns <host> | time [ip] [port]>, lua <expr>,\n"
                     byte "          ai <config <url> <model> [key] | mock | cancel | <prompt>>,\n"
                     byte "          crash, halt (or power off)\n"
                     byte "Mux keys: Ctrl-A v/h (split), n/p (focus), a (AI), x (close), m (toggle), q (line)\n", 0
     msg_mux_keys:   byte "[mux] Keys: Ctrl-A v=vsplit h=hsplit n=next p=prev a=AI x=close m=toggle q=line\n", 0
-    msg_unknown:    byte "Unknown command (try: help, status, uptime, mux, net, lua, ai, size, ask, history, crash, halt)\n", 0
+    msg_unknown:    byte "Unknown command (try: help, status, uptime, ls, cat, write, rm, luafile, mux, net, lua, ai, size, ask, history, crash, halt)\n", 0
     msg_bs:         byte 8, 32, 8, 0
     msg_nl:         byte "\n", 0
     msg_ctrl_c:     byte "^C\n", 0
@@ -137,6 +193,11 @@ region rodata, alloc, align=8
     cmd_lua:        byte "lua", 0
     cmd_ai:         byte "ai", 0
     cmd_net:        byte "net", 0
+    cmd_ls:         byte "ls", 0
+    cmd_cat:        byte "cat", 0
+    cmd_write:      byte "write", 0
+    cmd_rm:         byte "rm", 0
+    cmd_luafile:    byte "luafile", 0
     sub_split:      byte "split", 0
     sub_list:       byte "list", 0
     sub_focus:      byte "focus", 0
@@ -153,33 +214,49 @@ region rodata, alloc, align=8
 end
 
 region bss, write, nobits, align=16
-    port_h:           reserve u64
-    has_agent:        reserve u64
-    netd_ok:          reserve u64
-    ctrl_a_pending:   reserve u64
-    esc_state:        reserve u64
-    esc_timer_req:    reserve u64
-    draw_timer_armed: reserve u64
-    overseer_pending: reserve u64
-    overseer_pane:    reserve u64
-    cancel_seq:       reserve u64
-    agent_turn_id:    reserve u64
-    agent_last_ch:    reserve u64
-    net_req_id:       reserve u64
-    net_req_pane:     reserve u64
+    emit gfs.bss
+    shell_restart_count:      reserve u64
+    port_h:                   reserve u64
+    has_agent:                reserve u64
+    netd_ok:                  reserve u64
+    has_gfs:                  reserve u64
+    has_init_lua:             reserve u64
+    confirm_pending:          reserve u64
+    pending_tool_turn:        reserve u64
+    pending_tool_pane:        reserve u64
+    pending_tool_id_len:      reserve u64
+    pending_tool_path_len:    reserve u64
+    pending_tool_content_len: reserve u64
+    ctrl_a_pending:           reserve u64
+    esc_state:                reserve u64
+    esc_timer_req:            reserve u64
+    draw_timer_armed:         reserve u64
+    overseer_pending:         reserve u64
+    overseer_pane:            reserve u64
+    cancel_seq:               reserve u64
+    agent_turn_id:            reserve u64
+    agent_last_ch:            reserve u64
+    net_req_id:               reserve u64
+    net_req_pane:             reserve u64
 
-    ev_buf:           reserve u8[8 * ipc.PortEvent.SIZE]
-    rx_chunk:         reserve u8[64]
-    pane_rx_chunk:    reserve u8[128]
-    chan_desc:        reserve u8[ipc.ChanMsgDesc.SIZE]
-    ctl_reply:        reserve u8[256]
-    ctl_h_rx:         reserve u64[8]
-    rx_handles:       reserve u64[8]
-    con_ctrl_tx:      reserve u8[pcon.ConCtrlFrame.SIZE]
-    con_ctrl_rx:      reserve u8[pcon.ConCtrlFrame.SIZE]
-    agent_tx_buf:     reserve u8[4096]
-    agent_rx_buf:     reserve u8[4096]
-    tool_id_buf:      reserve u8[64]
+    ev_buf:                   reserve u8[8 * ipc.PortEvent.SIZE]
+    rx_chunk:                 reserve u8[64]
+    pane_rx_chunk:            reserve u8[128]
+    chan_desc:                reserve u8[ipc.ChanMsgDesc.SIZE]
+    ctl_reply:                reserve u8[256]
+    ctl_h_rx:                 reserve u64[8]
+    rx_handles:               reserve u64[8]
+    con_ctrl_tx:              reserve u8[pcon.ConCtrlFrame.SIZE]
+    con_ctrl_rx:              reserve u8[pcon.ConCtrlFrame.SIZE]
+    agent_tx_buf:             reserve u8[4096]
+    agent_rx_buf:             reserve u8[4096]
+    tool_id_buf:              reserve u8[64]
+    tool_name_buf:            reserve u8[64]
+    tool_path_buf:            reserve u8[136]
+    pending_tool_id:          reserve u8[64]
+    pending_tool_path:        reserve u8[136]
+    pending_tool_content:     reserve u8[4096]
+    fs_io_buf:                reserve u8[4096]
     net_tx_buf:       reserve u8[304]
     net_rx_buf:       reserve u8[256]
     tmp_buf:          reserve u8[512]
@@ -883,6 +960,306 @@ region text, exec, align=16
             ret
         end
 
+    // buf_eq_cstr(arg0=buf, arg1=blen, arg2=cstr) -> ret0 = 1 if exact match else 0
+    align 4
+    buf_eq_cstr:
+        do
+            let buf @ abi.arg0, blen @ abi.arg1, s @ abi.arg2
+            let i @ abi.arg3, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            i = 0
+            while i <u blen do
+                t0 = mem8[s + i]
+                if t0 == 0 then
+                    r0 = 0
+                    ret
+                end
+                t1 = mem8[buf + i]
+                if t1 ~= t0 then
+                    r0 = 0
+                    ret
+                end
+                i += 1
+            end
+            t0 = mem8[s + i]
+            if t0 == 0 then
+                r0 = 1
+            else
+                r0 = 0
+            end
+            ret
+        end
+
+    // json_extract_str(arg0=jptr, arg1=jlen, arg2=key_cstr, arg3=dst, arg4=cap) -> (ret0=out_len, ret1=found)
+    // Scans JSON string tokens (skipping non-matching string values safely) for "<key>" : "<val>"
+    // and unescapes \", \\, \n, \r, \t, \/ into dst[0..cap).
+    align 4
+    json_extract_str:
+        do
+            let jp @ abi.s0, jn @ abi.s1, key @ abi.s2, dst @ abi.s3, cap @ abi.s4, i @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(s0_i: u64, s1_i: u64, j_i: u64), align 16
+                jp = a0
+                jn = a1
+                key = a2
+                dst = a3
+                cap = a4
+                i = 0
+                while i <u jn do
+                    t0 = mem8[jp + i]
+                    if t0 == 34 then
+                        // Found opening quote of a JSON string token
+                        i += 1
+                        mem64[stack + frame.s0_i] = i
+                        while i <u jn do
+                            t0 = mem8[jp + i]
+                            if t0 == 92 then
+                                i += 2
+                            elseif t0 == 34 then
+                                break
+                            else
+                                i += 1
+                            end
+                        end
+                        if i >=u jn then
+                            break
+                        end
+                        mem64[stack + frame.s1_i] = i
+                        // Check if token == key
+                        a0 := jp
+                        t0 = mem64[stack + frame.s0_i]
+                        a0 += t0
+                        a1 := i
+                        a1 -= t0
+                        a2 := key
+                        invoke buf_eq_cstr
+                        if r0 ~= 0 then
+                            // Check for optional whitespace + ':' + optional whitespace + '"'
+                            a0 = mem64[stack + frame.s1_i]
+                            a0 += 1
+                            while a0 <u jn do
+                                t0 = mem8[jp + a0]
+                                if t0 == ' ' then
+                                    a0 += 1
+                                elseif t0 == 9 then
+                                    a0 += 1
+                                elseif t0 == 10 then
+                                    a0 += 1
+                                elseif t0 == 13 then
+                                    a0 += 1
+                                else
+                                    break
+                                end
+                            end
+                            if a0 <u jn then
+                                t0 = mem8[jp + a0]
+                                if t0 == ':' then
+                                    a0 += 1
+                                    while a0 <u jn do
+                                        t0 = mem8[jp + a0]
+                                        if t0 == ' ' then
+                                            a0 += 1
+                                        elseif t0 == 9 then
+                                            a0 += 1
+                                        elseif t0 == 10 then
+                                            a0 += 1
+                                        elseif t0 == 13 then
+                                            a0 += 1
+                                        else
+                                            break
+                                        end
+                                    end
+                                    if a0 <u jn then
+                                        t0 = mem8[jp + a0]
+                                        if t0 == 34 then
+                                            // Found value string! Parse & unescape into dst[0..cap)
+                                            a0 += 1
+                                            r0 = 0
+                                            while a0 <u jn do
+                                                t0 = mem8[jp + a0]
+                                                if t0 == 34 then
+                                                    break
+                                                end
+                                                if t0 == 92 then
+                                                    t1 = a0
+                                                    t1 += 1
+                                                    if t1 >=u jn then
+                                                        break
+                                                    end
+                                                    a0 = t1
+                                                    t0 = mem8[jp + a0]
+                                                    if t0 == 'n' then
+                                                        t0 = 10
+                                                    elseif t0 == 'r' then
+                                                        t0 = 13
+                                                    elseif t0 == 't' then
+                                                        t0 = 9
+                                                    end
+                                                end
+                                                if r0 <u cap then
+                                                    mem8[dst + r0] = t0
+                                                    r0 += 1
+                                                end
+                                                a0 += 1
+                                            end
+                                            r1 = 1
+                                            goto .done
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        i = mem64[stack + frame.s1_i]
+                        i += 1
+                    else
+                        i += 1
+                    end
+                end
+                r0 = 0
+                r1 = 0
+            .done:
+            end
+            ret
+        end
+
+    // is_protected_path(arg0=ptr, arg1=len) -> ret0 = 1 if invalid or protected ("init.lua"), else 0
+    align 4
+    is_protected_path:
+        do
+            let p @ abi.s0, n @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                p = a0
+                n = a1
+                invoke gfs.fs_validate_path
+                if r0 == 0 then
+                    r0 = 1
+                    goto .done
+                end
+                a0 := p
+                a1 := n
+                addr @a2, str_init_lua
+                invoke buf_eq_cstr
+                if r0 ~= 0 then
+                    r0 = 1
+                    goto .done
+                end
+                r0 = 0
+            .done:
+            end
+            ret
+        end
+
+    // send_tool_result(arg0=turn_id, arg1=id_ptr, arg2=id_len, arg3=ok_flag, arg4=out_ptr, arg5=out_len)
+    align 4
+    send_tool_result:
+        do
+            let tid @ abi.s0, idp @ abi.s1, idl @ abi.s2, okf @ abi.s3, outp @ abi.s4, outl @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+                tid = a0
+                idp = a1
+                idl = a2
+                okf = a3
+                outp = a4
+                outl = a5
+
+                addr @t0, agent_tx_buf
+                movi @t1, pagent.AGENT_PROTO_MAGIC
+                mem32[t0 + pagent.AgentFrameHdr.magic]   = t1:32
+                t1 = pagent.AGENT_MSG_TOOL_RESULT
+                mem16[t0 + pagent.AgentFrameHdr.kind]    = t1
+                t1 = 0
+                mem16[t0 + pagent.AgentFrameHdr.flags]   = t1
+                mem32[t0 + pagent.AgentFrameHdr.turn_id] = tid:32
+                mem32[t0 + pagent.AgentFrameHdr.seq]     = t1:32
+
+                addr @a0, agent_tx_buf
+                a1 = pagent.AgentFrameHdr.SIZE
+                movi @a2, 4094
+                addr @a3, str_tr_id_pre
+                invoke buf_append_cstr
+                tid = r0                            // reuse tid as wpos
+
+                addr @a0, agent_tx_buf
+                a1 := tid
+                movi @a2, 4094
+                a3 := idp
+                a4 := idl
+                invoke buf_append_json_esc
+                tid = r0
+
+                addr @a0, agent_tx_buf
+                a1 := tid
+                movi @a2, 4094
+                if okf ~= 0 then
+                    addr @a3, str_tr_mid
+                else
+                    addr @a3, str_tr_mid_f
+                end
+                invoke buf_append_cstr
+                tid = r0
+
+                addr @a0, agent_tx_buf
+                a1 := tid
+                movi @a2, 4094
+                a3 := outp
+                a4 := outl
+                invoke buf_append_json_esc
+                tid = r0
+
+                addr @a0, agent_tx_buf
+                a1 := tid
+                movi @a2, 4096
+                addr @a3, str_tr_suf
+                invoke buf_append_cstr
+                tid = r0
+
+                addr @t0, chan_desc
+                addr @t1, agent_tx_buf
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = tid:32
+                t1 = 0
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.flags]       = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad]         = t1:32
+
+                a0 = sc.SYS_CHAN_SEND
+                movi @a1, pcon.H_SHELL_AGENT
+                addr @a2, chan_desc
+                invoke usys.u_syscall5
+            end
+            ret
+        end
+
+    // send_tool_result_cstr(arg0=turn_id, arg1=id_ptr, arg2=id_len, arg3=ok_flag, arg4=out_cstr)
+    align 4
+    send_tool_result_cstr:
+        do
+            let tid @ abi.s0, idp @ abi.s1, idl @ abi.s2, okf @ abi.s3, outc @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                tid = a0
+                idp = a1
+                idl = a2
+                okf = a3
+                outc = a4
+                a0 := outc
+                invoke cstr_len
+                a5 := r0
+                a0 := tid
+                a1 := idp
+                a2 := idl
+                a3 := okf
+                a4 := outc
+                invoke send_tool_result
+            end
+            ret
+        end
+
     // json_extract_id(arg0=jptr, arg1=jlen, arg2=dst, arg3=cap) -> ret0=len (fallback "t1")
     align 4
     json_extract_id:
@@ -1267,9 +1644,9 @@ region text, exec, align=16
     drain_agent:
         do
             let nbytes @ abi.s0, ai_pid @ abi.s1, kind @ abi.s2, id_len @ abi.s3, snap_len @ abi.s4, wpos @ abi.s5
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(tid_s: u64, nlen_s: u64, plen_s: u64, clen_s: u64), align 16
                 addr @t0, has_agent
                 t1 = mem64[t0]
                 if t1 == 0 then
@@ -1350,7 +1727,7 @@ region text, exec, align=16
                     else
                         ai_pid = r0
                     end
-                    // Trusted Tool Broker: print proposal, parse real id & pane, run pane.snapshot, JSON-escape & reply!
+                    // Trusted Tool Broker: print proposal, parse id & name, dispatch pane.snapshot / fs.*!
                     a0 := ai_pid
                     addr @a1, msg_brk_tc
                     invoke pane_out_cstr
@@ -1368,7 +1745,11 @@ region text, exec, align=16
                     t1 = 10
                     mem64[t0] = t1
 
-                    // Extract real "id" (fallback "t1") & "pane" integer arg (default 0)
+                    addr @t0, agent_rx_buf
+                    t1:32 = mem32[t0 + pagent.AgentFrameHdr.turn_id]
+                    mem64[stack + frame.tid_s] = t1
+
+                    // Extract real "id" (fallback "t1")
                     addr @a0, agent_rx_buf
                     a0 += pagent.AgentFrameHdr.SIZE
                     a1 := nbytes
@@ -1377,83 +1758,285 @@ region text, exec, align=16
                     invoke json_extract_id
                     id_len = r0
 
+                    // Extract tool "name"
                     addr @a0, agent_rx_buf
                     a0 += pagent.AgentFrameHdr.SIZE
                     a1 := nbytes
-                    invoke json_extract_pane
-                    a1 := r0
+                    addr @a2, str_key_name
+                    addr @a3, tool_name_buf
+                    a4 = 64
+                    invoke json_extract_str
+                    mem64[stack + frame.nlen_s] = r0
+                    if r1 == 0 then
+                        goto .tc_unknown
+                    end
 
-                    // Run live pane.snapshot on requested pane (up to 1024 B -> fits escaped in 4096 B frame!)
-                    addr @a0, mux_ctx
-                    addr @a2, snap_buf
-                    movi @a3, 1024
-                    invoke mux.pane_snapshot
-                    snap_len = r0
+                    // ---- 1. "pane.snapshot" ----
+                    addr @a0, tool_name_buf
+                    a1 = mem64[stack + frame.nlen_s]
+                    addr @a2, str_t_snap
+                    invoke buf_eq_cstr
+                    if r0 ~= 0 then
+                        addr @a0, agent_rx_buf
+                        a0 += pagent.AgentFrameHdr.SIZE
+                        a1 := nbytes
+                        invoke json_extract_pane
+                        a1 := r0
+                        addr @a0, mux_ctx
+                        addr @a2, snap_buf
+                        movi @a3, 1024
+                        invoke mux.pane_snapshot
+                        snap_len = r0
+                        a0 = mem64[stack + frame.tid_s]
+                        addr @a1, tool_id_buf
+                        a2 := id_len
+                        a3 = 1
+                        addr @a4, snap_buf
+                        a5 := snap_len
+                        invoke send_tool_result
+                        goto .loop
+                    end
 
-                    // Build AGENT_MSG_TOOL_RESULT header in agent_tx_buf
-                    addr @t0, agent_rx_buf
-                    a2:32 = mem32[t0 + pagent.AgentFrameHdr.turn_id]
-                    addr @t0, agent_tx_buf
-                    movi @t1, pagent.AGENT_PROTO_MAGIC
-                    mem32[t0 + pagent.AgentFrameHdr.magic]   = t1:32
-                    t1 = pagent.AGENT_MSG_TOOL_RESULT
-                    mem16[t0 + pagent.AgentFrameHdr.kind]    = t1
-                    t1 = 0
-                    mem16[t0 + pagent.AgentFrameHdr.flags]   = t1
-                    mem32[t0 + pagent.AgentFrameHdr.turn_id] = a2:32
-                    mem32[t0 + pagent.AgentFrameHdr.seq]     = t1:32
+                    // ---- 2. "fs.list" ----
+                    addr @a0, tool_name_buf
+                    a1 = mem64[stack + frame.nlen_s]
+                    addr @a2, str_t_fls
+                    invoke buf_eq_cstr
+                    if r0 ~= 0 then
+                        addr @t0, has_gfs
+                        t1 = mem64[t0]
+                        if t1 == 0 then
+                            a0 = mem64[stack + frame.tid_s]
+                            addr @a1, tool_id_buf
+                            a2 := id_len
+                            a3 = 0
+                            addr @a4, str_brk_nogfs
+                            invoke send_tool_result_cstr
+                            goto .loop
+                        end
+                        addr @a0, fs_io_buf
+                        movi @a1, 2048
+                        invoke gfs.fs_list
+                        if r1 ~= err.OK then
+                            a0 = mem64[stack + frame.tid_s]
+                            addr @a1, tool_id_buf
+                            a2 := id_len
+                            a3 = 0
+                            addr @a4, str_brk_lserr
+                            invoke send_tool_result_cstr
+                        else
+                            snap_len = r0
+                            a0 = mem64[stack + frame.tid_s]
+                            addr @a1, tool_id_buf
+                            a2 := id_len
+                            a3 = 1
+                            addr @a4, fs_io_buf
+                            a5 := snap_len
+                            invoke send_tool_result
+                        end
+                        goto .loop
+                    end
 
-                    // Build JSON {"id":"<id>","ok":true,"output":"<escaped>"} (reserve 2B for `"}`)
-                    addr @a0, agent_tx_buf
-                    a1 = pagent.AgentFrameHdr.SIZE
-                    movi @a2, 4094
-                    addr @a3, str_tr_id_pre
-                    invoke buf_append_cstr
-                    wpos = r0
+                    // ---- 3. "fs.read" ----
+                    addr @a0, tool_name_buf
+                    a1 = mem64[stack + frame.nlen_s]
+                    addr @a2, str_t_frd
+                    invoke buf_eq_cstr
+                    if r0 ~= 0 then
+                        addr @a0, agent_rx_buf
+                        a0 += pagent.AgentFrameHdr.SIZE
+                        a1 := nbytes
+                        addr @a2, str_key_path
+                        addr @a3, tool_path_buf
+                        a4 = 128
+                        invoke json_extract_str
+                        mem64[stack + frame.plen_s] = r0
+                        if r1 == 0 then
+                            goto .tc_deny_path
+                        end
+                        addr @a0, tool_path_buf
+                        a1 = mem64[stack + frame.plen_s]
+                        invoke is_protected_path
+                        if r0 ~= 0 then
+                        .tc_deny_path:
+                            a0 = mem64[stack + frame.tid_s]
+                            addr @a1, tool_id_buf
+                            a2 := id_len
+                            a3 = 0
+                            addr @a4, str_brk_deny
+                            invoke send_tool_result_cstr
+                            goto .loop
+                        end
+                        addr @t0, has_gfs
+                        t1 = mem64[t0]
+                        if t1 == 0 then
+                            a0 = mem64[stack + frame.tid_s]
+                            addr @a1, tool_id_buf
+                            a2 := id_len
+                            a3 = 0
+                            addr @a4, str_brk_nogfs
+                            invoke send_tool_result_cstr
+                            goto .loop
+                        end
+                        addr @a0, tool_path_buf
+                        a1 = mem64[stack + frame.plen_s]
+                        addr @a2, fs_io_buf
+                        movi @a3, 2048
+                        invoke gfs.fs_read
+                        if r1 ~= err.OK then
+                            a0 = mem64[stack + frame.tid_s]
+                            addr @a1, tool_id_buf
+                            a2 := id_len
+                            a3 = 0
+                            addr @a4, str_brk_rderr
+                            invoke send_tool_result_cstr
+                        else
+                            snap_len = r0
+                            a0 = mem64[stack + frame.tid_s]
+                            addr @a1, tool_id_buf
+                            a2 := id_len
+                            a3 = 1
+                            addr @a4, fs_io_buf
+                            a5 := snap_len
+                            invoke send_tool_result
+                        end
+                        goto .loop
+                    end
 
-                    addr @a0, agent_tx_buf
-                    a1 := wpos
-                    movi @a2, 4094
-                    addr @a3, tool_id_buf
-                    a4 := id_len
-                    invoke buf_append_json_esc
-                    wpos = r0
+                    // ---- 4. "fs.write" (and "fs.apply" alias) with hard deny + interactive [y/N] gate! ----
+                    addr @a0, tool_name_buf
+                    a1 = mem64[stack + frame.nlen_s]
+                    addr @a2, str_t_fwr
+                    invoke buf_eq_cstr
+                    if r0 ~= 0 then
+                        goto .tc_do_fswrite
+                    end
+                    addr @a0, tool_name_buf
+                    a1 = mem64[stack + frame.nlen_s]
+                    addr @a2, str_t_fap
+                    invoke buf_eq_cstr
+                    if r0 ~= 0 then
+                    .tc_do_fswrite:
+                        addr @a0, agent_rx_buf
+                        a0 += pagent.AgentFrameHdr.SIZE
+                        a1 := nbytes
+                        addr @a2, str_key_path
+                        addr @a3, tool_path_buf
+                        a4 = 128
+                        invoke json_extract_str
+                        mem64[stack + frame.plen_s] = r0
+                        if r1 == 0 then
+                            goto .tc_deny_path
+                        end
+                        // Hard security deny (WITHOUT prompting!) for invalid paths or "init.lua"
+                        addr @a0, tool_path_buf
+                        a1 = mem64[stack + frame.plen_s]
+                        invoke is_protected_path
+                        if r0 ~= 0 then
+                            goto .tc_deny_path
+                        end
+                        addr @t0, has_gfs
+                        t1 = mem64[t0]
+                        if t1 == 0 then
+                            a0 = mem64[stack + frame.tid_s]
+                            addr @a1, tool_id_buf
+                            a2 := id_len
+                            a3 = 0
+                            addr @a4, str_brk_nogfs
+                            invoke send_tool_result_cstr
+                            goto .loop
+                        end
+                        addr @t0, confirm_pending
+                        t1 = mem64[t0]
+                        if t1 ~= 0 then
+                            a0 = mem64[stack + frame.tid_s]
+                            addr @a1, tool_id_buf
+                            a2 := id_len
+                            a3 = 0
+                            addr @a4, str_brk_busy
+                            invoke send_tool_result_cstr
+                            goto .loop
+                        end
+                        addr @a0, agent_rx_buf
+                        a0 += pagent.AgentFrameHdr.SIZE
+                        a1 := nbytes
+                        addr @a2, str_key_cont
+                        addr @a3, pending_tool_content
+                        movi @a4, 4096
+                        invoke json_extract_str
+                        mem64[stack + frame.clen_s] = r0
+                        if r1 == 0 then
+                            a0 = mem64[stack + frame.tid_s]
+                            addr @a1, tool_id_buf
+                            a2 := id_len
+                            a3 = 0
+                            addr @a4, str_brk_nocnt
+                            invoke send_tool_result_cstr
+                            goto .loop
+                        end
 
-                    addr @a0, agent_tx_buf
-                    a1 := wpos
-                    movi @a2, 4094
-                    addr @a3, str_tr_mid
-                    invoke buf_append_cstr
-                    wpos = r0
+                        // Stash pending tool call & prompt user interactively!
+                        addr @t0, pending_tool_turn
+                        t1 = mem64[stack + frame.tid_s]
+                        mem64[t0] = t1
+                        addr @t0, pending_tool_pane
+                        mem64[t0] = ai_pid
+                        addr @t0, pending_tool_id_len
+                        mem64[t0] = id_len
+                        addr @a0, pending_tool_id
+                        addr @a1, tool_id_buf
+                        a2 := id_len
+                        invoke uuser.g_memcpy
+                        t1 = mem64[stack + frame.plen_s]
+                        addr @t0, pending_tool_path_len
+                        mem64[t0] = t1
+                        addr @a0, pending_tool_path
+                        addr @a1, tool_path_buf
+                        a2 := t1
+                        invoke uuser.g_memcpy
+                        t1 = mem64[stack + frame.clen_s]
+                        addr @t0, pending_tool_content_len
+                        mem64[t0] = t1
+                        addr @t0, confirm_pending
+                        t1 = 1
+                        mem64[t0] = t1
 
-                    addr @a0, agent_tx_buf
-                    a1 := wpos
-                    movi @a2, 4094
-                    addr @a3, snap_buf
-                    a4 := snap_len
-                    invoke buf_append_json_esc
-                    wpos = r0
+                        // Print "\n[broker] ALLOW fs.write '<path>' (<N> B)? [y/N]: "
+                        a0 := ai_pid
+                        addr @a1, msg_brk_ask1
+                        invoke pane_out_cstr
+                        a0 := ai_pid
+                        addr @a1, pending_tool_path
+                        a2 = mem64[stack + frame.plen_s]
+                        invoke pane_out_bytes
+                        a0 := ai_pid
+                        addr @a1, msg_brk_ask2
+                        invoke pane_out_cstr
+                        a0 = mem64[stack + frame.clen_s]
+                        addr @a1, tmp_buf
+                        invoke u64_to_dec
+                        t0 := r0
+                        a0 := ai_pid
+                        addr @a1, tmp_buf
+                        a2 := t0
+                        invoke pane_out_bytes
+                        a0 := ai_pid
+                        addr @a1, msg_brk_ask3
+                        invoke pane_out_cstr
+                        addr @t0, agent_last_ch
+                        t1 = ' '
+                        mem64[t0] = t1
+                        goto .loop
+                    end
 
-                    addr @a0, agent_tx_buf
-                    a1 := wpos
-                    movi @a2, 4096
-                    addr @a3, str_tr_suf
-                    invoke buf_append_cstr
-                    wpos = r0
-
-                    addr @t0, chan_desc
-                    addr @t1, agent_tx_buf
-                    mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
-                    mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = wpos:32
-                    t1 = 0
-                    mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
-                    mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
-                    mem32[t0 + ipc.ChanMsgDesc.flags]       = t1:32
-                    mem32[t0 + ipc.ChanMsgDesc.pad]         = t1:32
-                    a0 = sc.SYS_CHAN_SEND
-                    movi @a1, pcon.H_SHELL_AGENT
-                    addr @a2, chan_desc
-                    invoke usys.u_syscall5
+                    // ---- 5. Unknown tool name ----
+                .tc_unknown:
+                    a0 = mem64[stack + frame.tid_s]
+                    addr @a1, tool_id_buf
+                    a2 := id_len
+                    a3 = 0
+                    addr @a4, str_brk_unk
+                    invoke send_tool_result_cstr
                     goto .loop
                 end
 
@@ -2026,19 +2609,23 @@ region text, exec, align=16
     // ========================================================================
 
     // shell_kahlua_host_dispatch(a0=vm_ptr, a1=native_id, a2=nargs) -> r0=1 (or -1 on err)
-    // Native IDs: 100 = mux_count(), 101 = mux_split(dir), 102 = sys_uptime()
+    // Native IDs:
+    //   100 = mux_count(), 101 = mux_split(dir), 102 = sys_uptime(),
+    //   103 = fs_ls(), 104 = fs_read(path), 105 = fs_write(path, content),
+    //   106 = fs_rm(path), 107 = mux_focus(id)
     align 4
     shell_kahlua_host_dispatch:
         do
-            let vm @ abi.s0, nid @ abi.s1, slot @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
-            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+            let vm @ abi.s0, nid @ abi.s1, slot @ abi.s2, nargs @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
                 vm = a0
                 nid = a1
+                nargs = a2
                 // Compute result slot = vm.stack + ((vm.stack_top - nargs) << 4)
                 t0:32 = mem32[vm + 136]                 // vm.stack_top
-                t0 -= a2                                // base = stack_top - nargs
+                t0 -= nargs                             // base = stack_top - nargs
                 t0 <<= 4                                // * 16 (KVal.SIZE)
                 slot = mem64[vm + 56]                   // vm.stack
                 slot += t0
@@ -2056,7 +2643,7 @@ region text, exec, align=16
                 elseif nid == 101 then
                     // mux_split(is_horiz: 0=v, 1=h) -> new pane_id
                     a2 = 0
-                    if a2 >=u 0 then
+                    if nargs >=u 1 then
                         t0:32 = mem32[slot + 0]
                         if t0:32 == 2 then
                             a2 = mem64[slot + 8]
@@ -2083,9 +2670,310 @@ region text, exec, align=16
                     mem32[slot + 4] = t0:32
                     mem64[slot + 8] = r0
                     r0 = 1
+                elseif nid == 103 then
+                    // fs_ls() -> string or nil
+                    addr @a0, fs_io_buf
+                    movi @a1, 4096
+                    invoke gfs.fs_list
+                    if r1 ~= err.OK then
+                        goto .ret_nil
+                    end
+                    t0 := r0
+                    a0 := vm
+                    addr @a1, fs_io_buf
+                    a2 := t0
+                    invoke kcore.kstr_new
+                    if r0 == 0 then
+                        goto .ret_nil
+                    end
+                    t0 = 4                              // KVAL_STR
+                    mem32[slot + 0] = t0:32
+                    t0 = 0
+                    mem32[slot + 4] = t0:32
+                    mem64[slot + 8] = r0
+                    r0 = 1
+                elseif nid == 104 then
+                    // fs_read(path) -> string or nil
+                    if nargs <u 1 then
+                        goto .ret_nil
+                    end
+                    t0:32 = mem32[slot + 0]
+                    if t0:32 ~= 4 then
+                        goto .ret_nil
+                    end
+                    t1 = mem64[slot + 8]
+                    a0 = mem64[t1 + 24]                 // KStr.ptr
+                    a1:32 = mem32[t1 + 16]              // KStr.len
+                    addr @a2, fs_io_buf
+                    movi @a3, 4096
+                    invoke gfs.fs_read
+                    if r1 ~= err.OK then
+                        goto .ret_nil
+                    end
+                    t0 := r0
+                    a0 := vm
+                    addr @a1, fs_io_buf
+                    a2 := t0
+                    invoke kcore.kstr_new
+                    if r0 == 0 then
+                        goto .ret_nil
+                    end
+                    t0 = 4                              // KVAL_STR
+                    mem32[slot + 0] = t0:32
+                    t0 = 0
+                    mem32[slot + 4] = t0:32
+                    mem64[slot + 8] = r0
+                    r0 = 1
+                elseif nid == 105 then
+                    // fs_write(path, content) -> true / false
+                    if nargs <u 2 then
+                        goto .ret_false
+                    end
+                    t0:32 = mem32[slot + 0]
+                    if t0:32 ~= 4 then
+                        goto .ret_false
+                    end
+                    t0:32 = mem32[slot + 16]
+                    if t0:32 ~= 4 then
+                        goto .ret_false
+                    end
+                    t0 = mem64[slot + 8]
+                    t1 = mem64[slot + 24]
+                    a0 = mem64[t0 + 24]
+                    a1:32 = mem32[t0 + 16]
+                    a2 = mem64[t1 + 24]
+                    a3:32 = mem32[t1 + 16]
+                    invoke gfs.fs_write
+                    if r0 == err.OK then
+                        goto .ret_true
+                    else
+                        goto .ret_false
+                    end
+                elseif nid == 106 then
+                    // fs_rm(path) -> true / false
+                    if nargs <u 1 then
+                        goto .ret_false
+                    end
+                    t0:32 = mem32[slot + 0]
+                    if t0:32 ~= 4 then
+                        goto .ret_false
+                    end
+                    t0 = mem64[slot + 8]
+                    a0 = mem64[t0 + 24]
+                    a1:32 = mem32[t0 + 16]
+                    invoke gfs.fs_rm
+                    if r0 == err.OK then
+                        goto .ret_true
+                    else
+                        goto .ret_false
+                    end
+                elseif nid == 107 then
+                    // mux_focus(id) -> true / false
+                    if nargs <u 1 then
+                        goto .ret_false
+                    end
+                    t0:32 = mem32[slot + 0]
+                    if t0:32 ~= 2 then
+                        goto .ret_false
+                    end
+                    addr @a0, mux_ctx
+                    a1 = mem64[slot + 8]
+                    invoke mux.mux_focus_id
+                    if r0 >=s 0 then
+                        goto .ret_true
+                    else
+                        goto .ret_false
+                    end
                 else
                     r0 = -1
+                    goto .done
                 end
+                goto .done
+
+            .ret_nil:
+                t0 = 0                                  // KVAL_NIL
+                mem32[slot + 0] = t0:32
+                mem32[slot + 4] = t0:32
+                mem64[slot + 8] = t0
+                r0 = 1
+                goto .done
+            .ret_true:
+                t0 = 1                                  // KVAL_BOOL (aux=1 -> true!)
+                mem32[slot + 0] = t0:32
+                mem32[slot + 4] = t0:32
+                t1 = 0
+                mem64[slot + 8] = t1
+                r0 = 1
+                goto .done
+            .ret_false:
+                t0 = 1                                  // KVAL_BOOL (aux=0 -> false!)
+                mem32[slot + 0] = t0:32
+                t1 = 0
+                mem32[slot + 4] = t1:32
+                mem64[slot + 8] = t1
+                r0 = 1
+            .done:
+            end
+            ret
+        end
+
+    // shell_eval_init_lua(arg0=pane_id, arg1=src_ptr, arg2=src_len)
+    // Evaluates init.lua with 200k fuel, prefixing compile/runtime errors with "[init.lua error] ".
+    align 4
+    shell_eval_init_lua:
+        do
+            let pid @ abi.s0, ptr @ abi.s1, n @ abi.s2, out_n @ abi.s3, kerr @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                pid = a0
+                ptr = a1
+                n = a2
+                if n == 0 then
+                    goto .done
+                end
+                addr @a0, kahlua_vm
+                a1 := ptr
+                a2 := n
+                movi @a3, 200000
+                addr @a4, kahlua_out
+                movi @a5, 1020
+                invoke klua.kahlua_eval
+                out_n := r0
+                kerr := r1
+                addr @t0, mux_ctx
+                pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                if kerr == klua.KAHLUA_ERR_FUEL then
+                    a0 := pid
+                    addr @a1, msg_init_fuel
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                if kerr ~= klua.KAHLUA_ERR_OK then
+                    a0 := pid
+                    addr @a1, msg_init_err
+                    invoke pane_out_cstr
+                end
+                if out_n ~= 0 then
+                    a0 := pid
+                    addr @a1, kahlua_out
+                    a2 := out_n
+                    invoke pane_out_bytes
+                    addr @t0, kahlua_out
+                    t0 += out_n
+                    t0 -= 1
+                    t0 = mem8[t0]
+                    if t0 ~= 10 then
+                        a0 := pid
+                        addr @a1, msg_nl
+                        invoke pane_out_cstr
+                    end
+                elseif kerr ~= klua.KAHLUA_ERR_OK then
+                    a0 := pid
+                    addr @a1, msg_nl
+                    invoke pane_out_cstr
+                end
+            .done:
+            end
+            ret
+        end
+
+    // shell_run_init_lua() — Boot-time /init.lua loader with Safe Mode (restarts >= 2)!
+    // Priority:
+    //   1. If restart_count >= 2: skip init.lua (safe mode).
+    //   2. If GFS mounted: read "init.lua". If found -> eval & return (NEVER run fallback on error!).
+    //   3. ONLY if GFS not mounted OR "init.lua" is ERR_NOT_FOUND: if Slot 8 RO VMO present, map & eval.
+    align 4
+    shell_run_init_lua:
+        do
+            let map_va @ abi.s0, ilen @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                addr @t0, kahlua_ready
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    goto .done
+                end
+
+                // Safe mode guard: if restarts >= 2, skip init.lua!
+                addr @t0, shell_restart_count
+                t0 = mem64[t0]
+                if t0 >=u 2 then
+                    a0 = 0
+                    addr @a1, msg_safe_mode
+                    invoke pane_out_cstr
+                    goto .done
+                end
+
+                // 1. Primary: persistent GFS /init.lua
+                addr @t0, has_gfs
+                t0 = mem64[t0]
+                if t0 ~= 0 then
+                    addr @a0, str_init_lua
+                    a1 = 8
+                    addr @a2, fs_io_buf
+                    movi @a3, 4096
+                    invoke gfs.fs_read
+                    if r1 == err.OK then
+                        t0 := r0
+                        a0 = 0
+                        addr @a1, fs_io_buf
+                        a2 := t0
+                        invoke shell_eval_init_lua
+                        goto .done
+                    end
+                    t0 = err.ERR_NOT_FOUND
+                    if r1 ~= t0 then
+                        a0 = 0
+                        addr @a1, msg_init_rderr
+                        invoke pane_out_cstr
+                        goto .done
+                    end
+                end
+
+                // 2. Fallback (ONLY when no GFS or GFS init.lua == ERR_NOT_FOUND): Slot 8 RO VMO
+                addr @t0, has_init_lua
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    goto .done
+                end
+                movi @a0, pcon.H_SLOT_SELF_SPACE
+                a1 = 0
+                movi @a2, pcon.H_SHELL_INIT_LUA
+                a3 = 0
+                movi @a4, 4096
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                map_va = r0
+                ilen = mem64[map_va + 0]
+                movi @t0, 4088
+                if ilen ~= 0 then
+                    if ilen <=u t0 then
+                        addr @a0, fs_io_buf
+                        a1 := map_va
+                        a1 += 8
+                        a2 := ilen
+                        invoke uuser.g_memcpy
+                    else
+                        ilen = 0
+                    end
+                end
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, pcon.H_SLOT_SELF_SPACE
+                a2 := map_va
+                movi @a3, 4096
+                invoke usys.u_syscall5
+                if ilen ~= 0 then
+                    a0 = 0
+                    addr @a1, fs_io_buf
+                    a2 := ilen
+                    invoke shell_eval_init_lua
+                end
+            .done:
             end
             ret
         end
@@ -3409,6 +4297,351 @@ region text, exec, align=16
         end
 
     // ========================================================================
+    // Persistent GFS CLI Commands (ls, cat, write, rm, luafile)
+    // ========================================================================
+
+    // pane_out_fs_err(arg0=pane_id, arg1=prefix_cstr, arg2=err_i32)
+    align 4
+    pane_out_fs_err:
+        do
+            let pid @ abi.s0, pre @ abi.s1, ec @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                pid = a0
+                pre = a1
+                ec = a2
+                a0 := pid
+                a1 := pre
+                invoke pane_out_cstr
+                a0 := ec
+                addr @a1, tmp_buf
+                invoke i32_to_dec
+                addr @t0, tmp_buf
+                t1 = 10
+                mem8[t0 + r0] = t1
+                t0 := r0
+                t0 += 1
+                a0 := pid
+                addr @a1, tmp_buf
+                a2 := t0
+                invoke pane_out_bytes
+            end
+            ret
+        end
+
+    // cmd_do_ls(arg0=pane_id)
+    align 4
+    cmd_do_ls:
+        do
+            let pid @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, align 16
+                pid = a0
+                addr @t0, has_gfs
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    a0 := pid
+                    addr @a1, msg_fs_unmnt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                addr @a0, fs_io_buf
+                movi @a1, 4096
+                invoke gfs.fs_list
+                if r1 ~= err.OK then
+                    t0 := r1
+                    a0 := pid
+                    addr @a1, msg_fs_ls_err
+                    a2 := t0
+                    invoke pane_out_fs_err
+                elseif r0 == 0 then
+                    a0 := pid
+                    addr @a1, msg_fs_empty
+                    invoke pane_out_cstr
+                else
+                    t0 := r0
+                    a0 := pid
+                    addr @a1, fs_io_buf
+                    a2 := t0
+                    invoke pane_out_bytes
+                end
+            .done:
+            end
+            ret
+        end
+
+    // cmd_do_cat(arg0=pane_id, arg1=arg_ptr, arg2=arg_len)
+    align 4
+    cmd_do_cat:
+        do
+            let pid @ abi.s0, ap @ abi.s1, alen @ abi.s2, nbytes @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                pid = a0
+                ap = a1
+                alen = a2
+                a0 := ap
+                a1 := alen
+                a2 = 0
+                invoke next_token
+                if r1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_cat_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                ap += r0
+                alen = r1
+                addr @t0, has_gfs
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    a0 := pid
+                    addr @a1, msg_fs_unmnt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                a0 := ap
+                a1 := alen
+                addr @a2, fs_io_buf
+                movi @a3, 4096
+                invoke gfs.fs_read
+                if r1 ~= err.OK then
+                    t0 := r1
+                    a0 := pid
+                    addr @a1, msg_fs_cat_err
+                    a2 := t0
+                    invoke pane_out_fs_err
+                    goto .done
+                end
+                nbytes = r0
+                if nbytes ~= 0 then
+                    a0 := pid
+                    addr @a1, fs_io_buf
+                    a2 := nbytes
+                    invoke pane_out_bytes
+                    addr @t0, fs_io_buf
+                    t0 += nbytes
+                    t0 -= 1
+                    t0 = mem8[t0]
+                    if t0 ~= 10 then
+                        a0 := pid
+                        addr @a1, msg_nl
+                        invoke pane_out_cstr
+                    end
+                end
+            .done:
+            end
+            ret
+        end
+
+    // cmd_do_write(arg0=pane_id, arg1=arg_ptr, arg2=arg_len)
+    align 4
+    cmd_do_write:
+        do
+            let pid @ abi.s0, ap @ abi.s1, alen @ abi.s2, p_ptr @ abi.s3, p_len @ abi.s4, d_len @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(d_ptr: u64), align 16
+                pid = a0
+                ap = a1
+                alen = a2
+                a0 := ap
+                a1 := alen
+                a2 = 0
+                invoke next_token
+                if r1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_wr_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                p_ptr = ap
+                p_ptr += r0
+                p_len = r1
+
+                t0 = r0
+                t0 += p_len
+                a0 := ap
+                a1 := alen
+                a2 := t0
+                invoke skip_spaces
+                if r0 >=u alen then
+                    a0 := pid
+                    addr @a1, msg_wr_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                t0 = ap
+                t0 += r0
+                mem64[stack + frame.d_ptr] = t0
+                d_len = alen
+                d_len -= r0
+
+                addr @t0, has_gfs
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    a0 := pid
+                    addr @a1, msg_fs_unmnt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+
+                a0 := p_ptr
+                a1 := p_len
+                a2 = mem64[stack + frame.d_ptr]
+                a3 := d_len
+                invoke gfs.fs_write
+                if r0 ~= err.OK then
+                    t0 := r0
+                    a0 := pid
+                    addr @a1, msg_fs_wr_err
+                    a2 := t0
+                    invoke pane_out_fs_err
+                    goto .done
+                end
+
+                // Print "[fs] wrote <N> B to <path>\n"
+                a0 := pid
+                addr @a1, msg_fs_wrote1
+                invoke pane_out_cstr
+                a0 := d_len
+                addr @a1, tmp_buf
+                invoke u64_to_dec
+                t0 := r0
+                a0 := pid
+                addr @a1, tmp_buf
+                a2 := t0
+                invoke pane_out_bytes
+                a0 := pid
+                addr @a1, msg_fs_wrote2
+                invoke pane_out_cstr
+                a0 := pid
+                a1 := p_ptr
+                a2 := p_len
+                invoke pane_out_bytes
+                a0 := pid
+                addr @a1, msg_nl
+                invoke pane_out_cstr
+            .done:
+            end
+            ret
+        end
+
+    // cmd_do_rm(arg0=pane_id, arg1=arg_ptr, arg2=arg_len)
+    align 4
+    cmd_do_rm:
+        do
+            let pid @ abi.s0, p_ptr @ abi.s1, p_len @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                pid = a0
+                p_ptr = a1
+                p_len = a2
+                a0 := p_ptr
+                a1 := p_len
+                a2 = 0
+                invoke next_token
+                if r1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_rm_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                p_ptr += r0
+                p_len = r1
+                addr @t0, has_gfs
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    a0 := pid
+                    addr @a1, msg_fs_unmnt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                a0 := p_ptr
+                a1 := p_len
+                invoke gfs.fs_rm
+                if r0 ~= err.OK then
+                    t0 := r0
+                    a0 := pid
+                    addr @a1, msg_fs_rm_err
+                    a2 := t0
+                    invoke pane_out_fs_err
+                    goto .done
+                end
+                a0 := pid
+                addr @a1, msg_fs_rm_ok
+                invoke pane_out_cstr
+                a0 := pid
+                a1 := p_ptr
+                a2 := p_len
+                invoke pane_out_bytes
+                a0 := pid
+                addr @a1, msg_nl
+                invoke pane_out_cstr
+            .done:
+            end
+            ret
+        end
+
+    // cmd_do_luafile(arg0=pane_id, arg1=arg_ptr, arg2=arg_len)
+    align 4
+    cmd_do_luafile:
+        do
+            let pid @ abi.s0, p_ptr @ abi.s1, p_len @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                pid = a0
+                p_ptr = a1
+                p_len = a2
+                a0 := p_ptr
+                a1 := p_len
+                a2 = 0
+                invoke next_token
+                if r1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_lf_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                p_ptr += r0
+                p_len = r1
+                addr @t0, has_gfs
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    a0 := pid
+                    addr @a1, msg_fs_unmnt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                a0 := p_ptr
+                a1 := p_len
+                addr @a2, fs_io_buf
+                movi @a3, 4096
+                invoke gfs.fs_read
+                if r1 ~= err.OK then
+                    t0 := r1
+                    a0 := pid
+                    addr @a1, msg_fs_lf_err
+                    a2 := t0
+                    invoke pane_out_fs_err
+                    goto .done
+                end
+                t0 := r0
+                a0 := pid
+                addr @a1, fs_io_buf
+                a2 := t0
+                invoke shell_eval_kahlua
+            .done:
+            end
+            ret
+        end
+
+    // ========================================================================
     // Command Dispatcher
     // ========================================================================
 
@@ -3705,6 +4938,102 @@ region text, exec, align=16
                     goto .done
                 end
 
+                // 13. ls
+                a0 := lbuf
+                a1 := llen
+                addr @a2, cmd_ls
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := pid
+                    invoke cmd_do_ls
+                    r0 = 0
+                    goto .done
+                end
+
+                // 14. cat <path>
+                a0 := lbuf
+                a1 := llen
+                addr @a2, cmd_cat
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 3
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_cat
+                    r0 = 0
+                    goto .done
+                end
+
+                // 15. write <path> <text>
+                a0 := lbuf
+                a1 := llen
+                addr @a2, cmd_write
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 5
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_write
+                    r0 = 0
+                    goto .done
+                end
+
+                // 16. rm <path>
+                a0 := lbuf
+                a1 := llen
+                addr @a2, cmd_rm
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 2
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_rm
+                    r0 = 0
+                    goto .done
+                end
+
+                // 17. luafile <path>
+                a0 := lbuf
+                a1 := llen
+                addr @a2, cmd_luafile
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 7
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_luafile
+                    r0 = 0
+                    goto .done
+                end
+
                 a0 := pid
                 addr @a1, msg_unknown
                 invoke pane_out_cstr
@@ -3723,12 +5052,98 @@ region text, exec, align=16
     handle_input_byte:
         do
             let bch @ abi.s0, pid @ abi.s1, p_ptr @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 bch = a0
                 addr @t0, mux_ctx
                 pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
+
+                // ---- 0. Interactive AI broker confirmation gate (`fs.write [y/N]`) ----
+                addr @t0, confirm_pending
+                t1 = mem64[t0]
+                if t1 ~= 0 then
+                    t1 = 0
+                    mem64[t0] = t1
+                    addr @t0, pending_tool_pane
+                    p_ptr = mem64[t0]                   // reuse p_ptr as prompt pane_id
+                    if bch == 'y' then
+                        goto .confirm_yes
+                    elseif bch == 'Y' then
+                    .confirm_yes:
+                        a0 := p_ptr
+                        addr @a1, msg_yes_nl
+                        invoke pane_out_cstr
+                        addr @t0, agent_last_ch
+                        t1 = 10
+                        mem64[t0] = t1
+
+                        addr @a0, pending_tool_path
+                        addr @t0, pending_tool_path_len
+                        a1 = mem64[t0]
+                        addr @a2, pending_tool_content
+                        addr @t0, pending_tool_content_len
+                        a3 = mem64[t0]
+                        invoke gfs.fs_write
+                        if r0 == err.OK then
+                            // Build "wrote <N> B" in tmp_buf
+                            addr @a0, tmp_buf
+                            a1 = 0
+                            movi @a2, 500
+                            addr @a3, str_brk_wr1
+                            invoke buf_append_cstr
+                            p_ptr = r0
+                            addr @t0, pending_tool_content_len
+                            a0 = mem64[t0]
+                            addr @a1, tmp_buf
+                            a1 += p_ptr
+                            invoke u64_to_dec
+                            p_ptr += r0
+                            addr @a0, tmp_buf
+                            a1 := p_ptr
+                            movi @a2, 500
+                            addr @a3, str_brk_wr2
+                            invoke buf_append_cstr
+                            p_ptr = r0
+
+                            addr @t0, pending_tool_turn
+                            a0 = mem64[t0]
+                            addr @a1, pending_tool_id
+                            addr @t0, pending_tool_id_len
+                            a2 = mem64[t0]
+                            a3 = 1
+                            addr @a4, tmp_buf
+                            a5 := p_ptr
+                            invoke send_tool_result
+                        else
+                            addr @t0, pending_tool_turn
+                            a0 = mem64[t0]
+                            addr @a1, pending_tool_id
+                            addr @t0, pending_tool_id_len
+                            a2 = mem64[t0]
+                            a3 = 0
+                            addr @a4, str_brk_wrerr
+                            invoke send_tool_result_cstr
+                        end
+                    else
+                        a0 := p_ptr
+                        addr @a1, msg_no_nl
+                        invoke pane_out_cstr
+                        addr @t0, agent_last_ch
+                        t1 = 10
+                        mem64[t0] = t1
+
+                        addr @t0, pending_tool_turn
+                        a0 = mem64[t0]
+                        addr @a1, pending_tool_id
+                        addr @t0, pending_tool_id_len
+                        a2 = mem64[t0]
+                        a3 = 0
+                        addr @a4, str_brk_userdn
+                        invoke send_tool_result_cstr
+                    end
+                    goto .done
+                end
 
                 // ---- 1. Ctrl-A prefix dispatch ----
                 addr @t0, ctrl_a_pending
@@ -4047,7 +5462,11 @@ _start:
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
         let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-        // 0. Probe optional pre-wired H_SHELL_AGENT (Slot 5) & H_SHELL_NETD (Slot 6) BEFORE creating our Port!
+        // 0a. Preserve entry_arg (restart_count from PID 1 overseer) before any syscall clobbers a0!
+        addr @t0, shell_restart_count
+        mem64[t0] = a0
+
+        // 0b. Probe optional pre-wired Slots 5..8 BEFORE calling SYS_PORT_CREATE (avoid slot collision!)
         addr @t0, agent_last_ch
         t1 = 10
         mem64[t0] = t1
@@ -4076,6 +5495,35 @@ _start:
         end
         mem64[t0] = t1
 
+        a0 = sc.SYS_HANDLE_INSPECT
+        movi @a1, pcon.H_SHELL_GFS_ROOT
+        a2 = 0
+        invoke usys.u_syscall5
+        addr @t0, has_gfs
+        if r1 == err.OK then
+            t1 = 1
+        else
+            t1 = 0
+        end
+        mem64[t0] = t1
+
+        a0 = sc.SYS_HANDLE_INSPECT
+        movi @a1, pcon.H_SHELL_INIT_LUA
+        a2 = 0
+        invoke usys.u_syscall5
+        addr @t0, has_init_lua
+        if r1 == err.OK then
+            t1 = 1
+        else
+            a0 = err.ERR_ACCESS
+            if r1 == a0 then
+                t1 = 1
+            else
+                t1 = 0
+            end
+        end
+        mem64[t0] = t1
+
         // 1. Create single event Port (capacity 32)
         a0 = sc.SYS_PORT_CREATE
         movi @a1, pcon.H_SLOT_SELF_JOB
@@ -4084,6 +5532,19 @@ _start:
         invoke usys.u_syscall5
         addr @t0, port_h
         mem64[t0] = r0
+
+        // 1b. Initialize GFS adapter with dedicated private 4-slot fs_port_h if Slot 7 is wired!
+        addr @t0, has_gfs
+        t1 = mem64[t0]
+        if t1 ~= 0 then
+            movi @a0, pcon.H_SHELL_GFS_ROOT
+            invoke gfs.fs_init
+            if r0 ~= err.OK then
+                addr @t0, has_gfs
+                t1 = 0
+                mem64[t0] = t1
+            end
+        end
 
         // 2. Bind H_SHELL_CONSOLE (SIG_READABLE, key=1)
         a0 = sc.SYS_PORT_BIND
@@ -4181,6 +5642,31 @@ _start:
                     a2 = 10
                     a3 = 102
                     invoke klua.kahlua_register_native
+                    addr @a0, kahlua_vm
+                    addr @a1, str_nat_fsls
+                    a2 = 5
+                    a3 = 103
+                    invoke klua.kahlua_register_native
+                    addr @a0, kahlua_vm
+                    addr @a1, str_nat_fsrd
+                    a2 = 7
+                    a3 = 104
+                    invoke klua.kahlua_register_native
+                    addr @a0, kahlua_vm
+                    addr @a1, str_nat_fswr
+                    a2 = 8
+                    a3 = 105
+                    invoke klua.kahlua_register_native
+                    addr @a0, kahlua_vm
+                    addr @a1, str_nat_fsrm
+                    a2 = 5
+                    a3 = 106
+                    invoke klua.kahlua_register_native
+                    addr @a0, kahlua_vm
+                    addr @a1, str_nat_mfoc
+                    a2 = 9
+                    a3 = 107
+                    invoke klua.kahlua_register_native
                     addr @t0, kahlua_ready
                     t1 = 1
                     mem64[t0] = t1
@@ -4210,11 +5696,13 @@ _start:
         addr @a0, mux_ctx
         invoke mux.mux_init
 
-        // 6. Print initial banner & prompt to pane #0 (clean line-console mode -> zero ANSI!)
+        // 6. Print initial banner, auto-load /init.lua (with Safe Mode!), & emit prompt!
         a0 = 0
         addr @a1, msg_banner
         invoke pane_out_cstr
-        a0 = 0
+        invoke shell_run_init_lua
+        addr @t0, mux_ctx
+        a0:32 = mem32[t0 + mux.MuxCtx.active_pane]
         invoke emit_prompt
 
         // 7. Single Non-Blocking Port Event Loop (0% CPU idle in SYS_PORT_WAIT!)
@@ -4293,5 +5781,6 @@ emit uuser.text
 emit vt.text
 emit ansi.text
 emit mux.text
+emit gfs.text
 emit klua.text
 end

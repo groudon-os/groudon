@@ -5428,11 +5428,13 @@ end
                     goto .rel
                 end
                 t0 := r0
+                mem64[stack + frame.dino] = t0
                 a1 = mem64[t0 + GfsInode.ext_block]
                 if a1 ~= 0 then
                     a0 = mem64[txp + GfsTxRec.alloc_va]
                     invoke gfs_free_blk_tx_locked
                 end
+                t0 = mem64[stack + frame.dino]
                 t1 = 0
                 mem32[t0 + GfsInode.ino] = t1:32
                 t1 = err.OK
