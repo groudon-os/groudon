@@ -732,6 +732,13 @@ region text
             return SSE_EV_DONE
         end
         if p.http_state == HTTP_ST_ERR then
+            if p.http_status >= 100 then
+                if p.http_status < 200 then
+                    out_len_out[0] = p.http_status as u64
+                elseif p.http_status >= 300 then
+                    out_len_out[0] = p.http_status as u64
+                end
+            end
             return SSE_EV_ERR
         end
         if p.http_state == HTTP_ST_DONE then
@@ -740,7 +747,12 @@ region text
                 out_len_out[0] = tlen
                 return SSE_EV_TOOL_CALL
             end
-            return SSE_EV_DONE
+            if p.sse_done ~= 0 then
+                return SSE_EV_DONE
+            end
+            p.http_state = HTTP_ST_ERR
+            out_len_out[0] = 1
+            return SSE_EV_ERR
         end
 
         local i: u64 = 0
@@ -756,9 +768,15 @@ region text
                     local code: u32 = sse_parse_status_line(p.hdr_line_ptr as *u8, p.hdr_len)
                     p.http_status = code
                     p.hdr_len = 0
-                    if code ~= 200 then
+                    if code < 200 then
                         p.http_state = HTTP_ST_ERR
                         consumed_out[0] = i
+                        out_len_out[0] = code as u64
+                        return SSE_EV_ERR
+                    elseif code >= 300 then
+                        p.http_state = HTTP_ST_ERR
+                        consumed_out[0] = i
+                        out_len_out[0] = code as u64
                         return SSE_EV_ERR
                     end
                     p.http_state = HTTP_ST_HEADERS
@@ -922,7 +940,12 @@ region text
                             out_len_out[0] = tlen2
                             return SSE_EV_TOOL_CALL
                         end
-                        return SSE_EV_DONE
+                        if p.sse_done ~= 0 then
+                            return SSE_EV_DONE
+                        end
+                        p.http_state = HTTP_ST_ERR
+                        out_len_out[0] = 1
+                        return SSE_EV_ERR
                     else
                         p.chunk_state = CK_ST_TRAILER_LINE
                     end
@@ -956,7 +979,12 @@ region text
                         out_len_out[0] = tlen3
                         return SSE_EV_TOOL_CALL
                     end
-                    return SSE_EV_DONE
+                    if p.sse_done ~= 0 then
+                        return SSE_EV_DONE
+                    end
+                    p.http_state = HTTP_ST_ERR
+                    out_len_out[0] = 1
+                    return SSE_EV_ERR
                 else
                     p.http_state = HTTP_ST_ERR
                     consumed_out[0] = i

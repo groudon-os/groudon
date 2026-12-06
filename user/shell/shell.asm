@@ -4,7 +4,8 @@
 //   Slot 0 = Self Proc, Slot 1 = Self VmSpace, Slot 2 = Bounded Session Job (16 MiB),
 //   Slot 3 = overseer Control ChannelEnd (H_SHELL_OVERSEER),
 //   Slot 4 = Full-Duplex Console ByteStream (H_SHELL_CONSOLE),
-//   Slot 5 = Optional agent.gex ChannelEnd (H_SHELL_AGENT).
+//   Slot 5 = Optional agent.gex ChannelEnd (H_SHELL_AGENT),
+//   Slot 6 = Optional netd.gex ChannelEnd (H_SHELL_NETD).
 
 import "l0/types.asm" as typ
 import "l0/mm_types.asm" as mm
@@ -15,6 +16,7 @@ import "user/lib/groudon_sys.asm" as usys
 import "user/lib/groudon_user.asm" as uuser
 import "user/lib/proto_con.asm" as pcon
 import "user/lib/proto_agent.asm" as pagent
+import "user/lib/proto_netd.asm" as pnet
 import "std/tui/vt.asm" as vt
 import "std/tui/ansi.asm" as ansi
 import "user/shell/mux_core.asm" as mux
@@ -32,6 +34,7 @@ KEY_OVERSEER       = 2
 KEY_AGENT          = 3
 KEY_TIMER_DRAW     = 4
 KEY_TIMER_ESC      = 5
+KEY_NETD           = 6
 KEY_PANE_IO_BASE   = 10
 KEY_PANE_CTL_BASE  = 20
 KEY_PANE_PROC_BASE = 30
@@ -47,16 +50,24 @@ region rodata, alloc, align=8
     msg_lua_err:    byte "[kahlua error] ", 0
     msg_lua_fuel:   byte "[kahlua] fuel limit exceeded\n", 0
     msg_brk_tc:     byte "[broker] tool_call: ", 0
-    str_tr_pre:     byte "{\"id\":\"t1\",\"ok\":true,\"output\":\"", 0
+    str_tr_id_pre:  byte "{\"id\":\"", 0
+    str_tr_mid:     byte "\",\"ok\":true,\"output\":\"", 0
     str_tr_suf:     byte "\"}", 0
+    str_cfg_http1:  byte "{\"mode\":\"http\",\"url\":\"", 0
+    str_cfg_http2:  byte "\",\"model\":\"", 0
+    str_cfg_http3:  byte "\",\"key\":\"", 0
+    str_cfg_mock:   byte "{\"mode\":\"mock\"}", 0
+    str_ai_redact:  byte "ai config <redacted>", 0
     emit klua.rodata
     msg_prompt:     byte "groudon> ", 0
-    msg_help:       byte "Commands: help, status, uptime, ask <rng|blk>, history, size <c> <r>,\n"
+    msg_help:       byte "Commands: help, status, uptime, ask <rng>, history, size <c> <r>,\n"
                     byte "          mux [split v|h | list | focus <id> | close | snap <id> | off],\n"
-                    byte "          lua <expr>, ai <prompt>, crash, halt (or power off)\n"
+                    byte "          net <status | dns <host> | time [ip] [port]>, lua <expr>,\n"
+                    byte "          ai <config <url> <model> [key] | mock | cancel | <prompt>>,\n"
+                    byte "          crash, halt (or power off)\n"
                     byte "Mux keys: Ctrl-A v/h (split), n/p (focus), a (AI), x (close), m (toggle), q (line)\n", 0
     msg_mux_keys:   byte "[mux] Keys: Ctrl-A v=vsplit h=hsplit n=next p=prev a=AI x=close m=toggle q=line\n", 0
-    msg_unknown:    byte "Unknown command (try: help, status, uptime, mux, size, ask, history, crash, halt)\n", 0
+    msg_unknown:    byte "Unknown command (try: help, status, uptime, mux, net, lua, ai, size, ask, history, crash, halt)\n", 0
     msg_bs:         byte 8, 32, 8, 0
     msg_nl:         byte "\n", 0
     msg_ctrl_c:     byte "^C\n", 0
@@ -73,7 +84,7 @@ region rodata, alloc, align=8
     msg_mux_size:   byte "[mux] resized to ", 0
     msg_mux_usage:  byte "Usage: mux [split v|h | list | focus <id> | close | snap <id> | off]\n", 0
     msg_size_usage: byte "Usage: size <cols> <rows> (20..120 x 6..40)\n", 0
-    msg_ask_usage:  byte "Usage: ask <rng|blk>\n", 0
+    msg_ask_usage:  byte "Usage: ask <rng>\n", 0
     msg_snap_hdr:   byte "--- snap #", 0
     msg_snap_hdr2:  byte " ---\n", 0
     msg_snap_end:   byte "--- end snap ---\n", 0
@@ -89,6 +100,28 @@ region rodata, alloc, align=8
     msg_lua_hook:   byte "[kahlua] Wave-2 hook ready: ", 0
     msg_ai_hook:    byte "[ai] Wave-2 agent hook ready: ", 0
     msg_ai_sent:    byte "[ai] prompt dispatched to agent.gex\n", 0
+    msg_ai_pre:     byte "[ai] ", 0
+    msg_ai_err:     byte "[ai error] ", 0
+    msg_ai_cfg_snt: byte "[ai] config sent\n", 0
+    msg_ai_can_snt: byte "[ai] cancel sent\n", 0
+    msg_ai_unavail: byte "[ai] agent unavailable\n", 0
+    msg_ai_usage:   byte "Usage: ai <prompt | config <url> <model> [key] | mock | cancel>\n", 0
+    msg_ai_cfg_use: byte "Usage: ai config <url> <model> [key]\n", 0
+    msg_net_unav:   byte "[net] netd unavailable\n", 0
+    msg_net_usage:  byte "Usage: net <status | dns <hostname> | time [ip] [port]>\n", 0
+    msg_net_dns_u:  byte "Usage: net dns <hostname>\n", 0
+    msg_net_tm_u:   byte "Usage: net time [ip] [port]\n", 0
+    msg_net_tx_err: byte "[net] request send failed\n", 0
+    str_net_lnk_up: byte "[net] link=up mac=", 0
+    str_net_lnk_dn: byte "[net] link=down mac=", 0
+    str_net_ip:     byte " ip=", 0
+    str_net_gw:     byte " gw=", 0
+    str_net_tcp:    byte " tcp=", 0
+    str_net_st_err: byte "[net] status error ", 0
+    str_net_dns_ok: byte "[net] dns ", 0
+    str_net_dns_er: byte "[net] dns error ", 0
+    str_net_sntp_k: byte "[net] sntp epoch=", 0
+    str_net_sntp_e: byte "[net] sntp error ", 0
     verb_status:    byte "status", 0
     verb_poff:      byte "power off", 0
     cmd_help:       byte "help", 0
@@ -103,6 +136,7 @@ region rodata, alloc, align=8
     cmd_ask:        byte "ask", 0
     cmd_lua:        byte "lua", 0
     cmd_ai:         byte "ai", 0
+    cmd_net:        byte "net", 0
     sub_split:      byte "split", 0
     sub_list:       byte "list", 0
     sub_focus:      byte "focus", 0
@@ -110,11 +144,18 @@ region rodata, alloc, align=8
     sub_snap:       byte "snap", 0
     sub_off:        byte "off", 0
     sub_on:         byte "on", 0
+    sub_config:     byte "config", 0
+    sub_mock:       byte "mock", 0
+    sub_cancel:     byte "cancel", 0
+    sub_status:     byte "status", 0
+    sub_dns:        byte "dns", 0
+    sub_time:       byte "time", 0
 end
 
 region bss, write, nobits, align=16
     port_h:           reserve u64
     has_agent:        reserve u64
+    netd_ok:          reserve u64
     ctrl_a_pending:   reserve u64
     esc_state:        reserve u64
     esc_timer_req:    reserve u64
@@ -123,6 +164,9 @@ region bss, write, nobits, align=16
     overseer_pane:    reserve u64
     cancel_seq:       reserve u64
     agent_turn_id:    reserve u64
+    agent_last_ch:    reserve u64
+    net_req_id:       reserve u64
+    net_req_pane:     reserve u64
 
     ev_buf:           reserve u8[8 * ipc.PortEvent.SIZE]
     rx_chunk:         reserve u8[64]
@@ -130,17 +174,21 @@ region bss, write, nobits, align=16
     chan_desc:        reserve u8[ipc.ChanMsgDesc.SIZE]
     ctl_reply:        reserve u8[256]
     ctl_h_rx:         reserve u64[8]
+    rx_handles:       reserve u64[8]
     con_ctrl_tx:      reserve u8[pcon.ConCtrlFrame.SIZE]
     con_ctrl_rx:      reserve u8[pcon.ConCtrlFrame.SIZE]
-    agent_tx_buf:     reserve u8[512]
-    agent_rx_buf:     reserve u8[512]
-    tmp_buf:          reserve u8[256]
+    agent_tx_buf:     reserve u8[4096]
+    agent_rx_buf:     reserve u8[4096]
+    tool_id_buf:      reserve u8[64]
+    net_tx_buf:       reserve u8[304]
+    net_rx_buf:       reserve u8[256]
+    tmp_buf:          reserve u8[512]
     dec_rev:          reserve u8[24]
     one_byte:         reserve u8[8]
     snap_buf:         reserve u8[8192]
     render_buf:       reserve u8[16384]
 
-    // 4-Pane Multiplexer backing buffers (~105 KiB total)
+    // 4-Pane Multiplexer backing buffers (~115 KiB total)
     mux_ctx:          reserve u8[mux.MuxCtx.SIZE]
     mux_panes:        reserve u8[4 * mux.Pane.SIZE]
     mux_cells:        reserve u8[4 * 4800 * 2]
@@ -148,8 +196,8 @@ region bss, write, nobits, align=16
     mux_vts:          reserve u8[4 * 320]
     mux_front:        reserve u8[4800 * 2]
     mux_back:         reserve u8[4800 * 2]
-    mux_lines:        reserve u8[4 * 128]
-    mux_hists:        reserve u8[4 * 16 * 128]
+    mux_lines:        reserve u8[4 * 256]
+    mux_hists:        reserve u8[4 * 16 * 256]
     // Kahlua Lua 5.5 VM state & output capture buffer (heap backed by 256 KiB VmObj!)
     kahlua_vm:        reserve u8[klua.KAHLUA_VM_SIZE]
     kahlua_ready:     reserve u64
@@ -515,6 +563,526 @@ region text, exec, align=16
             ret
         end
 
+    // close_rx_handles(arg0=handles_ptr, arg1=nhand) — immediately closes every received handle
+    align 4
+    close_rx_handles:
+        do
+            let hptr @ abi.s0, nh @ abi.s1, i @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                hptr = a0
+                nh = a1
+                if nh >u 8 then
+                    nh = 8
+                end
+                i = 0
+                while i <u nh do
+                    t0 = i
+                    t0 <<= 3
+                    a1 = mem64[hptr + t0]
+                    t1 = 0
+                    mem64[hptr + t0] = t1
+                    if a1 ~= 0 then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        invoke usys.u_syscall5
+                    end
+                    i += 1
+                end
+            end
+            ret
+        end
+
+    // i32_to_dec(arg0=val_i32, arg1=dst) -> ret0=len (signed 32-bit decimal)
+    align 4
+    i32_to_dec:
+        do
+            let dst @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, align 16
+                dst = a1
+                a0:32 := a0:32
+                movi @t0, 0x80000000
+                t1 = a0
+                t1 &= t0
+                if t1 ~= 0 then
+                    t0 = '-'
+                    mem8[dst] = t0
+                    t0 = 0
+                    t0 -= a0
+                    t0:32 := t0:32
+                    a0 := t0
+                    a1 := dst
+                    a1 += 1
+                    invoke u64_to_dec
+                    r0 += 1
+                else
+                    invoke u64_to_dec
+                end
+            end
+            ret
+        end
+
+    // u8_to_hex2(arg0=byte_val, arg1=dst) — writes 2 lowercase hex digits
+    align 4
+    u8_to_hex2:
+        do
+            let v @ abi.arg0, dst @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
+            t0 = v
+            t0 >>= 4
+            t0 &= 15
+            if t0 <u 10 then
+                t0 += '0'
+            else
+                t0 += 87
+            end
+            mem8[dst] = t0
+            t1 = v
+            t1 &= 15
+            if t1 <u 10 then
+                t1 += '0'
+            else
+                t1 += 87
+            end
+            mem8[dst + 1] = t1
+            ret
+        end
+
+    // ipv4_nbo_to_str(arg0=ip_nbo_u32, arg1=dst) -> ret0=len ("A.B.C.D")
+    align 4
+    ipv4_nbo_to_str:
+        do
+            let ip @ abi.s0, dst @ abi.s1, wpos @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                ip = a0
+                dst = a1
+                wpos = 0
+
+                a0 = ip
+                a0 &= 255
+                a1 := dst
+                invoke u64_to_dec
+                wpos += r0
+                t0 = '.'
+                mem8[dst + wpos] = t0
+                wpos += 1
+
+                a0 = ip
+                a0 >>= 8
+                a0 &= 255
+                a1 := dst
+                a1 += wpos
+                invoke u64_to_dec
+                wpos += r0
+                t0 = '.'
+                mem8[dst + wpos] = t0
+                wpos += 1
+
+                a0 = ip
+                a0 >>= 16
+                a0 &= 255
+                a1 := dst
+                a1 += wpos
+                invoke u64_to_dec
+                wpos += r0
+                t0 = '.'
+                mem8[dst + wpos] = t0
+                wpos += 1
+
+                a0 = ip
+                a0 >>= 24
+                a0 &= 255
+                a1 := dst
+                a1 += wpos
+                invoke u64_to_dec
+                wpos += r0
+                r0 := wpos
+            end
+            ret
+        end
+
+    // parse_ipv4_nbo(arg0=ptr, arg1=len) -> (ret0=ip_nbo_u32, ret1=consumed or 0 on fail)
+    align 4
+    parse_ipv4_nbo:
+        do
+            let p @ abi.s0, n @ abi.s1, pos @ abi.s2, res @ abi.s3, oct @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                p = a0
+                n = a1
+                pos = 0
+                res = 0
+                oct = 0
+                while oct <u 4 do
+                    if pos >=u n then
+                        r0 = 0
+                        r1 = 0
+                        goto .done
+                    end
+                    a0 := p
+                    a0 += pos
+                    a1 := n
+                    a1 -= pos
+                    invoke parse_u32
+                    if r1 == 0 then
+                        r0 = 0
+                        r1 = 0
+                        goto .done
+                    end
+                    if r0 >u 255 then
+                        r0 = 0
+                        r1 = 0
+                        goto .done
+                    end
+                    if oct == 1 then
+                        r0 <<= 8
+                    elseif oct == 2 then
+                        r0 <<= 16
+                    elseif oct == 3 then
+                        r0 <<= 24
+                    end
+                    res |= r0
+                    pos += r1
+                    if oct <u 3 then
+                        if pos >=u n then
+                            r0 = 0
+                            r1 = 0
+                            goto .done
+                        end
+                        t0 = mem8[p + pos]
+                        if t0 ~= '.' then
+                            r0 = 0
+                            r1 = 0
+                            goto .done
+                        end
+                        pos += 1
+                    end
+                    oct += 1
+                end
+                if pos <u n then
+                    t0 = mem8[p + pos]
+                    if t0 ~= ' ' then
+                        r0 = 0
+                        r1 = 0
+                        goto .done
+                    end
+                end
+                r0 := res
+                r1 := pos
+            .done:
+            end
+            ret
+        end
+
+    // next_token(arg0=ptr, arg1=len, arg2=pos) -> (ret0=tok_start, ret1=tok_len)
+    align 4
+    next_token:
+        do
+            let p @ abi.arg0, n @ abi.arg1, pos @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            r0 := pos
+            while r0 <u n do
+                t0 = mem8[p + r0]
+                if t0 ~= ' ' then
+                    break
+                end
+                r0 += 1
+            end
+            r1 = r0
+            while r1 <u n do
+                t0 = mem8[p + r1]
+                if t0 == ' ' then
+                    break
+                end
+                r1 += 1
+            end
+            r1 -= r0
+            ret
+        end
+
+    // buf_append_cstr(arg0=dst, arg1=wpos, arg2=cap, arg3=cstr) -> ret0=new_wpos
+    align 4
+    buf_append_cstr:
+        do
+            let dst @ abi.arg0, wpos @ abi.arg1, cap @ abi.arg2, s @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            r0 := wpos
+            t1 = 0
+            while r0 <u cap do
+                t0 = mem8[s + t1]
+                if t0 == 0 then
+                    break
+                end
+                mem8[dst + r0] = t0
+                r0 += 1
+                t1 += 1
+            end
+            ret
+        end
+
+    // buf_append_json_esc(arg0=dst, arg1=wpos, arg2=cap, arg3=src, arg4=slen) -> ret0=new_wpos
+    // Escapes " -> \", \ -> \\, \n -> \n, other control/non-ASCII chars -> space (0x20)
+    align 4
+    buf_append_json_esc:
+        do
+            let dst @ abi.arg0, wpos @ abi.arg1, cap @ abi.arg2, src @ abi.arg3, slen @ abi.arg4
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1, i @ abi.arg5
+            r0 := wpos
+            i = 0
+            while i <u slen do
+                t0 = mem8[src + i]
+                if t0 == 34 then
+                    t1 = r0
+                    t1 += 2
+                    if t1 >u cap then
+                        break
+                    end
+                    t1 = 92
+                    mem8[dst + r0] = t1
+                    r0 += 1
+                    t1 = 34
+                    mem8[dst + r0] = t1
+                    r0 += 1
+                elseif t0 == 92 then
+                    t1 = r0
+                    t1 += 2
+                    if t1 >u cap then
+                        break
+                    end
+                    t1 = 92
+                    mem8[dst + r0] = t1
+                    r0 += 1
+                    mem8[dst + r0] = t1
+                    r0 += 1
+                elseif t0 == 10 then
+                    t1 = r0
+                    t1 += 2
+                    if t1 >u cap then
+                        break
+                    end
+                    t1 = 92
+                    mem8[dst + r0] = t1
+                    r0 += 1
+                    t1 = 'n'
+                    mem8[dst + r0] = t1
+                    r0 += 1
+                else
+                    if r0 >=u cap then
+                        break
+                    end
+                    if t0 <u 32 then
+                        t0 = 32
+                    elseif t0 >=u 127 then
+                        t0 = 32
+                    end
+                    mem8[dst + r0] = t0
+                    r0 += 1
+                end
+                i += 1
+            end
+            ret
+        end
+
+    // json_extract_id(arg0=jptr, arg1=jlen, arg2=dst, arg3=cap) -> ret0=len (fallback "t1")
+    align 4
+    json_extract_id:
+        do
+            let jp @ abi.s0, jn @ abi.s1, dst @ abi.s2, cap @ abi.s3
+            let i @ abi.s4, j @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+                jp = a0
+                jn = a1
+                dst = a2
+                cap = a3
+                if jn <u 4 then
+                    goto .fallback
+                end
+                i = 0
+                while i <u jn do
+                    t1 = i
+                    t1 += 4
+                    if t1 >u jn then
+                        break
+                    end
+                    a0 := jp
+                    a0 += i
+                    t0 = mem8[a0 + 0]
+                    if t0 == 34 then
+                        t0 = mem8[a0 + 1]
+                        if t0 == 'i' then
+                            t0 = mem8[a0 + 2]
+                            if t0 == 'd' then
+                                t0 = mem8[a0 + 3]
+                                if t0 == 34 then
+                                    j = i
+                                    j += 4
+                                    while j <u jn do
+                                        t0 = mem8[jp + j]
+                                        if t0 == ' ' then
+                                            j += 1
+                                        elseif t0 == 9 then
+                                            j += 1
+                                        else
+                                            break
+                                        end
+                                    end
+                                    if j <u jn then
+                                        t0 = mem8[jp + j]
+                                        if t0 == ':' then
+                                            j += 1
+                                            while j <u jn do
+                                                t0 = mem8[jp + j]
+                                                if t0 == ' ' then
+                                                    j += 1
+                                                elseif t0 == 9 then
+                                                    j += 1
+                                                else
+                                                    break
+                                                end
+                                            end
+                                            if j <u jn then
+                                                t0 = mem8[jp + j]
+                                                if t0 == 34 then
+                                                    j += 1
+                                                    r0 = 0
+                                                    while j <u jn do
+                                                        t0 = mem8[jp + j]
+                                                        if t0 == 34 then
+                                                            break
+                                                        end
+                                                        if t0 == 92 then
+                                                            t1 = j
+                                                            t1 += 1
+                                                            if t1 <u jn then
+                                                                j = t1
+                                                                t0 = mem8[jp + j]
+                                                            end
+                                                        end
+                                                        if r0 <u cap then
+                                                            mem8[dst + r0] = t0
+                                                            r0 += 1
+                                                        end
+                                                        j += 1
+                                                    end
+                                                    if r0 ~= 0 then
+                                                        goto .done
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    i += 1
+                end
+            .fallback:
+                // Fallback "t1"
+                if cap >=u 2 then
+                    t0 = 't'
+                    mem8[dst] = t0
+                    t0 = '1'
+                    mem8[dst + 1] = t0
+                    r0 = 2
+                else
+                    r0 = 0
+                end
+            .done:
+            end
+            ret
+        end
+
+    // json_extract_pane(arg0=jptr, arg1=jlen) -> ret0=pane_id (0..3, default 0)
+    align 4
+    json_extract_pane:
+        do
+            let jp @ abi.s0, jn @ abi.s1, i @ abi.s2, j @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                jp = a0
+                jn = a1
+                if jn <u 6 then
+                    r0 = 0
+                    goto .done
+                end
+                i = 0
+                while i <u jn do
+                    t1 = i
+                    t1 += 6
+                    if t1 >u jn then
+                        break
+                    end
+                    a0 := jp
+                    a0 += i
+                    t0 = mem8[a0 + 0]
+                    if t0 == 34 then
+                        t0 = mem8[a0 + 1]
+                        if t0 == 'p' then
+                            t0 = mem8[a0 + 2]
+                            if t0 == 'a' then
+                                t0 = mem8[a0 + 3]
+                                if t0 == 'n' then
+                                    t0 = mem8[a0 + 4]
+                                    if t0 == 'e' then
+                                        t0 = mem8[a0 + 5]
+                                        if t0 == 34 then
+                                            j = i
+                                            j += 6
+                                            while j <u jn do
+                                                t0 = mem8[jp + j]
+                                                if t0 == ' ' then
+                                                    j += 1
+                                                elseif t0 == 9 then
+                                                    j += 1
+                                                else
+                                                    break
+                                                end
+                                            end
+                                            if j <u jn then
+                                                t0 = mem8[jp + j]
+                                                if t0 == ':' then
+                                                    j += 1
+                                                    while j <u jn do
+                                                        t0 = mem8[jp + j]
+                                                        if t0 == ' ' then
+                                                            j += 1
+                                                        elseif t0 == 9 then
+                                                            j += 1
+                                                        else
+                                                            break
+                                                        end
+                                                    end
+                                                    if j <u jn then
+                                                        a0 := jp
+                                                        a0 += j
+                                                        a1 := jn
+                                                        a1 -= j
+                                                        invoke parse_u32
+                                                        if r1 ~= 0 then
+                                                            if r0 <u 4 then
+                                                                goto .done
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    i += 1
+                end
+                r0 = 0
+            .done:
+            end
+            ret
+        end
+
     // ========================================================================
     // Child Pane Control Frames & Async Overseer / Agent IPC
     // ========================================================================
@@ -666,18 +1234,11 @@ region text, exec, align=16
                 nbytes:32 := r0:32
                 nhand = r0
                 nhand >>= 32
-                // Close any brokered test handles received from `ask <rng|blk>` cleanly
-                i = 0
-                while i <u nhand do
-                    addr @t0, ctl_h_rx
-                    t1 = i
-                    t1 <<= 3
-                    a1 = mem64[t0 + t1]
-                    if a1 ~= 0 then
-                        a0 = sc.SYS_HANDLE_CLOSE
-                        invoke usys.u_syscall5
-                    end
-                    i += 1
+                // Close any brokered test handles received from `ask <rng>` cleanly
+                if nhand ~= 0 then
+                    addr @a0, ctl_h_rx
+                    a1 := nhand
+                    invoke close_rx_handles
                 end
 
                 addr @t0, overseer_pane
@@ -701,14 +1262,14 @@ region text, exec, align=16
             ret
         end
 
-    // drain_agent() — non-blocking drain of optional H_SHELL_AGENT frames
+    // drain_agent() — non-blocking drain of ALL queued H_SHELL_AGENT frames (4096 B max, closes unexpected handles!)
     align 4
     drain_agent:
         do
-            let nbytes @ abi.s0, ai_pid @ abi.s1
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let nbytes @ abi.s0, ai_pid @ abi.s1, kind @ abi.s2, id_len @ abi.s3, snap_len @ abi.s4, wpos @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
                 addr @t0, has_agent
                 t1 = mem64[t0]
                 if t1 == 0 then
@@ -718,9 +1279,9 @@ region text, exec, align=16
                 addr @t0, chan_desc
                 addr @t1, agent_rx_buf
                 mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
-                t1 = 512
+                movi @t1, 4096
                 mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = t1:32
-                addr @t1, ctl_h_rx
+                addr @t1, rx_handles
                 mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
                 t1 = 8
                 mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
@@ -736,6 +1297,12 @@ region text, exec, align=16
                     goto .done
                 end
                 nbytes:32 := r0:32
+                a1 = r0
+                a1 >>= 32
+                if a1 ~= 0 then
+                    addr @a0, rx_handles
+                    invoke close_rx_handles
+                end
                 if nbytes <u pagent.AgentFrameHdr.SIZE then
                     goto .loop
                 end
@@ -745,17 +1312,45 @@ region text, exec, align=16
                 if t1 ~= a0 then
                     goto .loop
                 end
-                addr @a0, mux_ctx
-                invoke mux.mux_find_or_open_ai
-                if r0 <s 0 then
+                nbytes -= pagent.AgentFrameHdr.SIZE
+                kind = mem16[t0 + pagent.AgentFrameHdr.kind]
+
+                if kind == pagent.AGENT_MSG_TEXT_DELTA then
+                    addr @a0, mux_ctx
+                    invoke mux.mux_find_or_open_ai
+                    if r0 <s 0 then
+                        addr @t0, mux_ctx
+                        ai_pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                    else
+                        ai_pid = r0
+                    end
+                    if nbytes ~= 0 then
+                        a0 := ai_pid
+                        addr @a1, agent_rx_buf
+                        a1 += pagent.AgentFrameHdr.SIZE
+                        a2 := nbytes
+                        invoke pane_out_bytes
+                        addr @t0, agent_rx_buf
+                        t0 += pagent.AgentFrameHdr.SIZE
+                        t0 += nbytes
+                        t0 -= 1
+                        t1 = mem8[t0]
+                        addr @t0, agent_last_ch
+                        mem64[t0] = t1
+                    end
                     goto .loop
                 end
-                ai_pid = r0
-                nbytes -= pagent.AgentFrameHdr.SIZE
-                addr @t0, agent_rx_buf
-                t1 = mem16[t0 + pagent.AgentFrameHdr.kind]
-                if t1 == pagent.AGENT_MSG_TOOL_CALL then
-                    // Trusted Tool Broker: print proposal, execute pane.snapshot, reply AGENT_MSG_TOOL_RESULT!
+
+                if kind == pagent.AGENT_MSG_TOOL_CALL then
+                    addr @a0, mux_ctx
+                    invoke mux.mux_find_or_open_ai
+                    if r0 <s 0 then
+                        addr @t0, mux_ctx
+                        ai_pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                    else
+                        ai_pid = r0
+                    end
+                    // Trusted Tool Broker: print proposal, parse real id & pane, run pane.snapshot, JSON-escape & reply!
                     a0 := ai_pid
                     addr @a1, msg_brk_tc
                     invoke pane_out_cstr
@@ -769,16 +1364,33 @@ region text, exec, align=16
                     a0 := ai_pid
                     addr @a1, msg_nl
                     invoke pane_out_cstr
+                    addr @t0, agent_last_ch
+                    t1 = 10
+                    mem64[t0] = t1
 
-                    // Build AGENT_MSG_TOOL_RESULT with live pane 0 snapshot!
+                    // Extract real "id" (fallback "t1") & "pane" integer arg (default 0)
+                    addr @a0, agent_rx_buf
+                    a0 += pagent.AgentFrameHdr.SIZE
+                    a1 := nbytes
+                    addr @a2, tool_id_buf
+                    a3 = 48
+                    invoke json_extract_id
+                    id_len = r0
+
+                    addr @a0, agent_rx_buf
+                    a0 += pagent.AgentFrameHdr.SIZE
+                    a1 := nbytes
+                    invoke json_extract_pane
+                    a1 := r0
+
+                    // Run live pane.snapshot on requested pane (up to 1024 B -> fits escaped in 4096 B frame!)
                     addr @a0, mux_ctx
-                    a1 = 0
                     addr @a2, snap_buf
-                    a3 = 200
+                    movi @a3, 1024
                     invoke mux.pane_snapshot
-                    nbytes := r0                        // snapshot length
+                    snap_len = r0
 
-                    // Frame header + JSON {"id":"t1","ok":true,"output":"<escaped>"} in agent_tx_buf
+                    // Build AGENT_MSG_TOOL_RESULT header in agent_tx_buf
                     addr @t0, agent_rx_buf
                     a2:32 = mem32[t0 + pagent.AgentFrameHdr.turn_id]
                     addr @t0, agent_tx_buf
@@ -791,50 +1403,48 @@ region text, exec, align=16
                     mem32[t0 + pagent.AgentFrameHdr.turn_id] = a2:32
                     mem32[t0 + pagent.AgentFrameHdr.seq]     = t1:32
 
-                    // Copy JSON prefix into agent_tx_buf + 16
-                    a0 = pagent.AgentFrameHdr.SIZE
-                    addr @a1, str_tr_pre
-                    t1 = 0
-                    while t1 <u 40 do
-                        a2 = mem8[a1 + t1]
-                        if a2 == 0 then
-                            break
-                        end
-                        mem8[t0 + a0] = a2
-                        a0 += 1
-                        t1 += 1
-                    end
-                    // Copy sanitized snapshot bytes (replace CR/LF/quote/backslash with space!)
-                    addr @a1, snap_buf
-                    t1 = 0
-                    while t1 <u nbytes do
-                        if a0 >=u 480 then
-                            break
-                        end
-                        a2 = mem8[a1 + t1]
-                        if a2 <u 32 then
-                            a2 = 32
-                        elseif a2 == 34 then
-                            a2 = 39
-                        elseif a2 == 92 then
-                            a2 = 47
-                        end
-                        mem8[t0 + a0] = a2
-                        a0 += 1
-                        t1 += 1
-                    end
-                    // Append JSON suffix `"}`
-                    a2 = 34
-                    mem8[t0 + a0] = a2
-                    a0 += 1
-                    a2 = 125
-                    mem8[t0 + a0] = a2
-                    a0 += 1
+                    // Build JSON {"id":"<id>","ok":true,"output":"<escaped>"} (reserve 2B for `"}`)
+                    addr @a0, agent_tx_buf
+                    a1 = pagent.AgentFrameHdr.SIZE
+                    movi @a2, 4094
+                    addr @a3, str_tr_id_pre
+                    invoke buf_append_cstr
+                    wpos = r0
+
+                    addr @a0, agent_tx_buf
+                    a1 := wpos
+                    movi @a2, 4094
+                    addr @a3, tool_id_buf
+                    a4 := id_len
+                    invoke buf_append_json_esc
+                    wpos = r0
+
+                    addr @a0, agent_tx_buf
+                    a1 := wpos
+                    movi @a2, 4094
+                    addr @a3, str_tr_mid
+                    invoke buf_append_cstr
+                    wpos = r0
+
+                    addr @a0, agent_tx_buf
+                    a1 := wpos
+                    movi @a2, 4094
+                    addr @a3, snap_buf
+                    a4 := snap_len
+                    invoke buf_append_json_esc
+                    wpos = r0
+
+                    addr @a0, agent_tx_buf
+                    a1 := wpos
+                    movi @a2, 4096
+                    addr @a3, str_tr_suf
+                    invoke buf_append_cstr
+                    wpos = r0
 
                     addr @t0, chan_desc
                     addr @t1, agent_tx_buf
                     mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
-                    mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = a0:32
+                    mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = wpos:32
                     t1 = 0
                     mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
                     mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
@@ -846,22 +1456,409 @@ region text, exec, align=16
                     invoke usys.u_syscall5
                     goto .loop
                 end
-                if nbytes ~= 0 then
-                    a0 := ai_pid
-                    addr @a1, agent_rx_buf
-                    a1 += pagent.AgentFrameHdr.SIZE
-                    a2 := nbytes
-                    invoke pane_out_bytes
-                end
-                addr @t0, agent_rx_buf
-                t1 = mem16[t0 + pagent.AgentFrameHdr.kind]
-                if t1 == pagent.AGENT_MSG_TURN_DONE then
-                    a0 := ai_pid
-                    addr @a1, msg_nl
-                    invoke pane_out_cstr
+
+                if kind == pagent.AGENT_MSG_TURN_DONE then
+                    addr @a0, mux_ctx
+                    invoke mux.mux_find_or_open_ai
+                    if r0 <s 0 then
+                        addr @t0, mux_ctx
+                        ai_pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                    else
+                        ai_pid = r0
+                    end
+                    if nbytes ~= 0 then
+                        a0 := ai_pid
+                        addr @a1, agent_rx_buf
+                        a1 += pagent.AgentFrameHdr.SIZE
+                        a2 := nbytes
+                        invoke pane_out_bytes
+                        addr @t0, agent_rx_buf
+                        t0 += pagent.AgentFrameHdr.SIZE
+                        t0 += nbytes
+                        t0 -= 1
+                        t1 = mem8[t0]
+                        addr @t0, agent_last_ch
+                        mem64[t0] = t1
+                    end
+                    addr @t0, agent_last_ch
+                    t1 = mem64[t0]
+                    if t1 ~= 10 then
+                        t1 = 10
+                        mem64[t0] = t1
+                        a0 := ai_pid
+                        addr @a1, msg_nl
+                        invoke pane_out_cstr
+                    end
                     a0 := ai_pid
                     invoke emit_prompt
+                    goto .loop
                 end
+
+                if kind == pagent.AGENT_MSG_ERROR then
+                    addr @t0, mux_ctx
+                    ai_pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                    addr @t0, agent_last_ch
+                    t1 = mem64[t0]
+                    if t1 ~= 10 then
+                        a0 := ai_pid
+                        addr @a1, msg_nl
+                        invoke pane_out_cstr
+                    end
+                    a0 := ai_pid
+                    addr @a1, msg_ai_err
+                    invoke pane_out_cstr
+                    if nbytes ~= 0 then
+                        a0 := ai_pid
+                        addr @a1, agent_rx_buf
+                        a1 += pagent.AgentFrameHdr.SIZE
+                        a2 := nbytes
+                        invoke pane_out_bytes
+                        addr @t0, agent_rx_buf
+                        t0 += pagent.AgentFrameHdr.SIZE
+                        t0 += nbytes
+                        t0 -= 1
+                        t1 = mem8[t0]
+                        if t1 ~= 10 then
+                            a0 := ai_pid
+                            addr @a1, msg_nl
+                            invoke pane_out_cstr
+                        end
+                    else
+                        a0 := ai_pid
+                        addr @a1, msg_nl
+                        invoke pane_out_cstr
+                    end
+                    addr @t0, agent_last_ch
+                    t1 = 10
+                    mem64[t0] = t1
+                    a0 := ai_pid
+                    invoke emit_prompt
+                    goto .loop
+                end
+
+                if kind == pagent.AGENT_MSG_CONFIG_ACK then
+                    addr @t0, mux_ctx
+                    ai_pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                    addr @t0, agent_last_ch
+                    t1 = mem64[t0]
+                    if t1 ~= 10 then
+                        a0 := ai_pid
+                        addr @a1, msg_nl
+                        invoke pane_out_cstr
+                    end
+                    a0 := ai_pid
+                    addr @a1, msg_ai_pre
+                    invoke pane_out_cstr
+                    if nbytes ~= 0 then
+                        a0 := ai_pid
+                        addr @a1, agent_rx_buf
+                        a1 += pagent.AgentFrameHdr.SIZE
+                        a2 := nbytes
+                        invoke pane_out_bytes
+                        addr @t0, agent_rx_buf
+                        t0 += pagent.AgentFrameHdr.SIZE
+                        t0 += nbytes
+                        t0 -= 1
+                        t1 = mem8[t0]
+                        if t1 ~= 10 then
+                            a0 := ai_pid
+                            addr @a1, msg_nl
+                            invoke pane_out_cstr
+                        end
+                    else
+                        a0 := ai_pid
+                        addr @a1, msg_nl
+                        invoke pane_out_cstr
+                    end
+                    addr @t0, agent_last_ch
+                    t1 = 10
+                    mem64[t0] = t1
+                    a0 := ai_pid
+                    invoke emit_prompt
+                    goto .loop
+                end
+
+                goto .loop
+            .done:
+            end
+            ret
+        end
+
+    // drain_netd() — non-blocking drain of ALL queued H_SHELL_NETD replies (closes unexpected handles!)
+    align 4
+    drain_netd:
+        do
+            let nbytes @ abi.s0, pid @ abi.s1, op @ abi.s2, st @ abi.s3, wpos @ abi.s4, idx @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+                addr @t0, netd_ok
+                t1 = mem64[t0]
+                if t1 == 0 then
+                    goto .done
+                end
+            .loop:
+                addr @t0, chan_desc
+                addr @t1, net_rx_buf
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
+                t1 = 256
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = t1:32
+                addr @t1, rx_handles
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                t1 = 8
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                t1 = 0
+                mem32[t0 + ipc.ChanMsgDesc.flags]       = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad]         = t1:32
+
+                a0 = sc.SYS_CHAN_RECV
+                movi @a1, pcon.H_SHELL_NETD
+                addr @a2, chan_desc
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    t0 = err.ERR_PEER_CLOSED
+                    if r1 == t0 then
+                        addr @t0, netd_ok
+                        t1 = 0
+                        mem64[t0] = t1
+                    end
+                    goto .done
+                end
+                nbytes:32 := r0:32
+                a1 = r0
+                a1 >>= 32
+                if a1 ~= 0 then
+                    addr @a0, rx_handles
+                    invoke close_rx_handles
+                end
+                if nbytes <u pnet.NetRespHdr.SIZE then
+                    goto .loop
+                end
+                addr @t0, net_rx_buf
+                t1:32 = mem32[t0 + pnet.NetRespHdr.magic]
+                movi @a0, pnet.NETD_PROTO_MAGIC
+                if t1 ~= a0 then
+                    goto .loop
+                end
+
+                // Pick target pane (net_req_pane if still active, else active_pane)
+                addr @t0, net_req_pane
+                pid = mem64[t0]
+                if pid >=u 4 then
+                    addr @t0, mux_ctx
+                    pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                else
+                    t0 = pid
+                    t0 <<= 7
+                    addr @t1, mux_panes
+                    t1 += t0
+                    t0:32 = mem32[t1 + mux.Pane.active]
+                    if t0 == 0 then
+                        addr @t0, mux_ctx
+                        pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                    end
+                end
+
+                addr @t0, net_rx_buf
+                op = mem16[t0 + pnet.NetRespHdr.op]
+                st:32 = mem32[t0 + pnet.NetRespHdr.status]
+
+                if op == pnet.NETD_OP_STATUS then
+                    t1 = pnet.NetRespHdr.SIZE
+                    t1 += pnet.NetStatusPayload.SIZE
+                    if st ~= 0 then
+                        goto .st_err
+                    end
+                    if nbytes <u t1 then
+                    .st_err:
+                        addr @a0, tmp_buf
+                        a1 = 0
+                        movi @a2, 500
+                        addr @a3, str_net_st_err
+                        invoke buf_append_cstr
+                        wpos = r0
+                        a0 := st
+                        addr @a1, tmp_buf
+                        a1 += wpos
+                        invoke i32_to_dec
+                        wpos += r0
+                        addr @t0, tmp_buf
+                        t1 = 10
+                        mem8[t0 + wpos] = t1
+                        wpos += 1
+                    else
+                        // Format "[net] link=up mac=XX:XX:XX:XX:XX:XX ip=A.B.C.D gw=A.B.C.D tcp=<N>\n"
+                        addr @t0, net_rx_buf
+                        t0 += pnet.NetRespHdr.SIZE
+                        t1 = mem8[t0 + pnet.NetStatusPayload.link_up]
+                        addr @a0, tmp_buf
+                        a1 = 0
+                        movi @a2, 500
+                        if t1 ~= 0 then
+                            addr @a3, str_net_lnk_up
+                        else
+                            addr @a3, str_net_lnk_dn
+                        end
+                        invoke buf_append_cstr
+                        wpos = r0
+
+                        idx = 0
+                        while idx <u 6 do
+                            if idx ~= 0 then
+                                addr @t0, tmp_buf
+                                t1 = ':'
+                                mem8[t0 + wpos] = t1
+                                wpos += 1
+                            end
+                            addr @t0, net_rx_buf
+                            t0 += pnet.NetRespHdr.SIZE
+                            a0 = mem8[t0 + idx]
+                            addr @a1, tmp_buf
+                            a1 += wpos
+                            invoke u8_to_hex2
+                            wpos += 2
+                            idx += 1
+                        end
+
+                        addr @a0, tmp_buf
+                        a1 := wpos
+                        movi @a2, 500
+                        addr @a3, str_net_ip
+                        invoke buf_append_cstr
+                        wpos = r0
+
+                        addr @t0, net_rx_buf
+                        t0 += pnet.NetRespHdr.SIZE
+                        a0:32 = mem32[t0 + pnet.NetStatusPayload.local_ip]
+                        addr @a1, tmp_buf
+                        a1 += wpos
+                        invoke ipv4_nbo_to_str
+                        wpos += r0
+
+                        addr @a0, tmp_buf
+                        a1 := wpos
+                        movi @a2, 500
+                        addr @a3, str_net_gw
+                        invoke buf_append_cstr
+                        wpos = r0
+
+                        addr @t0, net_rx_buf
+                        t0 += pnet.NetRespHdr.SIZE
+                        a0:32 = mem32[t0 + pnet.NetStatusPayload.gw_ip]
+                        addr @a1, tmp_buf
+                        a1 += wpos
+                        invoke ipv4_nbo_to_str
+                        wpos += r0
+
+                        addr @a0, tmp_buf
+                        a1 := wpos
+                        movi @a2, 500
+                        addr @a3, str_net_tcp
+                        invoke buf_append_cstr
+                        wpos = r0
+
+                        addr @t0, net_rx_buf
+                        t0 += pnet.NetRespHdr.SIZE
+                        a0 = mem8[t0 + pnet.NetStatusPayload.active_tcp]
+                        addr @a1, tmp_buf
+                        a1 += wpos
+                        invoke u64_to_dec
+                        wpos += r0
+
+                        addr @t0, tmp_buf
+                        t1 = 10
+                        mem8[t0 + wpos] = t1
+                        wpos += 1
+                    end
+                    a0 := pid
+                    addr @a1, tmp_buf
+                    a2 := wpos
+                    invoke pane_out_bytes
+                    a0 := pid
+                    invoke emit_prompt
+                    goto .loop
+                end
+
+                if op == pnet.NETD_OP_DNS_A then
+                    if st == 0 then
+                        addr @a0, tmp_buf
+                        a1 = 0
+                        movi @a2, 500
+                        addr @a3, str_net_dns_ok
+                        invoke buf_append_cstr
+                        wpos = r0
+                        addr @t0, net_rx_buf
+                        a0:32 = mem32[t0 + pnet.NetRespHdr.aux0]
+                        addr @a1, tmp_buf
+                        a1 += wpos
+                        invoke ipv4_nbo_to_str
+                        wpos += r0
+                    else
+                        addr @a0, tmp_buf
+                        a1 = 0
+                        movi @a2, 500
+                        addr @a3, str_net_dns_er
+                        invoke buf_append_cstr
+                        wpos = r0
+                        a0 := st
+                        addr @a1, tmp_buf
+                        a1 += wpos
+                        invoke i32_to_dec
+                        wpos += r0
+                    end
+                    addr @t0, tmp_buf
+                    t1 = 10
+                    mem8[t0 + wpos] = t1
+                    wpos += 1
+                    a0 := pid
+                    addr @a1, tmp_buf
+                    a2 := wpos
+                    invoke pane_out_bytes
+                    a0 := pid
+                    invoke emit_prompt
+                    goto .loop
+                end
+
+                if op == pnet.NETD_OP_SNTP_TIME then
+                    if st == 0 then
+                        addr @a0, tmp_buf
+                        a1 = 0
+                        movi @a2, 500
+                        addr @a3, str_net_sntp_k
+                        invoke buf_append_cstr
+                        wpos = r0
+                        addr @t0, net_rx_buf
+                        a0 = mem64[t0 + pnet.NetRespHdr.aux0]
+                        addr @a1, tmp_buf
+                        a1 += wpos
+                        invoke u64_to_dec
+                        wpos += r0
+                    else
+                        addr @a0, tmp_buf
+                        a1 = 0
+                        movi @a2, 500
+                        addr @a3, str_net_sntp_e
+                        invoke buf_append_cstr
+                        wpos = r0
+                        a0 := st
+                        addr @a1, tmp_buf
+                        a1 += wpos
+                        invoke i32_to_dec
+                        wpos += r0
+                    end
+                    addr @t0, tmp_buf
+                    t1 = 10
+                    mem8[t0 + wpos] = t1
+                    wpos += 1
+                    a0 := pid
+                    addr @a1, tmp_buf
+                    a2 := wpos
+                    invoke pane_out_bytes
+                    a0 := pid
+                    invoke emit_prompt
+                    goto .loop
+                end
+
                 goto .loop
             .done:
             end
@@ -914,10 +1911,10 @@ region text, exec, align=16
     align 4
     drain_child_pane_ctl:
         do
-            let pid @ abi.s0, hctl @ abi.s1
+            let pid @ abi.s0, hctl @ abi.s1, nbytes @ abi.s2
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 pid = a0
                 if pid >=u 4 then
                     goto .done
@@ -936,9 +1933,11 @@ region text, exec, align=16
                 mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
                 t1 = pcon.ConCtrlFrame.SIZE
                 mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = t1:32
-                t1 = 0
+                addr @t1, rx_handles
                 mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                t1 = 8
                 mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                t1 = 0
                 mem32[t0 + ipc.ChanMsgDesc.flags]       = t1:32
                 mem32[t0 + ipc.ChanMsgDesc.pad]         = t1:32
 
@@ -949,8 +1948,14 @@ region text, exec, align=16
                 if r1 ~= err.OK then
                     goto .done
                 end
-                r0:32 := r0:32
-                if r0 >=u pcon.ConCtrlFrame.SIZE then
+                nbytes:32 := r0:32
+                a1 = r0
+                a1 >>= 32
+                if a1 ~= 0 then
+                    addr @a0, rx_handles
+                    invoke close_rx_handles
+                end
+                if nbytes >=u pcon.ConCtrlFrame.SIZE then
                     addr @t0, con_ctrl_rx
                     t1:32 = mem32[t0 + pcon.ConCtrlFrame.kind]
                     if t1 == pcon.CON_OP_MODE then
@@ -1179,8 +2184,9 @@ region text, exec, align=16
                 t1 = mem64[t0]
                 if t1 ~= 0 then
                     // Frame AgentFrameHdr + prompt payload and send over H_SHELL_AGENT
-                    if n >u 480 then
-                        n = 480
+                    movi @t0, pagent.AGENT_MAX_PAYLOAD
+                    if n >u t0 then
+                        n := t0
                     end
                     addr @t0, agent_tx_buf
                     movi @t1, pagent.AGENT_PROTO_MAGIC
@@ -1237,6 +2243,530 @@ region text, exec, align=16
                     addr @a1, msg_nl
                     invoke pane_out_cstr
                 end
+            .done:
+            end
+            ret
+        end
+
+    // cmd_do_ai(arg0=pane_id, arg1=arg_ptr, arg2=arg_len)
+    // Supports: `ai config <url> <model> [key]`, `ai mock`, `ai cancel`, `ai <prompt>`
+    align 4
+    cmd_do_ai:
+        do
+            let pid @ abi.s0, ap @ abi.s1, alen @ abi.s2, wpos @ abi.s3, pos @ abi.s4, tok_len @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+                pid = a0
+                ap = a1
+                alen = a2
+                if alen == 0 then
+                    a0 := pid
+                    addr @a1, msg_ai_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+
+                // ---- 1. `ai config <url> <model> [key]` ----
+                a0 := ap
+                a1 := alen
+                addr @a2, sub_config
+                invoke match_word
+                if r0 ~= 0 then
+                    // Token 1: <url>
+                    a0 := ap
+                    a1 := alen
+                    a2 = 6
+                    invoke next_token
+                    if r1 == 0 then
+                        a0 := pid
+                        addr @a1, msg_ai_cfg_use
+                        invoke pane_out_cstr
+                        goto .done
+                    end
+                    pos = r0
+                    tok_len = r1
+
+                    // Check agent availability
+                    addr @t0, has_agent
+                    t1 = mem64[t0]
+                    if t1 == 0 then
+                        a0 := pid
+                        addr @a1, msg_ai_unavail
+                        invoke pane_out_cstr
+                        goto .done
+                    end
+
+                    // Build AGENT_MSG_SET_CONFIG header (turn_id = 0)
+                    addr @t0, agent_tx_buf
+                    movi @t1, pagent.AGENT_PROTO_MAGIC
+                    mem32[t0 + pagent.AgentFrameHdr.magic]   = t1:32
+                    t1 = pagent.AGENT_MSG_SET_CONFIG
+                    mem16[t0 + pagent.AgentFrameHdr.kind]    = t1
+                    t1 = 0
+                    mem16[t0 + pagent.AgentFrameHdr.flags]   = t1
+                    mem32[t0 + pagent.AgentFrameHdr.turn_id] = t1:32
+                    mem32[t0 + pagent.AgentFrameHdr.seq]     = t1:32
+
+                    // {"mode":"http","url":"<url>","model":"<model>","key":"<key>"}
+                    addr @a0, agent_tx_buf
+                    a1 = pagent.AgentFrameHdr.SIZE
+                    movi @a2, 4000
+                    addr @a3, str_cfg_http1
+                    invoke buf_append_cstr
+                    wpos = r0
+
+                    addr @a0, agent_tx_buf
+                    a1 := wpos
+                    movi @a2, 4000
+                    a3 := ap
+                    a3 += pos
+                    a4 := tok_len
+                    invoke buf_append_json_esc
+                    wpos = r0
+
+                    // Token 2: <model> (required)
+                    a0 := ap
+                    a1 := alen
+                    a2 := pos
+                    a2 += tok_len
+                    invoke next_token
+                    if r1 == 0 then
+                        a0 := pid
+                        addr @a1, msg_ai_cfg_use
+                        invoke pane_out_cstr
+                        goto .done
+                    end
+                    pos = r0
+                    tok_len = r1
+
+                    addr @a0, agent_tx_buf
+                    a1 := wpos
+                    movi @a2, 4000
+                    addr @a3, str_cfg_http2
+                    invoke buf_append_cstr
+                    wpos = r0
+
+                    addr @a0, agent_tx_buf
+                    a1 := wpos
+                    movi @a2, 4000
+                    a3 := ap
+                    a3 += pos
+                    a4 := tok_len
+                    invoke buf_append_json_esc
+                    wpos = r0
+
+                    // Token 3: [key] (optional)
+                    addr @a0, agent_tx_buf
+                    a1 := wpos
+                    movi @a2, 4000
+                    addr @a3, str_cfg_http3
+                    invoke buf_append_cstr
+                    wpos = r0
+
+                    a0 := ap
+                    a1 := alen
+                    a2 := pos
+                    a2 += tok_len
+                    invoke next_token
+                    if r1 ~= 0 then
+                        pos = r0
+                        tok_len = r1
+                        addr @a0, agent_tx_buf
+                        a1 := wpos
+                        movi @a2, 4094
+                        a3 := ap
+                        a3 += pos
+                        a4 := tok_len
+                        invoke buf_append_json_esc
+                        wpos = r0
+                    end
+
+                    addr @a0, agent_tx_buf
+                    a1 := wpos
+                    movi @a2, 4096
+                    addr @a3, str_tr_suf
+                    invoke buf_append_cstr
+                    wpos = r0
+
+                    // Send AGENT_MSG_SET_CONFIG to H_SHELL_AGENT
+                    addr @t0, chan_desc
+                    addr @t1, agent_tx_buf
+                    mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
+                    mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = wpos:32
+                    t1 = 0
+                    mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                    mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                    mem32[t0 + ipc.ChanMsgDesc.flags]       = t1:32
+                    mem32[t0 + ipc.ChanMsgDesc.pad]         = t1:32
+
+                    a0 = sc.SYS_CHAN_SEND
+                    movi @a1, pcon.H_SHELL_AGENT
+                    addr @a2, chan_desc
+                    invoke usys.u_syscall5
+
+                    // Scrub key bytes from agent_tx_buf & pane input line buffer!
+                    addr @a0, agent_tx_buf
+                    a1 = 0
+                    a2 := wpos
+                    invoke uuser.g_memset
+                    t0 = pid
+                    t0 <<= 8
+                    addr @a0, mux_lines
+                    a0 += t0
+                    a1 = 0
+                    a2 = 256
+                    invoke uuser.g_memset
+
+                    a0 := pid
+                    addr @a1, msg_ai_cfg_snt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+
+                // ---- 2. `ai mock` ----
+                a0 := ap
+                a1 := alen
+                addr @a2, sub_mock
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @t0, has_agent
+                    t1 = mem64[t0]
+                    if t1 == 0 then
+                        a0 := pid
+                        addr @a1, msg_ai_unavail
+                        invoke pane_out_cstr
+                        goto .done
+                    end
+                    addr @t0, agent_tx_buf
+                    movi @t1, pagent.AGENT_PROTO_MAGIC
+                    mem32[t0 + pagent.AgentFrameHdr.magic]   = t1:32
+                    t1 = pagent.AGENT_MSG_SET_CONFIG
+                    mem16[t0 + pagent.AgentFrameHdr.kind]    = t1
+                    t1 = 0
+                    mem16[t0 + pagent.AgentFrameHdr.flags]   = t1
+                    mem32[t0 + pagent.AgentFrameHdr.turn_id] = t1:32
+                    mem32[t0 + pagent.AgentFrameHdr.seq]     = t1:32
+
+                    addr @a0, agent_tx_buf
+                    a1 = pagent.AgentFrameHdr.SIZE
+                    movi @a2, 4096
+                    addr @a3, str_cfg_mock
+                    invoke buf_append_cstr
+                    wpos = r0
+
+                    addr @t0, chan_desc
+                    addr @t1, agent_tx_buf
+                    mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
+                    mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = wpos:32
+                    t1 = 0
+                    mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                    mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                    mem32[t0 + ipc.ChanMsgDesc.flags]       = t1:32
+                    mem32[t0 + ipc.ChanMsgDesc.pad]         = t1:32
+
+                    a0 = sc.SYS_CHAN_SEND
+                    movi @a1, pcon.H_SHELL_AGENT
+                    addr @a2, chan_desc
+                    invoke usys.u_syscall5
+
+                    a0 := pid
+                    addr @a1, msg_ai_cfg_snt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+
+                // ---- 3. `ai cancel` ----
+                a0 := ap
+                a1 := alen
+                addr @a2, sub_cancel
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @t0, has_agent
+                    t1 = mem64[t0]
+                    if t1 == 0 then
+                        a0 := pid
+                        addr @a1, msg_ai_unavail
+                        invoke pane_out_cstr
+                        goto .done
+                    end
+                    addr @t0, agent_tx_buf
+                    movi @t1, pagent.AGENT_PROTO_MAGIC
+                    mem32[t0 + pagent.AgentFrameHdr.magic]   = t1:32
+                    t1 = pagent.AGENT_MSG_CANCEL
+                    mem16[t0 + pagent.AgentFrameHdr.kind]    = t1
+                    t1 = 0
+                    mem16[t0 + pagent.AgentFrameHdr.flags]   = t1
+                    addr @a0, agent_turn_id
+                    t1 = mem64[a0]
+                    mem32[t0 + pagent.AgentFrameHdr.turn_id] = t1:32
+                    t1 = 0
+                    mem32[t0 + pagent.AgentFrameHdr.seq]     = t1:32
+
+                    addr @t0, chan_desc
+                    addr @t1, agent_tx_buf
+                    mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
+                    t1 = pagent.AgentFrameHdr.SIZE
+                    mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = t1:32
+                    t1 = 0
+                    mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                    mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                    mem32[t0 + ipc.ChanMsgDesc.flags]       = t1:32
+                    mem32[t0 + ipc.ChanMsgDesc.pad]         = t1:32
+
+                    a0 = sc.SYS_CHAN_SEND
+                    movi @a1, pcon.H_SHELL_AGENT
+                    addr @a2, chan_desc
+                    invoke usys.u_syscall5
+
+                    a0 := pid
+                    addr @a1, msg_ai_can_snt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+
+                // ---- 4. `ai <prompt>` ----
+                a0 := pid
+                a1 := ap
+                a2 := alen
+                invoke shell_send_ai
+            .done:
+            end
+            ret
+        end
+
+    // cmd_do_net(arg0=pane_id, arg1=arg_ptr, arg2=arg_len) -> ret0=suppress_prompt
+    // Non-blocking netd v2 client commands: `net status`, `net dns <hostname>`, `net time [ip] [port]`
+    align 4
+    cmd_do_net:
+        do
+            let pid @ abi.s0, ap @ abi.s1, alen @ abi.s2, ip_v @ abi.s3, port_v @ abi.s4, pay_n @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+                pid = a0
+                ap = a1
+                alen = a2
+
+                addr @t0, netd_ok
+                t1 = mem64[t0]
+                if t1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_net_unav
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+
+                if alen == 0 then
+                    a0 := pid
+                    addr @a1, msg_net_usage
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+
+                // ---- 1. `net status` ----
+                a0 := ap
+                a1 := alen
+                addr @a2, sub_status
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @t0, net_tx_buf
+                    movi @t1, pnet.NETD_PROTO_MAGIC
+                    mem32[t0 + pnet.NetReqHdr.magic]   = t1:32
+                    t1 = pnet.NETD_PROTO_VERSION
+                    mem16[t0 + pnet.NetReqHdr.version] = t1
+                    t1 = pnet.NETD_OP_STATUS
+                    mem16[t0 + pnet.NetReqHdr.op]      = t1
+                    addr @a0, net_req_id
+                    t1 = mem64[a0]
+                    t1 += 1
+                    mem64[a0] = t1
+                    mem32[t0 + pnet.NetReqHdr.req_id]  = t1:32
+                    t1 = 0
+                    mem16[t0 + pnet.NetReqHdr.port]    = t1
+                    mem16[t0 + pnet.NetReqHdr.flags]   = t1
+                    mem32[t0 + pnet.NetReqHdr.ipv4_be] = t1:32
+                    mem32[t0 + pnet.NetReqHdr.arg0]    = t1:32
+                    pay_n = pnet.NetReqHdr.SIZE
+                    goto .do_send
+                end
+
+                // ---- 2. `net dns <hostname>` ----
+                a0 := ap
+                a1 := alen
+                addr @a2, sub_dns
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := ap
+                    a1 := alen
+                    a2 = 3
+                    invoke next_token
+                    if r1 == 0 then
+                        a0 := pid
+                        addr @a1, msg_net_dns_u
+                        invoke pane_out_cstr
+                        r0 = 0
+                        goto .done
+                    end
+                    if r1 >u 253 then
+                        a0 := pid
+                        addr @a1, msg_net_dns_u
+                        invoke pane_out_cstr
+                        r0 = 0
+                        goto .done
+                    end
+                    ip_v = r0                       // token start offset
+                    pay_n = r1                      // hostname length
+
+                    addr @t0, net_tx_buf
+                    movi @t1, pnet.NETD_PROTO_MAGIC
+                    mem32[t0 + pnet.NetReqHdr.magic]   = t1:32
+                    t1 = pnet.NETD_PROTO_VERSION
+                    mem16[t0 + pnet.NetReqHdr.version] = t1
+                    t1 = pnet.NETD_OP_DNS_A
+                    mem16[t0 + pnet.NetReqHdr.op]      = t1
+                    addr @a0, net_req_id
+                    t1 = mem64[a0]
+                    t1 += 1
+                    mem64[a0] = t1
+                    mem32[t0 + pnet.NetReqHdr.req_id]  = t1:32
+                    t1 = 0
+                    mem16[t0 + pnet.NetReqHdr.port]    = t1
+                    mem16[t0 + pnet.NetReqHdr.flags]   = t1
+                    mem32[t0 + pnet.NetReqHdr.ipv4_be] = t1:32
+                    mem32[t0 + pnet.NetReqHdr.arg0]    = t1:32
+
+                    addr @a0, net_tx_buf
+                    a0 += pnet.NetReqHdr.SIZE
+                    a1 := ap
+                    a1 += ip_v
+                    a2 := pay_n
+                    invoke uuser.g_memcpy
+                    pay_n += pnet.NetReqHdr.SIZE
+                    goto .do_send
+                end
+
+                // ---- 3. `net time [ip] [port]` ----
+                a0 := ap
+                a1 := alen
+                addr @a2, sub_time
+                invoke match_word
+                if r0 ~= 0 then
+                    ip_v = 0
+                    port_v = 0
+                    a0 := ap
+                    a1 := alen
+                    a2 = 4
+                    invoke skip_spaces
+                    if r0 <u alen then
+                        // Parse optional IPv4 dotted quad
+                        pay_n = r0
+                        a0 := ap
+                        a0 += pay_n
+                        a1 := alen
+                        a1 -= pay_n
+                        invoke parse_ipv4_nbo
+                        if r1 == 0 then
+                            a0 := pid
+                            addr @a1, msg_net_tm_u
+                            invoke pane_out_cstr
+                            r0 = 0
+                            goto .done
+                        end
+                        ip_v = r0
+                        pay_n += r1
+                        // Parse optional port
+                        a0 := ap
+                        a1 := alen
+                        a2 := pay_n
+                        invoke skip_spaces
+                        if r0 <u alen then
+                            pay_n = r0
+                            a0 := ap
+                            a0 += pay_n
+                            a1 := alen
+                            a1 -= pay_n
+                            invoke parse_u32
+                            if r1 == 0 then
+                                a0 := pid
+                                addr @a1, msg_net_tm_u
+                                invoke pane_out_cstr
+                                r0 = 0
+                                goto .done
+                            end
+                            if r0 == 0 then
+                                a0 := pid
+                                addr @a1, msg_net_tm_u
+                                invoke pane_out_cstr
+                                r0 = 0
+                                goto .done
+                            end
+                            movi @t0, 65535
+                            if r0 >u t0 then
+                                a0 := pid
+                                addr @a1, msg_net_tm_u
+                                invoke pane_out_cstr
+                                r0 = 0
+                                goto .done
+                            end
+                            port_v = r0
+                        end
+                    end
+
+                    addr @t0, net_tx_buf
+                    movi @t1, pnet.NETD_PROTO_MAGIC
+                    mem32[t0 + pnet.NetReqHdr.magic]   = t1:32
+                    t1 = pnet.NETD_PROTO_VERSION
+                    mem16[t0 + pnet.NetReqHdr.version] = t1
+                    t1 = pnet.NETD_OP_SNTP_TIME
+                    mem16[t0 + pnet.NetReqHdr.op]      = t1
+                    addr @a0, net_req_id
+                    t1 = mem64[a0]
+                    t1 += 1
+                    mem64[a0] = t1
+                    mem32[t0 + pnet.NetReqHdr.req_id]  = t1:32
+                    mem16[t0 + pnet.NetReqHdr.port]    = port_v
+                    t1 = 0
+                    mem16[t0 + pnet.NetReqHdr.flags]   = t1
+                    mem32[t0 + pnet.NetReqHdr.ipv4_be] = ip_v:32
+                    mem32[t0 + pnet.NetReqHdr.arg0]    = t1:32
+                    pay_n = pnet.NetReqHdr.SIZE
+                    goto .do_send
+                end
+
+                a0 := pid
+                addr @a1, msg_net_usage
+                invoke pane_out_cstr
+                r0 = 0
+                goto .done
+
+            .do_send:
+                addr @t0, chan_desc
+                addr @t1, net_tx_buf
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = pay_n:32
+                t1 = 0
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.flags]       = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad]         = t1:32
+
+                a0 = sc.SYS_CHAN_SEND
+                movi @a1, pcon.H_SHELL_NETD
+                addr @a2, chan_desc
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 := pid
+                    addr @a1, msg_net_tx_err
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+                addr @t0, net_req_pane
+                mem64[t0] = pid
+                r0 = 1
             .done:
             end
             ret
@@ -1370,14 +2900,14 @@ region text, exec, align=16
                     a2 := r0
                     invoke pane_out_bytes
 
-                    // Compute slot = (start + idx) & 15; offset = (pid*16 + slot)*128
+                    // Compute slot = (start + idx) & 15; offset = (pid*16 + slot)*256
                     t0 = start
                     t0 += idx
                     t0 &= 15
                     t1 = pid
                     t1 <<= 4
                     t1 += t0
-                    t1 <<= 7
+                    t1 <<= 8
                     addr @a1, mux_hists
                     a1 += t1
                     a0 := pid
@@ -1896,6 +3426,8 @@ region text, exec, align=16
                 addr @t1, mux_panes
                 t1 += t0
                 llen:32 = mem32[t1 + mux.Pane.line_len]
+                t0 = pid
+                t0 <<= 8
                 addr @lbuf, mux_lines
                 lbuf += t0
                 if llen == 0 then
@@ -1917,12 +3449,40 @@ region text, exec, align=16
                 lbuf += r0
                 llen -= r0
 
-                // Push into per-pane command history ring
+                // Push into per-pane command history ring (SCRUB secrets for `ai config ...`!)
+                a0 := lbuf
+                a1 := llen
+                addr @a2, cmd_ai
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 2
+                    invoke skip_spaces
+                    if r0 <u llen then
+                        off = r0
+                        a0 := lbuf
+                        a0 += off
+                        a1 := llen
+                        a1 -= off
+                        addr @a2, sub_config
+                        invoke match_word
+                        if r0 ~= 0 then
+                            addr @a0, mux_ctx
+                            a1 := pid
+                            addr @a2, str_ai_redact
+                            a3 = 20
+                            invoke mux.mux_hist_push
+                            goto .hist_done
+                        end
+                    end
+                end
                 addr @a0, mux_ctx
                 a1 := pid
                 a2 := lbuf
                 a3 := llen
                 invoke mux.mux_hist_push
+            .hist_done:
 
                 // 1. help
                 a0 := lbuf
@@ -2104,7 +3664,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 11. ai <prompt> (Wave-2 Agent hook)
+                // 11. ai <config | mock | cancel | prompt>
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_ai
@@ -2120,8 +3680,28 @@ region text, exec, align=16
                     a1 += off
                     a2 := llen
                     a2 -= off
-                    invoke shell_send_ai
+                    invoke cmd_do_ai
                     r0 = 0
+                    goto .done
+                end
+
+                // 12. net <status | dns <host> | time [ip] [port]> (non-blocking netd v2 IPC)
+                a0 := lbuf
+                a1 := llen
+                addr @a2, cmd_net
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 3
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_net
                     goto .done
                 end
 
@@ -2249,7 +3829,8 @@ region text, exec, align=16
                         invoke pane_out_cstr
                         goto .done
                     elseif bch == 1 then
-                        // Ctrl-A Ctrl-A -> send literal 0x01 to focused pane (fall through)
+                        // Ctrl-A Ctrl-A -> send literal 0x01 to focused pane!
+                        goto .forward_pane
                     else
                         goto .done
                     end
@@ -2348,6 +3929,7 @@ region text, exec, align=16
                 end
 
                 // ---- 4. Forward raw bytes to child PANE_PROC if attached ----
+            .forward_pane:
                 t0 = pid
                 t0 <<= 7
                 addr @p_ptr, mux_panes
@@ -2357,8 +3939,9 @@ region text, exec, align=16
                     addr @a2, one_byte
                     mem8[a2] = bch
                     a0 = sc.SYS_STREAM_WRITE
-                    a1 := t0
+                    a1 = mem64[p_ptr + mux.Pane.h_io]
                     a3 = 1
+                    a4 = 0
                     invoke usys.u_syscall5
                     goto .done
                 end
@@ -2396,9 +3979,9 @@ region text, exec, align=16
                 elseif bch >=u 32 then
                     if bch <=u 126 then
                         t1:32 = mem32[p_ptr + mux.Pane.line_len]
-                        if t1 <u 120 then
+                        if t1 <u 255 then
                             t0 = pid
-                            t0 <<= 7
+                            t0 <<= 8
                             addr @a0, mux_lines
                             a0 += t0
                             mem8[a0 + t1] = bch
@@ -2464,12 +4047,28 @@ _start:
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
         let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-        // 0. Probe optional pre-wired H_SHELL_AGENT (Slot 5) BEFORE creating our Port!
+        // 0. Probe optional pre-wired H_SHELL_AGENT (Slot 5) & H_SHELL_NETD (Slot 6) BEFORE creating our Port!
+        addr @t0, agent_last_ch
+        t1 = 10
+        mem64[t0] = t1
+
         a0 = sc.SYS_HANDLE_INSPECT
         movi @a1, pcon.H_SHELL_AGENT
         a2 = 0
         invoke usys.u_syscall5
         addr @t0, has_agent
+        if r1 == err.OK then
+            t1 = 1
+        else
+            t1 = 0
+        end
+        mem64[t0] = t1
+
+        a0 = sc.SYS_HANDLE_INSPECT
+        movi @a1, pcon.H_SHELL_NETD
+        a2 = 0
+        invoke usys.u_syscall5
+        addr @t0, netd_ok
         if r1 == err.OK then
             t1 = 1
         else
@@ -2520,6 +4119,25 @@ _start:
             invoke usys.u_syscall5
             if r1 ~= err.OK then
                 addr @t0, has_agent
+                t1 = 0
+                mem64[t0] = t1
+            end
+        end
+
+        // 4b. Bind optional H_SHELL_NETD (SIG_READABLE | SIG_PEER_CLOSED, key=6) only if pre-wired
+        addr @t0, netd_ok
+        t1 = mem64[t0]
+        if t1 ~= 0 then
+            a0 = sc.SYS_PORT_BIND
+            addr @t0, port_h
+            a1 = mem64[t0]
+            movi @a2, pcon.H_SHELL_NETD
+            a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
+            a4 = KEY_NETD
+            a5 = 0
+            invoke usys.u_syscall5
+            if r1 ~= err.OK then
+                addr @t0, netd_ok
                 t1 = 0
                 mem64[t0] = t1
             end
@@ -2604,6 +4222,7 @@ _start:
         invoke drain_console
         invoke drain_overseer
         invoke drain_agent
+        invoke drain_netd
 
         a0 = sc.SYS_PORT_WAIT
         addr @t0, port_h
@@ -2630,6 +4249,8 @@ _start:
                 invoke drain_overseer
             elseif key == KEY_AGENT then
                 invoke drain_agent
+            elseif key == KEY_NETD then
+                invoke drain_netd
             elseif key == KEY_TIMER_DRAW then
                 addr @t0, draw_timer_armed
                 t1 = 0

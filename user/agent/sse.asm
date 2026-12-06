@@ -3532,6 +3532,49 @@ sse_step:
             t0 = mem32[t0]
             t1 = 5
             if t0 == t1 then
+            t0 := r_s0
+            t0 += 4
+            t0 = mem32[t0]
+            t1 = 100
+            if t0 >=u t1 then
+            t0 := r_s0
+            t0 += 4
+            t0 = mem32[t0]
+            t1 = 200
+            if t0 <u t1 then
+            t0 = mem64[stack + frame.l4]
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t0 <<= 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 := r_s0
+            t0 += 4
+            t0 = mem32[t0]
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            else
+            t0 := r_s0
+            t0 += 4
+            t0 = mem32[t0]
+            t1 = 300
+            if t0 >=u t1 then
+            t0 = mem64[stack + frame.l4]
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t0 <<= 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 := r_s0
+            t0 += 4
+            t0 = mem32[t0]
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            end
+            end
+            end
             movi @t0, 18446744073709551615
             r0 := t0
             goto .ret
@@ -3564,7 +3607,31 @@ sse_step:
             r0 := t0
             goto .ret
             end
+            t0 := r_s0
+            t0 += 44
+            t0 = mem32[t0]
+            t1 = 0
+            if t0 ~= t1 then
             t0 = 3
+            r0 := t0
+            goto .ret
+            end
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 5
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[stack + frame.l4]
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t0 <<= 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            movi @t0, 18446744073709551615
             r0 := t0
             goto .ret
             end
@@ -3624,7 +3691,7 @@ sse_step:
             mem32[t1] = t0
             t0 = mem64[stack + frame.l9]
             t1 = 200
-            if t0 ~= t1 then
+            if t0 <u t1 then
             t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 5
@@ -3640,9 +3707,52 @@ sse_step:
             t0 := r_s1
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
+            t0 = mem64[stack + frame.l4]
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t0 <<= 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l9]
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
             movi @t0, 18446744073709551615
             r0 := t0
             goto .ret
+            else
+            t0 = mem64[stack + frame.l9]
+            t1 = 300
+            if t0 >=u t1 then
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 5
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s3
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t0 <<= 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            t0 = mem64[stack + frame.l4]
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t0 <<= 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l9]
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            movi @t0, 18446744073709551615
+            r0 := t0
+            goto .ret
+            end
             end
             t0 := r_s0
             mem64[stack + frame.e0] = t0
@@ -4344,7 +4454,31 @@ sse_step:
             r0 := t0
             goto .ret
             end
+            t0 := r_s0
+            t0 += 44
+            t0 = mem32[t0]
+            t1 = 0
+            if t0 ~= t1 then
             t0 = 3
+            r0 := t0
+            goto .ret
+            end
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 5
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[stack + frame.l4]
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t0 <<= 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            movi @t0, 18446744073709551615
             r0 := t0
             goto .ret
             else
@@ -4493,7 +4627,31 @@ sse_step:
             r0 := t0
             goto .ret
             end
+            t0 := r_s0
+            t0 += 44
+            t0 = mem32[t0]
+            t1 = 0
+            if t0 ~= t1 then
             t0 = 3
+            r0 := t0
+            goto .ret
+            end
+            t0 := r_s0
+            mem64[stack + frame.e0] = t0
+            t0 = 5
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[stack + frame.l4]
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t0 <<= 3
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 1
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            movi @t0, 18446744073709551615
             r0 := t0
             goto .ret
             else

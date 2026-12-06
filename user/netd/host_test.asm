@@ -3,6 +3,8 @@
 //        ld -o /tmp/opencode/netd_test /tmp/opencode/netd_test.o
 // Run:   /tmp/opencode/netd_test
 
+import "user/lib/proto_con.asm" as pcon
+import "user/lib/proto_netd.asm" as pnet
 import "user/netd/tcp_core.asm" as tcp
 
 bits 64
@@ -41,8 +43,8 @@ region rodata, alloc, align=8
         byte 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04
         byte 93, 184, 216, 34
 
-    msg_pass: byte "[NETD HOST TEST] ALL 12 CHECKS PASSED (RFC1071, ARP, TCP, UDP, DNS, SNTP)\n"
-    MSG_PASS_LEN = 73
+    msg_pass: byte "[NETD HOST TEST] ALL 14 CHECKS PASSED (RFC1071, ARP, TCP, BACKPRESSURE, PROTO_V2, UDP, DNS, SNTP)\n"
+    MSG_PASS_LEN = 98
     msg_fail: byte "[NETD HOST TEST] FAIL at step: "
     MSG_FAIL_LEN = 31
 end
@@ -60,6 +62,9 @@ region bss, alloc, write, nobits, align=16
     udp_parsed: reserve u8[tcp.UdpParsed.SIZE]
     dns_buf:    reserve u8[128]
     sntp_buf:   reserve u8[64]
+    req_hdr:    reserve u8[pnet.NetReqHdr.SIZE]
+    resp_hdr:   reserve u8[pnet.NetRespHdr.SIZE]
+    stat_pay:   reserve u8[pnet.NetStatusPayload.SIZE]
     fail_ch:    reserve u8[4]
 end
 
@@ -323,6 +328,17 @@ _start:
     call tcp.tcp_sock_on_rx
     cmp eax, tcp.ACT_DELIVER_DATA | tcp.ACT_SEND_ACK
     jne .t8_fail
+    // Exact backpressure: rcv_nxt MUST NOT advance before tcp_sock_commit_rx!
+    lea rdi, [rip + tcp_sock]
+    cmp dword [rdi + tcp.TcpSock.rcv_nxt], 5001
+    jne .t8_fail
+    // Commit all 15 bytes written (got_fin=0) -> rcv_nxt advances to 5016
+    mov esi, 15
+    mov edx, 15
+    xor ecx, ecx
+    call tcp.tcp_sock_commit_rx
+    test eax, eax
+    jnz .t8_fail
     lea rdi, [rip + tcp_sock]
     cmp dword [rdi + tcp.TcpSock.rcv_nxt], 5016
     jne .t8_fail
@@ -357,7 +373,7 @@ _start:
     jmp fail_step
 
 .t9:
-    // ---- Test 9: Peer FIN -> CLOSE_WAIT, then RST -> CLOSED ----
+    // ---- Test 9: Peer FIN -> commit_rx -> CLOSE_WAIT, then RST -> CLOSED ----
     lea rdi, [rip + tcp_parsed]
     mov dword [rdi + tcp.TcpParsed.seq], 5016
     mov dword [rdi + tcp.TcpParsed.ack], 1021
@@ -368,16 +384,41 @@ _start:
     call tcp.tcp_sock_on_rx
     cmp eax, tcp.ACT_PEER_FIN | tcp.ACT_SEND_ACK
     jne .t9_fail
+    // Before commit_rx, state is still ESTABLISHED and rcv_nxt is still 5016
+    lea rdi, [rip + tcp_sock]
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_ESTABLISHED
+    jne .t9_fail
+    cmp dword [rdi + tcp.TcpSock.rcv_nxt], 5016
+    jne .t9_fail
+    // Commit pure FIN (pay_len=0, written=0, got_fin=1) -> ACT_PEER_FIN, CLOSE_WAIT, rcv_nxt=5017
+    xor esi, esi
+    xor edx, edx
+    mov ecx, 1
+    call tcp.tcp_sock_commit_rx
+    cmp eax, tcp.ACT_PEER_FIN
+    jne .t9_fail
     lea rdi, [rip + tcp_sock]
     cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_CLOSE_WAIT
     jne .t9_fail
     cmp dword [rdi + tcp.TcpSock.rcv_nxt], 5017
     jne .t9_fail
 
-    // RST -> TCP_CLOSED
+    // RST after clean FIN -> TCP_CLOSED without ACT_PEER_RST (preserves unread buffered bytes!)
     lea rdi, [rip + tcp_parsed]
     mov byte [rdi + tcp.TcpParsed.flags], tcp.TCP_RST
     lea rdi, [rip + tcp_sock]
+    lea rsi, [rip + tcp_parsed]
+    call tcp.tcp_sock_on_rx
+    cmp eax, tcp.ACT_SOCK_CLOSED
+    jne .t9_fail
+    lea rdi, [rip + tcp_sock]
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_CLOSED
+    jne .t9_fail
+
+    // RST before FIN -> ACT_PEER_RST | ACT_SOCK_CLOSED
+    lea rdi, [rip + tcp_sock]
+    mov dword [rdi + tcp.TcpSock.state], tcp.TCP_ESTABLISHED
+    mov dword [rdi + tcp.TcpSock.peer_fin], 0
     lea rsi, [rip + tcp_parsed]
     call tcp.tcp_sock_on_rx
     cmp eax, tcp.ACT_PEER_RST | tcp.ACT_SOCK_CLOSED
@@ -466,9 +507,168 @@ _start:
     call tcp.sntp_parse_response
     mov ecx, 1700000000
     cmp rax, rcx
-    je .all_ok
+    je .t13
 .t12_fail:
     mov edi, 'C'
+    jmp fail_step
+
+.t13:
+    // ---- Test 13: proto_netd v2 & proto_con struct layouts / field round-trip ----
+    mov eax, pnet.NetReqHdr.SIZE
+    cmp eax, 24
+    jne .t13_fail
+    mov eax, pnet.NetRespHdr.SIZE
+    cmp eax, 24
+    jne .t13_fail
+    mov eax, pnet.NetStatusPayload.SIZE
+    cmp eax, 16
+    jne .t13_fail
+    mov eax, pnet.NETD_PROTO_VERSION
+    cmp eax, 2
+    jne .t13_fail
+    mov eax, pnet.NETD_OP_CANCEL
+    cmp eax, 5
+    jne .t13_fail
+    mov eax, pcon.H_NETD_CTL0
+    cmp eax, (1 << 16) | 4
+    jne .t13_fail
+    mov eax, pcon.H_NETD_CTL1
+    cmp eax, (1 << 16) | 5
+    jne .t13_fail
+
+    // Pack & verify NetReqHdr / NetRespHdr / NetStatusPayload fields
+    lea rdi, [rip + req_hdr]
+    mov dword [rdi + pnet.NetReqHdr.magic], pnet.NETD_PROTO_MAGIC
+    mov word [rdi + pnet.NetReqHdr.version], pnet.NETD_PROTO_VERSION
+    mov word [rdi + pnet.NetReqHdr.op], pnet.NETD_OP_CANCEL
+    mov dword [rdi + pnet.NetReqHdr.req_id], 0x12345678
+    mov dword [rdi + pnet.NetReqHdr.arg0], 0x00000042
+    cmp dword [rdi + 0], 0x4E455444
+    jne .t13_fail
+    cmp word [rdi + 4], 2
+    jne .t13_fail
+    cmp word [rdi + 6], 5
+    jne .t13_fail
+    cmp dword [rdi + 8], 0x12345678
+    jne .t13_fail
+    cmp dword [rdi + 20], 0x42
+    jne .t13_fail
+
+    lea rdi, [rip + stat_pay]
+    mov byte [rdi + pnet.NetStatusPayload.link_up], 1
+    mov byte [rdi + pnet.NetStatusPayload.active_tcp], 2
+    mov dword [rdi + pnet.NetStatusPayload.local_ip], tcp.GUEST_IP_NBO
+    mov dword [rdi + pnet.NetStatusPayload.gw_ip], tcp.GATEWAY_IP_NBO
+    cmp byte [rdi + 6], 1
+    jne .t13_fail
+    cmp byte [rdi + 7], 2
+    jne .t13_fail
+    cmp dword [rdi + 8], tcp.GUEST_IP_NBO
+    jne .t13_fail
+    cmp dword [rdi + 12], tcp.GATEWAY_IP_NBO
+    je .t14
+.t13_fail:
+    mov edi, 'D'
+    jmp fail_step
+
+.t14:
+    // ---- Test 14: Exact RX backpressure (tcp_sock_commit_rx partial/zero writes + deferred FIN) ----
+    lea rdi, [rip + tcp_sock]
+    mov esi, tcp.TcpSock.SIZE
+    call tcp.zero_bytes
+    lea rdi, [rip + tcp_sock]
+    mov dword [rdi + tcp.TcpSock.state], tcp.TCP_ESTABLISHED
+    mov dword [rdi + tcp.TcpSock.snd_una], 2000
+    mov dword [rdi + tcp.TcpSock.snd_nxt], 2000
+    mov dword [rdi + tcp.TcpSock.rcv_nxt], 7000
+    mov dword [rdi + tcp.TcpSock.rcv_wnd], 16384
+
+    // Feed 15-byte in-order segment WITH piggybacked FIN (PSH|FIN|ACK)
+    lea rdi, [rip + tcp_parsed]
+    mov dword [rdi + tcp.TcpParsed.seq], 7000
+    mov dword [rdi + tcp.TcpParsed.ack], 2000
+    mov dword [rdi + tcp.TcpParsed.pay_len], 15
+    mov byte [rdi + tcp.TcpParsed.flags], tcp.TCP_PSH | tcp.TCP_FIN | tcp.TCP_ACK
+    lea rdi, [rip + tcp_sock]
+    lea rsi, [rip + tcp_parsed]
+    call tcp.tcp_sock_on_rx
+    cmp eax, tcp.ACT_DELIVER_DATA | tcp.ACT_PEER_FIN | tcp.ACT_SEND_ACK
+    jne .t14_fail
+    // rcv_nxt MUST still be 7000 and peer_fin MUST still be 0!
+    lea rdi, [rip + tcp_sock]
+    cmp dword [rdi + tcp.TcpSock.rcv_nxt], 7000
+    jne .t14_fail
+    cmp dword [rdi + tcp.TcpSock.peer_fin], 0
+    jne .t14_fail
+
+    // Case 14a: ERR_AGAIN (written = 0 of 15, got_fin = 1) -> rcv_nxt stays 7000, rx_stalled=1, rcv_wnd=0, FIN deferred!
+    mov esi, 15
+    xor edx, edx
+    mov ecx, 1
+    call tcp.tcp_sock_commit_rx
+    test eax, eax
+    jnz .t14_fail
+    lea rdi, [rip + tcp_sock]
+    cmp dword [rdi + tcp.TcpSock.rcv_nxt], 7000
+    jne .t14_fail
+    cmp byte [rdi + tcp.TcpSock.rx_stalled], 1
+    jne .t14_fail
+    cmp dword [rdi + tcp.TcpSock.rcv_wnd], 0
+    jne .t14_fail
+    cmp dword [rdi + tcp.TcpSock.peer_fin], 0
+    jne .t14_fail
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_ESTABLISHED
+    jne .t14_fail
+
+    // Case 14b: Partial write (written = 6 of 15, got_fin = 1) -> rcv_nxt advances ONLY by 6 (7006), FIN STILL deferred!
+    mov esi, 15
+    mov edx, 6
+    mov ecx, 1
+    call tcp.tcp_sock_commit_rx
+    test eax, eax
+    jnz .t14_fail
+    lea rdi, [rip + tcp_sock]
+    cmp dword [rdi + tcp.TcpSock.rcv_nxt], 7006
+    jne .t14_fail
+    cmp byte [rdi + tcp.TcpSock.rx_stalled], 1
+    jne .t14_fail
+    cmp dword [rdi + tcp.TcpSock.rcv_wnd], 0
+    jne .t14_fail
+    cmp dword [rdi + tcp.TcpSock.peer_fin], 0
+    jne .t14_fail
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_ESTABLISHED
+    jne .t14_fail
+
+    // Case 14c: Sender retransmits remaining 9 bytes + FIN starting at seq=7006; ByteStream accepts all 9 bytes!
+    lea rdi, [rip + tcp_parsed]
+    mov dword [rdi + tcp.TcpParsed.seq], 7006
+    mov dword [rdi + tcp.TcpParsed.pay_len], 9
+    mov byte [rdi + tcp.TcpParsed.flags], tcp.TCP_FIN | tcp.TCP_ACK
+    lea rdi, [rip + tcp_sock]
+    lea rsi, [rip + tcp_parsed]
+    call tcp.tcp_sock_on_rx
+    cmp eax, tcp.ACT_DELIVER_DATA | tcp.ACT_PEER_FIN | tcp.ACT_SEND_ACK
+    jne .t14_fail
+    lea rdi, [rip + tcp_sock]
+    mov esi, 9
+    mov edx, 9
+    mov ecx, 1
+    call tcp.tcp_sock_commit_rx
+    cmp eax, tcp.ACT_PEER_FIN
+    jne .t14_fail
+    lea rdi, [rip + tcp_sock]
+    cmp dword [rdi + tcp.TcpSock.rcv_nxt], 7016       // 7006 + 9 + 1 (FIN)
+    jne .t14_fail
+    cmp byte [rdi + tcp.TcpSock.rx_stalled], 0
+    jne .t14_fail
+    cmp dword [rdi + tcp.TcpSock.rcv_wnd], 16384
+    jne .t14_fail
+    cmp dword [rdi + tcp.TcpSock.peer_fin], 1
+    jne .t14_fail
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_CLOSE_WAIT
+    je .all_ok
+.t14_fail:
+    mov edi, 'E'
     jmp fail_step
 
 .all_ok:

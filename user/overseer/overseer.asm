@@ -76,11 +76,16 @@ msg_k_clean:    byte "[overseer] shell exited cleanly; powering off\n", 0
 msg_k_poff:     byte "[overseer] powering off\n", 0
 msg_k_st_pre:   byte "pid1=overseer shell=ready restarts=", 0
 msg_k_ok_rng:   byte "ok rng\n", 0
-msg_k_ok_blk:   byte "ok blk\n", 0
 msg_k_unavail:  byte "unavailable\n", 0
-msg_k_unknown:  byte "unknown verb (try: status, ask rng, ask blk, power off)\n", 0
+msg_k_unknown:  byte "unknown\n", 0
+str_verb_status: byte "status", 0
+str_verb_poff:  byte "power off", 0
+str_verb_halt:  byte "halt", 0
+str_verb_askrng: byte "ask rng", 0
 str_agent_gex:  byte "agent.gex", 0
+str_netd_gex:   byte "netd.gex", 0
 msg_k_agent:    byte "[overseer] isolated agent.gex online (0 console/fs handles)\n", 0
+msg_k_netd:     byte "[overseer] client netd.gex online (10.0.2.15)\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0
 str_gfs_beta:   byte "beta.txt", 0
 str_gfs_bad1:   byte "/etc", 0
@@ -98,7 +103,7 @@ end
 region bss, write, nobits, align=16
     quota_buf:  reserve u8[st.JobQuotaDesc.SIZE]
     desc_buf:   reserve u8[st.ProcSpawnDesc.SIZE]
-    grants_buf: reserve u8[4 * st.HandleGrant.SIZE]
+    grants_buf: reserve u8[8 * st.HandleGrant.SIZE]
     frec1_buf:  reserve u8[64]
     frec2_buf:  reserve u8[64]
     digit_buf:  reserve u8[8]
@@ -154,20 +159,26 @@ region bss, write, nobits, align=16
     m7_sq_ent:  reserve u8[ipc.IoSubmitEntry.SIZE]
     m7_mut_stk: reserve u8[4096]
     // PID 1 supervisor (entry_arg == 0) state
-    k_restarts: reserve u64
-    k_job_h:    reserve u64
-    k_proc_h:   reserve u64
-    k_ctl_h:    reserve u64
-    k_msg_buf:  reserve u8[128]
-    k_rep_buf:  reserve u8[128]
-    k_gr_one:   reserve u8[st.HandleGrant.SIZE]
-    k_chan_desc: reserve u8[ipc.ChanMsgDesc.SIZE]
-    k_h_rx:     reserve u64[8]
-    k_initrd_va: reserve u64
-    k_agent_img: reserve u64
-    k_agent_job: reserve u64
-    k_agent_sh:  reserve u64
-    k_agent_ch:  reserve u64
+    k_restarts:     reserve u64
+    k_job_h:        reserve u64
+    k_proc_h:       reserve u64
+    k_ctl_h:        reserve u64
+    k_msg_buf:      reserve u8[128]
+    k_rep_buf:      reserve u8[128]
+    k_gr_one:       reserve u8[st.HandleGrant.SIZE]
+    k_chan_desc:    reserve u8[ipc.ChanMsgDesc.SIZE]
+    k_h_rx:         reserve u64[8]
+    k_initrd_va:    reserve u64
+    k_agent_img_h:  reserve u64
+    k_netd_img_h:   reserve u64
+    k_net_dev_h:    reserve u64
+    k_netd_job_h:   reserve u64
+    k_netd_proc_h:  reserve u64
+    k_agent_job_h:  reserve u64
+    k_agent_proc_h: reserve u64
+    k_agent_sh:     reserve u64
+    k_net_a_cli:    reserve u64
+    k_net_s_cli:    reserve u64
 end
 
 region text, exec, align=16
@@ -4852,8 +4863,8 @@ _start:
 
     // =========================================================================
     // PID 1 Bare-Metal Supervisor (entry_arg == 0; Spec 12)
-    // Single-Port event loop: supervises shell.gex in a bounded 16 MiB Job,
-    // serves plain-English verbs over ChannelEnd (status, ask rng/blk, power off),
+    // Single-Port event loop: supervises netd + isolated agent + shell cohort,
+    // serves exact control verbs over ChannelEnd (status, ask rng, power off/halt),
     // inspects FaultRecord on crash and auto-respawns!
     // =========================================================================
     align 4
@@ -4861,7 +4872,7 @@ _start:
         // arg0 = cstr_ptr, arg1 = optional handle to GRANT_MOVE (0 = none)
         do
             let s @ abi.s0, gh @ abi.s1, n @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 s = a0
                 gh = a1
@@ -4901,6 +4912,13 @@ _start:
                 a1 = mem64[t1]
                 addr @a2, k_chan_desc
                 invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    if gh ~= 0 then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        a1 := gh
+                        invoke usys.u_syscall5
+                    end
+                end
             end
             ret
         end
@@ -5048,6 +5066,168 @@ _start:
             ret
         end
 
+    // overseer_close_h(arg0=ptr_to_u64_handle) — closes non-zero handle & clears slot to 0
+    align 4
+    overseer_close_h:
+        do
+            let p @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, align 16
+                p = a0
+                a1 = mem64[p]
+                if a1 ~= 0 then
+                    t0 = 0
+                    mem64[p] = t0
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    invoke usys.u_syscall5
+                end
+            end
+            ret
+        end
+
+    // overseer_kill_job(arg0=ptr_to_job_h, arg1=ptr_to_proc_h) — kills Job & closes both handles
+    align 4
+    overseer_kill_job:
+        do
+            let jp @ abi.s0, pp @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                jp = a0
+                pp = a1
+                if jp ~= 0 then
+                    a1 = mem64[jp]
+                    if a1 ~= 0 then
+                        a0 = sc.SYS_JOB_KILL
+                        invoke usys.u_syscall5
+                        a0 := jp
+                        invoke overseer_close_h
+                    end
+                end
+                if pp ~= 0 then
+                    a0 := pp
+                    invoke overseer_close_h
+                end
+            end
+            ret
+        end
+
+    // overseer_cleanup_cohort() — kills & closes prior agent/netd Jobs & any unmoved channel ends
+    align 4
+    overseer_cleanup_cohort:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1
+            frame save abi.lr, align 16
+                addr @a0, k_agent_job_h
+                addr @a1, k_agent_proc_h
+                invoke overseer_kill_job
+                addr @a0, k_netd_job_h
+                addr @a1, k_netd_proc_h
+                invoke overseer_kill_job
+                addr @a0, k_agent_sh
+                invoke overseer_close_h
+                addr @a0, k_net_a_cli
+                invoke overseer_close_h
+                addr @a0, k_net_s_cli
+                invoke overseer_close_h
+            end
+            ret
+        end
+
+    // overseer_kill_all_jobs() — kills & closes shell, agent, netd Jobs and session handles
+    align 4
+    overseer_kill_all_jobs:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1
+            frame save abi.lr, align 16
+                addr @a0, k_job_h
+                addr @a1, k_proc_h
+                invoke overseer_kill_job
+                addr @a0, k_ctl_h
+                invoke overseer_close_h
+                invoke overseer_cleanup_cohort
+            end
+            ret
+        end
+
+    // overseer_streq(arg0=buf, arg1=len, arg2=pat) -> ret0=1 if exact match else 0
+    align 4
+    overseer_streq:
+        do
+            let buf @ abi.arg0, n @ abi.arg1, pat @ abi.arg2, k @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            k = 0
+            while k <u n do
+                t0 = mem8[buf + k]
+                t1 = mem8[pat + k]
+                if t1 == 0 then
+                    r0 = 0
+                    ret
+                end
+                if t0 ~= t1 then
+                    r0 = 0
+                    ret
+                end
+                k += 1
+            end
+            t1 = mem8[pat + k]
+            if t1 == 0 then
+                r0 = 1
+            else
+                r0 = 0
+            end
+            ret
+        end
+
+    // overseer_fmt_u64(arg0=val, arg1=dst) -> ret0=len (writes ASCII decimal digits, no NUL)
+    align 4
+    overseer_fmt_u64:
+        do
+            let val @ abi.s0, dst @ abi.s1, cnt @ abi.s2, i @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(rev: u8[24]), align 16
+                val = a0
+                dst = a1
+                cnt = 0
+                if val == 0 then
+                    t0 = '0'
+                    mem8[dst] = t0
+                    r0 = 1
+                    goto .done
+                end
+                while val ~= 0 do
+                    t1 = 10
+                    if_arch x86
+                        mov rax, @val
+                        xor edx, edx
+                        div @t1
+                        mov @val, rax
+                        mov @t0, rdx
+                    elseif_arch aarch64
+                        udiv @a0, @val, @t1
+                        msub @t0, @a0, @t1, @val
+                        mov @val, @a0
+                    end
+                    t0 += '0'
+                    addr_stack @a0, frame.rev
+                    mem8[a0 + cnt] = t0
+                    cnt += 1
+                end
+                i = 0
+                while i <u cnt do
+                    addr_stack @a0, frame.rev
+                    t1 = cnt
+                    t1 -= 1
+                    t1 -= i
+                    t0 = mem8[a0 + t1]
+                    mem8[dst + i] = t0
+                    i += 1
+                end
+                r0 := cnt
+            .done:
+            end
+            ret
+        end
+
     align 4
     run_pid1_supervisor:
         do
@@ -5059,21 +5239,58 @@ _start:
                 addr @a0, msg_k_online
                 invoke log_cstr
 
-                addr @t0, k_restarts
                 t1 = 0
+                addr @t0, k_restarts
+                mem64[t0] = t1
+                addr @t0, k_job_h
+                mem64[t0] = t1
+                addr @t0, k_proc_h
+                mem64[t0] = t1
+                addr @t0, k_ctl_h
                 mem64[t0] = t1
                 addr @t0, k_initrd_va
                 mem64[t0] = t1
-                addr @t0, k_agent_img
+                addr @t0, k_agent_img_h
                 mem64[t0] = t1
-                addr @t0, k_agent_job
+                addr @t0, k_netd_img_h
+                mem64[t0] = t1
+                addr @t0, k_net_dev_h
+                mem64[t0] = t1
+                addr @t0, k_netd_job_h
+                mem64[t0] = t1
+                addr @t0, k_netd_proc_h
+                mem64[t0] = t1
+                addr @t0, k_agent_job_h
+                mem64[t0] = t1
+                addr @t0, k_agent_proc_h
+                mem64[t0] = t1
+                addr @t0, k_agent_sh
+                mem64[t0] = t1
+                addr @t0, k_net_a_cli
+                mem64[t0] = t1
+                addr @t0, k_net_s_cli
                 mem64[t0] = t1
 
-                // Pre-carve & cache sealed agent.gex image from Slot 5 RO initrd!
+                // Pre-carve & cache sealed agent.gex and netd.gex images from Slot 5 RO initrd!
                 addr @a0, str_agent_gex
                 invoke overseer_load_initrd_gex
-                addr @t0, k_agent_img
+                addr @t0, k_agent_img_h
                 mem64[t0] = r0
+
+                addr @a0, str_netd_gex
+                invoke overseer_load_initrd_gex
+                addr @t0, k_netd_img_h
+                mem64[t0] = r0
+
+                // Open DEV_KIND_NET ONCE (0 if no NIC present -> degrade gracefully without netd)
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_NET
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    addr @t0, k_net_dev_h
+                    mem64[t0] = r0
+                end
 
                 // Create overseer's single supervision Port!
                 a0 = sc.SYS_PORT_CREATE
@@ -5084,25 +5301,223 @@ _start:
                 pt_h := r0
 
             .spawn_shell:
+                // Ensure any prior cohort (agent + netd) is cleanly killed & closed before spawning fresh cohort!
+                invoke overseer_cleanup_cohort
+
                 addr @a0, msg_k_spawn
                 invoke log_cstr
 
-                // 0. If agent.gex is cached, spawn isolated agent.gex in its own 16 MiB Job (ZERO console/fs handles!)
-                addr @t0, k_agent_sh
-                t1 = 0
-                mem64[t0] = t1
-                addr @t0, k_agent_img
+                // 0a. If netd.gex and DEV_KIND_NET are both available, spawn netd in its own 16 MiB Job!
+                addr @t0, k_netd_img_h
+                a0 = mem64[t0]
+                addr @t0, k_net_dev_h
+                a1 = mem64[t0]
+                if a0 ~= 0 then
+                    if a1 ~= 0 then
+                        // Create channel pair 1: (net_a_cli, net_a_srv) for agent
+                        a0 = sc.SYS_CHAN_CREATE
+                        movi @a1, H_ROOT_JOB
+                        a2 = 16
+                        a3 = 0
+                        addr @a4, m5_ends
+                        invoke usys.u_syscall5
+                        if r1 ~= err.OK then
+                            goto .netd_done
+                        end
+                        addr @t0, m5_ends
+                        r_b = mem64[t0 + 0]                 // net_a_cli -> agent Slot 4
+                        r_c = mem64[t0 + 8]                 // net_a_srv -> netd Slot 4
+
+                        // Create channel pair 2: (net_s_cli, net_s_srv) for shell
+                        a0 = sc.SYS_CHAN_CREATE
+                        movi @a1, H_ROOT_JOB
+                        a2 = 16
+                        a3 = 0
+                        addr @a4, m5_ends
+                        invoke usys.u_syscall5
+                        if r1 ~= err.OK then
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_b
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_c
+                            invoke usys.u_syscall5
+                            goto .netd_done
+                        end
+                        addr @t0, m5_ends
+                        r_d = mem64[t0 + 0]                 // net_s_cli -> shell Slot 6
+                        r_e = mem64[t0 + 8]                 // net_s_srv -> netd Slot 5
+
+                        // Create bounded 16 MiB Job for netd
+                        a0 = sc.SYS_JOB_CREATE
+                        movi @a1, H_ROOT_JOB
+                        a2 = 0
+                        invoke usys.u_syscall5
+                        if r1 ~= err.OK then
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_b
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_c
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_d
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_e
+                            invoke usys.u_syscall5
+                            goto .netd_done
+                        end
+                        addr @t0, k_netd_job_h
+                        mem64[t0] = r0
+
+                        addr @t0, quota_buf
+                        movi @t1, 16777216                  // 16 MiB cap for netd
+                        mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
+                        t1 = 100
+                        mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
+                        t1 = 32
+                        mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
+                        t1 = 0
+                        mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
+                        mem64[t0 + st.JobQuotaDesc.flags] = t1
+                        a0 = sc.SYS_JOB_SET_QUOTA
+                        addr @t0, k_netd_job_h
+                        a1 = mem64[t0]
+                        addr @a2, quota_buf
+                        invoke usys.u_syscall5
+
+                        // Pre-wire netd HandleGrant[3]:
+                        //   Slot 3 = k_net_dev_h (GRANT_DUP, RIGHT_ALL)
+                        //   Slot 4 = net_a_srv   (GRANT_MOVE, RIGHT_ALL)
+                        //   Slot 5 = net_s_srv   (GRANT_MOVE, RIGHT_ALL)
+                        addr @t0, grants_buf
+                        addr @a0, k_net_dev_h
+                        t1 = mem64[a0]
+                        mem64[t0 + st.HandleGrant.src_handle] = t1
+                        t1 = 3
+                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                        movi @t1, typ.RIGHT_ALL
+                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                        t1 = 0                              // GRANT_DUP (retain k_net_dev_h across respawns!)
+                        mem32[t0 + st.HandleGrant.flags] = t1:32
+                        mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                        t0 += st.HandleGrant.SIZE
+                        mem64[t0 + st.HandleGrant.src_handle] = r_c
+                        t1 = 4
+                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                        movi @t1, typ.RIGHT_ALL
+                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                        t1 = st.GRANT_MOVE
+                        mem32[t0 + st.HandleGrant.flags] = t1:32
+                        t1 = 0
+                        mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                        t0 += st.HandleGrant.SIZE
+                        mem64[t0 + st.HandleGrant.src_handle] = r_e
+                        t1 = 5
+                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                        movi @t1, typ.RIGHT_ALL
+                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                        t1 = st.GRANT_MOVE
+                        mem32[t0 + st.HandleGrant.flags] = t1:32
+                        t1 = 0
+                        mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                        addr @t0, desc_buf
+                        addr @t1, grants_buf
+                        mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                        t1 = 3
+                        mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                        t1 = 0
+                        mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                        mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                        movi @t1, 32768
+                        mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+                        t1 = 0
+                        mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
+                        mem64[t0 + st.ProcSpawnDesc.exception_port] = t1
+                        mem64[t0 + st.ProcSpawnDesc.name_ptr] = t1
+                        mem32[t0 + st.ProcSpawnDesc.name_len] = t1:32
+                        mem32[t0 + st.ProcSpawnDesc.pad] = t1:32
+
+                        a0 = sc.SYS_PROC_SPAWN
+                        addr @t0, k_netd_job_h
+                        a1 = mem64[t0]
+                        addr @t0, k_netd_img_h
+                        a2 = mem64[t0]
+                        addr @a3, desc_buf
+                        invoke usys.u_syscall5
+                        if r1 == err.OK then
+                            addr @t0, k_netd_proc_h
+                            mem64[t0] = r0
+                            addr @t0, k_net_a_cli
+                            mem64[t0] = r_b
+                            addr @t0, k_net_s_cli
+                            mem64[t0] = r_d
+                            addr @a0, msg_k_netd
+                            invoke log_cstr
+                        else
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_b
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_c
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_d
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_e
+                            invoke usys.u_syscall5
+                            addr @a0, k_netd_job_h
+                            addr @a1, k_netd_proc_h
+                            invoke overseer_kill_job
+                        end
+                    end
+                end
+            .netd_done:
+
+                // 0b. If agent.gex is cached, spawn isolated agent.gex in its own 16 MiB Job (ZERO console/fs/dev handles!)
+                addr @t0, k_agent_img_h
                 t1 = mem64[t0]
                 if t1 ~= 0 then
+                    a0 = sc.SYS_CHAN_CREATE
+                    movi @a1, H_ROOT_JOB
+                    a2 = 16
+                    a3 = 0
+                    addr @a4, m5_ends
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        addr @a0, k_net_a_cli
+                        invoke overseer_close_h
+                        goto .agent_done
+                    end
+                    addr @t0, m5_ends
+                    r_b = mem64[t0 + 0]                     // ag_cli -> shell Slot 5
+                    r_c = mem64[t0 + 8]                     // ag_srv -> agent Slot 3
+
                     a0 = sc.SYS_JOB_CREATE
                     movi @a1, H_ROOT_JOB
                     a2 = 0
                     invoke usys.u_syscall5
-                    addr @t0, k_agent_job
+                    if r1 ~= err.OK then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        a1 := r_b
+                        invoke usys.u_syscall5
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        a1 := r_c
+                        invoke usys.u_syscall5
+                        addr @a0, k_net_a_cli
+                        invoke overseer_close_h
+                        goto .agent_done
+                    end
+                    addr @t0, k_agent_job_h
                     mem64[t0] = r0
 
                     addr @t0, quota_buf
-                    movi @t1, 16777216                  // 16 MiB cap for agent
+                    movi @t1, 16777216                      // 16 MiB cap for agent
                     mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
                     t1 = 100
                     mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
@@ -5112,23 +5527,14 @@ _start:
                     mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
                     mem64[t0 + st.JobQuotaDesc.flags] = t1
                     a0 = sc.SYS_JOB_SET_QUOTA
-                    addr @t0, k_agent_job
+                    addr @t0, k_agent_job_h
                     a1 = mem64[t0]
                     addr @a2, quota_buf
                     invoke usys.u_syscall5
 
-                    a0 = sc.SYS_CHAN_CREATE
-                    movi @a1, H_ROOT_JOB
-                    a2 = 16
-                    a3 = 0
-                    addr @a4, m5_ends
-                    invoke usys.u_syscall5
-                    addr @t0, m5_ends
-                    r_b = mem64[t0 + 0]                 // shell_ag_end -> shell Slot 5
-                    r_c = mem64[t0 + 8]                 // ag_end       -> agent Slot 3
-                    addr @t0, k_agent_sh
-                    mem64[t0] = r_b
-
+                    // Pre-wire agent HandleGrant[1..2]:
+                    //   Slot 3 = ag_srv    (GRANT_MOVE, RIGHT_ALL)
+                    //   Slot 4 = net_a_cli (GRANT_MOVE, RIGHT_ALL, if netd online)
                     addr @t0, grants_buf
                     mem64[t0 + st.HandleGrant.src_handle] = r_c
                     t1 = 3
@@ -5140,40 +5546,90 @@ _start:
                     t1 = 0
                     mem32[t0 + st.HandleGrant.pad] = t1:32
 
+                    r_d = 1
+                    addr @a0, k_net_a_cli
+                    a1 = mem64[a0]
+                    if a1 ~= 0 then
+                        t0 += st.HandleGrant.SIZE
+                        mem64[t0 + st.HandleGrant.src_handle] = a1
+                        t1 = 4
+                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                        movi @t1, typ.RIGHT_ALL
+                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                        t1 = st.GRANT_MOVE
+                        mem32[t0 + st.HandleGrant.flags] = t1:32
+                        t1 = 0
+                        mem32[t0 + st.HandleGrant.pad] = t1:32
+                        r_d = 2
+                    end
+
                     addr @t0, desc_buf
                     addr @t1, grants_buf
                     mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
-                    t1 = 1
-                    mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                    mem32[t0 + st.ProcSpawnDesc.grants_len] = r_d:32
                     t1 = 0
                     mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
                     mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
-                    movi @t1, 16384
+                    movi @t1, 32768
                     mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+                    t1 = 0
+                    mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
+                    mem64[t0 + st.ProcSpawnDesc.exception_port] = t1
+                    mem64[t0 + st.ProcSpawnDesc.name_ptr] = t1
+                    mem32[t0 + st.ProcSpawnDesc.name_len] = t1:32
+                    mem32[t0 + st.ProcSpawnDesc.pad] = t1:32
 
                     a0 = sc.SYS_PROC_SPAWN
-                    addr @t0, k_agent_job
+                    addr @t0, k_agent_job_h
                     a1 = mem64[t0]
-                    addr @t0, k_agent_img
+                    addr @t0, k_agent_img_h
                     a2 = mem64[t0]
                     addr @a3, desc_buf
                     invoke usys.u_syscall5
                     if r1 == err.OK then
+                        addr @t0, k_agent_proc_h
+                        mem64[t0] = r0
+                        addr @t0, k_agent_sh
+                        mem64[t0] = r_b
+                        addr @t0, k_net_a_cli
+                        t1 = 0
+                        mem64[t0] = t1                      // moved into agent Slot 4
                         addr @a0, msg_k_agent
                         invoke log_cstr
+                    else
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        a1 := r_b
+                        invoke usys.u_syscall5
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        a1 := r_c
+                        invoke usys.u_syscall5
+                        addr @a0, k_net_a_cli
+                        invoke overseer_close_h
+                        addr @a0, k_agent_job_h
+                        addr @a1, k_agent_proc_h
+                        invoke overseer_kill_job
                     end
+                else
+                    // No agent.gex -> close unused net_a_cli if netd was spawned
+                    addr @a0, k_net_a_cli
+                    invoke overseer_close_h
                 end
+            .agent_done:
 
                 // 1. Bounded child Job for shell.gex (48 MiB memory quota for 4 panes + Kahlua VM!)
                 a0 = sc.SYS_JOB_CREATE
                 movi @a1, H_ROOT_JOB
                 a2 = 0
                 invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    invoke overseer_kill_all_jobs
+                    goto .sup_exit
+                end
                 addr @t0, k_job_h
                 mem64[t0] = r0
 
                 addr @t0, quota_buf
-                movi @t1, 50331648                      // 48 MiB
+                movi @t1, 50331648                          // 48 MiB
                 mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
                 t1 = 100
                 mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
@@ -5195,13 +5651,21 @@ _start:
                 a3 = 0
                 addr @a4, m5_ends
                 invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    invoke overseer_kill_all_jobs
+                    goto .sup_exit
+                end
                 addr @t0, m5_ends
-                r_b = mem64[t0 + 0]                     // overseer_ctl
-                r_c = mem64[t0 + 8]                     // shell_ctl -> GRANT_MOVE to Slot 3!
+                r_b = mem64[t0 + 0]                         // overseer_ctl
+                r_c = mem64[t0 + 8]                         // shell_ctl -> GRANT_MOVE to Slot 3!
                 addr @t0, k_ctl_h
                 mem64[t0] = r_b
 
-                // 3. Pre-wire HandleGrant[2..3]: Slot 3 = shell_ctl, Slot 4 = H_CONSOLE, Slot 5 = agent_ctl!
+                // 3. Pre-wire HandleGrant[2..4]:
+                //    Slot 3 = shell_ctl (GRANT_MOVE)
+                //    Slot 4 = H_CONSOLE (GRANT_DUP)
+                //    Slot 5 = ag_cli    (GRANT_MOVE, optional)
+                //    Slot 6 = net_s_cli (GRANT_MOVE, optional)
                 addr @t0, grants_buf
                 mem64[t0 + st.HandleGrant.src_handle] = r_c
                 t1 = 3
@@ -5220,7 +5684,7 @@ _start:
                 mem32[t0 + st.HandleGrant.dst_slot] = t1:32
                 movi @t1, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_WAIT | typ.RIGHT_DUP | typ.RIGHT_INSPECT
                 mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                t1 = 0                                  // dup so overseer retains H_CONSOLE!
+                t1 = 0                                      // dup so overseer retains H_CONSOLE!
                 mem32[t0 + st.HandleGrant.flags] = t1:32
                 mem32[t0 + st.HandleGrant.pad] = t1:32
 
@@ -5238,7 +5702,23 @@ _start:
                     mem32[t0 + st.HandleGrant.flags] = t1:32
                     t1 = 0
                     mem32[t0 + st.HandleGrant.pad] = t1:32
-                    r_d = 3
+                    r_d += 1
+                end
+
+                addr @a0, k_net_s_cli
+                a1 = mem64[a0]
+                if a1 ~= 0 then
+                    t0 += st.HandleGrant.SIZE
+                    mem64[t0 + st.HandleGrant.src_handle] = a1
+                    t1 = 6
+                    mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                    movi @t1, typ.RIGHT_ALL
+                    mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                    t1 = st.GRANT_MOVE
+                    mem32[t0 + st.HandleGrant.flags] = t1:32
+                    t1 = 0
+                    mem32[t0 + st.HandleGrant.pad] = t1:32
+                    r_d += 1
                 end
 
                 addr @t0, desc_buf
@@ -5248,20 +5728,35 @@ _start:
                 t1 = 0
                 mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
                 mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
-                movi @t1, 32768                         // 32 KiB stack for Kahlua + mux!
+                movi @t1, 32768                             // 32 KiB stack for Kahlua + mux!
                 mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+                t1 = 0
+                mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
+                mem64[t0 + st.ProcSpawnDesc.exception_port] = t1
+                mem64[t0 + st.ProcSpawnDesc.name_ptr] = t1
+                mem32[t0 + st.ProcSpawnDesc.name_len] = t1:32
+                mem32[t0 + st.ProcSpawnDesc.pad] = t1:32
 
                 a0 = sc.SYS_PROC_SPAWN
                 addr @t0, k_job_h
                 a1 = mem64[t0]
-                movi @a2, H_CHECK_IMG                   // Slot 3 = shell.gex!
+                movi @a2, H_CHECK_IMG                       // Slot 3 = shell.gex!
                 addr @a3, desc_buf
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := r_c
+                    invoke usys.u_syscall5
+                    invoke overseer_kill_all_jobs
                     goto .sup_exit
                 end
                 addr @t0, k_proc_h
                 mem64[t0] = r0
+                t1 = 0
+                addr @t0, k_agent_sh
+                mem64[t0] = t1                              // moved into shell Slot 5
+                addr @t0, k_net_s_cli
+                mem64[t0] = t1                              // moved into shell Slot 6
 
                 // Bind shell_proc (key=1) & overseer_ctl (key=2) onto overseer's single Port!
                 a0 = sc.SYS_PORT_BIND
@@ -5297,7 +5792,7 @@ _start:
                 r_d = mem64[t0 + ipc.PortEvent.user_key]
 
                 if r_d == 2 then
-                    // Drain plain-English control messages on overseer_ctl!
+                    // Drain exact control verbs on overseer_ctl!
                 .drain_ctl:
                     addr @t0, k_chan_desc
                     addr @t1, k_msg_buf
@@ -5320,16 +5815,44 @@ _start:
                     if r1 ~= err.OK then
                         goto .sup_loop
                     end
-                    // NUL-terminate received verb using actual byte count in r0!
+
+                    // Mask low 32 bits for byte count (clamped to < buf_cap) & close any unexpected handles!
                     r_e := r0
+                    movi @t1, 0xffffffff
+                    r_e &= t1
+                    if r_e >u 120 then
+                        r_e = 120
+                    end
+                    r_b := r0
+                    r_b >>= 32
+                    if r_b >u 8 then
+                        r_b = 8
+                    end
+                    r_c = 0
+                    while r_c <u r_b do
+                        addr @t0, k_h_rx
+                        t1 = r_c
+                        t1 <<= 3
+                        a1 = mem64[t0 + t1]
+                        if a1 ~= 0 then
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            invoke usys.u_syscall5
+                        end
+                        r_c += 1
+                    end
+
+                    // NUL-terminate received verb safely inside k_msg_buf[0..127]
                     addr @t0, k_msg_buf
                     t1 = 0
                     mem8[t0 + r_e] = t1
 
-                    // Match first char: 's'=status, 'p'/'h'=power off/halt, 'a'=ask <rng|blk>
-                    t1 = mem8[t0 + 0]
-                    if t1 == 's' then
-                        // Build "pid1=overseer shell=ready restarts=<digit>\n"
+                    // 1. Exact match "status" (6 bytes)
+                    addr @a0, k_msg_buf
+                    a1 := r_e
+                    addr @a2, str_verb_status
+                    invoke overseer_streq
+                    if r0 ~= 0 then
+                        // Build "pid1=overseer shell=ready restarts=<N>\n"
                         addr @a0, msg_k_st_pre
                         addr @a1, k_rep_buf
                         r_c = 0
@@ -5342,10 +5865,12 @@ _start:
                             r_c += 1
                         end
                         addr @t0, k_restarts
-                        t1 = mem64[t0]
-                        t1 += '0'
-                        mem8[a1 + r_c] = t1
-                        r_c += 1
+                        a0 = mem64[t0]
+                        addr @a1, k_rep_buf
+                        a1 += r_c
+                        invoke overseer_fmt_u64
+                        r_c += r0
+                        addr @a1, k_rep_buf
                         t1 = 10
                         mem8[a1 + r_c] = t1
                         r_c += 1
@@ -5354,63 +5879,53 @@ _start:
                         addr @a0, k_rep_buf
                         a1 = 0
                         invoke overseer_send_reply
-                    elseif t1 == 'p' then
+                        goto .drain_ctl
+                    end
+
+                    // 2. Exact match "power off" or "halt" -> kill ALL active session Jobs & exit cleanly!
+                    addr @a0, k_msg_buf
+                    a1 := r_e
+                    addr @a2, str_verb_poff
+                    invoke overseer_streq
+                    if r0 == 0 then
+                        addr @a0, k_msg_buf
+                        a1 := r_e
+                        addr @a2, str_verb_halt
+                        invoke overseer_streq
+                    end
+                    if r0 ~= 0 then
+                        invoke overseer_kill_all_jobs
                         addr @a0, msg_k_poff
                         invoke log_cstr
-                        a0 = sc.SYS_JOB_KILL
-                        addr @t0, k_job_h
-                        a1 = mem64[t0]
-                        invoke usys.u_syscall5
                         goto .sup_exit
-                    elseif t1 == 'h' then
-                        addr @a0, msg_k_poff
-                        invoke log_cstr
-                        a0 = sc.SYS_JOB_KILL
-                        addr @t0, k_job_h
-                        a1 = mem64[t0]
+                    end
+
+                    // 3. Exact match "ask rng" -> check RNG availability (NEVER grant raw blk!)
+                    addr @a0, k_msg_buf
+                    a1 := r_e
+                    addr @a2, str_verb_askrng
+                    invoke overseer_streq
+                    if r0 ~= 0 then
+                        a0 = sc.SYS_DEV_OPEN
+                        a1 = devt.DEV_KIND_RNG
+                        a2 = 0
                         invoke usys.u_syscall5
-                        goto .sup_exit
-                    elseif t1 == 'a' then
-                        // "ask rng" (byte[4]=='r') or "ask blk" (byte[4]=='b')
-                        t1 = mem8[t0 + 4]
-                        if t1 == 'r' then
-                            a0 = sc.SYS_DEV_OPEN
-                            a1 = devt.DEV_KIND_RNG
-                            a2 = 0
-                            invoke usys.u_syscall5
-                            if r1 == err.OK then
-                                addr @a0, msg_k_ok_rng
-                                a1 := r0
-                                invoke overseer_send_reply
-                            else
-                                addr @a0, msg_k_unavail
-                                a1 = 0
-                                invoke overseer_send_reply
-                            end
-                        elseif t1 == 'b' then
-                            a0 = sc.SYS_DEV_OPEN
-                            a1 = devt.DEV_KIND_BLK
-                            a2 = 0
-                            invoke usys.u_syscall5
-                            if r1 == err.OK then
-                                addr @a0, msg_k_ok_blk
-                                a1 := r0
-                                invoke overseer_send_reply
-                            else
-                                addr @a0, msg_k_unavail
-                                a1 = 0
-                                invoke overseer_send_reply
-                            end
+                        if r1 == err.OK then
+                            a1 := r0
+                            addr @a0, msg_k_ok_rng
+                            invoke overseer_send_reply
                         else
-                            addr @a0, msg_k_unknown
+                            addr @a0, msg_k_unavail
                             a1 = 0
                             invoke overseer_send_reply
                         end
-                    else
-                        addr @a0, msg_k_unknown
-                        a1 = 0
-                        invoke overseer_send_reply
+                        goto .drain_ctl
                     end
+
+                    // 4. Anything else -> reply "unknown\n"
+                    addr @a0, msg_k_unknown
+                    a1 = 0
+                    invoke overseer_send_reply
                     goto .drain_ctl
                 end
 
@@ -5422,36 +5937,8 @@ _start:
                     addr @a2, frec1_buf
                     invoke usys.u_syscall5
 
-                    // Clean up old Job & handles before deciding exit vs respawn
-                    a0 = sc.SYS_JOB_KILL
-                    addr @t0, k_job_h
-                    a1 = mem64[t0]
-                    invoke usys.u_syscall5
-                    addr @t0, k_agent_job
-                    a1 = mem64[t0]
-                    if a1 ~= 0 then
-                        a0 = sc.SYS_JOB_KILL
-                        invoke usys.u_syscall5
-                        a0 = sc.SYS_HANDLE_CLOSE
-                        addr @t0, k_agent_job
-                        a1 = mem64[t0]
-                        invoke usys.u_syscall5
-                        addr @t0, k_agent_job
-                        t1 = 0
-                        mem64[t0] = t1
-                    end
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    addr @t0, k_ctl_h
-                    a1 = mem64[t0]
-                    invoke usys.u_syscall5
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    addr @t0, k_proc_h
-                    a1 = mem64[t0]
-                    invoke usys.u_syscall5
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    addr @t0, k_job_h
-                    a1 = mem64[t0]
-                    invoke usys.u_syscall5
+                    // Clean up ALL session Jobs & handles before deciding exit vs respawn
+                    invoke overseer_kill_all_jobs
 
                     addr @t0, frec1_buf
                     t1:32 = mem32[t0 + tt.FaultRecord.reason]

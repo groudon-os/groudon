@@ -14,7 +14,7 @@ const MAX_COLS: u32 = 120
 const MAX_ROWS: u32 = 40
 const MAX_CELLS: u32 = 4800
 const SCROLL_LINES: u32 = 64
-const LINE_CAP: u32 = 128
+const LINE_CAP: u32 = 256
 const HIST_CAP: u32 = 16
 const VT_STATE_SIZE: u32 = 320
 

@@ -7,7 +7,7 @@ MAX_COLS = 120
 MAX_ROWS = 40
 MAX_CELLS = 4800
 SCROLL_LINES = 64
-LINE_CAP = 128
+LINE_CAP = 256
 HIST_CAP = 16
 VT_STATE_SIZE = 320
 PANE_REPL = 0
@@ -2505,7 +2505,7 @@ mux_hist_push:
             t0 = mem64[stack + frame.e0]
             t0 += t1
             mem64[stack + frame.e0] = t0
-            t0 = 128
+            t0 = 256
             t1 := t0
             t0 = mem64[stack + frame.e0]
             t0 *= t1
@@ -2514,13 +2514,13 @@ mux_hist_push:
             r_s1 := t0
             t0 := r_s1
             mem64[stack + frame.e0] = t0
-            t0 = 128
+            t0 = 256
             t0 -= 1
             t0:32 := t0:32
             t1 := t0
             t0 = mem64[stack + frame.e0]
             if t0 >u t1 then
-            t0 = 128
+            t0 = 256
             t0 -= 1
             t0:32 := t0:32
             r_s1 := t0

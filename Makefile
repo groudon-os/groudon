@@ -308,6 +308,9 @@ test-net-client: check direct initrd
 	./$(BUILD_DIR)/netd_host_test
 	$(PYTHON) tools/ci/test_m6_net.py
 
+test-live-llm: check direct initrd
+	$(PYTHON) tools/ci/test_live_llm_e2e.py
+
 run: direct initrd
 	@truncate -s 4M $(BUILD_DIR)/groudon_disk.img
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M \

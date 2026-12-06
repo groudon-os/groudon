@@ -19,7 +19,9 @@ region rodata, alloc, align=8
     s_t3_ok:   byte "[PASS] Test 3: Mid-turn AGENT_MSG_CANCEL discards late events\n", 0
     s_t4_ok:   byte "[PASS] Test 4: Context ring compaction past 75% with disclosure marker\n", 0
     s_t5_ok:   byte "[PASS] Test 5: AGENT_MSG_SET_CONFIG + HTTP/1.1 POST request builder\n", 0
-    s_all_ok:  byte "[AGENT-TEST] ALL 5 TESTS PASSED!\n", 0
+    s_t6_ok:   byte "[PASS] Test 6: SET_CONFIG v2 (url/key/CONFIG_ACK/no-leak/CR-LF reject/HTTP hdrs/peek-pop)\n", 0
+    s_t7_ok:   byte "[PASS] Test 7: HTTP non-2xx error + premature EOF before [DONE] -> ERROR (not TURN_DONE)\n", 0
+    s_all_ok:  byte "[AGENT-TEST] ALL 7 TESTS PASSED!\n", 0
     s_fail:    byte "[FAIL] Agent unit test failed at checkpoint!\n", 0
 
     // Test 1A: HTTP/1.1 200 OK chunked SSE response
@@ -84,6 +86,58 @@ region rodata, alloc, align=8
     t5_prompt: byte "hi"
     t5_exp_http: byte "POST /v1/chat/completions HTTP/1.1"
     t5_exp_http_end:
+
+    // Test 6 payloads: v2 SET_CONFIG with mode, url, model, key + CR/LF rejection + hostname URL
+    t6_cfg:
+        byte "{\"mode\":\"http\",\"url\":\"http://10.0.2.2:8080/v1/chat/completions\",\"model\":\"gpt-4o\",\"key\":\"sk-secret-xyz987\"}"
+    t6_cfg_end:
+    t6_exp_ack:   byte "mode=http host=10.0.2.2:8080 model=gpt-4o"
+    t6_exp_ack_end:
+    t6_secret:    byte "sk-secret"
+    t6_secret_end:
+    t6_hdr_host:  byte "Host: 10.0.2.2:8080", 13, 10
+    t6_hdr_host_end:
+    t6_hdr_auth:  byte "Authorization: Bearer sk-secret-xyz987", 13, 10
+    t6_hdr_auth_end:
+    t6_hdr_acc:   byte "Accept: text/event-stream", 13, 10
+    t6_hdr_acc_end:
+    t6_bad_cfg:
+        byte "{\"mode\":\"http\",\"url\":\"http://10.0.2.2:8080/v1\\r\\nEvil: 1\",\"model\":\"gpt-4o\",\"key\":\"sk-secret-bad\"}"
+    t6_bad_cfg_end:
+    t6_exp_inv:   byte "invalid config"
+    t6_exp_inv_end:
+    t6_dns_cfg:
+        byte "{\"mode\":\"http\",\"url\":\"http://api.example.com:8443/v1/chat\",\"model\":\"gpt-4o\"}"
+    t6_dns_cfg_end:
+
+    // Test 7 payloads: HTTP 401 non-2xx + premature EOF before [DONE] (raw & chunked)
+    t7_http_401:
+        byte "HTTP/1.1 401 Unauthorized", 13, 10
+        byte "Content-Length: 0", 13, 10
+        byte 13, 10
+    t7_http_401_end:
+    t7_exp_401:   byte "HTTP error 401"
+    t7_exp_401_end:
+
+    t7_http_eof:
+        byte "HTTP/1.1 200 OK", 13, 10
+        byte "Content-Type: text/event-stream", 13, 10
+        byte 13, 10
+        byte "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}", 10, 10
+    t7_http_eof_end:
+    t7_exp_eof:   byte "premature EOF"
+    t7_exp_eof_end:
+
+    t7_http_ck_eof:
+        byte "HTTP/1.1 200 OK", 13, 10
+        byte "Content-Type: text/event-stream", 13, 10
+        byte "Transfer-Encoding: chunked", 13, 10
+        byte 13, 10
+        byte "4b", 13, 10
+        byte "data: {\"choices\":[{\"delta\":{\"content\":\"Hello, \"},\"finish_reason\":null}]}", 10, 10
+        byte 13, 10
+        byte "0", 13, 10, 13, 10
+    t7_http_ck_eof_end:
 end
 
 region bss, alloc, write, nobits, align=16
@@ -157,6 +211,37 @@ region text, alloc, exec, align=16
         mov rax, 1
         ret
     .no:
+        xor rax, rax
+        ret
+
+    // mem_contains(rdi=hay, rsi=hlen, rdx=needle, rcx=nlen) -> rax=1 if found else 0
+    align 4
+    mem_contains:
+        cmp rcx, rsi
+        ja .mc_no
+        mov r8, rsi
+        sub r8, rcx
+        xor r9, r9
+    .mc_outer:
+        cmp r9, r8
+        ja .mc_no
+        xor r10, r10
+    .mc_inner:
+        cmp r10, rcx
+        jae .mc_yes
+        lea r11, [r9 + r10]
+        mov al, byte [rdi + r11]
+        cmp al, byte [rdx + r10]
+        jne .mc_next
+        inc r10
+        jmp .mc_inner
+    .mc_next:
+        inc r9
+        jmp .mc_outer
+    .mc_yes:
+        mov rax, 1
+        ret
+    .mc_no:
         xor rax, rax
         ret
 
@@ -704,6 +789,474 @@ _start:
 
     lea rdi, [rel s_t5_ok]
     call linux_write_cstr
+    jmp .test6
+
+.fail_5:
+    mov rdi, 50
+    call linux_fail
+
+    // ========================================================================
+    // TEST 6: SET_CONFIG v2 (url, model, key) -> CONFIG_ACK no-leak, HTTP headers, CR/LF reject, peek-before-pop
+    // ========================================================================
+.test6:
+    mov rdi, 1                  // has_netd = 1
+    call reset_agent
+
+    // 6A. Valid SET_CONFIG with mode=http, url, model, key
+    mov rdi, pag.AGENT_MSG_SET_CONFIG
+    mov rsi, 0
+    lea rdx, [rel t6_cfg]
+    lea rcx, [rel t6_cfg_end]
+    sub rcx, rdx
+    call make_frame
+
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+    cmp rax, 1
+    jne .fail_6
+
+    // Verify peek-before-pop: peek twice returns identical ptr/len, then commit_tx_pop advances!
+    lea rdi, [rel agent_st]
+    call core.agent_peek_tx_frame
+    test rax, rax
+    jz .fail_6
+    mov r12, rax
+    mov r13, rdx
+
+    lea rdi, [rel agent_st]
+    call core.agent_peek_tx_frame
+    cmp rax, r12
+    jne .fail_6
+    cmp rdx, r13
+    jne .fail_6
+
+    // Verify CONFIG_ACK frame header (kind=9, turn_id=0) & safe summary & ZERO secret leak!
+    cmp word  [r12 + pag.AgentFrameHdr.kind], pag.AGENT_MSG_CONFIG_ACK
+    jne .fail_6
+    cmp dword [r12 + pag.AgentFrameHdr.turn_id], 0
+    jne .fail_6
+    lea rsi, [rel t6_exp_ack]
+    lea rdx, [rel t6_exp_ack_end]
+    sub rdx, rsi
+    lea rax, [rdx + 16]
+    cmp r13, rax
+    jne .fail_6
+    lea rdi, [r12 + 16]
+    call mem_eq
+    cmp rax, 1
+    jne .fail_6
+
+    // Secret key MUST NOT appear anywhere in CONFIG_ACK!
+    lea rdi, [r12 + 16]
+    lea rsi, [r13 - 16]
+    lea rdx, [rel t6_secret]
+    lea rcx, [rel t6_secret_end]
+    sub rcx, rdx
+    call mem_contains
+    test rax, rax
+    jnz .fail_6
+
+    lea rdi, [rel agent_st]
+    call core.agent_commit_tx_pop
+    test rax, rax
+    jnz .fail_6
+
+    // 6B. Send prompt -> verify generated HTTP/1.1 POST headers
+    mov rdi, pag.AGENT_MSG_PROMPT
+    mov rsi, 201
+    lea rdx, [rel t5_prompt]
+    mov rcx, 2
+    call make_frame
+
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+
+    lea r12, [rel agent_st]
+    cmp dword [r12 + core.AgentState.want_net_connect], 1
+    jne .fail_6
+    mov r13, qword [r12 + core.AgentState.http_req_len]
+
+    // Must contain exact "Host: 10.0.2.2:8080\r\n"
+    lea rdi, [rel http_req_buf]
+    mov rsi, r13
+    lea rdx, [rel t6_hdr_host]
+    lea rcx, [rel t6_hdr_host_end]
+    sub rcx, rdx
+    call mem_contains
+    cmp rax, 1
+    jne .fail_6
+
+    // Must contain exact "Authorization: Bearer sk-secret-xyz987\r\n"
+    lea rdi, [rel http_req_buf]
+    mov rsi, r13
+    lea rdx, [rel t6_hdr_auth]
+    lea rcx, [rel t6_hdr_auth_end]
+    sub rcx, rdx
+    call mem_contains
+    cmp rax, 1
+    jne .fail_6
+
+    // Must contain exact "Accept: text/event-stream\r\n"
+    lea rdi, [rel http_req_buf]
+    mov rsi, r13
+    lea rdx, [rel t6_hdr_acc]
+    lea rcx, [rel t6_hdr_acc_end]
+    sub rcx, rdx
+    call mem_contains
+    cmp rax, 1
+    jne .fail_6
+
+    // 6C. CR/LF injection in SET_CONFIG MUST be rejected with AGENT_MSG_ERROR (no secret leak!)
+    mov rdi, pag.AGENT_MSG_SET_CONFIG
+    mov rsi, 0
+    lea rdx, [rel t6_bad_cfg]
+    lea rcx, [rel t6_bad_cfg_end]
+    sub rcx, rdx
+    call make_frame
+
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+    test rax, rax
+    jnz .fail_6
+
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_6
+    mov r12, rax
+    mov r13, rdx
+    cmp word  [r12 + pag.AgentFrameHdr.kind], pag.AGENT_MSG_ERROR
+    jne .fail_6
+    cmp dword [r12 + pag.AgentFrameHdr.turn_id], 0
+    jne .fail_6
+    lea rdi, [r12 + 16]
+    lea rsi, [rel t6_exp_inv]
+    lea rdx, [rel t6_exp_inv_end]
+    sub rdx, rsi
+    call mem_eq
+    cmp rax, 1
+    jne .fail_6
+    // Error message MUST NOT leak secret key!
+    lea rdi, [r12 + 16]
+    lea rsi, [r13 - 16]
+    lea rdx, [rel t6_secret]
+    lea rcx, [rel t6_secret_end]
+    sub rcx, rdx
+    call mem_contains
+    test rax, rax
+    jnz .fail_6
+
+    // 6D. Hostname URL -> http_ipv4_be == 0 (triggers DNS) & http_port == 8443
+    mov rdi, pag.AGENT_MSG_SET_CONFIG
+    mov rsi, 0
+    lea rdx, [rel t6_dns_cfg]
+    lea rcx, [rel t6_dns_cfg_end]
+    sub rcx, rdx
+    call make_frame
+
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+    cmp rax, 1
+    jne .fail_6
+    lea r12, [rel agent_st]
+    cmp dword [r12 + core.AgentState.http_ipv4_be], 0
+    jne .fail_6
+    cmp dword [r12 + core.AgentState.http_port], 8443
+    jne .fail_6
+
+    // 6E. Reserved terminal TX slot: 7 non-terminal frames fill 0..6, 8th non-terminal rejected, terminal TURN_DONE succeeds!
+    xor rdi, rdi
+    call reset_agent
+    xor r14, r14
+.t6_fill_tx:
+    cmp r14, 7
+    jae .t6_chk_rsv
+    lea rdi, [rel agent_st]
+    mov rsi, pag.AGENT_MSG_TEXT_DELTA
+    mov rdx, 1
+    lea rcx, [rel t5_prompt]
+    mov r8,  2
+    call core.agent_emit_frame
+    cmp rax, 1
+    jne .fail_6
+    inc r14
+    jmp .t6_fill_tx
+.t6_chk_rsv:
+    // 8th non-terminal MUST fail (reserved slot for terminal frames!)
+    lea rdi, [rel agent_st]
+    mov rsi, pag.AGENT_MSG_TEXT_DELTA
+    mov rdx, 1
+    lea rcx, [rel t5_prompt]
+    mov r8,  2
+    call core.agent_emit_frame
+    test rax, rax
+    jnz .fail_6
+    // Terminal TURN_DONE MUST succeed in reserved slot 7!
+    lea rdi, [rel agent_st]
+    mov rsi, pag.AGENT_MSG_TURN_DONE
+    mov rdx, 1
+    lea rcx, [rel t5_prompt]
+    xor r8,  r8
+    call core.agent_emit_frame
+    cmp rax, 1
+    jne .fail_6
+
+    lea rdi, [rel s_t6_ok]
+    call linux_write_cstr
+    jmp .test7
+
+.fail_6:
+    mov rdi, 60
+    call linux_fail
+
+    // ========================================================================
+    // TEST 7: HTTP non-2xx error + premature EOF before [DONE] -> ERROR (NOT TURN_DONE!)
+    // ========================================================================
+.test7:
+    // 7A. HTTP 401 Unauthorized -> SSE_EV_ERR (out_len=401) -> AGENT_MSG_ERROR("HTTP error 401")
+    mov rdi, 1
+    call reset_agent
+    mov rdi, pag.AGENT_MSG_SET_CONFIG
+    mov rsi, 0
+    lea rdx, [rel t6_cfg]
+    lea rcx, [rel t6_cfg_end]
+    sub rcx, rdx
+    call make_frame
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+    // Pop CONFIG_ACK
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+
+    // Start HTTP turn (turn_id = 301)
+    mov rdi, pag.AGENT_MSG_PROMPT
+    mov rsi, 301
+    lea rdx, [rel t5_prompt]
+    mov rcx, 2
+    call make_frame
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+
+    // Init SSE parser & feed HTTP 401 response
+    lea rdi, [rel sse_st]
+    lea rsi, [rel sse_hdr_buf]
+    lea rdx, [rel sse_line_buf]
+    lea rcx, [rel sse_data_buf]
+    lea r8,  [rel sse_out_buf]
+    lea r9,  [rel sse_tool_buf]
+    call sse.sse_init
+
+    lea rdi, [rel sse_st]
+    lea rsi, [rel t7_http_401]
+    lea rdx, [rel t7_http_401_end]
+    sub rdx, rsi
+    lea rcx, [rel consumed_v]
+    lea r8,  [rel out_len_v]
+    call sse.sse_step
+    cmp eax, sse.SSE_EV_ERR
+    jne .fail_7
+    cmp qword [rel out_len_v], 401
+    jne .fail_7
+
+    // Feed SSE_EV_ERR into agent_on_sse_event -> expect AGENT_MSG_ERROR("HTTP error 401")
+    lea rdi, [rel agent_st]
+    mov rsi, rax
+    lea rdx, [rel sse_out_buf]
+    mov rcx, qword [rel out_len_v]
+    call core.agent_on_sse_event
+
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_7
+    mov r12, rax
+    mov r13, rdx
+    cmp word  [r12 + pag.AgentFrameHdr.kind], pag.AGENT_MSG_ERROR
+    jne .fail_7
+    cmp dword [r12 + pag.AgentFrameHdr.turn_id], 301
+    jne .fail_7
+    lea rsi, [rel t7_exp_401]
+    lea rdx, [rel t7_exp_401_end]
+    sub rdx, rsi
+    lea rax, [rdx + 16]
+    cmp r13, rax
+    jne .fail_7
+    lea rdi, [r12 + 16]
+    call mem_eq
+    cmp rax, 1
+    jne .fail_7
+
+    // Ensure NO TURN_DONE was emitted!
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jnz .fail_7
+
+    // 7B. Premature EOF on raw HTTP SSE after receiving a TEXT_DELTA (before [DONE])
+    mov rdi, pag.AGENT_MSG_PROMPT
+    mov rsi, 302
+    lea rdx, [rel t5_prompt]
+    mov rcx, 2
+    call make_frame
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+
+    lea rdi, [rel sse_st]
+    lea rsi, [rel sse_hdr_buf]
+    lea rdx, [rel sse_line_buf]
+    lea rcx, [rel sse_data_buf]
+    lea r8,  [rel sse_out_buf]
+    lea r9,  [rel sse_tool_buf]
+    call sse.sse_init
+
+    lea rdi, [rel sse_st]
+    lea rsi, [rel t7_http_eof]
+    lea rdx, [rel t7_http_eof_end]
+    sub rdx, rsi
+    lea rcx, [rel consumed_v]
+    lea r8,  [rel out_len_v]
+    call sse.sse_step
+    cmp eax, sse.SSE_EV_TEXT_DELTA
+    jne .fail_7
+
+    // Deliver the partial delta to agent_core
+    lea rdi, [rel agent_st]
+    mov rsi, rax
+    lea rdx, [rel sse_out_buf]
+    mov rcx, qword [rel out_len_v]
+    call core.agent_on_sse_event
+
+    // Pop the TEXT_DELTA frame
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_7
+    cmp word [rax + pag.AgentFrameHdr.kind], pag.AGENT_MSG_TEXT_DELTA
+    jne .fail_7
+
+    // Now simulate TCP EOF before [DONE]! MUST emit AGENT_MSG_ERROR("premature EOF"), NOT TURN_DONE!
+    lea rdi, [rel agent_st]
+    call core.agent_on_net_eof
+
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_7
+    mov r12, rax
+    mov r13, rdx
+    cmp word  [r12 + pag.AgentFrameHdr.kind], pag.AGENT_MSG_ERROR
+    jne .fail_7
+    cmp dword [r12 + pag.AgentFrameHdr.turn_id], 302
+    jne .fail_7
+    lea rsi, [rel t7_exp_eof]
+    lea rdx, [rel t7_exp_eof_end]
+    sub rdx, rsi
+    lea rax, [rdx + 16]
+    cmp r13, rax
+    jne .fail_7
+    lea rdi, [r12 + 16]
+    call mem_eq
+    cmp rax, 1
+    jne .fail_7
+
+    // 7C. Premature chunked 0\r\n\r\n before [DONE] -> AGENT_MSG_ERROR("premature EOF"), NOT TURN_DONE!
+    mov rdi, pag.AGENT_MSG_PROMPT
+    mov rsi, 303
+    lea rdx, [rel t5_prompt]
+    mov rcx, 2
+    call make_frame
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+
+    lea rdi, [rel sse_st]
+    lea rsi, [rel sse_hdr_buf]
+    lea rdx, [rel sse_line_buf]
+    lea rcx, [rel sse_data_buf]
+    lea r8,  [rel sse_out_buf]
+    lea r9,  [rel sse_tool_buf]
+    call sse.sse_init
+
+    lea r12, [rel t7_http_ck_eof]
+    lea r13, [rel t7_http_ck_eof_end]
+    sub r13, r12
+    xor r14, r14
+    // First step: TEXT_DELTA "Hello, "
+    lea rdi, [rel sse_st]
+    lea rsi, [r12 + r14]
+    mov rdx, r13
+    sub rdx, r14
+    lea rcx, [rel consumed_v]
+    lea r8,  [rel out_len_v]
+    call sse.sse_step
+    cmp eax, sse.SSE_EV_TEXT_DELTA
+    jne .fail_7
+    add r14, qword [rel consumed_v]
+    lea rdi, [rel agent_st]
+    mov rsi, rax
+    lea rdx, [rel sse_out_buf]
+    mov rcx, qword [rel out_len_v]
+    call core.agent_on_sse_event
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_7
+    cmp word [rax + pag.AgentFrameHdr.kind], pag.AGENT_MSG_TEXT_DELTA
+    jne .fail_7
+
+    // Second step: hits chunked 0\r\n\r\n WITHOUT [DONE] -> SSE_EV_ERR (out_len=1) -> AGENT_MSG_ERROR("premature EOF")!
+    lea rdi, [rel sse_st]
+    lea rsi, [r12 + r14]
+    mov rdx, r13
+    sub rdx, r14
+    lea rcx, [rel consumed_v]
+    lea r8,  [rel out_len_v]
+    call sse.sse_step
+    cmp eax, sse.SSE_EV_ERR
+    jne .fail_7
+    cmp qword [rel out_len_v], 1
+    jne .fail_7
+    lea rdi, [rel agent_st]
+    mov rsi, rax
+    lea rdx, [rel sse_out_buf]
+    mov rcx, qword [rel out_len_v]
+    call core.agent_on_sse_event
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_7
+    mov r12, rax
+    mov r13, rdx
+    cmp word  [r12 + pag.AgentFrameHdr.kind], pag.AGENT_MSG_ERROR
+    jne .fail_7
+    lea rsi, [rel t7_exp_eof]
+    lea rdx, [rel t7_exp_eof_end]
+    sub rdx, rsi
+    lea rax, [rdx + 16]
+    cmp r13, rax
+    jne .fail_7
+    lea rdi, [r12 + 16]
+    call mem_eq
+    cmp rax, 1
+    jne .fail_7
+
+    lea rdi, [rel s_t7_ok]
+    call linux_write_cstr
     lea rdi, [rel s_all_ok]
     call linux_write_cstr
 
@@ -711,8 +1264,8 @@ _start:
     xor rdi, rdi
     syscall
 
-.fail_5:
-    mov rdi, 50
+.fail_7:
+    mov rdi, 70
     call linux_fail
 
 emit sse.text

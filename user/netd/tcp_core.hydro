@@ -75,11 +75,16 @@ struct TcpSock
     stream_h:    u64
     client_h:    u64
     deadline_ns: u64
-    peer_mac:    [6]u8
+    req_id:      u32
+    owner_cli:   u8
+    rx_stalled:  u8
     mac_valid:   u8
     pad0:        u8
+    peer_mac:    [6]u8
+    pad1:        u8
+    pad2:        u8
 end
-const assert(sizeof(TcpSock) == 88)
+const assert(sizeof(TcpSock) == 96)
 
 struct TcpBuildArgs
     my_mac:  *const u8
@@ -444,13 +449,19 @@ region text
 
     // ---- TCP Client Socket State Transitions ----
     function tcp_sock_on_rx(sock: *TcpSock, pkt: *const TcpParsed): u32
-        if sock.state == TCP_CLOSED then
+        if (sock.state == TCP_CLOSED) or (sock.state == TCP_ARP_WAIT) then
             return 0
         end
         if (pkt.flags & TCP_RST) ~= 0 then
+            local had_fin: u32 = sock.peer_fin
             sock.state = TCP_CLOSED
             sock.retx_len = 0
             sock.deadline_ns = 0
+            sock.rx_stalled = 0
+            if had_fin ~= 0 then
+                // Peer already delivered clean FIN -> do NOT STREAM_ABORT unread buffered bytes!
+                return ACT_SOCK_CLOSED
+            end
             return ACT_PEER_RST | ACT_SOCK_CLOSED
         end
 
@@ -486,36 +497,64 @@ region text
             end
         end
 
+        // Exact RX backpressure: do NOT advance rcv_nxt or commit FIN here!
+        // Caller must write payload to ByteStream and call tcp_sock_commit_rx(sock, pay_len, written, got_fin).
         if pkt.pay_len > 0 then
             if pkt.seq == sock.rcv_nxt then
-                sock.rcv_nxt += pkt.pay_len
                 actions |= (ACT_DELIVER_DATA | ACT_SEND_ACK)
+                if ((pkt.flags & TCP_FIN) ~= 0) and (sock.peer_fin == 0) then
+                    actions |= ACT_PEER_FIN
+                end
+            else
+                actions |= ACT_SEND_ACK
+            end
+        elseif (pkt.flags & TCP_FIN) ~= 0 then
+            if pkt.seq == sock.rcv_nxt then
+                if sock.peer_fin == 0 then
+                    actions |= (ACT_PEER_FIN | ACT_SEND_ACK)
+                else
+                    actions |= ACT_SEND_ACK
+                end
             else
                 actions |= ACT_SEND_ACK
             end
         end
 
-        if (pkt.flags & TCP_FIN) ~= 0 then
-            local fin_seq: u32 = pkt.seq + pkt.pay_len
-            if fin_seq == sock.rcv_nxt then
-                if sock.peer_fin == 0 then
-                    sock.peer_fin = 1
-                    sock.rcv_nxt += 1
-                    actions |= (ACT_PEER_FIN | ACT_SEND_ACK)
-                    if sock.state == TCP_ESTABLISHED then
-                        sock.state = TCP_CLOSE_WAIT
-                    elseif sock.state == TCP_FIN_WAIT then
-                        if sock.snd_una == sock.snd_nxt then
-                            sock.state = TCP_CLOSED
-                            actions |= ACT_SOCK_CLOSED
-                        end
-                    end
-                else
-                    actions |= ACT_SEND_ACK
+        return actions
+    end
+
+    // Commit actual bytes written to ByteStream for an in-order RX segment.
+    // Advances rcv_nxt ONLY by written; sets rx_stalled=1 & rcv_wnd=0 on short write;
+    // commits FIN (+1 to rcv_nxt, peer_fin=1, state transition) ONLY if written == pay_len and got_fin != 0!
+    function tcp_sock_commit_rx(sock: *TcpSock, pay_len: u32, written: u32, got_fin: u32): u32
+        local actions: u32 = 0
+        local w: u32 = written
+        if w > pay_len then
+            w = pay_len
+        end
+        sock.rcv_nxt += w
+        if w < pay_len then
+            sock.rx_stalled = 1
+            sock.rcv_wnd = 0
+            return 0
+        end
+        if sock.rx_stalled ~= 0 then
+            sock.rx_stalled = 0
+            sock.rcv_wnd = 16384
+        end
+        if (got_fin ~= 0) and (sock.peer_fin == 0) then
+            sock.peer_fin = 1
+            sock.rcv_nxt += 1
+            actions |= ACT_PEER_FIN
+            if sock.state == TCP_ESTABLISHED then
+                sock.state = TCP_CLOSE_WAIT
+            elseif sock.state == TCP_FIN_WAIT then
+                if sock.snd_una == sock.snd_nxt then
+                    sock.state = TCP_CLOSED
+                    actions |= ACT_SOCK_CLOSED
                 end
             end
         end
-
         return actions
     end
 

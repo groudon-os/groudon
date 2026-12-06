@@ -1,10 +1,13 @@
-// user/agent/agent_core.hydro — Groudon Isolated AI Agent Core State Machine
+// user/agent/agent_core.hydro — Groudon Isolated AI Agent Core State Machine (v2)
 // Pure freestanding portable Hydro v0 (zero syscalls, zero heap, dual-arch sysv_x64 & aapcs64).
 // Implements:
 //   - Bounded 32-turn / 64 KiB Conversation Context Ring with automatic 75% compaction + disclosure marker
-//   - Framed AgentFrameHdr (user/lib/proto_agent.asm) encoder/decoder with strict monotonic seq
+//   - Framed AgentFrameHdr (user/lib/proto_agent.asm v2) encoder/decoder with strict monotonic seq
+//   - Backpressure-safe peek-before-pop TX ring with reserved last slot for terminal frames (TURN_DONE/ERROR)
 //   - Deterministic Mock Provider (pane.snapshot, fs.read, fs.apply tool-call loops + 3-chunk streaming)
-//   - HTTP/1.1 + OpenAI Chat Completions JSON request builder (with RFC 8259 string escaping)
+//   - Validated SET_CONFIG (mode/url/model/key) + secret-free CONFIG_ACK
+//   - Real HTTP/1.1 + OpenAI Chat Completions JSON request builder (Host: host:port, Accept, optional Bearer)
+//   - Non-2xx HTTP error & premature-EOF error handling (never falsely emitting TURN_DONE)
 //   - Mid-turn cancellation discarding late timer/network events cleanly
 
 const AGENT_PROTO_MAGIC: u32    = 0x41474E54
@@ -19,6 +22,7 @@ const AGENT_MSG_TURN_DONE: u16   = 5
 const AGENT_MSG_CANCEL: u16      = 6
 const AGENT_MSG_ERROR: u16       = 7
 const AGENT_MSG_SET_CONFIG: u16  = 8
+const AGENT_MSG_CONFIG_ACK: u16  = 9
 
 const ROLE_USER: u8        = 1
 const ROLE_ASSISTANT: u8   = 2
@@ -41,9 +45,10 @@ const MOCK_PANE: u32 = 2
 const MOCK_READ: u32 = 3
 const MOCK_EDIT: u32 = 4
 
-const TX_SLOTS: u32       = 8
-const TX_SLOT_STRIDE: u64 = 4096
-const HTTP_REQ_CAP: u64   = 16384
+const TX_SLOTS: u32         = 8
+const TX_SLOT_STRIDE: u64   = 4096
+const HTTP_REQ_CAP: u64     = 16384
+const HTTP_HDR_RESERVE: u64 = 1024
 
 const SSE_EV_NEED_MORE: i32  = 0
 const SSE_EV_TEXT_DELTA: i32 = 1
@@ -52,15 +57,35 @@ const SSE_EV_DONE: i32       = 3
 const SSE_EV_ERR: i32        = -1
 
 // Scratch buffer layout (4096 B total):
-//   [0..64)     model_buf
-//   [64..256)   tool_preview (up to 192 B)
-//   [256..4096) asst_accum (up to 3840 B)
+//   [0..64)      model_buf     (64 B)
+//   [64..192)    host_buf      (128 B)
+//   [192..320)   path_buf      (128 B)
+//   [320..576)   key_buf       (256 B)
+//   [576..768)   tool_preview  (192 B)
+//   [768..3072)  asst_accum    (2304 B)
+//   [3072..4096) cfg_tmp       (1024 B: disjoint staging for SET_CONFIG & CONFIG_ACK)
 const SCR_MODEL_OFF: u64   = 0
 const SCR_MODEL_CAP: u64   = 64
-const SCR_PREVIEW_OFF: u64 = 64
-const SCR_PREVIEW_CAP: u64 = 160
-const SCR_ASST_OFF: u64    = 256
-const SCR_ASST_CAP: u64    = 3840
+const SCR_HOST_OFF: u64    = 64
+const SCR_HOST_CAP: u64    = 128
+const SCR_PATH_OFF: u64    = 192
+const SCR_PATH_CAP: u64    = 128
+const SCR_KEY_OFF: u64     = 320
+const SCR_KEY_CAP: u64     = 256
+const SCR_PREVIEW_OFF: u64 = 576
+const SCR_PREVIEW_CAP: u64 = 192
+const SCR_ASST_OFF: u64    = 768
+const SCR_ASST_CAP: u64    = 2304
+const SCR_CFGTMP_OFF: u64  = 3072
+
+// Sub-offsets inside cfg_tmp (1024 B)
+const CFG_TMP_URL_OFF: u64   = 0      // 320 B (also used for ack/err formatting)
+const CFG_TMP_URL_CAP: u64   = 320
+const CFG_TMP_HOST_OFF: u64  = 320    // 128 B
+const CFG_TMP_PATH_OFF: u64  = 448    // 128 B
+const CFG_TMP_MODEL_OFF: u64 = 576    // 64 B
+const CFG_TMP_KEY_OFF: u64   = 640    // 256 B
+const CFG_TMP_KBUF_OFF: u64  = 896    // 32 B
 
 struct ContextEntry
     role:    u8
@@ -85,6 +110,9 @@ struct AgentState
     http_ipv4_be:      u32
     http_port:         u32
     model_len:         u32
+    host_len:          u32
+    path_len:          u32
+    key_len:           u32
     turn_active:       u32
     active_turn_id:    u32
     turn_seq:          u32
@@ -105,7 +133,6 @@ struct AgentState
     want_net_connect:  u32
     want_net_abort:    u32
     want_timer_cancel: u32
-    pad0:              u32
     want_timer_ms:     u64
     http_req_len:      u64
     ctx_entries_ptr:   u64
@@ -127,6 +154,21 @@ region text
             end
         end
         return b
+    end
+
+    function ac_hex_val(b: u8): u32
+        if b >= 48 then
+            if b <= 57 then
+                return (b - 48) as u32
+            end
+        end
+        local lc: u8 = ac_tolower(b)
+        if lc >= 97 then
+            if lc <= 102 then
+                return ((lc - 97) as u32) + 10
+            end
+        end
+        return 255
     end
 
     function ac_memcpy(dst: *u8, src: *u8, n: u64): u64
@@ -224,6 +266,12 @@ region text
             elseif c == 9 then
                 p = ac_buf_push_byte(dst, p, cap, 92)
                 p = ac_buf_push_byte(dst, p, cap, 116)
+            elseif c == 8 then
+                p = ac_buf_push_byte(dst, p, cap, 92)
+                p = ac_buf_push_byte(dst, p, cap, 98)
+            elseif c == 12 then
+                p = ac_buf_push_byte(dst, p, cap, 92)
+                p = ac_buf_push_byte(dst, p, cap, 102)
             elseif c < 32 then
                 // skip other control chars
             else
@@ -261,6 +309,27 @@ region text
         return 0
     end
 
+    // Check for forbidden CR (0x0d), LF (0x0a), control chars (< 0x20), DEL (0x7f), and optional space (0x20)
+    function ac_has_bad_chars(buf: *u8, len: u64, forbid_space: u32): u32
+        local i: u64 = 0
+        while i < len do
+            local c: u8 = buf[i]
+            if c < 32 then
+                return 1
+            end
+            if c == 127 then
+                return 1
+            end
+            if forbid_space ~= 0 then
+                if c == 32 then
+                    return 1
+                end
+            end
+            i = i + 1
+        end
+        return 0
+    end
+
     // ---- Initialization ----
 
     function agent_init(st: *AgentState, has_netd: u32, entries_p: *u8, arena_p: *u8, tx_p: *u8, tx_lens_p: *u8): u64
@@ -268,6 +337,10 @@ region text
         st.has_netd = has_netd
         st.http_ipv4_be = 0x0202000a // 10.0.2.2 in network byte order (LE u32)
         st.http_port = 8080
+        st.model_len = 0
+        st.host_len = 0
+        st.path_len = 0
+        st.key_len = 0
         st.turn_active = 0
         st.active_turn_id = 0
         st.turn_seq = 0
@@ -288,7 +361,6 @@ region text
         st.want_net_connect = 0
         st.want_net_abort = 0
         st.want_timer_cancel = 0
-        st.pad0 = 0
         st.want_timer_ms = 0
         st.http_req_len = 0
         st.ctx_entries_ptr = entries_p as u64
@@ -298,32 +370,59 @@ region text
         return 0
     end
 
+    function ac_write_default_path(dst: *u8): u32
+        // "/v1/chat/completions" (20 B)
+        dst[0] = 47  dst[1] = 118 dst[2] = 49  dst[3] = 47  dst[4] = 99
+        dst[5] = 104 dst[6] = 97  dst[7] = 116 dst[8] = 47  dst[9] = 99
+        dst[10] = 111 dst[11] = 109 dst[12] = 112 dst[13] = 108 dst[14] = 101
+        dst[15] = 116 dst[16] = 105 dst[17] = 111 dst[18] = 110 dst[19] = 115
+        return 20
+    end
+
     function agent_init_bufs(st: *AgentState, http_req_p: *u8, scratch_p: *u8): u64
         st.http_req_ptr = http_req_p as u64
         st.scratch_ptr = scratch_p as u64
         // Default model: "gpt-4o-mini" (11 bytes)
-        local mb: *u8 = scratch_p
-        mb[0] = 103  // g
-        mb[1] = 112  // p
-        mb[2] = 116  // t
-        mb[3] = 45   // -
-        mb[4] = 52   // 4
-        mb[5] = 111  // o
-        mb[6] = 45   // -
-        mb[7] = 109  // m
-        mb[8] = 105  // i
-        mb[9] = 110  // n
-        mb[10] = 105 // i
+        local mb: *u8 = (st.scratch_ptr + SCR_MODEL_OFF) as *u8
+        mb[0] = 103  mb[1] = 112  mb[2] = 116  mb[3] = 45   mb[4] = 52
+        mb[5] = 111  mb[6] = 45   mb[7] = 109  mb[8] = 105  mb[9] = 110
+        mb[10] = 105
         st.model_len = 11
+
+        // Default host: "10.0.2.2" (8 bytes)
+        local hb: *u8 = (st.scratch_ptr + SCR_HOST_OFF) as *u8
+        hb[0] = 49   hb[1] = 48   hb[2] = 46   hb[3] = 48
+        hb[4] = 46   hb[5] = 50   hb[6] = 46   hb[7] = 50
+        st.host_len = 8
+
+        // Default path: "/v1/chat/completions" (20 bytes)
+        local pb: *u8 = (st.scratch_ptr + SCR_PATH_OFF) as *u8
+        st.path_len = ac_write_default_path(pb)
+        st.key_len = 0
         return 0
     end
 
-    // ---- Outbox Frame Queue ----
+    // ---- Outbox Frame Queue (Peek-Before-Pop + Reserved Terminal Slot) ----
 
     function agent_emit_frame(st: *AgentState, kind: u16, turn_id: u32, pay_ptr: *u8, pay_len: u64): u32
-        if st.tx_count >= TX_SLOTS then
-            return 0
+        local is_term: u32 = 0
+        if kind == AGENT_MSG_TURN_DONE then
+            is_term = 1
+        elseif kind == AGENT_MSG_ERROR then
+            is_term = 1
         end
+
+        // Reserve the last slot of TX ring exclusively for terminal frames (TURN_DONE / ERROR)!
+        if is_term == 0 then
+            if st.tx_count >= (TX_SLOTS - 1) then
+                return 0
+            end
+        else
+            if st.tx_count >= TX_SLOTS then
+                return 0
+            end
+        end
+
         local clamped: u64 = pay_len
         if clamped > AGENT_MAX_PAYLOAD then
             clamped = AGENT_MAX_PAYLOAD
@@ -335,8 +434,12 @@ region text
         hdr.kind = kind
         hdr.flags = 0
         hdr.turn_id = turn_id
-        hdr.seq = st.turn_seq
-        st.turn_seq = st.turn_seq + 1
+        if turn_id == 0 then
+            hdr.seq = 0
+        else
+            hdr.seq = st.turn_seq
+            st.turn_seq = st.turn_seq + 1
+        end
 
         if clamped > 0 then
             local dst_pay: *u8 = (dst_addr + AGENT_FRAME_HDR_SIZE) as *u8
@@ -355,8 +458,34 @@ region text
         return 1
     end
 
-    // Pop next outbound frame for spine to send on H_SHELL_CHAN.
+    // Peek head outbound frame WITHOUT removing it (backpressure-safe!)
     // Returns (ptr, len); (0, 0) if empty.
+    function agent_peek_tx_frame(st: *AgentState): (u64, u64)
+        if st.tx_count == 0 then
+            return 0, 0
+        end
+        local slot: u32 = st.tx_head
+        local ptr: u64 = st.tx_slots_ptr + ((slot as u64) * TX_SLOT_STRIDE)
+        local lens: *u64 = st.tx_lens_ptr as *u64
+        local flen: u64 = lens[slot]
+        return ptr, flen
+    end
+
+    // Commit pop of head outbound frame ONLY after SYS_CHAN_SEND returns OK!
+    function agent_commit_tx_pop(st: *AgentState): u64
+        if st.tx_count == 0 then
+            return 0
+        end
+        local next_head: u32 = st.tx_head + 1
+        if next_head >= TX_SLOTS then
+            next_head = 0
+        end
+        st.tx_head = next_head
+        st.tx_count = st.tx_count - 1
+        return st.tx_count as u64
+    end
+
+    // Pop next outbound frame (convenience for host unit tests).
     function agent_pop_tx_frame(st: *AgentState): (u64, u64)
         if st.tx_count == 0 then
             return 0, 0
@@ -380,53 +509,19 @@ region text
     // Write compaction disclosure marker into dst[0..43)
     function ctx_write_disclosure(dst: *u8): u32
         // "[context compacted: older turns summarized]" (43 bytes)
-        dst[0] = 91   // [
-        dst[1] = 99   // c
-        dst[2] = 111  // o
-        dst[3] = 110  // n
-        dst[4] = 116  // t
-        dst[5] = 101  // e
-        dst[6] = 120  // x
-        dst[7] = 116  // t
-        dst[8] = 32   //
-        dst[9] = 99   // c
-        dst[10] = 111 // o
-        dst[11] = 109 // m
-        dst[12] = 112 // p
-        dst[13] = 97  // a
-        dst[14] = 99  // c
-        dst[15] = 116 // t
-        dst[16] = 101 // e
-        dst[17] = 100 // d
-        dst[18] = 58  // :
-        dst[19] = 32  //
-        dst[20] = 111 // o
-        dst[21] = 108 // l
-        dst[22] = 100 // d
-        dst[23] = 101 // e
-        dst[24] = 114 // r
-        dst[25] = 32  //
-        dst[26] = 116 // t
-        dst[27] = 117 // u
-        dst[28] = 114 // r
-        dst[29] = 110 // n
-        dst[30] = 115 // s
-        dst[31] = 32  //
-        dst[32] = 115 // s
-        dst[33] = 117 // u
-        dst[34] = 109 // m
-        dst[35] = 109 // m
-        dst[36] = 97  // a
-        dst[37] = 114 // r
-        dst[38] = 105 // i
-        dst[39] = 122 // z
-        dst[40] = 101 // e
-        dst[41] = 100 // d
-        dst[42] = 93  // ]
+        dst[0] = 91   dst[1] = 99   dst[2] = 111  dst[3] = 110  dst[4] = 116
+        dst[5] = 101  dst[6] = 120  dst[7] = 116  dst[8] = 32   dst[9] = 99
+        dst[10] = 111 dst[11] = 109 dst[12] = 112 dst[13] = 97  dst[14] = 99
+        dst[15] = 116 dst[16] = 101 dst[17] = 100 dst[18] = 58  dst[19] = 32
+        dst[20] = 111 dst[21] = 108 dst[22] = 100 dst[23] = 101 dst[24] = 114
+        dst[25] = 32  dst[26] = 116 dst[27] = 117 dst[28] = 114 dst[29] = 110
+        dst[30] = 115 dst[31] = 32  dst[32] = 115 dst[33] = 117 dst[34] = 109
+        dst[35] = 109 dst[36] = 97  dst[37] = 114 dst[38] = 105 dst[39] = 122
+        dst[40] = 101 dst[41] = 100 dst[42] = 93
         return 43
     end
 
-    // Compact context ring: keep newest up to 8 entries fitting within 16 KiB,
+    // Compact context ring: keep newest up to 8 entries fitting within 15 KiB,
     // prepend disclosure marker at slot 0, update arena_used & compact_count.
     function ctx_compact(st: *AgentState): u32
         local cnt: u32 = st.ctx_count
@@ -452,7 +547,6 @@ region text
         end
 
         // Stage retained bytes into http_req_ptr (safe scratch: compaction happens before request build)
-        local stage: *u8 = st.http_req_ptr as *u8
         local arena: *u8 = st.ctx_arena_ptr as *u8
         local stage_pos: u32 = 0
         local k: u32 = final_start
@@ -555,10 +649,16 @@ region text
         return st.ctx_count
     end
 
-    // ---- Config Parsing (AGENT_MSG_SET_CONFIG) ----
+    // ---- JSON Key / String Parser & IPv4 / URL Parser (AGENT_MSG_SET_CONFIG) ----
 
-    // Parse dotted IPv4 string "A.B.C.D" into network byte order LE u32 (A | B<<8 | C<<16 | D<<24)
+    // Strict dotted-quad IPv4 parser: "A.B.C.D" -> network byte order LE u32, or 0 if not a pure IPv4 literal
     function ac_parse_ipv4_be(buf: *u8, len: u64): u32
+        if len < 7 then
+            return 0
+        end
+        if len > 15 then
+            return 0
+        end
         local oct: u32 = 0
         local val: u32 = 0
         local res: u32 = 0
@@ -572,7 +672,7 @@ region text
                     if val > 255 then return 0 end
                     has_dig = 1
                 else
-                    break
+                    return 0
                 end
             elseif c == 46 then
                 if has_dig == 0 then return 0 end
@@ -589,7 +689,7 @@ region text
                 val = 0
                 has_dig = 0
             else
-                break
+                return 0
             end
             i = i + 1
         end
@@ -599,140 +699,471 @@ region text
         return res
     end
 
-    // Simple JSON key lookup for config payload: matches first 4 bytes of key packed in k4 + exact klen
-    function ac_find_cfg_key(buf: *u8, len: u64, k4: u64, klen: u64): i64
-        local c0: u8 = (k4 & 255) as u8
-        local c1: u8 = ((k4 >> 8) & 255) as u8
-        local c2: u8 = ((k4 >> 16) & 255) as u8
-        local c3: u8 = ((k4 >> 24) & 255) as u8
+    // Exact string-aware JSON key finder: finds `"<key>"` followed by `:` inside src[0..src_len).
+    // Returns byte offset of first non-whitespace byte of value, or -1 if absent.
+    function ac_find_json_key(src: *u8, src_len: u64, key: *u8, key_len: u64): i64
         local i: u64 = 0
-        while i + klen + 3 <= len do
-            if buf[i] == 34 then
-                if buf[i + 1] == c0 then
-                    if buf[i + 2] == c1 then
-                        if buf[i + 3] == c2 then
-                            if buf[i + 4] == c3 then
-                                if buf[i + 1 + klen] == 34 then
-                                    local j: u64 = i + 2 + klen
-                                    while j < len do
-                                        if buf[j] == 58 then
-                                            j = j + 1
-                                            while j < len do
-                                                if buf[j] ~= 32 then
-                                                    return j as i64
-                                                end
-                                                j = j + 1
-                                            end
-                                            return -1
-                                        end
-                                        j = j + 1
+        while i < src_len do
+            local ch: u8 = src[i]
+            if ch == 34 then
+                local s_start: u64 = i + 1
+                local j: u64 = s_start
+                while j < src_len do
+                    local c: u8 = src[j]
+                    if c == 92 then
+                        j = j + 2
+                    elseif c == 34 then
+                        break
+                    else
+                        j = j + 1
+                    end
+                end
+                if j >= src_len then
+                    return -1
+                end
+                local slen: u64 = j - s_start
+                local after_q: u64 = j + 1
+                local k: u64 = after_q
+                while k < src_len do
+                    local ws: u8 = src[k]
+                    if ws == 32 then
+                        k = k + 1
+                    elseif ws == 9 then
+                        k = k + 1
+                    elseif ws == 10 then
+                        k = k + 1
+                    elseif ws == 13 then
+                        k = k + 1
+                    else
+                        break
+                    end
+                end
+                if k < src_len then
+                    if src[k] == 58 then
+                        if slen == key_len then
+                            local eq: u32 = 1
+                            local m: u64 = 0
+                            while m < key_len do
+                                if src[s_start + m] ~= key[m] then
+                                    eq = 0
+                                    break
+                                end
+                                m = m + 1
+                            end
+                            if eq == 1 then
+                                local v: u64 = k + 1
+                                while v < src_len do
+                                    local ws2: u8 = src[v]
+                                    if ws2 == 32 then
+                                        v = v + 1
+                                    elseif ws2 == 9 then
+                                        v = v + 1
+                                    elseif ws2 == 10 then
+                                        v = v + 1
+                                    elseif ws2 == 13 then
+                                        v = v + 1
+                                    else
+                                        break
                                     end
                                 end
+                                if v < src_len then
+                                    return v as i64
+                                end
+                                return -1
                             end
                         end
                     end
                 end
+                i = after_q
+            else
+                i = i + 1
             end
-            i = i + 1
         end
         return -1
     end
 
+    // Decode JSON string at src[pos] (must be '"') into dst[0..dst_cap).
+    // Returns decoded length >= 0, or -1 if malformed or exceeds dst_cap.
+    function ac_decode_json_str(src: *u8, src_len: u64, pos: u64, dst: *u8, dst_cap: u64): i64
+        if pos >= src_len then
+            return -1
+        end
+        if src[pos] ~= 34 then
+            return -1
+        end
+        local i: u64 = pos + 1
+        local out_n: u64 = 0
+        while i < src_len do
+            local ch: u8 = src[i]
+            if ch == 34 then
+                return out_n as i64
+            elseif ch == 92 then
+                i = i + 1
+                if i >= src_len then
+                    return -1
+                end
+                local esc: u8 = src[i]
+                i = i + 1
+                if esc == 117 then
+                    if i + 4 > src_len then
+                        return -1
+                    end
+                    local h0: u32 = ac_hex_val(src[i])
+                    local h1: u32 = ac_hex_val(src[i + 1])
+                    local h2: u32 = ac_hex_val(src[i + 2])
+                    local h3: u32 = ac_hex_val(src[i + 3])
+                    if h0 >= 16 then return -1 end
+                    if h1 >= 16 then return -1 end
+                    if h2 >= 16 then return -1 end
+                    if h3 >= 16 then return -1 end
+                    local cp: u32 = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                    i = i + 4
+                    if cp < 128 then
+                        if out_n >= dst_cap then return -1 end
+                        dst[out_n] = cp as u8
+                        out_n = out_n + 1
+                    elseif cp < 2048 then
+                        if out_n + 2 > dst_cap then return -1 end
+                        dst[out_n] = (192 | (cp >> 6)) as u8
+                        dst[out_n + 1] = (128 | (cp & 63)) as u8
+                        out_n = out_n + 2
+                    else
+                        if out_n + 3 > dst_cap then return -1 end
+                        dst[out_n] = (224 | (cp >> 12)) as u8
+                        dst[out_n + 1] = (128 | ((cp >> 6) & 63)) as u8
+                        dst[out_n + 2] = (128 | (cp & 63)) as u8
+                        out_n = out_n + 3
+                    end
+                else
+                    local dec: u8 = esc
+                    if esc == 110 then
+                        dec = 10
+                    elseif esc == 114 then
+                        dec = 13
+                    elseif esc == 116 then
+                        dec = 9
+                    elseif esc == 98 then
+                        dec = 8
+                    elseif esc == 102 then
+                        dec = 12
+                    end
+                    if out_n >= dst_cap then return -1 end
+                    dst[out_n] = dec
+                    out_n = out_n + 1
+                end
+            else
+                if out_n >= dst_cap then return -1 end
+                dst[out_n] = ch
+                out_n = out_n + 1
+                i = i + 1
+            end
+        end
+        return -1
+    end
+
+    function ac_emit_invalid_cfg(st: *AgentState): u32
+        local eb: *u8 = (st.scratch_ptr + SCR_CFGTMP_OFF + CFG_TMP_URL_OFF) as *u8
+        // "invalid config" (14 B) — NEVER leaks secret key or raw input!
+        eb[0] = 105 eb[1] = 110 eb[2] = 118 eb[3] = 97  eb[4] = 108
+        eb[5] = 105 eb[6] = 100 eb[7] = 32  eb[8] = 99  eb[9] = 111
+        eb[10] = 110 eb[11] = 102 eb[12] = 105 eb[13] = 103
+        agent_emit_frame(st, AGENT_MSG_ERROR, 0, eb, 14)
+        return 0
+    end
+
     function agent_handle_config(st: *AgentState, pay: *u8, plen: u64): u32
-        // 1. "provider": "http" or "mock" (8 chars: "prov" = 0x766f7270)
-        local pv: i64 = ac_find_cfg_key(pay, plen, 0x766f7270, 8)
-        if pv >= 0 then
-            local p_off: u64 = pv as u64
-            if p_off + 5 < plen then
-                if pay[p_off] == 34 then
-                    if pay[p_off + 1] == 104 then // 'h' -> http
-                        st.provider = PROVIDER_HTTP
-                    elseif pay[p_off + 1] == 109 then // 'm' -> mock
-                        st.provider = PROVIDER_MOCK
+        local tmp_base: u64 = st.scratch_ptr + SCR_CFGTMP_OFF
+        local tmp_url: *u8   = (tmp_base + CFG_TMP_URL_OFF) as *u8
+        local tmp_host: *u8  = (tmp_base + CFG_TMP_HOST_OFF) as *u8
+        local tmp_path: *u8  = (tmp_base + CFG_TMP_PATH_OFF) as *u8
+        local tmp_model: *u8 = (tmp_base + CFG_TMP_MODEL_OFF) as *u8
+        local tmp_key: *u8   = (tmp_base + CFG_TMP_KEY_OFF) as *u8
+        local kbuf: *u8      = (tmp_base + CFG_TMP_KBUF_OFF) as *u8
+
+        // Start candidate config from current active config (except key_len reset to 0 unless supplied)
+        local cand_prov: u32 = st.provider
+        local cand_ipv4: u32 = st.http_ipv4_be
+        local cand_port: u32 = st.http_port
+        local cand_hlen: u32 = st.host_len
+        local cand_plen: u32 = st.path_len
+        local cand_mlen: u32 = st.model_len
+        local cand_klen: u32 = 0
+
+        if cand_hlen > 0 then
+            ac_memcpy(tmp_host, (st.scratch_ptr + SCR_HOST_OFF) as *u8, cand_hlen as u64)
+        end
+        if cand_plen > 0 then
+            ac_memcpy(tmp_path, (st.scratch_ptr + SCR_PATH_OFF) as *u8, cand_plen as u64)
+        end
+        if cand_mlen > 0 then
+            ac_memcpy(tmp_model, (st.scratch_ptr + SCR_MODEL_OFF) as *u8, cand_mlen as u64)
+        end
+
+        // 1. Parse "mode" ("http" | "mock") or legacy "provider"
+        kbuf[0] = 109 kbuf[1] = 111 kbuf[2] = 100 kbuf[3] = 101 // "mode"
+        local mv: i64 = ac_find_json_key(pay, plen, kbuf, 4)
+        if mv < 0 then
+            kbuf[0] = 112 kbuf[1] = 114 kbuf[2] = 111 kbuf[3] = 118
+            kbuf[4] = 105 kbuf[5] = 100 kbuf[6] = 101 kbuf[7] = 114 // "provider"
+            mv = ac_find_json_key(pay, plen, kbuf, 8)
+        end
+        if mv >= 0 then
+            local md_n: i64 = ac_decode_json_str(pay, plen, mv as u64, tmp_url, 16)
+            if md_n ~= 4 then
+                return ac_emit_invalid_cfg(st)
+            end
+            if tmp_url[0] == 104 then
+                if tmp_url[1] == 116 then
+                    if tmp_url[2] == 116 then
+                        if tmp_url[3] == 112 then
+                            cand_prov = PROVIDER_HTTP
+                        else
+                            return ac_emit_invalid_cfg(st)
+                        end
+                    else
+                        return ac_emit_invalid_cfg(st)
                     end
+                else
+                    return ac_emit_invalid_cfg(st)
                 end
+            elseif tmp_url[0] == 109 then
+                if tmp_url[1] == 111 then
+                    if tmp_url[2] == 99 then
+                        if tmp_url[3] == 107 then
+                            cand_prov = PROVIDER_MOCK
+                        else
+                            return ac_emit_invalid_cfg(st)
+                        end
+                    else
+                        return ac_emit_invalid_cfg(st)
+                    end
+                else
+                    return ac_emit_invalid_cfg(st)
+                end
+            else
+                return ac_emit_invalid_cfg(st)
             end
         end
 
-        // 2. "host": "10.0.2.2" (4 chars: "host" = 0x74736f68)
-        local hv: i64 = ac_find_cfg_key(pay, plen, 0x74736f68, 4)
-        if hv >= 0 then
-            local h_off: u64 = hv as u64
-            if h_off + 2 < plen then
-                if pay[h_off] == 34 then
-                    local hs: u64 = h_off + 1
-                    local he: u64 = hs
-                    while he < plen do
-                        if pay[he] == 34 then break end
-                        he = he + 1
+        // 2. Parse "url" ("http://host[:port][/path]") or legacy "host" + "port"
+        kbuf[0] = 117 kbuf[1] = 114 kbuf[2] = 108 // "url"
+        local uv: i64 = ac_find_json_key(pay, plen, kbuf, 3)
+        if uv >= 0 then
+            local un: i64 = ac_decode_json_str(pay, plen, uv as u64, tmp_url, CFG_TMP_URL_CAP)
+            if un <= 7 then
+                return ac_emit_invalid_cfg(st)
+            end
+            local ulen: u64 = un as u64
+            // Validate scheme "http://"
+            if ac_tolower(tmp_url[0]) ~= 104 then return ac_emit_invalid_cfg(st) end // h
+            if ac_tolower(tmp_url[1]) ~= 116 then return ac_emit_invalid_cfg(st) end // t
+            if ac_tolower(tmp_url[2]) ~= 116 then return ac_emit_invalid_cfg(st) end // t
+            if ac_tolower(tmp_url[3]) ~= 112 then return ac_emit_invalid_cfg(st) end // p
+            if tmp_url[4] ~= 58 then return ac_emit_invalid_cfg(st) end              // :
+            if tmp_url[5] ~= 47 then return ac_emit_invalid_cfg(st) end              // /
+            if tmp_url[6] ~= 47 then return ac_emit_invalid_cfg(st) end              // /
+
+            // Scan host until ':' or '/' or end
+            local hi: u64 = 7
+            while hi < ulen do
+                local hc: u8 = tmp_url[hi]
+                if hc == 58 then break end // :
+                if hc == 47 then break end // /
+                hi = hi + 1
+            end
+            local hlen: u64 = hi - 7
+            if hlen == 0 then
+                return ac_emit_invalid_cfg(st)
+            end
+            if hlen > SCR_HOST_CAP then
+                return ac_emit_invalid_cfg(st)
+            end
+            ac_memcpy(tmp_host, ((tmp_url as u64) + 7) as *u8, hlen)
+            if ac_has_bad_chars(tmp_host, hlen, 1) ~= 0 then
+                return ac_emit_invalid_cfg(st)
+            end
+            cand_hlen = hlen as u32
+            cand_ipv4 = ac_parse_ipv4_be(tmp_host, hlen)
+
+            // Parse optional :port (default 80)
+            cand_port = 80
+            local idx: u64 = hi
+            if idx < ulen then
+                if tmp_url[idx] == 58 then
+                    idx = idx + 1
+                    local pv_num: u32 = 0
+                    local any_p: u32 = 0
+                    while idx < ulen do
+                        local pc: u8 = tmp_url[idx]
+                        if pc == 47 then
+                            break
+                        end
+                        if pc < 48 then return ac_emit_invalid_cfg(st) end
+                        if pc > 57 then return ac_emit_invalid_cfg(st) end
+                        pv_num = (pv_num * 10) + ((pc - 48) as u32)
+                        if pv_num > 65535 then return ac_emit_invalid_cfg(st) end
+                        any_p = 1
+                        idx = idx + 1
                     end
-                    local ip: u32 = ac_parse_ipv4_be(((pay as u64) + hs) as *u8, he - hs)
-                    if ip ~= 0 then
-                        st.http_ipv4_be = ip
-                    end
+                    if any_p == 0 then return ac_emit_invalid_cfg(st) end
+                    if pv_num == 0 then return ac_emit_invalid_cfg(st) end
+                    cand_port = pv_num
                 end
             end
-        end
 
-        // 3. "port": 8080 (4 chars: "port" = 0x74726f70)
-        local ptv: i64 = ac_find_cfg_key(pay, plen, 0x74726f70, 4)
-        if ptv >= 0 then
-            local po: u64 = ptv as u64
-            local port_v: u32 = 0
-            local any_d: u32 = 0
-            while po < plen do
-                local dc: u8 = pay[po]
-                if dc >= 48 then
-                    if dc <= 57 then
-                        port_v = (port_v * 10) + ((dc - 48) as u32)
-                        any_d = 1
+            // Parse optional /path (default "/v1/chat/completions")
+            if idx < ulen then
+                if tmp_url[idx] ~= 47 then
+                    return ac_emit_invalid_cfg(st)
+                end
+                local path_n: u64 = ulen - idx
+                if path_n > SCR_PATH_CAP then
+                    return ac_emit_invalid_cfg(st)
+                end
+                ac_memcpy(tmp_path, ((tmp_url as u64) + idx) as *u8, path_n)
+                if ac_has_bad_chars(tmp_path, path_n, 1) ~= 0 then
+                    return ac_emit_invalid_cfg(st)
+                end
+                cand_plen = path_n as u32
+            else
+                cand_plen = ac_write_default_path(tmp_path)
+            end
+        else
+            // Legacy "host" + "port" fields (keeps existing Test 5 working!)
+            kbuf[0] = 104 kbuf[1] = 111 kbuf[2] = 115 kbuf[3] = 116 // "host"
+            local hv: i64 = ac_find_json_key(pay, plen, kbuf, 4)
+            if hv >= 0 then
+                local hn: i64 = ac_decode_json_str(pay, plen, hv as u64, tmp_host, SCR_HOST_CAP)
+                if hn <= 0 then
+                    return ac_emit_invalid_cfg(st)
+                end
+                if ac_has_bad_chars(tmp_host, hn as u64, 1) ~= 0 then
+                    return ac_emit_invalid_cfg(st)
+                end
+                cand_hlen = hn as u32
+                cand_ipv4 = ac_parse_ipv4_be(tmp_host, hn as u64)
+            end
+
+            kbuf[0] = 112 kbuf[1] = 111 kbuf[2] = 114 kbuf[3] = 116 // "port"
+            local ptv: i64 = ac_find_json_key(pay, plen, kbuf, 4)
+            if ptv >= 0 then
+                local po: u64 = ptv as u64
+                local port_v: u32 = 0
+                local any_d: u32 = 0
+                while po < plen do
+                    local dc: u8 = pay[po]
+                    if dc >= 48 then
+                        if dc <= 57 then
+                            port_v = (port_v * 10) + ((dc - 48) as u32)
+                            if port_v > 65535 then return ac_emit_invalid_cfg(st) end
+                            any_d = 1
+                        else
+                            break
+                        end
                     else
                         break
                     end
-                else
-                    break
+                    po = po + 1
                 end
-                po = po + 1
-            end
-            if any_d == 1 then
-                if port_v > 0 then
-                    if port_v <= 65535 then
-                        st.http_port = port_v
-                    end
-                end
+                if any_d == 0 then return ac_emit_invalid_cfg(st) end
+                if port_v == 0 then return ac_emit_invalid_cfg(st) end
+                cand_port = port_v
             end
         end
 
-        // 4. "model": "..." (5 chars: "mode" = 0x65646f6d)
-        local mv: i64 = ac_find_cfg_key(pay, plen, 0x65646f6d, 5)
-        if mv >= 0 then
-            local m_off: u64 = mv as u64
-            if m_off + 2 < plen then
-                if pay[m_off] == 34 then
-                    local ms: u64 = m_off + 1
-                    local me: u64 = ms
-                    while me < plen do
-                        if pay[me] == 34 then break end
-                        me = me + 1
-                    end
-                    local mlen: u64 = me - ms
-                    if mlen > 0 then
-                        if mlen > SCR_MODEL_CAP then
-                            mlen = SCR_MODEL_CAP
-                        end
-                        ac_memcpy((st.scratch_ptr + SCR_MODEL_OFF) as *u8, ((pay as u64) + ms) as *u8, mlen)
-                        st.model_len = mlen as u32
-                    end
+        // 3. Parse "model"
+        kbuf[0] = 109 kbuf[1] = 111 kbuf[2] = 100 kbuf[3] = 101 kbuf[4] = 108 // "model"
+        local modv: i64 = ac_find_json_key(pay, plen, kbuf, 5)
+        if modv >= 0 then
+            local mn: i64 = ac_decode_json_str(pay, plen, modv as u64, tmp_model, SCR_MODEL_CAP)
+            if mn <= 0 then
+                return ac_emit_invalid_cfg(st)
+            end
+            if ac_has_bad_chars(tmp_model, mn as u64, 0) ~= 0 then
+                return ac_emit_invalid_cfg(st)
+            end
+            cand_mlen = mn as u32
+        end
+
+        // 4. Parse optional "key" (NEVER echoed in CONFIG_ACK or any error!)
+        kbuf[0] = 107 kbuf[1] = 101 kbuf[2] = 121 // "key"
+        local kv: i64 = ac_find_json_key(pay, plen, kbuf, 3)
+        if kv >= 0 then
+            local kn: i64 = ac_decode_json_str(pay, plen, kv as u64, tmp_key, SCR_KEY_CAP)
+            if kn < 0 then
+                return ac_emit_invalid_cfg(st)
+            end
+            if kn > 0 then
+                if ac_has_bad_chars(tmp_key, kn as u64, 0) ~= 0 then
+                    return ac_emit_invalid_cfg(st)
                 end
             end
+            cand_klen = kn as u32
         end
+
+        if cand_prov == PROVIDER_HTTP then
+            if cand_hlen == 0 then
+                return ac_emit_invalid_cfg(st)
+            end
+        end
+
+        // Commit validated config atomically
+        st.provider = cand_prov
+        st.http_ipv4_be = cand_ipv4
+        st.http_port = cand_port
+        st.host_len = cand_hlen
+        st.path_len = cand_plen
+        st.model_len = cand_mlen
+        st.key_len = cand_klen
+
+        if cand_hlen > 0 then
+            ac_memcpy((st.scratch_ptr + SCR_HOST_OFF) as *u8, tmp_host, cand_hlen as u64)
+        end
+        if cand_plen > 0 then
+            ac_memcpy((st.scratch_ptr + SCR_PATH_OFF) as *u8, tmp_path, cand_plen as u64)
+        end
+        if cand_mlen > 0 then
+            ac_memcpy((st.scratch_ptr + SCR_MODEL_OFF) as *u8, tmp_model, cand_mlen as u64)
+        end
+        if cand_klen > 0 then
+            ac_memcpy((st.scratch_ptr + SCR_KEY_OFF) as *u8, tmp_key, cand_klen as u64)
+        end
+
+        // Build safe CONFIG_ACK summary (NEVER includes API key!)
+        local ack: *u8 = tmp_url
+        local ap: u64 = 0
+        if cand_prov == PROVIDER_MOCK then
+            // "mode=mock" (9 B)
+            ack[0] = 109 ack[1] = 111 ack[2] = 100 ack[3] = 101 ack[4] = 61
+            ack[5] = 109 ack[6] = 111 ack[7] = 99  ack[8] = 107
+            ap = 9
+        else
+            // "mode=http host=" (15 B)
+            ack[0] = 109 ack[1] = 111 ack[2] = 100 ack[3] = 101 ack[4] = 61
+            ack[5] = 104 ack[6] = 116 ack[7] = 116 ack[8] = 112 ack[9] = 32
+            ack[10] = 104 ack[11] = 111 ack[12] = 115 ack[13] = 116 ack[14] = 61
+            ap = 15
+            ap = ac_buf_push_slice(ack, ap, CFG_TMP_URL_CAP, (st.scratch_ptr + SCR_HOST_OFF) as *u8, cand_hlen as u64)
+            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 58) // :
+            ap = ac_buf_push_u64(ack, ap, CFG_TMP_URL_CAP, cand_port as u64)
+            // " model=" (7 B)
+            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 32)
+            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 109)
+            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 111)
+            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 100)
+            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 101)
+            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 108)
+            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 61)
+            ap = ac_buf_push_slice(ack, ap, CFG_TMP_URL_CAP, (st.scratch_ptr + SCR_MODEL_OFF) as *u8, cand_mlen as u64)
+        end
+
+        agent_emit_frame(st, AGENT_MSG_CONFIG_ACK, 0, ack, ap)
         return 1
     end
 
     // ---- Mock Provider Engine ----
 
     function agent_emit_mock_tool(st: *AgentState, mode: u32): u32
-        // Write deterministic tool-call JSON into scratch[SCR_ASST_OFF..] and emit AGENT_MSG_TOOL_CALL
         local buf: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
         local n: u64 = 0
         if mode == MOCK_PANE then
@@ -761,7 +1192,7 @@ region text
             buf[54] = 125
             n = 55
         else
-            // {"id":"t3","name":"fs.apply","args":{"path":"note.txt","content":"hello from kahlua ai\n"}} (90 B)
+            // {"id":"t3","name":"fs.apply","args":{"path":"note.txt","content":"hello from kahlua ai\n"}} (91 B)
             buf[0] = 123  buf[1] = 34   buf[2] = 105  buf[3] = 100  buf[4] = 34   buf[5] = 58
             buf[6] = 34   buf[7] = 116  buf[8] = 51   buf[9] = 34   buf[10] = 44  buf[11] = 34
             buf[12] = 110 buf[13] = 97  buf[14] = 109 buf[15] = 101 buf[16] = 34  buf[17] = 58
@@ -851,20 +1282,20 @@ region text
         return p
     end
 
-    // ---- HTTP/1.1 + OpenAI JSON Request Builder ----
+    // ---- Real HTTP/1.1 + OpenAI JSON Request Builder ----
 
     function agent_build_http_req(st: *AgentState): u64
-        // First build JSON body in http_req_ptr + 512, then prepend HTTP/1.1 headers with exact Content-Length!
+        // Build JSON body in http_req_ptr + HTTP_HDR_RESERVE (1024), then prepend HTTP/1.1 headers with exact Content-Length!
         local req: *u8 = st.http_req_ptr as *u8
-        local body: *u8 = (st.http_req_ptr + 512) as *u8
-        local bcap: u64 = HTTP_REQ_CAP - 512
+        local body: *u8 = (st.http_req_ptr + HTTP_HDR_RESERVE) as *u8
+        local bcap: u64 = HTTP_REQ_CAP - HTTP_HDR_RESERVE
         local bp: u64 = 0
 
         // {"model":"
         body[0] = 123 body[1] = 34  body[2] = 109 body[3] = 111 body[4] = 100
         body[5] = 101 body[6] = 108 body[7] = 34  body[8] = 58  body[9] = 34
         bp = 10
-        bp = ac_buf_push_slice(body, bp, bcap, (st.scratch_ptr + SCR_MODEL_OFF) as *u8, st.model_len as u64)
+        bp = ac_buf_push_json_esc(body, bp, bcap, (st.scratch_ptr + SCR_MODEL_OFF) as *u8, st.model_len as u64)
 
         // ","stream":true,"messages":[
         if bp + 28 < bcap then
@@ -897,13 +1328,11 @@ region text
                 bp = bp + 9
             end
             if erole == ROLE_USER then
-                // user
                 bp = ac_buf_push_byte(body, bp, bcap, 117)
                 bp = ac_buf_push_byte(body, bp, bcap, 115)
                 bp = ac_buf_push_byte(body, bp, bcap, 101)
                 bp = ac_buf_push_byte(body, bp, bcap, 114)
             elseif erole == ROLE_SYSTEM then
-                // system
                 bp = ac_buf_push_byte(body, bp, bcap, 115)
                 bp = ac_buf_push_byte(body, bp, bcap, 121)
                 bp = ac_buf_push_byte(body, bp, bcap, 115)
@@ -911,13 +1340,11 @@ region text
                 bp = ac_buf_push_byte(body, bp, bcap, 101)
                 bp = ac_buf_push_byte(body, bp, bcap, 109)
             elseif erole == ROLE_TOOL_RESULT then
-                // user (compatible with all OpenAI-like endpoints even without tool_call_id)
                 bp = ac_buf_push_byte(body, bp, bcap, 117)
                 bp = ac_buf_push_byte(body, bp, bcap, 115)
                 bp = ac_buf_push_byte(body, bp, bcap, 101)
                 bp = ac_buf_push_byte(body, bp, bcap, 114)
             else
-                // assistant
                 bp = ac_buf_push_byte(body, bp, bcap, 97)
                 bp = ac_buf_push_byte(body, bp, bcap, 115)
                 bp = ac_buf_push_byte(body, bp, bcap, 115)
@@ -971,51 +1398,94 @@ region text
         bp = ac_buf_push_byte(body, bp, bcap, 93)
         bp = ac_buf_push_byte(body, bp, bcap, 125)
 
-        // Build HTTP/1.1 header at req[0..]
+        // Build HTTP/1.1 header at req[0..HTTP_HDR_RESERVE)
+        local hcap: u64 = HTTP_HDR_RESERVE - 4
         local hp: u64 = 0
-        // "POST /v1/chat/completions HTTP/1.1\r\n" (36 B)
-        req[0] = 80  req[1] = 79  req[2] = 83  req[3] = 84  req[4] = 32  req[5] = 47
-        req[6] = 118 req[7] = 49  req[8] = 47  req[9] = 99  req[10] = 104 req[11] = 97
-        req[12] = 116 req[13] = 47 req[14] = 99 req[15] = 111 req[16] = 109 req[17] = 112
-        req[18] = 108 req[19] = 101 req[20] = 116 req[21] = 105 req[22] = 111 req[23] = 110
-        req[24] = 115 req[25] = 32 req[26] = 72 req[27] = 84 req[28] = 84 req[29] = 80
-        req[30] = 47 req[31] = 49 req[32] = 46 req[33] = 49 req[34] = 13 req[35] = 10
-        hp = 36
 
-        // "Host: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
-        req[hp] = 72 req[hp+1] = 111 req[hp+2] = 115 req[hp+3] = 116 req[hp+4] = 58 req[hp+5] = 32
-        req[hp+6] = 108 req[hp+7] = 111 req[hp+8] = 99 req[hp+9] = 97 req[hp+10] = 108 req[hp+11] = 104
-        req[hp+12] = 111 req[hp+13] = 115 req[hp+14] = 116 req[hp+15] = 13 req[hp+16] = 10
-        hp = hp + 17
+        // "POST "
+        req[0] = 80 req[1] = 79 req[2] = 83 req[3] = 84 req[4] = 32
+        hp = 5
+        hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_PATH_OFF) as *u8, st.path_len as u64)
+        // " HTTP/1.1\r\n" (11 B)
+        if hp + 11 <= hcap then
+            req[hp] = 32    req[hp+1] = 72  req[hp+2] = 84  req[hp+3] = 84
+            req[hp+4] = 80  req[hp+5] = 47  req[hp+6] = 49  req[hp+7] = 46
+            req[hp+8] = 49  req[hp+9] = 13  req[hp+10] = 10
+            hp = hp + 11
+        end
 
-        req[hp] = 67 req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 116 req[hp+4] = 101 req[hp+5] = 110
-        req[hp+6] = 116 req[hp+7] = 45 req[hp+8] = 84 req[hp+9] = 121 req[hp+10] = 112 req[hp+11] = 101
-        req[hp+12] = 58 req[hp+13] = 32 req[hp+14] = 97 req[hp+15] = 112 req[hp+16] = 112 req[hp+17] = 108
-        req[hp+18] = 105 req[hp+19] = 99 req[hp+20] = 97 req[hp+21] = 116 req[hp+22] = 105 req[hp+23] = 111
-        req[hp+24] = 110 req[hp+25] = 47 req[hp+26] = 106 req[hp+27] = 115 req[hp+28] = 111 req[hp+29] = 110
-        req[hp+30] = 13 req[hp+31] = 10
-        hp = hp + 32
+        // "Host: <host>:<port>\r\n"
+        if hp + 6 <= hcap then
+            req[hp] = 72 req[hp+1] = 111 req[hp+2] = 115 req[hp+3] = 116 req[hp+4] = 58 req[hp+5] = 32
+            hp = hp + 6
+        end
+        hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_HOST_OFF) as *u8, st.host_len as u64)
+        hp = ac_buf_push_byte(req, hp, hcap, 58) // :
+        hp = ac_buf_push_u64(req, hp, hcap, st.http_port as u64)
+        hp = ac_buf_push_byte(req, hp, hcap, 13)
+        hp = ac_buf_push_byte(req, hp, hcap, 10)
 
-        req[hp] = 67 req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 110 req[hp+4] = 101 req[hp+5] = 99
-        req[hp+6] = 116 req[hp+7] = 105 req[hp+8] = 111 req[hp+9] = 110 req[hp+10] = 58 req[hp+11] = 32
-        req[hp+12] = 99 req[hp+13] = 108 req[hp+14] = 111 req[hp+15] = 115 req[hp+16] = 101 req[hp+17] = 13
-        req[hp+18] = 10
-        hp = hp + 19
+        // "Content-Type: application/json\r\n" (32 B)
+        if hp + 32 <= hcap then
+            req[hp] = 67    req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 116 req[hp+4] = 101 req[hp+5] = 110
+            req[hp+6] = 116 req[hp+7] = 45  req[hp+8] = 84  req[hp+9] = 121 req[hp+10] = 112 req[hp+11] = 101
+            req[hp+12] = 58 req[hp+13] = 32 req[hp+14] = 97 req[hp+15] = 112 req[hp+16] = 112 req[hp+17] = 108
+            req[hp+18] = 105 req[hp+19] = 99 req[hp+20] = 97 req[hp+21] = 116 req[hp+22] = 105 req[hp+23] = 111
+            req[hp+24] = 110 req[hp+25] = 47 req[hp+26] = 106 req[hp+27] = 115 req[hp+28] = 111 req[hp+29] = 110
+            req[hp+30] = 13 req[hp+31] = 10
+            hp = hp + 32
+        end
 
-        req[hp] = 67 req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 116 req[hp+4] = 101 req[hp+5] = 110
-        req[hp+6] = 116 req[hp+7] = 45 req[hp+8] = 76 req[hp+9] = 101 req[hp+10] = 110 req[hp+11] = 103
-        req[hp+12] = 116 req[hp+13] = 104 req[hp+14] = 58 req[hp+15] = 32
-        hp = hp + 16
+        // "Accept: text/event-stream\r\n" (27 B)
+        if hp + 27 <= hcap then
+            req[hp] = 65    req[hp+1] = 99  req[hp+2] = 99  req[hp+3] = 101 req[hp+4] = 112 req[hp+5] = 116
+            req[hp+6] = 58  req[hp+7] = 32  req[hp+8] = 116 req[hp+9] = 101 req[hp+10] = 120 req[hp+11] = 116
+            req[hp+12] = 47 req[hp+13] = 101 req[hp+14] = 118 req[hp+15] = 101 req[hp+16] = 110 req[hp+17] = 116
+            req[hp+18] = 45 req[hp+19] = 115 req[hp+20] = 116 req[hp+21] = 114 req[hp+22] = 101 req[hp+23] = 97
+            req[hp+24] = 109 req[hp+25] = 13 req[hp+26] = 10
+            hp = hp + 27
+        end
 
-        hp = ac_buf_push_u64(req, hp, 500, bp)
+        // "Authorization: Bearer <key>\r\n" (ONLY when key_len > 0)
+        if st.key_len > 0 then
+            if hp + 22 <= hcap then
+                req[hp] = 65    req[hp+1] = 117 req[hp+2] = 116 req[hp+3] = 104 req[hp+4] = 111 req[hp+5] = 114
+                req[hp+6] = 105 req[hp+7] = 122 req[hp+8] = 97  req[hp+9] = 116 req[hp+10] = 105 req[hp+11] = 111
+                req[hp+12] = 110 req[hp+13] = 58 req[hp+14] = 32 req[hp+15] = 66 req[hp+16] = 101 req[hp+17] = 97
+                req[hp+18] = 114 req[hp+19] = 101 req[hp+20] = 114 req[hp+21] = 32
+                hp = hp + 22
+            end
+            hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_KEY_OFF) as *u8, st.key_len as u64)
+            hp = ac_buf_push_byte(req, hp, hcap, 13)
+            hp = ac_buf_push_byte(req, hp, hcap, 10)
+        end
+
+        // "Connection: close\r\n" (19 B)
+        if hp + 19 <= hcap then
+            req[hp] = 67    req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 110 req[hp+4] = 101 req[hp+5] = 99
+            req[hp+6] = 116 req[hp+7] = 105 req[hp+8] = 111 req[hp+9] = 110 req[hp+10] = 58 req[hp+11] = 32
+            req[hp+12] = 99 req[hp+13] = 108 req[hp+14] = 111 req[hp+15] = 115 req[hp+16] = 101 req[hp+17] = 13
+            req[hp+18] = 10
+            hp = hp + 19
+        end
+
+        // "Content-Length: <bp>\r\n\r\n"
+        if hp + 16 <= hcap then
+            req[hp] = 67    req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 116 req[hp+4] = 101 req[hp+5] = 110
+            req[hp+6] = 116 req[hp+7] = 45  req[hp+8] = 76  req[hp+9] = 101 req[hp+10] = 110 req[hp+11] = 103
+            req[hp+12] = 116 req[hp+13] = 104 req[hp+14] = 58 req[hp+15] = 32
+            hp = hp + 16
+        end
+
+        hp = ac_buf_push_u64(req, hp, hcap, bp)
         req[hp] = 13
         req[hp + 1] = 10
         req[hp + 2] = 13
         req[hp + 3] = 10
         hp = hp + 4
 
-        // Shift body right after headers (hp <= 200 < 512 so forward copy is always non-overlapping!)
-        ac_memcpy(((st.http_req_ptr) + hp) as *u8, body, bp)
+        // Shift body right after headers (hp <= HTTP_HDR_RESERVE = 1024 -> always non-overlapping!)
+        ac_memcpy((st.http_req_ptr + hp) as *u8, body, bp)
         st.http_req_len = hp + bp
         return st.http_req_len
     end
@@ -1227,7 +1697,6 @@ region text
 
         if ev_kind == SSE_EV_TEXT_DELTA then
             st.http_got_delta = 1
-            // Append to assistant accumulator
             local accum: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
             local new_len: u64 = ac_buf_push_slice(accum, st.asst_accum_len as u64, SCR_ASST_CAP, out_ptr, out_len)
             st.asst_accum_len = new_len as u32
@@ -1253,11 +1722,26 @@ region text
             return 1
         elseif ev_kind == SSE_EV_ERR then
             local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-            // "http sse error" (14 B)
-            eb[0] = 104 eb[1] = 116 eb[2] = 116 eb[3] = 112 eb[4] = 32  eb[5] = 115
-            eb[6] = 115 eb[7] = 101 eb[8] = 32  eb[9] = 101 eb[10] = 114 eb[11] = 114
-            eb[12] = 111 eb[13] = 114
-            agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 14)
+            if out_len >= 100 then
+                // Non-2xx HTTP status: "HTTP error <status>"
+                eb[0] = 72  eb[1] = 84  eb[2] = 84  eb[3] = 80  eb[4] = 32
+                eb[5] = 101 eb[6] = 114 eb[7] = 114 eb[8] = 111 eb[9] = 114
+                eb[10] = 32
+                local elen: u64 = ac_buf_push_u64(eb, 11, 64, out_len)
+                agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, elen)
+            elseif out_len == 1 then
+                // Premature chunked EOF before [DONE]: "premature EOF" (13 B)
+                eb[0] = 112 eb[1] = 114 eb[2] = 101 eb[3] = 109 eb[4] = 97  eb[5] = 116
+                eb[6] = 117 eb[7] = 114 eb[8] = 101 eb[9] = 32  eb[10] = 69 eb[11] = 79
+                eb[12] = 70
+                agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 13)
+            else
+                // "http sse error" (14 B)
+                eb[0] = 104 eb[1] = 116 eb[2] = 116 eb[3] = 112 eb[4] = 32  eb[5] = 115
+                eb[6] = 115 eb[7] = 101 eb[8] = 32  eb[9] = 101 eb[10] = 114 eb[11] = 114
+                eb[12] = 111 eb[13] = 114
+                agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 14)
+            end
             st.http_active = 0
             st.turn_active = 0
             st.want_net_abort = 1
@@ -1267,6 +1751,7 @@ region text
         return 0
     end
 
+    // Premature EOF on TCP stream before [DONE]: ALWAYS emit AGENT_MSG_ERROR("premature EOF"), NEVER TURN_DONE!
     function agent_on_net_eof(st: *AgentState): u32
         if st.turn_active == 0 then
             return 0
@@ -1280,19 +1765,30 @@ region text
         if st.waiting_tool == 1 then
             return 0
         end
-        if st.asst_accum_len > 0 then
-            ctx_append(st, ROLE_ASSISTANT, st.active_turn_id, (st.scratch_ptr + SCR_ASST_OFF) as *u8, st.asst_accum_len)
-        end
-        local dummy: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-        if st.http_got_delta == 1 then
-            agent_emit_frame(st, AGENT_MSG_TURN_DONE, st.active_turn_id, dummy, 0)
-        else
-            // "net eof" (7 B)
-            dummy[0] = 110 dummy[1] = 101 dummy[2] = 116 dummy[3] = 32
-            dummy[4] = 101 dummy[5] = 111 dummy[6] = 102
-            agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, dummy, 7)
-        end
+        local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+        // "premature EOF" (13 B)
+        eb[0] = 112 eb[1] = 114 eb[2] = 101 eb[3] = 109 eb[4] = 97  eb[5] = 116
+        eb[6] = 117 eb[7] = 114 eb[8] = 101 eb[9] = 32  eb[10] = 69 eb[11] = 79
+        eb[12] = 70
+        agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 13)
         st.turn_active = 0
+        return 1
+    end
+
+    function agent_on_net_dns_err(st: *AgentState): u32
+        if st.turn_active == 0 then
+            return 0
+        end
+        st.http_active = 0
+        st.turn_active = 0
+        st.want_timer_cancel = 1
+        local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+        // "dns resolve failed" (18 B)
+        eb[0] = 100 eb[1] = 110 eb[2] = 115 eb[3] = 32  eb[4] = 114
+        eb[5] = 101 eb[6] = 115 eb[7] = 111 eb[8] = 108 eb[9] = 118
+        eb[10] = 101 eb[11] = 32 eb[12] = 102 eb[13] = 97 eb[14] = 105
+        eb[15] = 108 eb[16] = 101 eb[17] = 100
+        agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 18)
         return 1
     end
 
