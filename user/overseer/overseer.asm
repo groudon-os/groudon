@@ -201,6 +201,7 @@ region bss, write, nobits, align=16
     k_rng_buf:      reserve u8[64]
     k_fbterm_img_h: reserve u64
     k_disp_dev_h:   reserve u64
+    k_in_dev_h:     reserve u64
     k_fbterm_job_h: reserve u64
     k_fbterm_proc_h: reserve u64
     k_fb_sh_con:    reserve u64
@@ -5784,6 +5785,8 @@ _start:
                 mem64[t0] = t1
                 addr @t0, k_disp_dev_h
                 mem64[t0] = t1
+                addr @t0, k_in_dev_h
+                mem64[t0] = t1
                 addr @t0, k_fbterm_job_h
                 mem64[t0] = t1
                 addr @t0, k_fbterm_proc_h
@@ -5881,6 +5884,16 @@ _start:
                 invoke usys.u_syscall5
                 if r1 == err.OK then
                     addr @t0, k_disp_dev_h
+                    mem64[t0] = r0
+                end
+
+                // Open canonical seat DEV_KIND_INPUT ONCE (granted to fbterm.gex as Slot 6!)
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_INPUT
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    addr @t0, k_in_dev_h
                     mem64[t0] = r0
                 end
 
@@ -6323,11 +6336,27 @@ _start:
                         t1 = 0
                         mem32[t0 + st.HandleGrant.pad] = t1:32
 
+                        // Optional Slot 6 = k_in_dev_h (DEV_KIND_INPUT, GRANT_DUP) for physical keyboard input!
+                        r_d = 3
+                        addr @a0, k_in_dev_h
+                        t1 = mem64[a0]
+                        if t1 ~= 0 then
+                            t0 += st.HandleGrant.SIZE
+                            mem64[t0 + st.HandleGrant.src_handle] = t1
+                            t1 = 6
+                            mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                            movi @t1, typ.RIGHT_ALL
+                            mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                            t1 = 0                          // GRANT_DUP
+                            mem32[t0 + st.HandleGrant.flags] = t1:32
+                            mem32[t0 + st.HandleGrant.pad] = t1:32
+                            r_d = 4
+                        end
+
                         addr @t0, desc_buf
                         addr @t1, grants_buf
                         mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
-                        t1 = 3
-                        mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                        mem32[t0 + st.ProcSpawnDesc.grants_len] = r_d:32
                         t1 = 0
                         mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
                         mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1

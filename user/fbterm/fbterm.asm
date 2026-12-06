@@ -37,12 +37,14 @@ H_SLOT_SELF_JOB   = (1 << 16) | 2
 H_FB_DISP         = (1 << 16) | 3
 H_FB_SERIAL       = (1 << 16) | 4
 H_FB_SHELL_IO     = (1 << 16) | 5
+H_FB_INPUT        = (1 << 16) | 6
 
 // ---- Port Correlation Keys ----
 KEY_SERIAL        = 1
 KEY_SHELL_IO      = 2
 KEY_DRAW          = 3
 KEY_PRESENT       = 4
+KEY_INPUT         = 5
 
 // ---- Framebuffer & Grid Geometry ----
 FB_W              = 640
@@ -55,6 +57,10 @@ TERM_ROWS         = 28
 TERM_CELLS        = 2240                    // 80 * 28
 TERM_SCROLL_BYTES = 2160                    // 80 * 27 (multiple of 8!)
 DRAW_COALESCE_NS  = 33000000                // 33 ms (~30 FPS coalesce timer)
+INPUT_POLL_NS     = 16000000                // 16 ms (~60 Hz keyboard poll timer)
+SH_TX_CAP         = 256
+SH_TX_MASK        = 255
+IN_READ_BATCH     = 8
 
 // ---- XRGB8888 Color Palette (little-endian 0x00RRGGBB) ----
 COL_HDR_BG        = 0x001E3A5F              // steel-blue header background
@@ -87,6 +93,19 @@ region rodata, alloc, align=8
         byte "Groudon OS Graphical Framebuffer Terminal (640x480 XRGB8888, 80x28)\n", 0
     str_splash_2:
         byte "Display: VirtIO-GPU / UEFI GOP | 2-Credit PresentEndpoint Active\n\n", 0
+    str_kbd_online:
+        byte "[fbterm] keyboard input active\n", 0
+
+    // USB HID Keyboard Usage Page 0x07 (0x1E..0x38, 27 entries) -> unshifted / shifted ASCII
+    // 1E..27: 1..9,0 | 28..2C: Enter/Esc/BS/Tab/Spc (handled explicitly) | 2D..38: -=[]\ ;'`,./
+    hid_sym_lo:
+        byte '1', '2', '3', '4', '5', '6', '7', '8', '9', '0'
+        byte 0x0d, 0x1b, 0x7f, 0x09, ' '
+        byte '-', '=', '[', ']', 0x5c, 0, ';', 0x27, 0x60, ',', '.', '/'
+    hid_sym_hi:
+        byte '!', '@', '#', '$', '%', '^', '&', '*', '(', ')'
+        byte 0x0d, 0x1b, 0x7f, 0x09, ' '
+        byte '_', '+', '{', '}', '|', 0, ':', '"', '~', '<', '>', '?'
 
     emit font.rodata
 end
@@ -96,7 +115,10 @@ region bss, write, nobits, align=16
     has_disp:     reserve u64
     has_serial:   reserve u64
     has_shell_io: reserve u64
+    has_input:    reserve u64
     disp_ready:   reserve u64
+    in_ready:     reserve u64
+    in_timer_arm: reserve u64
     shell_eof:    reserve u64
 
     // Display & Port handles / framebuffer state
@@ -128,6 +150,12 @@ region bss, write, nobits, align=16
     io_sq:        reserve u8[ipc.IoSubmitEntry.SIZE]
     ev_buf:       reserve u8[8 * ipc.PortEvent.SIZE]
     rx_buf:       reserve u8[256]
+    in_ev_buf:    reserve u8[IN_READ_BATCH * devt.InputEvent.SIZE]
+    in_snap_buf:  reserve u8[devt.InputOverflowSnapshot.SIZE]
+    sh_tx_head:   reserve u64
+    sh_tx_tail:   reserve u64
+    sh_tx_buf:    reserve u8[SH_TX_CAP]
+    sh_tx_chunk:  reserve u8[64]
 
     // 80x28 terminal cell grid & per-row dirty bitmap
     term_cells:   reserve u8[TERM_CELLS]
@@ -1129,7 +1157,464 @@ region text, exec, align=16
             ret
         end
 
-    // drain_serial() — Reads bytes from H_FB_SERIAL until ERR_AGAIN and forwards to H_FB_SHELL_IO.
+    // sh_tx_enqueue(arg0=buf, arg1=len) — Atomic all-or-nothing enqueue into 256B sh_tx_buf
+    // Ensures multi-byte VT100 escape sequences are NEVER torn on backpressure!
+    align 4
+    sh_tx_enqueue:
+        do
+            let src @ abi.arg0, len @ abi.arg1, head @ abi.arg2, tail @ abi.arg3
+            let t0 @ abi.t0, t1 @ abi.t1
+            if len == 0 then
+                ret
+            end
+            addr @t0, sh_tx_head
+            head = mem64[t0]
+            addr @t0, sh_tx_tail
+            tail = mem64[t0]
+            t0 = head
+            t0 -= tail
+            t0 &= SH_TX_MASK
+            t1 = SH_TX_CAP - 1
+            t1 -= t0                                // free bytes
+            if len >u t1 then
+                ret                                 // drop whole sequence rather than tearing
+            end
+            t0 = 0
+            while t0 <u len do
+                t1 = mem8[src + t0]
+                addr @tail, sh_tx_buf
+                mem8[tail + head] = t1
+                head += 1
+                head &= SH_TX_MASK
+                t0 += 1
+            end
+            addr @t0, sh_tx_head
+            mem64[t0] = head
+            ret
+        end
+
+    // flush_shell_tx() — Non-blocking drain of sh_tx_buf into H_FB_SHELL_IO (stops cleanly on ERR_AGAIN!)
+    align 4
+    flush_shell_tx:
+        do
+            let head @ abi.s0, tail @ abi.s1, chunk @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                addr @t0, has_shell_io
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    goto .done
+                end
+            .loop:
+                addr @t0, sh_tx_head
+                head = mem64[t0]
+                addr @t0, sh_tx_tail
+                tail = mem64[t0]
+                if tail == head then
+                    goto .done
+                end
+                // Copy up to 64 contiguous ring bytes into sh_tx_chunk
+                chunk = 0
+                while chunk <u 64 do
+                    if tail == head then
+                        break
+                    end
+                    addr @t0, sh_tx_buf
+                    t1 = mem8[t0 + tail]
+                    addr @t0, sh_tx_chunk
+                    mem8[t0 + chunk] = t1
+                    tail += 1
+                    tail &= SH_TX_MASK
+                    chunk += 1
+                end
+                a0 = sc.SYS_STREAM_WRITE
+                movi @a1, H_FB_SHELL_IO
+                addr @a2, sh_tx_chunk
+                a3 := chunk
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .done                      // keep tail unchanged on ERR_AGAIN / error!
+                end
+                if r0 == 0 then
+                    goto .done
+                end
+                // Advance real tail strictly by bytes written (r0)
+                addr @t0, sh_tx_tail
+                t1 = mem64[t0]
+                t1 += r0
+                t1 &= SH_TX_MASK
+                mem64[t0] = t1
+                if r0 == chunk then
+                    goto .loop
+                end
+            .done:
+            end
+            ret
+        end
+
+    // arm_input_timer() — Arms 16 ms keyboard poll timer (KEY_INPUT=5) if in_ready != 0 & not armed.
+    align 4
+    arm_input_timer:
+        do
+            let deadline @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, align 16
+                addr @t0, in_ready
+                t1 = mem64[t0]
+                if t1 == 0 then
+                    goto .done
+                end
+                addr @t0, in_timer_arm
+                t1 = mem64[t0]
+                if t1 ~= 0 then
+                    goto .done
+                end
+                a0 = sc.SYS_CLOCK_MONOTONIC
+                a1 = 0
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                deadline = r0
+                movi @t1, INPUT_POLL_NS
+                deadline += t1
+
+                a0 = sc.SYS_PORT_TIMER
+                addr @t0, port_h
+                a1 = mem64[t0]
+                a2 := deadline
+                a3 = KEY_INPUT
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    addr @t0, in_timer_arm
+                    t1 = 1
+                    mem64[t0] = t1
+                end
+            .done:
+            end
+            ret
+        end
+
+    // setup_input() — Acquires canonical seat DEV_KIND_INPUT lease on Slot 6 (if granted).
+    align 4
+    setup_input:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, align 16
+                addr @t0, in_ready
+                t1 = 0
+                mem64[t0] = t1
+                addr @t0, has_input
+                t1 = mem64[t0]
+                if t1 == 0 then
+                    goto .done
+                end
+                a0 = sc.SYS_DEV_LEASE_ACQUIRE
+                movi @a1, H_FB_INPUT
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                addr @t0, in_ready
+                t1 = 1
+                mem64[t0] = t1
+                addr @t0, has_serial
+                t1 = mem64[t0]
+                if t1 ~= 0 then
+                    movi @a0, H_FB_SERIAL
+                    addr @a1, str_kbd_online
+                    a2 = 31                         // "[fbterm] keyboard input active\n"
+                    invoke stream_write_all
+                end
+            .done:
+            end
+            ret
+        end
+
+    // translate_hid_key(arg0=hid_usage, arg1=mods) — Translates USB HID key press/repeat to ASCII or VT100!
+    align 4
+    translate_hid_key:
+        do
+            let hid @ abi.s0, mods @ abi.s1, shift @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(seq: u8[8]), align 16
+                hid = a0
+                mods = a1
+                shift = mods
+                shift &= devt.MOD_SHIFT
+
+                // 1. Letters A..Z (HID 0x04..0x1D)
+                if hid >=u 0x04 then
+                    if hid <=u 0x1d then
+                        t0 = mods
+                        t0 &= devt.MOD_CTRL
+                        if t0 ~= 0 then
+                            // Ctrl+A..Z -> 0x01..0x1A
+                            t1 = hid
+                            t1 -= 0x03
+                            addr_stack @a0, frame.seq
+                            mem8[a0] = t1
+                            a1 = 1
+                            invoke sh_tx_enqueue
+                            goto .done
+                        end
+                        // Shift XOR CapsLock selects uppercase!
+                        t0 = mods
+                        t0 &= devt.MOD_CAPS
+                        t1 = 0
+                        if shift ~= 0 then
+                            t1 += 1
+                        end
+                        if t0 ~= 0 then
+                            t1 += 1
+                        end
+                        t1 &= 1
+                        if t1 ~= 0 then
+                            t1 = 'A'
+                        else
+                            t1 = 'a'
+                        end
+                        t0 = hid
+                        t0 -= 0x04
+                        t1 += t0
+                        addr_stack @a0, frame.seq
+                        mem8[a0] = t1
+                        a1 = 1
+                        invoke sh_tx_enqueue
+                        goto .done
+                    end
+                end
+
+                // 2. Digits, Enter, Esc, Backspace, Tab, Space, Symbols (HID 0x1E..0x38)
+                if hid >=u 0x1e then
+                    if hid <=u 0x38 then
+                        // Ctrl+[ = ESC, Ctrl+\ = 0x1C, Ctrl+] = 0x1D, Ctrl+- = 0x1F
+                        t0 = mods
+                        t0 &= devt.MOD_CTRL
+                        if t0 ~= 0 then
+                            t1 = 0
+                            if hid == 0x2f then
+                                t1 = 0x1b
+                            elseif hid == 0x31 then
+                                t1 = 0x1c
+                            elseif hid == 0x30 then
+                                t1 = 0x1d
+                            elseif hid == 0x2d then
+                                t1 = 0x1f
+                            end
+                            if t1 ~= 0 then
+                                addr_stack @a0, frame.seq
+                                mem8[a0] = t1
+                                a1 = 1
+                                invoke sh_tx_enqueue
+                                goto .done
+                            end
+                        end
+                        t0 = hid
+                        t0 -= 0x1e
+                        if shift ~= 0 then
+                            addr @t1, hid_sym_hi
+                        else
+                            addr @t1, hid_sym_lo
+                        end
+                        t1 = mem8[t1 + t0]
+                        if t1 ~= 0 then
+                            addr_stack @a0, frame.seq
+                            mem8[a0] = t1
+                            a1 = 1
+                            invoke sh_tx_enqueue
+                        end
+                        goto .done
+                    end
+                end
+
+                // 3. Keypad (0x54..0x63)
+                if hid == 0x58 then
+                    t1 = 0x0d                           // KP_ENTER -> CR
+                    addr_stack @a0, frame.seq
+                    mem8[a0] = t1
+                    a1 = 1
+                    invoke sh_tx_enqueue
+                    goto .done
+                elseif hid >=u 0x59 then
+                    if hid <=u 0x62 then
+                        // KP 1..9 -> '1'..'9', KP 0 (0x62) -> '0'
+                        if hid == 0x62 then
+                            t1 = '0'
+                        else
+                            t1 = hid
+                            t1 -= 0x59
+                            t1 += '1'
+                        end
+                        addr_stack @a0, frame.seq
+                        mem8[a0] = t1
+                        a1 = 1
+                        invoke sh_tx_enqueue
+                        goto .done
+                    elseif hid == 0x63 then
+                        t1 = '.'
+                        addr_stack @a0, frame.seq
+                        mem8[a0] = t1
+                        a1 = 1
+                        invoke sh_tx_enqueue
+                        goto .done
+                    end
+                end
+
+                // 4. Navigation / Arrows -> VT100 CSI sequences (emitted atomically!)
+                addr_stack @a0, frame.seq
+                t0 = 0x1b
+                mem8[a0 + 0] = t0
+                t0 = '['
+                mem8[a0 + 1] = t0
+                if hid == 0x52 then                     // UP -> ESC[A
+                    t0 = 'A'
+                    mem8[a0 + 2] = t0
+                    a1 = 3
+                    invoke sh_tx_enqueue
+                elseif hid == 0x51 then                 // DOWN -> ESC[B
+                    t0 = 'B'
+                    mem8[a0 + 2] = t0
+                    a1 = 3
+                    invoke sh_tx_enqueue
+                elseif hid == 0x4f then                 // RIGHT -> ESC[C
+                    t0 = 'C'
+                    mem8[a0 + 2] = t0
+                    a1 = 3
+                    invoke sh_tx_enqueue
+                elseif hid == 0x50 then                 // LEFT -> ESC[D
+                    t0 = 'D'
+                    mem8[a0 + 2] = t0
+                    a1 = 3
+                    invoke sh_tx_enqueue
+                elseif hid == 0x4a then                 // HOME -> ESC[H
+                    t0 = 'H'
+                    mem8[a0 + 2] = t0
+                    a1 = 3
+                    invoke sh_tx_enqueue
+                elseif hid == 0x4d then                 // END -> ESC[F
+                    t0 = 'F'
+                    mem8[a0 + 2] = t0
+                    a1 = 3
+                    invoke sh_tx_enqueue
+                elseif hid == 0x49 then                 // INS -> ESC[2~
+                    t0 = '2'
+                    mem8[a0 + 2] = t0
+                    t0 = '~'
+                    mem8[a0 + 3] = t0
+                    a1 = 4
+                    invoke sh_tx_enqueue
+                elseif hid == 0x4c then                 // DEL -> ESC[3~
+                    t0 = '3'
+                    mem8[a0 + 2] = t0
+                    t0 = '~'
+                    mem8[a0 + 3] = t0
+                    a1 = 4
+                    invoke sh_tx_enqueue
+                elseif hid == 0x4b then                 // PGUP -> ESC[5~
+                    t0 = '5'
+                    mem8[a0 + 2] = t0
+                    t0 = '~'
+                    mem8[a0 + 3] = t0
+                    a1 = 4
+                    invoke sh_tx_enqueue
+                elseif hid == 0x4e then                 // PGDN -> ESC[6~
+                    t0 = '6'
+                    mem8[a0 + 2] = t0
+                    t0 = '~'
+                    mem8[a0 + 3] = t0
+                    a1 = 4
+                    invoke sh_tx_enqueue
+                end
+            .done:
+            end
+            ret
+        end
+
+    // drain_input() — Reads batched InputEvents via DEV_OP_INPUT_READ, handles IN_OVERFLOW_RESET & keys!
+    align 4
+    drain_input:
+        do
+            let nread @ abi.s0, idx @ abi.s1, evp @ abi.s2, tries @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                addr @t0, in_ready
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    goto .done
+                end
+                tries = 0
+                while tries <u 8 do
+                    a0 = sc.SYS_DEV_CONTROL
+                    movi @a1, H_FB_INPUT
+                    a2 = devt.DEV_OP_INPUT_READ
+                    addr @a3, in_ev_buf
+                    a4 = IN_READ_BATCH
+                    a5 = 0
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        break
+                    end
+                    if r0 == 0 then
+                        break
+                    end
+                    nread = r0
+                    idx = 0
+                    while idx <u nread do
+                        evp = idx
+                        t0 = devt.InputEvent.SIZE
+                        evp *= t0
+                        addr @t0, in_ev_buf
+                        evp += t0
+
+                        t0 = mem16[evp + devt.InputEvent.kind]
+                        if t0 == devt.IN_OVERFLOW_RESET then
+                            // Resync & acknowledge overflow epoch so kernel resumes delivery!
+                            a4:32 = mem32[evp + devt.InputEvent.b]
+                            a4 <<= 32
+                            t1:32 = mem32[evp + devt.InputEvent.a]
+                            a4 |= t1
+                            a0 = sc.SYS_DEV_CONTROL
+                            movi @a1, H_FB_INPUT
+                            a2 = devt.DEV_OP_INPUT_SNAPSHOT
+                            addr @a3, in_snap_buf
+                            a5 = 0
+                            invoke usys.u_syscall5
+                        elseif t0 == devt.IN_KEY then
+                            t1 = mem16[evp + devt.InputEvent.flags]
+                            t0 = devt.KEY_DOWN | devt.KEY_REPEAT
+                            t1 &= t0
+                            if t1 ~= 0 then
+                                a0:32 = mem32[evp + devt.InputEvent.code]
+                                a0 &= 0xffff
+                                a1:32 = mem32[evp + devt.InputEvent.mods]
+                                invoke translate_hid_key
+                            end
+                        end
+                        idx += 1
+                    end
+                    tries += 1
+                end
+                invoke flush_shell_tx
+            .done:
+            end
+            ret
+        end
+
+    // drain_serial() — Reads bytes from H_FB_SERIAL until ERR_AGAIN and forwards via unified sh_tx_buf.
     align 4
     drain_serial:
         do
@@ -1159,10 +1644,10 @@ region text, exec, align=16
                 end
                 nread = r0
                 if has_sh ~= 0 then
-                    movi @a0, H_FB_SHELL_IO
-                    addr @a1, rx_buf
-                    a2 := nread
-                    invoke stream_write_all
+                    addr @a0, rx_buf
+                    a1 := nread
+                    invoke sh_tx_enqueue
+                    invoke flush_shell_tx
                 end
                 goto .loop
             .done:
@@ -1466,6 +1951,11 @@ region text, exec, align=16
             addr @t0, has_shell_io
             mem64[t0] = r0
 
+            movi @a0, H_FB_INPUT
+            invoke probe_handle
+            addr @t0, has_input
+            mem64[t0] = r0
+
             // 2. Initialize terminal grid & splash content
             invoke fb_term_clear
             addr @t0, last_cur_col
@@ -1491,6 +1981,14 @@ region text, exec, align=16
             mem64[t0] = t1
             addr @t0, shell_eof
             mem64[t0] = t1
+            addr @t0, in_ready
+            mem64[t0] = t1
+            addr @t0, in_timer_arm
+            mem64[t0] = t1
+            addr @t0, sh_tx_head
+            mem64[t0] = t1
+            addr @t0, sh_tx_tail
+            mem64[t0] = t1
 
             addr @a0, str_splash_1
             a1 = ATTR_EMERALD
@@ -1503,8 +2001,9 @@ region text, exec, align=16
             t1 = 1
             mem64[t0] = t1
 
-            // 3. Setup 640x480 XRGB8888 display framebuffer (300 pages = 1,228,800 B)
+            // 3. Setup 640x480 XRGB8888 display framebuffer (300 pages = 1,228,800 B) + optional keyboard seat
             invoke setup_display
+            invoke setup_input
 
             // If neither display nor shell_io is available, exit cleanly
             addr @t0, disp_ready
@@ -1585,6 +2084,9 @@ region text, exec, align=16
                 invoke drain_serial
             end
 
+            // 8b. Start 16 ms physical keyboard poll timer (if Slot 6 DEV_KIND_INPUT active)
+            invoke arm_input_timer
+
             // 9. Single-Port Event Loop (0% Idle CPU)
         .event_loop:
             addr @t0, shell_eof
@@ -1641,10 +2143,18 @@ region text, exec, align=16
                         invoke try_present_now
                     end
                 elseif ev_kind == ipc.PORT_EV_TIMER then
-                    addr @t0, timer_armed
-                    t1 = 0
-                    mem64[t0] = t1
-                    invoke try_present_now
+                    if ev_key == KEY_INPUT then
+                        addr @t0, in_timer_arm
+                        t1 = 0
+                        mem64[t0] = t1
+                        invoke drain_input
+                        invoke arm_input_timer
+                    else
+                        addr @t0, timer_armed
+                        t1 = 0
+                        mem64[t0] = t1
+                        invoke try_present_now
+                    end
                 elseif ev_key == KEY_SERIAL then
                     invoke drain_serial
                 elseif ev_key == KEY_SHELL_IO then

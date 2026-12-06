@@ -360,6 +360,9 @@ test-panes: check direct initrd
 test-fbterm: check direct uefi initrd
 	$(PYTHON) tools/ci/test_fbterm_e2e.py
 
+test-input: check direct uefi initrd
+	$(PYTHON) tools/ci/test_input_e2e.py
+
 run: direct initrd
 	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4; fi
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M \
@@ -384,6 +387,7 @@ run-gui: direct initrd
 		-netdev user,id=net0 \
 		-device virtio-net-pci,netdev=net0,disable-legacy=on \
 		-device virtio-gpu-pci,disable-legacy=on \
+		-device virtio-keyboard-pci,disable-legacy=on \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
 		-echr 0x1e -serial mon:stdio -no-reboot
 
