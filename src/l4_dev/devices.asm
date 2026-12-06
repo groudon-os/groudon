@@ -292,6 +292,7 @@ region bss, nobits, align=64
     in_src_bm1:        reserve u32[7]       // per-source held HID bitmap: PS/2 i8042
     in_ring:           reserve u8[IN_RING_CAP * devt.InputEvent.SIZE]
     disp_backings:     reserve u8[MAX_DISP_BACKINGS * DispBacking.SIZE]
+    disp_backing_own:  reserve u32[MAX_DISP_BACKINGS]
     net_rx_slots:      reserve u8[MAX_NET_RX_SLOTS * NetRxSlot.SIZE]
     net_rx_dma:        reserve u32[MAX_NET_RX_SLOTS]
 end
@@ -1849,8 +1850,10 @@ end
             let pidx @ abi.s0, saved @ abi.s1, i @ abi.s2, rec @ abi.s3, pi @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(dr_s: u64, np_s: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(dr_s: u64, np_s: u64, ndrop: u64, vdrop: u16[48]), align 16
                 pidx = in_p
+                t0 = 0
+                mem64[stack + frame.ndrop] = t0
                 addr @a0, dev_lock
                 a1 = lt.LOCK_RANK_PROC
                 invoke lck.lock_take
@@ -1971,21 +1974,134 @@ end
                                     mem32[rec + DmaBufRec.pinned] = t0:32
                                     mem32[rec + DmaBufRec.owner_proc] = t0:32
                                     mem32[rec + DmaBufRec.in_use] = t0:32
+                                    // Queue VmObj ref drop outside dev_lock!
+                                    a0 = mem64[stack + frame.ndrop]
+                                    if a0 <u 48 then
+                                        t1:32 = mem32[rec + DmaBufRec.vmo_idx]
+                                        addr_stack @a1, frame.vdrop
+                                        mem16[a1 + a0 * 2] = t1
+                                        a0 += 1
+                                        mem64[stack + frame.ndrop] = a0
+                                    end
                                 end
                             else
                                 t0 = 0
                                 mem32[rec + DmaBufRec.owner_proc] = t0:32
                                 mem32[rec + DmaBufRec.in_use] = t0:32
+                                a0 = mem64[stack + frame.ndrop]
+                                if a0 <u 48 then
+                                    t1:32 = mem32[rec + DmaBufRec.vmo_idx]
+                                    addr_stack @a1, frame.vdrop
+                                    mem16[a1 + a0 * 2] = t1
+                                    a0 += 1
+                                    mem64[stack + frame.ndrop] = a0
+                                end
                             end
                         end
                     end
                     i += 1
                 end
 
+                // 3. Release any DispBacking owned by this dying process (detaching VirtIO-GPU if active!)
+                i = 0
+                while i <u MAX_DISP_BACKINGS do
+                    rec = i
+                    rec <<= 5
+                    addr @t0, disp_backings
+                    rec += t0
+                    t0:32 = mem32[rec + DispBacking.in_use]
+                    if t0:32 ~= 0 then
+                        addr @t1, disp_backing_own
+                        t1:32 = mem32[t1 + i * 4]
+                        if t1:32 == pidx:32 then
+                            // If VirtIO-GPU currently has this backing attached, clear cached bid (next present detaches)
+                            a0 = mem64[rec + DispBacking.backing_id]
+                            addr @t1, disp_gpu_att_bid
+                            t0 = mem64[t1]
+                            if t0 == a0 then
+                                t0 = 0
+                                mem64[t1] = t0
+                                addr @t1, dev_disp_idx
+                                t1:32 = mem32[t1]
+                                if t1:32 ~= 0 then
+                                    movi @a0, DevRec.SIZE
+                                    t1 *= a0
+                                    addr @a0, devs_pool
+                                    t1 += a0
+                                    a0 = mem64[t1 + DevRec.common_va]
+                                    if a0 ~= 0 then
+                                        // Send VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING (0x0107) synchronously
+                                        a1 = mem64[t1 + DevRec.scratch_va]
+                                        a2 = 0
+                                        t0 = 0
+                                        while a2 <u 32 do
+                                            mem64[a1 + a2] = t0
+                                            a2 += 8
+                                        end
+                                        movi @t0, 0x0107
+                                        mem32[a1 + 0] = t0:32
+                                        t0 = 1
+                                        mem32[a1 + 24] = t0:32
+                                        a0 := t1
+                                        a1 = 32
+                                        a2 = 24
+                                        invoke virtio_gpu_cmd_locked
+                                    end
+                                end
+                            end
+                            t0 = 0
+                            mem32[rec + DispBacking.in_use] = t0:32
+                            addr @t1, disp_backing_own
+                            mem32[t1 + i * 4] = t0:32
+                            a0 = mem64[stack + frame.ndrop]
+                            if a0 <u 48 then
+                                t1:32 = mem32[rec + DispBacking.vmo_idx]
+                                addr_stack @a1, frame.vdrop
+                                mem16[a1 + a0 * 2] = t1
+                                a0 += 1
+                                mem64[stack + frame.ndrop] = a0
+                            end
+                        end
+                    end
+                    i += 1
+                end
+
+                // 4. Recycle DevSession slots opened directly by dying non-PID-1 process!
+                if pidx >u 1 then
+                    i = 1
+                    while i <u MAX_DEV_SESSIONS do
+                        rec = i
+                        rec <<= 5
+                        addr @t0, sessions_pool
+                        rec += t0
+                        t0:32 = mem32[rec + DevSession.in_use]
+                        if t0:32 ~= 0 then
+                            t0:32 = mem32[rec + DevSession.owner_proc]
+                            if t0:32 == pidx:32 then
+                                t0 = 0
+                                mem32[rec + DevSession.in_use] = t0:32
+                                mem32[rec + DevSession.has_lease] = t0:32
+                                mem32[rec + DevSession.owner_proc] = t0:32
+                            end
+                        end
+                        i += 1
+                    end
+                end
+
                 addr @a0, dev_lock
                 a1 := saved
                 a2 = lt.LOCK_RANK_PROC
                 invoke lck.lock_release
+
+                // Drop queued VmObj refs strictly OUTSIDE dev_lock (lock rank: core_lock(1) < dev_lock(2)!)
+                i = 0
+                pi = mem64[stack + frame.ndrop]
+                while i <u pi do
+                    addr_stack @a1, frame.vdrop
+                    a0 = mem16[a1 + i * 2]
+                    invoke core.core_vmo_ref_dec
+                    i += 1
+                end
             end
             ret
         end
@@ -2016,7 +2132,9 @@ end
             if a0 == 0 then
                 ret
             end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ev: u8[64], pt_s: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ev: u8[64], pt_s: u64, drop_vmo: u64), align 16
+                movi @t0, 0xffffffff
+                mem64[stack + frame.drop_vmo] = t0
                 addr @a0, dev_lock
                 a1 = lt.LOCK_RANK_PROC
                 invoke lck.lock_take
@@ -2126,6 +2244,8 @@ end
                                             t1 = 0
                                             mem32[uid + DmaBufRec.pinned] = t1:32
                                             mem32[uid + DmaBufRec.in_use] = t1:32
+                                            t1:32 = mem32[uid + DmaBufRec.vmo_idx]
+                                            mem64[stack + frame.drop_vmo] = t1
                                         end
                                     end
                                 end
@@ -2168,6 +2288,11 @@ end
                 a1 := saved
                 a2 = lt.LOCK_RANK_PROC
                 invoke lck.lock_release
+                a0 = mem64[stack + frame.drop_vmo]
+                movi @t0, 0xffffffff
+                if a0 ~= t0 then
+                    invoke core.core_vmo_ref_dec
+                end
             end
             ret
         end
@@ -2270,6 +2395,10 @@ end
 
                 invoke core.core_cur_proc_job_idx
                 mem64[stack + frame.pidx_s] = r0
+
+                // Pin VmObj refcount BEFORE dev_lock(2) so VmObj PA array & frames stay valid while DmaBuf lives!
+                a0 := vidx
+                invoke core.core_vmo_ref_inc
 
                 // Take dev_lock, resolve DevSession -> DevRec, allocate DmaBufRec, pin every frame!
                 addr @a0, dev_lock
@@ -2378,6 +2507,8 @@ end
                 a1 = mem64[stack + frame.saved]
                 a2 = lt.LOCK_RANK_PROC
                 invoke lck.lock_release
+                a0 := vidx
+                invoke core.core_vmo_ref_dec
                 r0 = 0
                 r1 = mem64[stack + frame.slot_s]
             .done:
@@ -2764,6 +2895,10 @@ end
                         goto .done
                     end
                     mem64[stack + frame.aux_s] = r0
+                    a0 := r0
+                    invoke core.core_vmo_ref_inc
+                    invoke core.core_cur_proc_job_idx
+                    ca1 := r0                           // capture importing proc idx (unused for IMPORT_BACKING)
                 end
 
                 addr @a0, dev_lock
@@ -2875,6 +3010,24 @@ end
                     invoke disp_import_backing_locked
                     mem64[stack + frame.res_v] = r0
                     mem64[stack + frame.res_e] = r1
+                    if r1 == err.OK then
+                        // Record owning process for DispBacking teardown on proc exit!
+                        a0 = mem64[stack + frame.res_v]
+                        t0 = 0
+                        while t0 <u MAX_DISP_BACKINGS do
+                            t1 = t0
+                            t1 <<= 5
+                            addr @a1, disp_backings
+                            t1 += a1
+                            a1 = mem64[t1 + DispBacking.backing_id]
+                            if a1 == a0 then
+                                addr @t1, disp_backing_own
+                                mem32[t1 + t0 * 4] = ca1:32
+                                break
+                            end
+                            t0 += 1
+                        end
+                    end
                 elseif op <=u devt.DEV_OP_MODESET_COMMIT then
                     // MODESET_TEST (1) & MODESET_COMMIT (2): ca0 = (w<<32)|h, ca1 = fmt (1..2)
                     a0 = ca0
@@ -2953,6 +3106,22 @@ end
                 invoke lck.lock_release
 
                 r1 = mem64[stack + frame.res_e]
+                if op == devt.DEV_OP_PRESENT_IMPORT_BACKING then
+                    // On dedup hit (ERR_EXISTS) or error, release our speculative VmObj ref outside dev_lock!
+                    t0 = err.ERR_EXISTS
+                    if r1 == t0 then
+                        a0 = mem64[stack + frame.aux_s]
+                        invoke core.core_vmo_ref_dec
+                        r1 = err.OK
+                        mem64[stack + frame.res_e] = r1
+                    elseif r1 ~= err.OK then
+                        a0 = mem64[stack + frame.aux_s]
+                        invoke core.core_vmo_ref_dec
+                        r0 = 0
+                        r1 = mem64[stack + frame.res_e]
+                        goto .done
+                    end
+                end
                 if r1 ~= err.OK then
                     r0 = 0
                     goto .done
@@ -6356,7 +6525,7 @@ end
                         r0:32 = mem32[t1 + DispBacking.vmo_idx]
                         if r0:32 == vidx:32 then
                             r0 = mem64[t1 + DispBacking.backing_id]
-                            r1 = err.OK
+                            r1 = err.ERR_EXISTS         // signal dedup hit so caller drops extra VMO ref!
                             goto .done
                         end
                     end

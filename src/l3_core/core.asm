@@ -759,6 +759,16 @@ region text
                 mem32[t0 + st.VmObjRec.ref_count] = a0:32
                 mem32[t0 + st.VmObjRec.in_use] = a0:32
 
+                // Hold owning Job reference until VmObj is reaped & uncharged!
+                t0 = jidx
+                movi @t1, st.JobObj.SIZE
+                t0 *= t1
+                addr @t1, jobs_pool
+                t0 += t1
+                a0:32 = mem32[t0 + st.JobObj.ref_count]
+                a0:32 += 1
+                mem32[t0 + st.JobObj.ref_count] = a0:32
+
                 r0 := vidx
                 r1 = err.OK
                 goto .done
@@ -1011,6 +1021,16 @@ region text
                 a0 = 1
                 mem32[t0 + st.VmSpaceRec.ref_count] = a0:32
                 mem32[t0 + st.VmSpaceRec.in_use] = a0:32
+
+                // Hold owning Job reference until VmSpace is reaped!
+                t0 = jidx
+                movi @t1, st.JobObj.SIZE
+                t0 *= t1
+                addr @t1, jobs_pool
+                t0 += t1
+                a0:32 = mem32[t0 + st.JobObj.ref_count]
+                a0:32 += 1
+                mem32[t0 + st.JobObj.ref_count] = a0:32
 
                 r0 := sidx
                 r1 = err.OK
@@ -1297,11 +1317,14 @@ region text
                         a2 >>= typ.PAGE_SHIFT
                     end
 
-                    // Update VmObj map_count & write_maps
+                    // Update VmObj ref_count, map_count & write_maps
                     t0 = vidx
                     t0 <<= 6
                     addr @t1, vmobjs_pool
                     t0 += t1
+                    t1:32 = mem32[t0 + st.VmObjRec.ref_count]
+                    t1:32 += 1
+                    mem32[t0 + st.VmObjRec.ref_count] = t1:32
                     t1:32 = mem32[t0 + st.VmObjRec.map_count]
                     t1:32 += 1
                     mem32[t0 + st.VmObjRec.map_count] = t1:32
@@ -2196,7 +2219,19 @@ end
                 goto .done
 
             .got_t:
-                // Allocate 4 physical pages + VM_GUARD_BOTH 16 KiB kernel stack (allow_reserve=1 for kernel stack!)
+                // Reuse permanently bound 16 KiB guarded kstack on recycled ThreadObj slot (0 shootdowns!)
+                t0 = tid
+                movi @t1, st.ThreadObj.SIZE
+                t0 *= t1
+                addr @t1, threads_pool
+                t0 += t1
+                ktop = mem64[t0 + st.ThreadObj.kstack_top]
+                if ktop ~= 0 then
+                    kslot:32 = mem32[t0 + st.ThreadObj.kstack_slot]
+                    goto .have_kstack
+                end
+
+                // First-time slot use: allocate 4 physical pages + VM_GUARD_BOTH 16 KiB kernel stack!
                 a0 = 8
                 a1 = 1
                 invoke core_ensure_pt_pages
@@ -2249,6 +2284,7 @@ end
                 end
                 ktop := r0
 
+            .have_kstack:
                 // Fetch owning Job index from ProcObj
                 t0 = pidx
                 movi @t1, st.ProcObj.SIZE
@@ -2533,6 +2569,16 @@ end
                         r0 = 0
                         goto .unlock_ret
                     end
+                    // Drop loader's transient VMO ref (VMA now holds the sole ref!)
+                    t0 = mem64[stack + frame.vmo_i]
+                    t0 <<= 6
+                    addr @t1, vmobjs_pool
+                    t0 += t1
+                    t1:32 = mem32[t0 + st.VmObjRec.ref_count]
+                    if t1:32 ~= 0 then
+                        t1:32 -= 1
+                        mem32[t0 + st.VmObjRec.ref_count] = t1:32
+                    end
 
                     t0 = mem64[stack + frame.seg_i]
                     t0 += 1
@@ -2550,6 +2596,7 @@ end
                     goto .unlock_ret
                 end
                 a2 := r0
+                mem64[stack + frame.vmo_i] = r0
                 movi @a1, USER_STACK_TOP
                 a4 = mem64[stack + frame.stk_sz]
                 a1 -= a4
@@ -2561,6 +2608,16 @@ end
                 if r1 ~= err.OK then
                     r0 = 0
                     goto .unlock_ret
+                end
+                // Drop loader's transient stack VMO ref (stack VMA now holds the sole ref!)
+                t0 = mem64[stack + frame.vmo_i]
+                t0 <<= 6
+                addr @t1, vmobjs_pool
+                t0 += t1
+                t1:32 = mem32[t0 + st.VmObjRec.ref_count]
+                if t1:32 ~= 0 then
+                    t1:32 -= 1
+                    mem32[t0 + st.VmObjRec.ref_count] = t1:32
                 end
 
                 // 6. Populate ProcObj + default self handles (slot 0=Proc, slot 1=VmSpace, slot 2=Job)
@@ -2583,8 +2640,27 @@ end
                 a1 = 0
                 mem32[t0 + st.ProcObj.live_threads] = a1:32
                 mem32[t0 + st.ProcObj.fault_latched] = a1:32
-                a1 = 1
+                mem32[t0 + st.ProcObj.pad0] = a1:32     // exec_reaped = 0
+                a1 = 2                                  // 1 alive ref + 1 self Slot 0 handle!
                 mem32[t0 + st.ProcObj.ref_count] = a1:32
+
+                // Account self-handle refs for Slot 1 (VmSpace +1) and ProcObj + Slot 2 (Job +2)!
+                t0 = sidx
+                t0 <<= 6
+                addr @t1, vmspaces_pool
+                t0 += t1
+                a1:32 = mem32[t0 + st.VmSpaceRec.ref_count]
+                a1:32 += 1
+                mem32[t0 + st.VmSpaceRec.ref_count] = a1:32
+
+                t0 = jidx
+                movi @t1, st.JobObj.SIZE
+                t0 *= t1
+                addr @t1, jobs_pool
+                t0 += t1
+                a1:32 = mem32[t0 + st.JobObj.ref_count]
+                a1:32 += 2
+                mem32[t0 + st.JobObj.ref_count] = a1:32
 
                 // Zero Proc handle table slots for this fresh process
                 a0 = pidx
@@ -3080,6 +3156,11 @@ end
                 mem64[t0 + st.JobObj.vruntime] = t1
                 t1 = 1
                 mem32[t0 + st.JobObj.ref_count] = t1:32
+
+                // Child Job holds +1 reference on parent Job until child Job is reaped!
+                t1:32 = mem32[a3 + st.JobObj.ref_count]
+                t1:32 += 1
+                mem32[a3 + st.JobObj.ref_count] = t1:32
 
                 a0 := pidx
                 a1 = typ.OBJ_JOB
@@ -3935,6 +4016,11 @@ end
                         a2:32 -= 1
                         mem32[t1 + st.VmObjRec.map_count] = a2:32
                     end
+                    a2:32 = mem32[t1 + st.VmObjRec.ref_count]
+                    if a2:32 ~= 0 then
+                        a2:32 -= 1
+                        mem32[t1 + st.VmObjRec.ref_count] = a2:32
+                    end
                     a2:32 = mem32[t0 + st.VmaNode.prot]
                     a2 &= mm.VM_PROT_WRITE
                     if a2 ~= 0 then
@@ -4309,6 +4395,17 @@ end
                 invoke core_handle_alloc_locked
                 mem64[stack + frame.out_h] = r0
                 mem64[stack + frame.err_s] = r1
+                if r1 == err.OK then
+                    // Caller's new OBJ_PROC handle holds +1 reference on child_p!
+                    t0 = child_p
+                    movi @t1, st.ProcObj.SIZE
+                    t0 *= t1
+                    addr @t1, procs_pool
+                    t0 += t1
+                    t1:32 = mem32[t0 + st.ProcObj.ref_count]
+                    t1:32 += 1
+                    mem32[t0 + st.ProcObj.ref_count] = t1:32
+                end
 
                 // Publish child runnable ONLY AFTER all HandleGrant[] entries are installed!
                 addr @t0, spawn_desc_buf
@@ -4474,12 +4571,22 @@ end
                 addr @t1, procs_pool
                 t0 += t1
                 a2:32 = mem32[t0 + st.ProcObj.vmspace_idx]
+                ph := a2                                // preserve vmspace_idx across core_handle_alloc_locked!
                 a0 := pidx
                 a1 = typ.OBJ_VMSPACE
                 movi @a3, typ.RIGHT_ALL
                 invoke core_handle_alloc_locked
                 out_h := r0
                 res := r1
+                if res == err.OK then
+                    t0 = ph
+                    t0 <<= 6
+                    addr @t1, vmspaces_pool
+                    t0 += t1
+                    t1:32 = mem32[t0 + st.VmSpaceRec.ref_count]
+                    t1:32 += 1
+                    mem32[t0 + st.VmSpaceRec.ref_count] = t1:32
+                end
             .rel:
                 addr @a0, core_lock
                 a1 := saved
@@ -5667,6 +5774,47 @@ end
             let ok @ abi.s0, oidx @ abi.s1, saved @ abi.s2
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
+            // Fast path: core_lock-owned objects (Proc, Job, VmSpace, VmObj)
+            if in_k == typ.OBJ_PROC then
+                t0 = in_idx
+                movi @t1, st.ProcObj.SIZE
+                t0 *= t1
+                addr @t1, procs_pool
+                t0 += t1
+                t1:32 = mem32[t0 + st.ProcObj.ref_count]
+                t1:32 += 1
+                mem32[t0 + st.ProcObj.ref_count] = t1:32
+                ret
+            elseif in_k == typ.OBJ_JOB then
+                t0 = in_idx
+                movi @t1, st.JobObj.SIZE
+                t0 *= t1
+                addr @t1, jobs_pool
+                t0 += t1
+                t1:32 = mem32[t0 + st.JobObj.ref_count]
+                t1:32 += 1
+                mem32[t0 + st.JobObj.ref_count] = t1:32
+                ret
+            elseif in_k == typ.OBJ_VMSPACE then
+                t0 = in_idx
+                t0 <<= 6
+                addr @t1, vmspaces_pool
+                t0 += t1
+                t1:32 = mem32[t0 + st.VmSpaceRec.ref_count]
+                t1:32 += 1
+                mem32[t0 + st.VmSpaceRec.ref_count] = t1:32
+                ret
+            elseif in_k == typ.OBJ_VMOBJ then
+                t0 = in_idx
+                t0 <<= 6
+                addr @t1, vmobjs_pool
+                t0 += t1
+                t1:32 = mem32[t0 + st.VmObjRec.ref_count]
+                t1:32 += 1
+                mem32[t0 + st.VmObjRec.ref_count] = t1:32
+                ret
+            end
+
             if in_k ~= typ.OBJ_CHANNEL_END then
                 if in_k ~= typ.OBJ_BYTE_STREAM then
                     if in_k ~= typ.OBJ_PORT then
@@ -5734,6 +5882,55 @@ end
             let in_k @ abi.arg0, in_idx @ abi.arg1, in_ab @ abi.arg2
             let ok @ abi.s0, oidx @ abi.s1, saved @ abi.s2, ab @ abi.s3
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            // Fast path: core_lock-owned objects (Proc, Job, VmSpace, VmObj); actual destruction deferred to reaper!
+            if in_k == typ.OBJ_PROC then
+                t0 = in_idx
+                movi @t1, st.ProcObj.SIZE
+                t0 *= t1
+                addr @t1, procs_pool
+                t0 += t1
+                t1:32 = mem32[t0 + st.ProcObj.ref_count]
+                if t1:32 ~= 0 then
+                    t1:32 -= 1
+                    mem32[t0 + st.ProcObj.ref_count] = t1:32
+                end
+                ret
+            elseif in_k == typ.OBJ_JOB then
+                t0 = in_idx
+                movi @t1, st.JobObj.SIZE
+                t0 *= t1
+                addr @t1, jobs_pool
+                t0 += t1
+                t1:32 = mem32[t0 + st.JobObj.ref_count]
+                if t1:32 ~= 0 then
+                    t1:32 -= 1
+                    mem32[t0 + st.JobObj.ref_count] = t1:32
+                end
+                ret
+            elseif in_k == typ.OBJ_VMSPACE then
+                t0 = in_idx
+                t0 <<= 6
+                addr @t1, vmspaces_pool
+                t0 += t1
+                t1:32 = mem32[t0 + st.VmSpaceRec.ref_count]
+                if t1:32 ~= 0 then
+                    t1:32 -= 1
+                    mem32[t0 + st.VmSpaceRec.ref_count] = t1:32
+                end
+                ret
+            elseif in_k == typ.OBJ_VMOBJ then
+                t0 = in_idx
+                t0 <<= 6
+                addr @t1, vmobjs_pool
+                t0 += t1
+                t1:32 = mem32[t0 + st.VmObjRec.ref_count]
+                if t1:32 ~= 0 then
+                    t1:32 -= 1
+                    mem32[t0 + st.VmObjRec.ref_count] = t1:32
+                end
+                ret
+            end
 
             if in_k ~= typ.OBJ_CHANNEL_END then
                 if in_k ~= typ.OBJ_BYTE_STREAM then
@@ -9280,6 +9477,91 @@ end
             t0 += r0
             r0 = mem64[t0 + st.VmObjRec.pages_pa_va]
             r1 = mem64[t0 + st.VmObjRec.page_count]
+            ret
+        end
+
+    // core_vmo_ref_inc(arg0=vmo_idx, cpu) — L4 helper: takes core_lock(1), increments VmObjRec.ref_count!
+    // Caller MUST NOT hold dev_lock(2)!
+    align 4
+    contract core_vmo_ref_inc
+        inputs    abi.arg0, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    core_vmo_ref_inc:
+        do
+            let in_v @ abi.arg0, vidx @ abi.s0, saved @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            if in_v >=u st.MAX_VMOBJS then
+                ret
+            end
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                vidx = in_v
+                addr @a0, core_lock
+                a1 = lt.LOCK_RANK_JOB
+                invoke lck.lock_take
+                saved := r0
+
+                t0 = vidx
+                t0 <<= 6
+                addr @t1, vmobjs_pool
+                t0 += t1
+                t1:32 = mem32[t0 + st.VmObjRec.in_use]
+                if t1:32 == 1 then
+                    t1:32 = mem32[t0 + st.VmObjRec.ref_count]
+                    t1:32 += 1
+                    mem32[t0 + st.VmObjRec.ref_count] = t1:32
+                end
+
+                addr @a0, core_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_JOB
+                invoke lck.lock_release
+            end
+            ret
+        end
+
+    // core_vmo_ref_dec(arg0=vmo_idx, cpu) — L4 helper: takes core_lock(1), decrements VmObjRec.ref_count!
+    // Caller MUST NOT hold dev_lock(2)!
+    align 4
+    contract core_vmo_ref_dec
+        inputs    abi.arg0, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    core_vmo_ref_dec:
+        do
+            let in_v @ abi.arg0, vidx @ abi.s0, saved @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            if in_v >=u st.MAX_VMOBJS then
+                ret
+            end
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                vidx = in_v
+                addr @a0, core_lock
+                a1 = lt.LOCK_RANK_JOB
+                invoke lck.lock_take
+                saved := r0
+
+                t0 = vidx
+                t0 <<= 6
+                addr @t1, vmobjs_pool
+                t0 += t1
+                t1:32 = mem32[t0 + st.VmObjRec.ref_count]
+                if t1:32 ~= 0 then
+                    t1:32 -= 1
+                    mem32[t0 + st.VmObjRec.ref_count] = t1:32
+                end
+
+                addr @a0, core_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_JOB
+                invoke lck.lock_release
+            end
             ret
         end
 
