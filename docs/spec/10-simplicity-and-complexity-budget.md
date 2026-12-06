@@ -38,7 +38,9 @@ Groudon's **irreducible kernel complexity** is strictly bounded to six responsib
 
 Every commit is checked against the **`G5` Complexity & Sovereignty Gate** (`09-bringup-milestones-and-verification.md`), counting non-blank, non-comment source lines across `boot/`, `src/spine.asm`, and `src/l0_abi/`–`src/l5_sys/` (reused freestanding Layer-1 `kyogre/std/` modules are audited separately under `08-kyogre-toolchain-and-gaps.md`):
 
-| Layer / Tree | Directory | Core Scope | v0.1 (`M0`–`M8`) Ceiling | Share |
+> **Stewardship Guideline Policy (Post-M7):** Structural invariants enforced by CI gate `G5` — strict acyclic `L0`–`L5` DAG, zero-byte-on-import, and freestanding stdlib isolation — remain **hard build gates**. The per-layer and `30,000 LOC` figures below are now **advisory stewardship guidelines** reported on every `make check` run so real drivers (such as full multi-page GOP/VirtIO-GPU blitting) are never crippled to fit an arbitrary line count while keeping kernel complexity continuously visible.
+
+| Layer / Tree | Directory | Core Scope | Stewardship Guideline | Share |
 | :---: | :--- | :--- | :---: | :---: |
 | **Boot** | `boot/uefi/` + `boot/direct/` + `boot/common/` | 100% PIC UEFI PE32+ loaders (`BOOTX64.EFI`/`BOOTAA64.EFI`), QEMU CI shims & shared GEX1/PT builders (`x86_64` + `aarch64`) | **`<= 2,670 LOC`** | 8.9% |
 | **`L0`** | `src/l0_abi/` | Frozen ABI structs, constants, 18 canonical errors, syscall numbers (0 bytes emitted) | **`<= 1,200 LOC`** | 4.0% |

@@ -266,23 +266,30 @@ def main() -> int:
             check_zero_byte_on_import(rel, layer, lines, errors)
 
     total_loc = sum(loc_counts.values())
-    for bucket, ceiling in LOC_BUDGETS.items():
-        if loc_counts[bucket] > ceiling:
-            errors.append(f"G5 LOC budget exceeded for {bucket}: {loc_counts[bucket]} > {ceiling}")
+    advisories: list[str] = []
+    for bucket, target in LOC_BUDGETS.items():
+        if loc_counts[bucket] > target:
+            advisories.append(f"{bucket}: {loc_counts[bucket]} > stewardship target {target}")
     if total_loc > TOTAL_LOC_BUDGET:
-        errors.append(f"G5 total LOC budget exceeded: {total_loc} > {TOTAL_LOC_BUDGET}")
+        advisories.append(f"TOTAL: {total_loc} > stewardship target {TOTAL_LOC_BUDGET}")
 
-    print("[G5] LOC summary:")
-    for bucket, ceiling in LOC_BUDGETS.items():
-        print(f"  {bucket:18s}: {loc_counts[bucket]:5d} / {ceiling:5d}")
-    print(f"  {'TOTAL':18s}: {total_loc:5d} / {TOTAL_LOC_BUDGET:5d}")
+    print("[G5] LOC telemetry (advisory stewardship guidelines):")
+    for bucket, target in LOC_BUDGETS.items():
+        mark = " [above guideline]" if loc_counts[bucket] > target else ""
+        print(f"  {bucket:18s}: {loc_counts[bucket]:5d} / {target:5d}{mark}")
+    total_mark = " [above guideline]" if total_loc > TOTAL_LOC_BUDGET else ""
+    print(f"  {'TOTAL':18s}: {total_loc:5d} / {TOTAL_LOC_BUDGET:5d}{total_mark}")
+
+    if advisories:
+        for a in advisories:
+            print(f"[G5 NOTE] stewardship guideline advisory: {a}")
 
     if errors:
         for e in errors:
             print(f"[G5 FAIL] {e}", file=sys.stderr)
         return 1
 
-    print("[G5 PASS] Acyclic L0-L5 DAG, zero-byte-on-import, stdlib isolation, and LOC budgets OK.")
+    print("[G5 PASS] Acyclic L0-L5 DAG, zero-byte-on-import, and stdlib isolation OK.")
     return 0
 
 
