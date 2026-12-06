@@ -3186,7 +3186,7 @@ end
         do
             let in_jh @ abi.arg0
             let jh @ abi.s0, pidx @ abi.s1, saved @ abi.s2, jidx @ abi.s3, res @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
@@ -3218,9 +3218,9 @@ end
                 elseif_arch aarch64
                     lsl @a2, @a2, @jidx
                 end
-                a3 = 1
-                while a3 ~= 0 do
-                    a3 = 0
+                a4 = 1
+                while a4 ~= 0 do
+                    a4 = 0
                     a0 = 1
                     while a0 <u st.MAX_JOBS do
                         t0 = a0
@@ -3251,7 +3251,7 @@ end
                                 a1 &= t1
                                 if a1 == 0 then
                                     a2 |= t1
-                                    a3 = 1
+                                    a4 = 1
                                 end
                             end
                         end
