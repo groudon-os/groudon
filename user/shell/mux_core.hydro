@@ -500,30 +500,43 @@ region text
         return mux_split(ctx, PANE_AI, 0)
     end
 
-    // Close active pane (refuses if pane_count <= 1). Returns closed pane id or -1.
-    function mux_close_active(ctx: *MuxCtx): i32
+    // Close specific pane id (refuses if invalid, inactive, or pane_count <= 1). Returns closed pane id or -1.
+    function mux_close_pane(ctx: *MuxCtx, id: u32): i32
+        if id >= MAX_PANES then
+            return -1
+        end
         if ctx.pane_count <= 1 then
             return -1
         end
-        local id: u32 = ctx.active_pane
+        if ctx.panes[id].active == 0 then
+            return -1
+        end
         ctx.panes[id].active = 0
+        ctx.panes[id].kind = PANE_REPL
         ctx.panes[id].gen += 1
         ctx.panes[id].h_io = 0
         ctx.panes[id].h_ctl = 0
         ctx.panes[id].h_proc = 0
         ctx.panes[id].h_job = 0
 
-        // Pick first remaining active pane
-        local i: u32 = 0
-        while i < MAX_PANES do
-            if ctx.panes[i].active ~= 0 then
-                ctx.active_pane = i
-                break
+        if ctx.active_pane == id then
+            // Pick first remaining active pane
+            local i: u32 = 0
+            while i < MAX_PANES do
+                if ctx.panes[i].active ~= 0 then
+                    ctx.active_pane = i
+                    break
+                end
+                i += 1
             end
-            i += 1
         end
         mux_recompute_layout(ctx)
         return id as i32
+    end
+
+    // Close active pane (refuses if pane_count <= 1). Returns closed pane id or -1.
+    function mux_close_active(ctx: *MuxCtx): i32
+        return mux_close_pane(ctx, ctx.active_pane)
     end
 
     // Resize host terminal geometry & recompute pane layout

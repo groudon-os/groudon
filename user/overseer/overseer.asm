@@ -78,13 +78,20 @@ msg_k_st_pre:   byte "pid1=overseer shell=ready restarts=", 0
 msg_k_ok_rng:   byte "ok rng\n", 0
 msg_k_unavail:  byte "unavailable\n", 0
 msg_k_unknown:  byte "unknown\n", 0
+msg_k_ok:       byte "ok\n", 0
+msg_k_err:      byte "err\n", 0
 str_verb_status: byte "status", 0
 str_verb_poff:  byte "power off", 0
 str_verb_halt:  byte "halt", 0
 str_verb_askrng: byte "ask rng", 0
+str_verb_spawn_pfx: byte "spawn ", 0
+str_verb_spawn_clock: byte "spawn clock", 0
+str_verb_spawn_kahlua: byte "spawn kahlua", 0
 str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "netd.gex", 0
 str_init_lua:   byte "init.lua", 0
+str_clock_gex:  byte "clock.gex", 0
+str_kahlua_gex: byte "kahlua.gex", 0
 msg_k_agent:    byte "[overseer] isolated agent.gex online (0 console/fs handles)\n", 0
 msg_k_netd:     byte "[overseer] client netd.gex online (10.0.2.15)\n", 0
 msg_k_gfs_ok:   byte "[overseer] GFS root mounted\n", 0
@@ -174,6 +181,8 @@ region bss, write, nobits, align=16
     k_initrd_va:    reserve u64
     k_agent_img_h:  reserve u64
     k_netd_img_h:   reserve u64
+    k_clock_img_h:  reserve u64
+    k_kahlua_img_h: reserve u64
     k_net_dev_h:    reserve u64
     k_netd_job_h:   reserve u64
     k_netd_proc_h:  reserve u64
@@ -4873,18 +4882,25 @@ _start:
     // =========================================================================
     // PID 1 Bare-Metal Supervisor (entry_arg == 0; Spec 12)
     // Single-Port event loop: supervises netd + isolated agent + shell cohort,
-    // serves exact control verbs over ChannelEnd (status, ask rng, power off/halt),
+    // serves exact control verbs over ChannelEnd (status, ask rng, spawn <name>, power off/halt),
     // inspects FaultRecord on crash and auto-respawns!
     // =========================================================================
     align 4
     overseer_send_reply:
-        // arg0 = cstr_ptr, arg1 = optional handle to GRANT_MOVE (0 = none)
+        // arg0 = cstr_ptr, arg1 = optional handle to GRANT_MOVE (0 = none),
+        // arg2 = optional rights_mask (0 -> typ.RIGHT_ALL)
+        // returns ret0 = send_err (err.OK on success; caller cleans up opt handle on failure!)
         do
-            let s @ abi.s0, gh @ abi.s1, n @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+            let s @ abi.s0, gh @ abi.s1, rmask @ abi.s2, n @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
                 s = a0
                 gh = a1
+                rmask = a2
+                if rmask == 0 then
+                    movi @rmask, typ.RIGHT_ALL
+                end
                 n = 0
                 while n <u 120 do
                     t0 = mem8[s + n]
@@ -4903,8 +4919,7 @@ _start:
                     addr @a2, k_gr_one
                     mem64[a2 + st.HandleGrant.src_handle] = gh
                     mem32[a2 + st.HandleGrant.dst_slot] = t1:32
-                    movi @t1, typ.RIGHT_ALL
-                    mem32[a2 + st.HandleGrant.rights_mask] = t1:32
+                    mem32[a2 + st.HandleGrant.rights_mask] = rmask:32
                     t1 = st.GRANT_MOVE
                     mem32[a2 + st.HandleGrant.flags] = t1:32
                     t1 = 0
@@ -4921,13 +4936,7 @@ _start:
                 a1 = mem64[t1]
                 addr @a2, k_chan_desc
                 invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    if gh ~= 0 then
-                        a0 = sc.SYS_HANDLE_CLOSE
-                        a1 := gh
-                        invoke usys.u_syscall5
-                    end
-                end
+                r0 := r1
             end
             ret
         end
@@ -5474,6 +5483,235 @@ _start:
             ret
         end
 
+    // overseer_handle_spawn(arg0=msg_len, arg1=hcnt)
+    // Handles `spawn <name>` control verb on k_ctl_h with strict allowlist & bounded 4 MiB child Job.
+    // Expects exactly 2 handles in k_h_rx[0..1]: (child_io_h -> Slot 4, child_ctl_h -> Slot 5).
+    align 4
+    overseer_handle_spawn:
+        do
+            let mlen @ abi.s0, hcnt @ abi.s1, io_h @ abi.s2, ctl_h @ abi.s3, cjob_h @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(img_h: u64, cproc_h: u64), align 16
+                mlen = a0
+                hcnt = a1
+                io_h = 0
+                ctl_h = 0
+                cjob_h = 0
+                t1 = 0
+                mem64[stack + frame.img_h] = t1
+                mem64[stack + frame.cproc_h] = t1
+
+                // 1. Require exact hcnt == 2 (k_h_rx[0] = child_io_h, k_h_rx[1] = child_ctl_h)!
+                if hcnt ~= 2 then
+                    io_h = 0
+                    while io_h <u hcnt do
+                        addr @t0, k_h_rx
+                        t1 = io_h
+                        t1 <<= 3
+                        a1 = mem64[t0 + t1]
+                        if a1 ~= 0 then
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            invoke usys.u_syscall5
+                        end
+                        io_h += 1
+                    end
+                    addr @a0, msg_k_err
+                    a1 = 0
+                    a2 = 0
+                    invoke overseer_send_reply
+                    goto .done
+                end
+
+                addr @t0, k_h_rx
+                io_h = mem64[t0 + 0]
+                ctl_h = mem64[t0 + 8]
+                if io_h == 0 then
+                    goto .fail
+                end
+                if ctl_h == 0 then
+                    goto .fail
+                end
+
+                // 2. Match exact allowlisted basename (rejecting any '/', '..', or unknown name!)
+                addr @a0, k_msg_buf
+                a1 := mlen
+                addr @a2, str_verb_spawn_clock
+                invoke overseer_streq
+                if r0 ~= 0 then
+                    addr @t0, k_clock_img_h
+                    t1 = mem64[t0]
+                    mem64[stack + frame.img_h] = t1
+                else
+                    addr @a0, k_msg_buf
+                    a1 := mlen
+                    addr @a2, str_verb_spawn_kahlua
+                    invoke overseer_streq
+                    if r0 ~= 0 then
+                        addr @t0, k_kahlua_img_h
+                        t1 = mem64[t0]
+                        mem64[stack + frame.img_h] = t1
+                    end
+                end
+
+                t1 = mem64[stack + frame.img_h]
+                if t1 == 0 then
+                    goto .fail
+                end
+
+                // 3. Create bounded child Job parented to k_job_h (killing shell's Job kills all child panes!)
+                addr @t0, k_job_h
+                a1 = mem64[t0]
+                if a1 == 0 then
+                    goto .fail
+                end
+                a0 = sc.SYS_JOB_CREATE
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                cjob_h := r0
+
+                // Set quota on child_job_h: 4 MiB (4194304 bytes), 16 handles!
+                addr @t0, quota_buf
+                movi @t1, 4194304
+                mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
+                t1 = 100
+                mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
+                t1 = 16
+                mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
+                t1 = 0
+                mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
+                mem64[t0 + st.JobQuotaDesc.flags] = t1
+                a0 = sc.SYS_JOB_SET_QUOTA
+                a1 := cjob_h
+                addr @a2, quota_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+
+                // 4. Build 2 grants in grants_buf (ONLY virtual pane console & ctl; ZERO host caps!):
+                //    Slot 4 (H_PANE_CONSOLE) = k_h_rx[0] (GRANT_MOVE, RIGHT_ALL)
+                //    Slot 5 (H_PANE_CTL)     = k_h_rx[1] (GRANT_MOVE, RIGHT_ALL)
+                addr @t0, grants_buf
+                mem64[t0 + st.HandleGrant.src_handle] = io_h
+                t1 = 4
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                t0 += st.HandleGrant.SIZE
+                mem64[t0 + st.HandleGrant.src_handle] = ctl_h
+                t1 = 5
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                // 5. Spawn child suspended via SYS_PROC_SPAWN (stack_bytes = 32768, entry_arg = 0)
+                addr @t0, desc_buf
+                addr @t1, grants_buf
+                mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                t1 = 2
+                mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                t1 = st.SPAWN_SUSPENDED
+                mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                t1 = 0
+                mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                movi @t1, 32768
+                mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+                t1 = 0
+                mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
+                mem64[t0 + st.ProcSpawnDesc.exception_port] = t1
+                mem64[t0 + st.ProcSpawnDesc.name_ptr] = t1
+                mem32[t0 + st.ProcSpawnDesc.name_len] = t1:32
+                mem32[t0 + st.ProcSpawnDesc.pad] = t1:32
+
+                a0 = sc.SYS_PROC_SPAWN
+                a1 := cjob_h
+                a2 = mem64[stack + frame.img_h]
+                addr @a3, desc_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                mem64[stack + frame.cproc_h] = r0
+                // Both io_h and ctl_h were GRANT_MOVE'd into the child on SYS_PROC_SPAWN success!
+                io_h = 0
+                ctl_h = 0
+
+                // 6. Start child via SYS_PROC_START(child_proc_h)
+                a0 = sc.SYS_PROC_START
+                a1 = mem64[stack + frame.cproc_h]
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+
+                // 7. Close child_job_h (child owns Slot 2 H_SLOT_SELF_JOB; k_job_h owns it in job tree!)
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := cjob_h
+                invoke usys.u_syscall5
+                cjob_h = 0
+
+                // 8. Reply "ok\n" with 1 moved handle (child_proc_h, GRANT_MOVE, RIGHT_WAIT|RIGHT_KILL|RIGHT_INSPECT)
+                addr @a0, msg_k_ok
+                a1 = mem64[stack + frame.cproc_h]
+                movi @a2, typ.RIGHT_WAIT | typ.RIGHT_KILL | typ.RIGHT_INSPECT
+                invoke overseer_send_reply
+                if r0 ~= err.OK then
+                    a0 = sc.SYS_PROC_KILL
+                    a1 = mem64[stack + frame.cproc_h]
+                    invoke usys.u_syscall5
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 = mem64[stack + frame.cproc_h]
+                    invoke usys.u_syscall5
+                end
+                goto .done
+
+            .fail:
+                if io_h ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := io_h
+                    invoke usys.u_syscall5
+                end
+                if ctl_h ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := ctl_h
+                    invoke usys.u_syscall5
+                end
+                if cjob_h ~= 0 then
+                    a0 = sc.SYS_JOB_KILL
+                    a1 := cjob_h
+                    invoke usys.u_syscall5
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := cjob_h
+                    invoke usys.u_syscall5
+                end
+                a1 = mem64[stack + frame.cproc_h]
+                if a1 ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    invoke usys.u_syscall5
+                end
+                addr @a0, msg_k_err
+                a1 = 0
+                a2 = 0
+                invoke overseer_send_reply
+
+            .done:
+            end
+            ret
+        end
+
     align 4
     run_pid1_supervisor:
         do
@@ -5499,6 +5737,10 @@ _start:
                 addr @t0, k_agent_img_h
                 mem64[t0] = t1
                 addr @t0, k_netd_img_h
+                mem64[t0] = t1
+                addr @t0, k_clock_img_h
+                mem64[t0] = t1
+                addr @t0, k_kahlua_img_h
                 mem64[t0] = t1
                 addr @t0, k_net_dev_h
                 mem64[t0] = t1
@@ -5541,6 +5783,17 @@ _start:
                 addr @a0, str_init_lua
                 invoke overseer_load_initrd_data_vmo
                 addr @t0, k_init_lua_h
+                mem64[t0] = r0
+
+                // Pre-carve & cache allowlisted child pane GEX images (0 if absent from initrd!)
+                addr @a0, str_clock_gex
+                invoke overseer_load_initrd_gex
+                addr @t0, k_clock_img_h
+                mem64[t0] = r0
+
+                addr @a0, str_kahlua_gex
+                invoke overseer_load_initrd_gex
+                addr @t0, k_kahlua_img_h
                 mem64[t0] = r0
 
                 // Open DEV_KIND_BLK ONCE with flags = 0 (non-exclusive; NEVER auto-format!)
@@ -5896,7 +6149,7 @@ _start:
                     t1 = 0
                     mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
                     mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
-                    movi @t1, 32768
+                    movi @t1, 65536                         // 64 KiB stack for deep TLS 1.3 X.509/RSA verification
                     mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
                     t1 = 0
                     mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
@@ -6180,7 +6433,7 @@ _start:
                         goto .sup_loop
                     end
 
-                    // Mask low 32 bits for byte count (clamped to < buf_cap) & close any unexpected handles!
+                    // Mask low 32 bits for byte count (clamped to < buf_cap) & extract handle count!
                     r_e := r0
                     movi @t1, 0xffffffff
                     r_e &= t1
@@ -6192,6 +6445,29 @@ _start:
                     if r_b >u 8 then
                         r_b = 8
                     end
+
+                    // NUL-terminate received verb safely inside k_msg_buf[0..127]
+                    addr @t0, k_msg_buf
+                    t1 = 0
+                    mem8[t0 + r_e] = t1
+
+                    // 0. Check for "spawn " (6-byte prefix) BEFORE closing received handles!
+                    r_c = 0
+                    if r_e >=u 6 then
+                        addr @a0, k_msg_buf
+                        a1 = 6
+                        addr @a2, str_verb_spawn_pfx
+                        invoke overseer_streq
+                        r_c := r0
+                    end
+                    if r_c ~= 0 then
+                        a0 := r_e
+                        a1 := r_b
+                        invoke overseer_handle_spawn
+                        goto .drain_ctl
+                    end
+
+                    // For any command OTHER than "spawn ...", close ALL unexpected received handles immediately!
                     r_c = 0
                     while r_c <u r_b do
                         addr @t0, k_h_rx
@@ -6204,11 +6480,6 @@ _start:
                         end
                         r_c += 1
                     end
-
-                    // NUL-terminate received verb safely inside k_msg_buf[0..127]
-                    addr @t0, k_msg_buf
-                    t1 = 0
-                    mem8[t0 + r_e] = t1
 
                     // 1. Exact match "status" (6 bytes)
                     addr @a0, k_msg_buf
@@ -6242,6 +6513,7 @@ _start:
                         mem8[a1 + r_c] = t1
                         addr @a0, k_rep_buf
                         a1 = 0
+                        a2 = 0
                         invoke overseer_send_reply
                         goto .drain_ctl
                     end
@@ -6275,12 +6547,20 @@ _start:
                         a2 = 0
                         invoke usys.u_syscall5
                         if r1 == err.OK then
-                            a1 := r0
+                            r_c := r0
                             addr @a0, msg_k_ok_rng
+                            a1 := r_c
+                            a2 = 0
                             invoke overseer_send_reply
+                            if r0 ~= err.OK then
+                                a0 = sc.SYS_HANDLE_CLOSE
+                                a1 := r_c
+                                invoke usys.u_syscall5
+                            end
                         else
                             addr @a0, msg_k_unavail
                             a1 = 0
+                            a2 = 0
                             invoke overseer_send_reply
                         end
                         goto .drain_ctl
@@ -6289,6 +6569,7 @@ _start:
                     // 4. Anything else -> reply "unknown\n"
                     addr @a0, msg_k_unknown
                     a1 = 0
+                    a2 = 0
                     invoke overseer_send_reply
                     goto .drain_ctl
                 end

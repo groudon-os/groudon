@@ -230,6 +230,12 @@ contract mux_find_or_open_ai
     clobbers  abi.volatile_gp, flags
     stack_net 0
 end
+contract mux_close_pane
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
 contract mux_close_active
     inputs    abi.arg0
     outputs   abi.ret0
@@ -2263,7 +2269,7 @@ mux_find_or_open_ai:
     end
 
 align 4
-mux_close_active:
+mux_close_pane:
     do
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
         let r0 @ abi.ret0, r1 @ abi.ret1
@@ -2271,6 +2277,16 @@ mux_close_active:
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
         frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(e0: u64), align 16
             r_s1 := a0
+            r_s2 := a1
+            t0 := r_s2
+            t1 = 4
+            if t0 >=u t1 then
+            t0 = 1
+            t0 = -t0
+            t0 = sext32(t0)
+            r0 := t0
+            goto .ret
+            end
             t0 := r_s1
             t0 += 12
             t0 = mem32[t0]
@@ -2283,9 +2299,23 @@ mux_close_active:
             goto .ret
             end
             t0 := r_s1
-            t0 += 8
+            t0 += 40
+            t0 = mem64[t0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s2
+            t1 = 128
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
             t0 = mem32[t0]
-            r_s2 := t0
+            t1 = 0
+            if t0 == t1 then
+            t0 = 1
+            t0 = -t0
+            t0 = sext32(t0)
+            r0 := t0
+            goto .ret
+            end
             t0 := r_s1
             t0 += 40
             t0 = mem64[t0]
@@ -2295,6 +2325,20 @@ mux_close_active:
             t0 *= t1
             t1 = mem64[stack + frame.e0]
             t0 += t1
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 := r_s1
+            t0 += 40
+            t0 = mem64[t0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s2
+            t1 = 128
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 4
             mem64[stack + frame.e0] = t0
             t0 = 0
             t1 = mem64[stack + frame.e0]
@@ -2371,6 +2415,11 @@ mux_close_active:
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
+            t0 := r_s1
+            t0 += 8
+            t0 = mem32[t0]
+            t1 := r_s2
+            if t0 == t1 then
             t0 = 0
             r_s0 := t0
             .L28:
@@ -2405,12 +2454,34 @@ mux_close_active:
             r_s0 := t0
             goto .L28
             .L29:
+            end
             t0 := r_s1
             a0 := t0
             invoke mux_recompute_layout
             t0 := r_s2
             t0 = sext32(t0)
             r0 := t0
+        .ret:
+        end
+        ret
+    end
+
+align 4
+mux_close_active:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0
+        frame save abi.lr, abi.s0, align 16
+            r_s0 := a0
+            t0 := r_s0
+            a0 := t0
+            t0 := r_s0
+            t0 += 8
+            t0 = mem32[t0]
+            a1 := t0
+            invoke mux_close_pane
         .ret:
         end
         ret

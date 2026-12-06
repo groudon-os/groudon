@@ -27,6 +27,10 @@ SHELL_X64    := $(BUILD_DIR)/x64/shell.gex
 SHELL_ARM64  := $(BUILD_DIR)/arm64/shell.gex
 AGENT_X64    := $(BUILD_DIR)/x64/agent.gex
 AGENT_ARM64  := $(BUILD_DIR)/arm64/agent.gex
+CLOCK_X64    := $(BUILD_DIR)/x64/clock.gex
+CLOCK_ARM64  := $(BUILD_DIR)/arm64/clock.gex
+KAHLUA_X64   := $(BUILD_DIR)/x64/kahlua.gex
+KAHLUA_ARM64 := $(BUILD_DIR)/arm64/kahlua.gex
 INITRD_X64   := $(BUILD_DIR)/initrd-x64.img
 INITRD_ARM64 := $(BUILD_DIR)/initrd-arm64.img
 OVMF_CODE    ?= /usr/share/OVMF/OVMF_CODE_4M.fd
@@ -34,7 +38,7 @@ OVMF_VARS    ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 AAVMF_CODE   ?= /usr/share/AAVMF/AAVMF_CODE.fd
 AAVMF_VARS   ?= /usr/share/AAVMF/AAVMF_VARS.fd
 
-.PHONY: all kernel direct uefi user initrd check lint wx run test-console test-kahlua test-ai test-net-client test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all kernel direct uefi user initrd check lint wx run test-console test-kahlua test-ai test-net-client test-live-llm test-gfs test-tls test-panes test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd
 
@@ -126,23 +130,43 @@ $(AGENT_ARM64): user/agent/agent.asm user/agent/agent_core.asm user/agent/sse.as
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
+$(CLOCK_X64): user/apps/clock.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/x64
+	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+
+$(CLOCK_ARM64): user/apps/clock.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/arm64
+	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+
+$(KAHLUA_X64): user/apps/kahlua_repl.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/x64
+	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+
+$(KAHLUA_ARM64): user/apps/kahlua_repl.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/arm64
+	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETD_X64) $(SHELL_X64) $(AGENT_X64) user/boot.plan user/init.lua tools/mkinitrd.py
+$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETD_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(KAHLUA_X64) user/boot.plan user/init.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(OVERSEER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETD_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SHELL_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(AGENT_X64)
-	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) netd.gex=$(NETD_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) boot.plan=user/boot.plan init.lua=user/init.lua
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(CLOCK_X64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(KAHLUA_X64)
+	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) netd.gex=$(NETD_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) kahlua.gex=$(KAHLUA_X64) boot.plan=user/boot.plan init.lua=user/init.lua
 
-$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETD_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) user/boot.plan user/init.lua tools/mkinitrd.py
+$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETD_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(KAHLUA_ARM64) user/boot.plan user/init.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(OVERSEER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETD_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SHELL_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(AGENT_ARM64)
-	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) netd.gex=$(NETD_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) boot.plan=user/boot.plan init.lua=user/init.lua
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(CLOCK_ARM64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(KAHLUA_ARM64)
+	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) netd.gex=$(NETD_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) kahlua.gex=$(KAHLUA_ARM64) boot.plan=user/boot.plan init.lua=user/init.lua
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -317,6 +341,9 @@ test-gfs: check direct initrd
 test-tls: check direct initrd
 	$(PYTHON) tools/ci/test_tls_host.py
 	$(PYTHON) tools/ci/test_https_e2e.py
+
+test-panes: check direct initrd
+	$(PYTHON) tools/ci/test_panes_e2e.py
 
 run: direct initrd
 	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4; fi

@@ -12,6 +12,8 @@
 import "l0/types.asm" as typ
 import "l0/mm_types.asm" as mm
 import "l0/ipc_types.asm" as ipc
+import "l0/sys_types.asm" as st
+import "l0/trap_types.asm" as tt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "user/lib/groudon_sys.asm" as usys
@@ -118,13 +120,14 @@ region rodata, alloc, align=8
     msg_prompt:     byte "groudon> ", 0
     msg_help:       byte "Commands: help, status, uptime, ask <rng>, history, size <c> <r>,\n"
                     byte "          ls, cat <path>, write <path> <text>, rm <path>, luafile <path>,\n"
+                    byte "          run <clock|kahlua>,\n"
                     byte "          mux [split v|h | list | focus <id> | close | snap <id> | off],\n"
                     byte "          net <status | dns <host> | time [ip] [port]>, lua <expr>,\n"
                     byte "          ai <config <url> <model> [key] | mock | cancel | <prompt>>,\n"
                     byte "          crash, halt (or power off)\n"
                     byte "Mux keys: Ctrl-A v/h (split), n/p (focus), a (AI), x (close), m (toggle), q (line)\n", 0
     msg_mux_keys:   byte "[mux] Keys: Ctrl-A v=vsplit h=hsplit n=next p=prev a=AI x=close m=toggle q=line\n", 0
-    msg_unknown:    byte "Unknown command (try: help, status, uptime, ls, cat, write, rm, luafile, mux, net, lua, ai, size, ask, history, crash, halt)\n", 0
+    msg_unknown:    byte "Unknown command (try: help, status, uptime, ls, cat, write, rm, luafile, run, mux, net, lua, ai, size, ask, history, crash, halt)\n", 0
     msg_bs:         byte 8, 32, 8, 0
     msg_nl:         byte "\n", 0
     msg_ctrl_c:     byte "^C\n", 0
@@ -138,6 +141,18 @@ region rodata, alloc, align=8
     msg_mux_closed: byte "[mux] closed pane #", 0
     msg_mux_last:   byte "[mux] cannot close last pane\n", 0
     msg_mux_exited: byte "[mux] child pane exited\n", 0
+    msg_run_usage:  byte "Usage: run <clock|kahlua>\n", 0
+    msg_run_busy:   byte "[mux] spawn already in flight\n", 0
+    msg_run_reqerr: byte "[mux] spawn request failed\n", 0
+    msg_run_sp1:    byte "[mux] spawning ", 0
+    msg_run_sp2:    byte " in pane #", 0
+    msg_run_sp3:    byte "...\n", 0
+    msg_pane_hdr:   byte "[mux] pane #", 0
+    msg_pane_run:   byte " running\n", 0
+    msg_pane_exit:  byte " exited\n", 0
+    msg_pane_fault: byte " faulted\n", 0
+    msg_run_fail:   byte "[mux] spawn failed\n", 0
+    str_spawn_pre:  byte "spawn ", 0
     msg_mux_size:   byte "[mux] resized to ", 0
     msg_mux_usage:  byte "Usage: mux [split v|h | list | focus <id> | close | snap <id> | off]\n", 0
     msg_size_usage: byte "Usage: size <cols> <rows> (20..120 x 6..40)\n", 0
@@ -199,6 +214,7 @@ region rodata, alloc, align=8
     cmd_write:      byte "write", 0
     cmd_rm:         byte "rm", 0
     cmd_luafile:    byte "luafile", 0
+    cmd_run:        byte "run", 0
     sub_split:      byte "split", 0
     sub_list:       byte "list", 0
     sub_focus:      byte "focus", 0
@@ -239,13 +255,20 @@ region bss, write, nobits, align=16
     agent_last_ch:            reserve u64
     net_req_id:               reserve u64
     net_req_pane:             reserve u64
+    pending_spawn_pane:       reserve u64
+    pending_spawn_io:         reserve u64
+    pending_spawn_ctl:        reserve u64
 
     ev_buf:                   reserve u8[8 * ipc.PortEvent.SIZE]
     rx_chunk:                 reserve u8[64]
     pane_rx_chunk:            reserve u8[128]
     chan_desc:                reserve u8[ipc.ChanMsgDesc.SIZE]
+    ctl_tx_buf:               reserve u8[256]
     ctl_reply:                reserve u8[256]
     ctl_h_rx:                 reserve u64[8]
+    spawn_grants:             reserve u8[2 * st.HandleGrant.SIZE]
+    pair_ends:                reserve u64[2]
+    fault_rec_buf:            reserve u8[tt.FaultRecord.SIZE]
     rx_handles:               reserve u64[8]
     con_ctrl_tx:              reserve u8[pcon.ConCtrlFrame.SIZE]
     con_ctrl_rx:              reserve u8[pcon.ConCtrlFrame.SIZE]
@@ -1509,9 +1532,9 @@ region text, exec, align=16
             ret
         end
 
-    // broadcast_resize() — sends CON_OP_RESIZE to all active child panes with h_ctl
+    // broadcast_pane_resizes() — sends ConCtrlFrame(CON_OP_RESIZE, p.cols, p.rows) to every active PANE_PROC pane
     align 4
-    broadcast_resize:
+    broadcast_pane_resizes:
         do
             let i @ abi.s0
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
@@ -1525,14 +1548,17 @@ region text, exec, align=16
                     t1 += t0
                     t0:32 = mem32[t1 + mux.Pane.active]
                     if t0 ~= 0 then
-                        t0 = mem64[t1 + mux.Pane.h_ctl]
-                        if t0 ~= 0 then
-                            a0 := i
-                            a1 = pcon.CON_OP_RESIZE
-                            a2:32 = mem32[t1 + mux.Pane.cols]
-                            a3:32 = mem32[t1 + mux.Pane.rows]
-                            a4 = 0
-                            invoke send_pane_ctrl
+                        t0:32 = mem32[t1 + mux.Pane.kind]
+                        if t0 == mux.PANE_PROC then
+                            t0 = mem64[t1 + mux.Pane.h_ctl]
+                            if t0 ~= 0 then
+                                a0 := i
+                                a1 = pcon.CON_OP_RESIZE
+                                a2:32 = mem32[t1 + mux.Pane.cols]
+                                a3:32 = mem32[t1 + mux.Pane.rows]
+                                a4 = 0
+                                invoke send_pane_ctrl
+                            end
                         end
                     end
                     i += 1
@@ -1581,13 +1607,15 @@ region text, exec, align=16
         end
 
     // drain_overseer() — non-blocking drain of H_SHELL_OVERSEER replies
+    // Handles both pending `run <name>` spawn replies (moving child_proc_h into Pane[pid])
+    // and normal overseer replies (`status`, `ask rng`, `halt`).
     align 4
     drain_overseer:
         do
-            let nbytes @ abi.s0, nhand @ abi.s1, i @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let nbytes @ abi.s0, nhand @ abi.s1, spid @ abi.s2, p_ptr @ abi.s3, cproc @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
             .loop:
                 addr @t0, chan_desc
                 addr @t1, ctl_reply
@@ -1612,6 +1640,216 @@ region text, exec, align=16
                 nbytes:32 := r0:32
                 nhand = r0
                 nhand >>= 32
+
+                // IMPORTANT: Check pending_spawn_pane != -1 BEFORE closing received handles!
+                addr @t0, pending_spawn_pane
+                spid = mem64[t0]
+                if spid >=s 0 then
+                    if nbytes >=u 2 then
+                        addr @t0, ctl_reply
+                        t1 = mem8[t0 + 0]
+                        if t1 == 'o' then
+                            t1 = mem8[t0 + 1]
+                            if t1 == 'k' then
+                                if nhand == 1 then
+                                    goto .spawn_ok
+                                end
+                            end
+                        end
+                    end
+
+                    // Spawn failed ("err..." or hgot != 1): close any received handles,
+                    // close pending_spawn_io & pending_spawn_ctl, close temp pane!
+                    if nhand ~= 0 then
+                        addr @a0, ctl_h_rx
+                        a1 := nhand
+                        invoke close_rx_handles
+                    end
+                    addr @t0, pending_spawn_io
+                    a1 = mem64[t0]
+                    t1 = 0
+                    mem64[t0] = t1
+                    if a1 ~= 0 then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        invoke usys.u_syscall5
+                    end
+                    addr @t0, pending_spawn_ctl
+                    a1 = mem64[t0]
+                    t1 = 0
+                    mem64[t0] = t1
+                    if a1 ~= 0 then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        invoke usys.u_syscall5
+                    end
+                    addr @t0, pending_spawn_pane
+                    t1 = -1
+                    mem64[t0] = t1
+
+                    addr @a0, mux_ctx
+                    a1 := spid
+                    invoke mux.mux_close_pane
+                    invoke broadcast_pane_resizes
+
+                    addr @t0, mux_ctx
+                    spid:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                    a0 := spid
+                    addr @a1, msg_run_fail
+                    invoke pane_out_cstr
+                    t0 = spid
+                    t0 <<= 7
+                    addr @t1, mux_panes
+                    t1 += t0
+                    t0:32 = mem32[t1 + mux.Pane.kind]
+                    if t0 ~= mux.PANE_PROC then
+                        a0 := spid
+                        invoke emit_prompt
+                    end
+                    goto .loop
+
+                .spawn_ok:
+                    // Extract child_proc_h = ctl_h_rx[0]
+                    addr @t0, ctl_h_rx
+                    cproc = mem64[t0 + 0]
+                    t1 = 0
+                    mem64[t0 + 0] = t1
+
+                    // Clear pending_spawn_pane = -1
+                    addr @t0, pending_spawn_pane
+                    t1 = -1
+                    mem64[t0] = t1
+
+                    // Safety: verify spid is still valid & active
+                    if spid >=u 4 then
+                        goto .spawn_aborted
+                    end
+                    t0 = spid
+                    t0 <<= 7
+                    addr @p_ptr, mux_panes
+                    p_ptr += t0
+                    t1:32 = mem32[p_ptr + mux.Pane.active]
+                    if t1 == 0 then
+                    .spawn_aborted:
+                        if cproc ~= 0 then
+                            a0 = sc.SYS_PROC_KILL
+                            a1 := cproc
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := cproc
+                            invoke usys.u_syscall5
+                        end
+                        addr @t0, pending_spawn_io
+                        a1 = mem64[t0]
+                        t1 = 0
+                        mem64[t0] = t1
+                        if a1 ~= 0 then
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            invoke usys.u_syscall5
+                        end
+                        addr @t0, pending_spawn_ctl
+                        a1 = mem64[t0]
+                        t1 = 0
+                        mem64[t0] = t1
+                        if a1 ~= 0 then
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            invoke usys.u_syscall5
+                        end
+                        goto .loop
+                    end
+
+                    // Populate Pane[spid]: kind=PANE_PROC, h_io, h_ctl, h_proc
+                    t1 = mux.PANE_PROC
+                    mem32[p_ptr + mux.Pane.kind]   = t1:32
+                    addr @t0, pending_spawn_io
+                    t1 = mem64[t0]
+                    mem64[p_ptr + mux.Pane.h_io]   = t1
+                    t1 = 0
+                    mem64[t0] = t1
+                    addr @t0, pending_spawn_ctl
+                    t1 = mem64[t0]
+                    mem64[p_ptr + mux.Pane.h_ctl]  = t1
+                    t1 = 0
+                    mem64[t0] = t1
+                    mem64[p_ptr + mux.Pane.h_proc] = cproc
+                    t1 = 0
+                    mem64[p_ptr + mux.Pane.h_job]  = t1
+
+                    // Bind all 3 handles to port_h:
+                    //   h_io   -> SIG_READABLE | SIG_PEER_CLOSED, KEY_PANE_IO_BASE + spid
+                    //   h_ctl  -> SIG_READABLE | SIG_PEER_CLOSED, KEY_PANE_CTL_BASE + spid
+                    //   h_proc -> SIG_PROC_TERMINATED,            KEY_PANE_PROC_BASE + spid
+                    a0 = sc.SYS_PORT_BIND
+                    addr @t0, port_h
+                    a1 = mem64[t0]
+                    a2 = mem64[p_ptr + mux.Pane.h_io]
+                    a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
+                    a4 = KEY_PANE_IO_BASE
+                    a4 += spid
+                    a5 = 0
+                    invoke usys.u_syscall5
+
+                    a0 = sc.SYS_PORT_BIND
+                    addr @t0, port_h
+                    a1 = mem64[t0]
+                    a2 = mem64[p_ptr + mux.Pane.h_ctl]
+                    a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
+                    a4 = KEY_PANE_CTL_BASE
+                    a4 += spid
+                    a5 = 0
+                    invoke usys.u_syscall5
+
+                    a0 = sc.SYS_PORT_BIND
+                    addr @t0, port_h
+                    a1 = mem64[t0]
+                    a2 := cproc
+                    a3 = ipc.SIG_PROC_TERMINATED
+                    a4 = KEY_PANE_PROC_BASE
+                    a4 += spid
+                    a5 = 0
+                    invoke usys.u_syscall5
+
+                    // Focus spid
+                    addr @a0, mux_ctx
+                    a1 := spid
+                    invoke mux.mux_focus_id
+
+                    // Send initial ConCtrlFrame(CON_OP_RESIZE, pane.cols, pane.rows) on h_ctl
+                    a0 := spid
+                    a1 = pcon.CON_OP_RESIZE
+                    a2:32 = mem32[p_ptr + mux.Pane.cols]
+                    a3:32 = mem32[p_ptr + mux.Pane.rows]
+                    a4 = 0
+                    invoke send_pane_ctrl
+
+                    // Send CON_OP_FOCUS(1) to newly focused child pane
+                    a0 := spid
+                    a1 = pcon.CON_OP_FOCUS
+                    a2 = 0
+                    a3 = 0
+                    a4 = 1
+                    invoke send_pane_ctrl
+
+                    // Print "[mux] pane #<spid> running\n"
+                    a0 := spid
+                    addr @a1, msg_pane_hdr
+                    invoke pane_out_cstr
+                    addr @t0, tmp_buf
+                    t1 = spid
+                    t1 += '0'
+                    mem8[t0] = t1
+                    a0 := spid
+                    addr @a1, tmp_buf
+                    a2 = 1
+                    invoke pane_out_bytes
+                    a0 := spid
+                    addr @a1, msg_pane_run
+                    invoke pane_out_cstr
+
+                    // Drain any immediate child output already queued
+                    a0 := spid
+                    invoke drain_child_pane_io
+                    goto .loop
+                end
+
                 // Close any brokered test handles received from `ask <rng>` cleanly
                 if nhand ~= 0 then
                     addr @a0, ctl_h_rx
@@ -2557,15 +2795,156 @@ region text, exec, align=16
             ret
         end
 
+    // handle_child_pane_exit(arg0=pane_id)
+    // Drains final trailing bytes from h_io, inspects FaultRecord via SYS_PROC_FAULT_INFO,
+    // closes h_io/h_ctl/h_proc with ZERO leaks, resets Pane[pid].kind = PANE_REPL,
+    // closes pane if pane_count > 1 (focusing pane 0 + emitting prompt).
+    align 4
+    handle_child_pane_exit:
+        do
+            let pid @ abi.s0, p_ptr @ abi.s1, faulted @ abi.s2, h_io @ abi.s3, h_ctl @ abi.s4, h_proc @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(h_job_s: u64, target_pid: u64), align 16
+                pid = a0
+                if pid >=u 4 then
+                    goto .done
+                end
+                t0 = pid
+                t0 <<= 7
+                addr @p_ptr, mux_panes
+                p_ptr += t0
+
+                h_proc = mem64[p_ptr + mux.Pane.h_proc]
+                if h_proc == 0 then
+                    goto .done
+                end
+
+                // 1. Drain any final trailing bytes from Pane[pid].h_io first!
+                a0 := pid
+                invoke drain_child_pane_io
+
+                // 2. Inspect FaultRecord via SYS_PROC_FAULT_INFO(h_proc, &fault_rec_buf)
+                addr @a0, fault_rec_buf
+                a1 = 0
+                a2 = tt.FaultRecord.SIZE
+                invoke uuser.g_memset
+
+                a0 = sc.SYS_PROC_FAULT_INFO
+                a1 := h_proc
+                addr @a2, fault_rec_buf
+                invoke usys.u_syscall5
+                t0 = err.ERR_AGAIN
+                if r1 == t0 then
+                    goto .done
+                end
+                faulted = 0
+                if r1 == err.OK then
+                    addr @t0, fault_rec_buf
+                    t1:32 = mem32[t0 + tt.FaultRecord.reason]
+                    if t1 ~= tt.FAULT_NONE then
+                        faulted = 1
+                    end
+                end
+
+                // 3. Snapshot handles, zero Pane[pid] handles, reset kind = PANE_REPL
+                h_io  = mem64[p_ptr + mux.Pane.h_io]
+                h_ctl = mem64[p_ptr + mux.Pane.h_ctl]
+                t0    = mem64[p_ptr + mux.Pane.h_job]
+                mem64[stack + frame.h_job_s] = t0
+                t1 = 0
+                mem64[p_ptr + mux.Pane.h_io]   = t1
+                mem64[p_ptr + mux.Pane.h_ctl]  = t1
+                mem64[p_ptr + mux.Pane.h_proc] = t1
+                mem64[p_ptr + mux.Pane.h_job]  = t1
+                t1 = mux.PANE_REPL
+                mem32[p_ptr + mux.Pane.kind]   = t1:32
+
+                // 4. Close h_io, h_ctl, h_proc (and h_job if set) via SYS_HANDLE_CLOSE
+                if h_io ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := h_io
+                    invoke usys.u_syscall5
+                end
+                if h_ctl ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := h_ctl
+                    invoke usys.u_syscall5
+                end
+                if h_proc ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := h_proc
+                    invoke usys.u_syscall5
+                end
+                a1 = mem64[stack + frame.h_job_s]
+                if a1 ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    invoke usys.u_syscall5
+                end
+
+                // 5. Close pane if pane_count > 1 (focusing pane 0)
+                addr @t0, mux_ctx
+                t1:32 = mem32[t0 + mux.MuxCtx.pane_count]
+                if t1 >u 1 then
+                    addr @a0, mux_ctx
+                    a1 := pid
+                    invoke mux.mux_close_pane
+                    addr @a0, mux_ctx
+                    a1 = 0
+                    invoke mux.mux_focus_id
+                    invoke broadcast_pane_resizes
+                end
+
+                addr @t0, mux_ctx
+                t1:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                mem64[stack + frame.target_pid] = t1
+
+                // 6. Print "[mux] pane #<pid> exited\n" or "[mux] pane #<pid> faulted\n"
+                a0 = mem64[stack + frame.target_pid]
+                addr @a1, msg_pane_hdr
+                invoke pane_out_cstr
+                addr @t0, tmp_buf
+                t1 = pid
+                t1 += '0'
+                mem8[t0] = t1
+                a0 = mem64[stack + frame.target_pid]
+                addr @a1, tmp_buf
+                a2 = 1
+                invoke pane_out_bytes
+                a0 = mem64[stack + frame.target_pid]
+                if faulted ~= 0 then
+                    addr @a1, msg_pane_fault
+                else
+                    addr @a1, msg_pane_exit
+                end
+                invoke pane_out_cstr
+
+                // 7. Emit prompt on focused REPL pane & flush TUI frame if active
+                a0 = mem64[stack + frame.target_pid]
+                t0 = a0
+                t0 <<= 7
+                addr @t1, mux_panes
+                t1 += t0
+                t0:32 = mem32[t1 + mux.Pane.kind]
+                if t0 ~= mux.PANE_PROC then
+                    invoke emit_prompt
+                end
+                invoke flush_mux_frame
+            .done:
+            end
+            ret
+        end
+
     // close_active_pane_action() -> ret0=closed_id or -1
-    // Sends CON_OP_HANGUP & SYS_JOB_KILL if closing a child process pane!
+    // Sends CON_OP_HANGUP, calls SYS_PROC_KILL(h_proc) / SYS_JOB_KILL(h_job),
+    // closes & zeros ALL handles (h_io, h_ctl, h_proc, h_job) before mux_close_pane!
     align 4
     close_active_pane_action:
         do
-            let pid @ abi.s0, hjob @ abi.s1
+            let pid @ abi.s0, p_ptr @ abi.s1, h_io @ abi.s2, h_ctl @ abi.s3, h_proc @ abi.s4, h_job @ abi.s5
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
                 addr @t0, mux_ctx
                 t1:32 = mem32[t0 + mux.MuxCtx.pane_count]
                 if t1 <=u 1 then
@@ -2575,11 +2954,14 @@ region text, exec, align=16
                 pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
                 t0 = pid
                 t0 <<= 7
-                addr @t1, mux_panes
-                t1 += t0
-                hjob = mem64[t1 + mux.Pane.h_job]
-                t0 = mem64[t1 + mux.Pane.h_ctl]
-                if t0 ~= 0 then
+                addr @p_ptr, mux_panes
+                p_ptr += t0
+                h_io   = mem64[p_ptr + mux.Pane.h_io]
+                h_ctl  = mem64[p_ptr + mux.Pane.h_ctl]
+                h_proc = mem64[p_ptr + mux.Pane.h_proc]
+                h_job  = mem64[p_ptr + mux.Pane.h_job]
+
+                if h_ctl ~= 0 then
                     a0 := pid
                     a1 = pcon.CON_OP_HANGUP
                     a2 = 0
@@ -2587,17 +2969,54 @@ region text, exec, align=16
                     a4 = 0
                     invoke send_pane_ctrl
                 end
-                if hjob ~= 0 then
-                    a0 = sc.SYS_JOB_KILL
-                    a1 := hjob
+                if h_proc ~= 0 then
+                    a0 = sc.SYS_PROC_KILL
+                    a1 := h_proc
                     invoke usys.u_syscall5
                 end
+                if h_job ~= 0 then
+                    a0 = sc.SYS_JOB_KILL
+                    a1 := h_job
+                    invoke usys.u_syscall5
+                end
+
+                // Zero all pane handles & reset kind BEFORE closing handles & pane
+                t1 = 0
+                mem64[p_ptr + mux.Pane.h_io]   = t1
+                mem64[p_ptr + mux.Pane.h_ctl]  = t1
+                mem64[p_ptr + mux.Pane.h_proc] = t1
+                mem64[p_ptr + mux.Pane.h_job]  = t1
+                t1 = mux.PANE_REPL
+                mem32[p_ptr + mux.Pane.kind]   = t1:32
+
+                if h_io ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := h_io
+                    invoke usys.u_syscall5
+                end
+                if h_ctl ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := h_ctl
+                    invoke usys.u_syscall5
+                end
+                if h_proc ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := h_proc
+                    invoke usys.u_syscall5
+                end
+                if h_job ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := h_job
+                    invoke usys.u_syscall5
+                end
+
                 addr @a0, mux_ctx
-                invoke mux.mux_close_active
+                a1 := pid
+                invoke mux.mux_close_pane
                 if r0 >=s 0 then
-                    // Preserve closed id across broadcast_resize
+                    // Preserve closed id across broadcast_pane_resizes
                     pid = r0
-                    invoke broadcast_resize
+                    invoke broadcast_pane_resizes
                     r0 := pid
                 end
             .done:
@@ -2658,6 +3077,9 @@ region text, exec, align=16
                     t0 = 0
                     mem32[slot + 4] = t0:32
                     mem64[slot + 8] = r0
+                    if r0 >=s 0 then
+                        invoke broadcast_pane_resizes
+                    end
                     r0 = 1
                 elseif nid == 102 then
                     // sys_uptime() -> monotonic ms
@@ -3966,7 +4388,7 @@ region text, exec, align=16
     cmd_do_mux:
         do
             let pid @ abi.s0, ap @ abi.s1, alen @ abi.s2, sub_id @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
                 pid = a0
@@ -4051,7 +4473,7 @@ region text, exec, align=16
                     end
                     // New pane is now active! Report on new active pane (and print banner/prompt)
                     pid = r0
-                    invoke broadcast_resize
+                    invoke broadcast_pane_resizes
                     a0 := pid
                     addr @a1, msg_mux_opened
                     invoke pane_out_cstr
@@ -4113,6 +4535,20 @@ region text, exec, align=16
                         invoke pane_out_cstr
                         r0 = 0
                         goto .done
+                    end
+                    if pid ~= sub_id then
+                        a0 := pid
+                        a1 = pcon.CON_OP_FOCUS
+                        a2 = 0
+                        a3 = 0
+                        a4 = 0
+                        invoke send_pane_ctrl
+                        a0 := sub_id
+                        a1 = pcon.CON_OP_FOCUS
+                        a2 = 0
+                        a3 = 0
+                        a4 = 1
+                        invoke send_pane_ctrl
                     end
                     a0 := sub_id
                     addr @a1, msg_mux_foc
@@ -4288,7 +4724,7 @@ region text, exec, align=16
                 a1 := cols
                 a2 := rows
                 invoke mux.mux_resize
-                invoke broadcast_resize
+                invoke broadcast_pane_resizes
 
                 // Print clamped actual size
                 a0 := pid
@@ -4662,6 +5098,238 @@ region text, exec, align=16
                 addr @a1, fs_io_buf
                 a2 := t0
                 invoke shell_eval_kahlua
+            .done:
+            end
+            ret
+        end
+
+    // cmd_do_run(arg0=pane_id, arg1=arg_ptr, arg2=arg_len) -> ret0=suppress_prompt
+    // Spawns a child process pane via PID 1 overseer over H_SHELL_OVERSEER:
+    //   "spawn <name>" + 2 moved handles (GRANT_MOVE): [0]=ch_io, [1]=ch_ctl
+    align 4
+    cmd_do_run:
+        do
+            let pid @ abi.s0, name_p @ abi.s1, name_n @ abi.s2, new_pid @ abi.s3
+            let sh_io @ abi.s4, ch_io @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(sh_ctl_s: u64, ch_ctl_s: u64, tx_len_s: u64), align 16
+                pid = a0
+                name_p = a1
+                name_n = a2
+
+                // 1. Parse program name token (reject empty or > 64 B)
+                a0 := name_p
+                a1 := name_n
+                a2 = 0
+                invoke next_token
+                if r1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_run_usage
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+                if r1 >u 64 then
+                    a0 := pid
+                    addr @a1, msg_run_usage
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+                name_p += r0
+                name_n = r1
+
+                // 2. Reject if another spawn is already in flight (pending_spawn_pane != -1)
+                addr @t0, pending_spawn_pane
+                t1 = mem64[t0]
+                if t1 >=s 0 then
+                    a0 := pid
+                    addr @a1, msg_run_busy
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+
+                // 3. Allocate a new pane via vertical split (is_horiz = 0)
+                addr @a0, mux_ctx
+                a1 = mux.PANE_REPL
+                a2 = 0
+                invoke mux.mux_split
+                if r0 <s 0 then
+                    a0 := pid
+                    addr @a1, msg_mux_full
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+                new_pid = r0
+                sh_io = 0
+                ch_io = 0
+                t1 = 0
+                mem64[stack + frame.sh_ctl_s] = t1
+                mem64[stack + frame.ch_ctl_s] = t1
+
+                // 4. Create full-duplex ByteStream pair (sh_io, ch_io), 16384 B
+                a0 = sc.SYS_STREAM_CREATE
+                movi @a1, pcon.H_SLOT_SELF_JOB
+                movi @a2, 16384
+                a3 = 0
+                addr @a4, pair_ends
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail_cleanup
+                end
+                addr @t0, pair_ends
+                sh_io = mem64[t0 + 0]
+                ch_io = mem64[t0 + 8]
+
+                // 5. Create ChannelEnd pair (sh_ctl, ch_ctl), depth 8
+                a0 = sc.SYS_CHAN_CREATE
+                movi @a1, pcon.H_SLOT_SELF_JOB
+                a2 = 8
+                a3 = 0
+                addr @a4, pair_ends
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail_cleanup
+                end
+                addr @t0, pair_ends
+                t1 = mem64[t0 + 0]
+                mem64[stack + frame.sh_ctl_s] = t1
+                t1 = mem64[t0 + 8]
+                mem64[stack + frame.ch_ctl_s] = t1
+
+                // 6. Build "spawn <name>" in ctl_tx_buf
+                addr @a0, ctl_tx_buf
+                a1 = 0
+                a2 = 240
+                addr @a3, str_spawn_pre
+                invoke buf_append_cstr
+                t0 := r0
+                addr @a0, ctl_tx_buf
+                a0 += t0
+                a1 := name_p
+                a2 := name_n
+                invoke uuser.g_memcpy
+                t0 = name_n
+                t0 += 6
+                mem64[stack + frame.tx_len_s] = t0
+
+                // 7. Prepare 2 HandleGrants (GRANT_MOVE, RIGHT_ALL): [0]=ch_io, [1]=ch_ctl
+                addr @t0, spawn_grants
+                mem64[t0 + st.HandleGrant.src_handle]  = ch_io
+                t1 = 0
+                mem32[t0 + st.HandleGrant.dst_slot]    = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags]       = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad]         = t1:32
+
+                t0 += st.HandleGrant.SIZE
+                t1 = mem64[stack + frame.ch_ctl_s]
+                mem64[t0 + st.HandleGrant.src_handle]  = t1
+                t1 = 0
+                mem32[t0 + st.HandleGrant.dst_slot]    = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags]       = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad]         = t1:32
+
+                // 8. Send over H_SHELL_OVERSEER
+                addr @t0, chan_desc
+                addr @t1, ctl_tx_buf
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr]   = t1
+                t1 = mem64[stack + frame.tx_len_s]
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len]   = t1:32
+                addr @t1, spawn_grants
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                t1 = 2
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                t1 = 0
+                mem32[t0 + ipc.ChanMsgDesc.flags]       = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad]         = t1:32
+
+                a0 = sc.SYS_CHAN_SEND
+                movi @a1, pcon.H_SHELL_OVERSEER
+                addr @a2, chan_desc
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail_cleanup
+                end
+
+                // 9. Send succeeded! Record pending spawn state (ch_io & ch_ctl were GRANT_MOVEd!)
+                addr @t0, pending_spawn_pane
+                mem64[t0] = new_pid
+                addr @t0, pending_spawn_io
+                mem64[t0] = sh_io
+                addr @t0, pending_spawn_ctl
+                t1 = mem64[stack + frame.sh_ctl_s]
+                mem64[t0] = t1
+
+                // Notify any existing child panes of layout split
+                invoke broadcast_pane_resizes
+
+                // Print "[mux] spawning <name> in pane #<new_pid>...\n"
+                a0 := new_pid
+                addr @a1, msg_run_sp1
+                invoke pane_out_cstr
+                a0 := new_pid
+                a1 := name_p
+                a2 := name_n
+                invoke pane_out_bytes
+                a0 := new_pid
+                addr @a1, msg_run_sp2
+                invoke pane_out_cstr
+                addr @t0, tmp_buf
+                t1 = new_pid
+                t1 += '0'
+                mem8[t0] = t1
+                a0 := new_pid
+                addr @a1, tmp_buf
+                a2 = 1
+                invoke pane_out_bytes
+                a0 := new_pid
+                addr @a1, msg_run_sp3
+                invoke pane_out_cstr
+                r0 = 1
+                goto .done
+
+            .fail_cleanup:
+                if sh_io ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := sh_io
+                    invoke usys.u_syscall5
+                end
+                if ch_io ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := ch_io
+                    invoke usys.u_syscall5
+                end
+                a1 = mem64[stack + frame.sh_ctl_s]
+                if a1 ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    invoke usys.u_syscall5
+                end
+                a1 = mem64[stack + frame.ch_ctl_s]
+                if a1 ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    invoke usys.u_syscall5
+                end
+                addr @a0, mux_ctx
+                a1 := new_pid
+                invoke mux.mux_close_pane
+                addr @a0, mux_ctx
+                a1 := pid
+                invoke mux.mux_focus_id
+                a0 := pid
+                addr @a1, msg_run_reqerr
+                invoke pane_out_cstr
+                r0 = 0
             .done:
             end
             ret
@@ -5060,6 +5728,26 @@ region text, exec, align=16
                     goto .done
                 end
 
+                // 18. run <prog>
+                a0 := lbuf
+                a1 := llen
+                addr @a2, cmd_run
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 3
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_run
+                    goto .done
+                end
+
                 a0 := pid
                 addr @a1, msg_unknown
                 invoke pane_out_cstr
@@ -5184,7 +5872,7 @@ region text, exec, align=16
                         invoke mux.mux_split
                         if r0 >=s 0 then
                             pid = r0
-                            invoke broadcast_resize
+                            invoke broadcast_pane_resizes
                             a0 := pid
                             invoke emit_prompt
                         end
@@ -5202,7 +5890,7 @@ region text, exec, align=16
                         invoke mux.mux_split
                         if r0 >=s 0 then
                             pid = r0
-                            invoke broadcast_resize
+                            invoke broadcast_pane_resizes
                             a0 := pid
                             invoke emit_prompt
                         end
@@ -5247,22 +5935,84 @@ region text, exec, align=16
                         addr @a0, mux_ctx
                         a1 = 1
                         invoke mux.mux_focus_cycle
+                        if r0 ~= pid then
+                            p_ptr = r0
+                            a0 := pid
+                            a1 = pcon.CON_OP_FOCUS
+                            a2 = 0
+                            a3 = 0
+                            a4 = 0
+                            invoke send_pane_ctrl
+                            a0 := p_ptr
+                            a1 = pcon.CON_OP_FOCUS
+                            a2 = 0
+                            a3 = 0
+                            a4 = 1
+                            invoke send_pane_ctrl
+                        end
                         invoke arm_draw_timer
                         goto .done
                     elseif bch == 'p' then
                         addr @a0, mux_ctx
                         a1 = -1
                         invoke mux.mux_focus_cycle
+                        if r0 ~= pid then
+                            p_ptr = r0
+                            a0 := pid
+                            a1 = pcon.CON_OP_FOCUS
+                            a2 = 0
+                            a3 = 0
+                            a4 = 0
+                            invoke send_pane_ctrl
+                            a0 := p_ptr
+                            a1 = pcon.CON_OP_FOCUS
+                            a2 = 0
+                            a3 = 0
+                            a4 = 1
+                            invoke send_pane_ctrl
+                        end
                         invoke arm_draw_timer
                         goto .done
                     elseif bch == 'a' then
                         addr @a0, mux_ctx
                         invoke mux.mux_find_or_open_ai
+                        invoke broadcast_pane_resizes
                         invoke arm_draw_timer
                         goto .done
                     elseif bch == 'x' then
                         invoke close_active_pane_action
-                        invoke flush_mux_frame
+                        if r0 >=s 0 then
+                            addr @t0, mux_ctx
+                            t1:32 = mem32[t0 + mux.MuxCtx.mux_mode]
+                            if t1 == 0 then
+                                pid = r0
+                                p_ptr:32 = mem32[t0 + mux.MuxCtx.active_pane]
+                                a0 := p_ptr
+                                addr @a1, msg_mux_closed
+                                invoke pane_out_cstr
+                                addr @t0, tmp_buf
+                                t1 = pid
+                                t1 += '0'
+                                mem8[t0] = t1
+                                t1 = 10
+                                mem8[t0 + 1] = t1
+                                a0 := p_ptr
+                                addr @a1, tmp_buf
+                                a2 = 2
+                                invoke pane_out_bytes
+                                t0 = p_ptr
+                                t0 <<= 7
+                                addr @t1, mux_panes
+                                t1 += t0
+                                t0:32 = mem32[t1 + mux.Pane.kind]
+                                if t0 ~= mux.PANE_PROC then
+                                    a0 := p_ptr
+                                    invoke emit_prompt
+                                end
+                            else
+                                invoke flush_mux_frame
+                            end
+                        end
                         goto .done
                     elseif bch == '?' then
                         a0 := pid
@@ -5493,6 +6243,9 @@ _start:
         mem64[t0] = a0
 
         // 0b. Probe optional pre-wired Slots 5..8 BEFORE calling SYS_PORT_CREATE (avoid slot collision!)
+        addr @t0, pending_spawn_pane
+        t1 = -1
+        mem64[t0] = t1
         addr @t0, agent_last_ch
         t1 = 10
         mem64[t0] = t1
@@ -5792,10 +6545,7 @@ _start:
                 else
                     a0 = key
                     a0 -= KEY_PANE_PROC_BASE
-                    if a0 <u 4 then
-                        addr @a1, msg_mux_exited
-                        invoke pane_out_cstr
-                    end
+                    invoke handle_child_pane_exit
                 end
             end
             i += 1
