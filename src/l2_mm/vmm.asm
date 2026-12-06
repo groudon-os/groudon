@@ -26,6 +26,10 @@ if_arch x86
     L4_HHDM_START   = 272
     L4_HHDM_END     = 400
     VMM_HAS_PML4_0  = 1
+    VMM_HUGE_MASK   = 0x80
+    VMM_HUGE_VAL    = 0x80
+    VMM_SPLIT_AND   = 0xfff0000000000f7f
+    VMM_SPLIT_OR    = 0
 elseif_arch aarch64
     // Attr0=WB(0<<2), Attr1=NC/WC(1<<2), Attr2=Device/UC(2<<2), AP_RW=0<<6, AP_RO=2<<6, SH_IS=3<<8, AF=1<<10, PXN=1<<53, UXN=1<<54, PAGE=3
     VMM_RX_LEAF     = 3 | (2 << 6) | (3 << 8) | (1 << 10) | (1 << 54)
@@ -43,6 +47,10 @@ elseif_arch aarch64
     L4_HHDM_START   = 272
     L4_HHDM_END     = 400
     VMM_HAS_PML4_0  = 0
+    VMM_HUGE_MASK   = 2
+    VMM_HUGE_VAL    = 0
+    VMM_SPLIT_AND   = 0xfff0000000000fff
+    VMM_SPLIT_OR    = 2
 end
 
 VMM_ADDR_MASK       = 0x0000fffffffff000
@@ -144,18 +152,21 @@ region text
         end
 
     // vmm_ensure_table(arg0=tbl_pa, arg1=idx) -> ret0=child_pa (or 0 on OOM)
+    // Safely splits an existing 2 MiB huge/block leaf into 512 equivalent 4 KiB leaves before returning child PA.
     align 4
     contract vmm_ensure_table
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
-        stack_max 48
+        stack_max 64
         stack_net 0
     end
     vmm_ensure_table:
         do
             let tbl_pa @ abi.arg0, idx @ abi.arg1
-            let s_tbl @ abi.s0, s_idx @ abi.s1, va @ abi.arg2, ent @ abi.ret0, m @ abi.t0, raw @ abi.arg3
+            let s_tbl @ abi.s0, s_idx @ abi.s1, s_raw @ abi.s2, s_ent @ abi.s3
+            let va @ abi.arg2, raw @ abi.arg3
+            let ent @ abi.ret0, m @ abi.t0
 
             movi @va, typ.GROUDON_HHDM_BASE
             va += tbl_pa
@@ -163,9 +174,54 @@ region text
             m = raw
             m &= 1
             if m ~= 0 then
-                movi @m, VMM_ADDR_MASK
-                ent = raw
-                ent &= m
+                // Distinguish an existing child table from a 2 MiB huge/block leaf!
+                m = raw
+                m &= VMM_HUGE_MASK
+                if m ~= VMM_HUGE_VAL then
+                    movi @m, VMM_ADDR_MASK
+                    ent = raw
+                    ent &= m
+                    ret
+                end
+                // Split 2 MiB huge/block leaf into 512 equivalent 4 KiB leaves before publishing L2 table pointer
+                frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                    s_tbl = tbl_pa
+                    s_idx = idx
+                    s_raw = raw
+                    invoke vmm_alloc_pt_page
+                    s_ent := ent
+                    if s_ent ~= 0 then
+                        movi @m, VMM_ADDR_MASK
+                        tbl_pa = s_raw
+                        tbl_pa &= m                     // 2 MiB aligned physical base
+                        movi @raw, VMM_SPLIT_AND
+                        raw &= s_raw
+                        movi @m, VMM_SPLIT_OR
+                        raw |= m
+                        movi @va, typ.GROUDON_HHDM_BASE
+                        va += s_ent
+                        idx = 0
+                        while idx <u 512 do
+                            m = tbl_pa
+                            m |= raw
+                            mem64[va + idx * 8] = m
+                            movi @m, typ.PAGE_SIZE
+                            tbl_pa += m
+                            idx += 1
+                        end
+                        if_arch x86
+                            sfence
+                        elseif_arch aarch64
+                            dsb ishst
+                        end
+                        movi @va, typ.GROUDON_HHDM_BASE
+                        va += s_tbl
+                        m = s_ent
+                        m |= 3
+                        mem64[va + s_idx * 8] = m
+                    end
+                    ent := s_ent
+                end
                 ret
             end
             frame save abi.lr, abi.s0, abi.s1, align 16

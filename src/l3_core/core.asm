@@ -825,14 +825,14 @@ region text
             ret
         end
 
-    // ---- core_vmo_seal_exec_locked(arg0=vmo_idx, cpu) -> ret0=OK or ERR_BUSY ----
+    // ---- core_vmo_seal_exec_locked(arg0=vmo_idx, cpu) -> ret0=OK or ERR_BUSY/ERR_OOM ----
     // Downgrades HHDM alias of every backing page to RO+NX and runs ARM I-cache sync.
     // Caller must invoke core_tlb_shootdown_all AFTER releasing core_lock!
     align 4
     contract core_vmo_seal_exec_locked
         inputs    abi.arg0, cpu
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 320
         stack_net 0
     end
@@ -865,9 +865,19 @@ region text
                 npg = mem64[vrec + st.VmObjRec.page_count]
                 i = 0
                 while i <u npg do
+                    // Ensure PT cache has >= 2 pages in case vmm_hhdm_set_ro splits a 2 MiB HHDM huge page!
+                    a0 = 2
+                    a1 = 1
+                    invoke core_ensure_pt_pages
+                    if r0 ~= err.OK then
+                        goto .done
+                    end
                     a0 = mem64[arr + i * 8]
                     a1 = 1
                     invoke vmm.vmm_hhdm_set_ro
+                    if r0 ~= err.OK then
+                        goto .done
+                    end
                     movi @a0, typ.GROUDON_HHDM_BASE
                     t0 = mem64[arr + i * 8]
                     a0 += t0
