@@ -605,9 +605,9 @@ region text
             wr = 4
         end
         ctx.win_rad = wr as u32
-        ctx.shadow_pad = _S(ctx, 16)
-        if ctx.shadow_pad < 12 then
-            ctx.shadow_pad = 12
+        ctx.shadow_pad = _S(ctx, 18)
+        if ctx.shadow_pad < 14 then
+            ctx.shadow_pad = 14
         end
 
         if ctx.ui_scale >= 320 then
@@ -3874,6 +3874,211 @@ region text
         return -1
     end
 
+    // ---- Continuous 2D Hollow Feathered Rounded-Box Shadow (Zero Stepped Ledges, Zero Interior Overdraw!) ----
+    // xy: (wx << 32) | wy; wh: (wh << 16) | ww; rad_sp: (spread << 16) | rad; in_ma: (max_a << 24) | (inset_top << 12) | inset_x
+    function _shadow_corner_patch(ctx: *DeskCtx, p_xy0: u64, p_xy1: u64, c_xy: u64, w_box: u64, sp_r_ma: u64)
+        local x0: i32 = (p_xy0 >> 32) as u32 as i32
+        local y0: i32 = (p_xy0 & 0xFFFFFFFF) as u32 as i32
+        local x1: i32 = (p_xy1 >> 32) as u32 as i32
+        local y1: i32 = (p_xy1 & 0xFFFFFFFF) as u32 as i32
+        if x0 < ctx.surf.clip_x0 then
+            x0 = ctx.surf.clip_x0
+        end
+        if y0 < ctx.surf.clip_y0 then
+            y0 = ctx.surf.clip_y0
+        end
+        if x1 > ctx.surf.clip_x1 then
+            x1 = ctx.surf.clip_x1
+        end
+        if y1 > ctx.surf.clip_y1 then
+            y1 = ctx.surf.clip_y1
+        end
+        if x0 >= x1 then
+            return
+        end
+        if y0 >= y1 then
+            return
+        end
+        local ccx: i32 = (c_xy >> 32) as u32 as i32
+        local ccy: i32 = (c_xy & 0xFFFFFFFF) as u32 as i32
+        local wx0: i32 = (w_box & 0xFFFF) as i32
+        local wy0: i32 = ((w_box >> 16) & 0xFFFF) as i32
+        local wx1: i32 = ((w_box >> 32) & 0xFFFF) as i32
+        local wy1: i32 = ((w_box >> 48) & 0xFFFF) as i32
+        local sp: u32 = ((sp_r_ma >> 32) & 0xFFFF) as u32
+        local cr: i32 = ((sp_r_ma >> 16) & 0xFFFF) as i32
+        local max_a: u32 = (sp_r_ma & 0xFFFF) as u32
+        local sp2: u32 = sp * sp
+        if sp2 == 0 then
+            return
+        end
+        local stride: i32 = ctx.surf.stride_px as i32
+        local py: i32 = y0
+        while py < y1 do
+            local dy: i32 = py - ccy
+            if dy < 0 then
+                dy = -dy
+            end
+            local dy2: u32 = (dy * dy) as u32
+            local roff: i32 = py * stride
+            local in_wy: u32 = 0
+            if py >= wy0 then
+                if py < wy1 then
+                    in_wy = 1
+                end
+            end
+            local px: i32 = x0
+            while px < x1 do
+                local skip: u32 = 0
+                if in_wy ~= 0 then
+                    if px >= wx0 then
+                        if px < wx1 then
+                            skip = 1
+                        end
+                    end
+                end
+                if skip == 0 then
+                    local dx: i32 = px - ccx
+                    if dx < 0 then
+                        dx = -dx
+                    end
+                    local dist: i32 = (_isqrt32(((dx * dx) as u32) + dy2) as i32) - cr
+                    if dist < 0 then
+                        dist = 0
+                    end
+                    if (dist as u32) < sp then
+                        local rem: u32 = sp - (dist as u32)
+                        local a: u32 = _udiv32(max_a * rem * rem, sp2)
+                        if a > 0 then
+                            local inv: u32 = 255 - a
+                            local dp: u32 = ctx.fb_va[roff + px]
+                            local dr: u32 = (((dp >> 16) & 0xFF) * inv + 128) >> 8
+                            local dg: u32 = (((dp >> 8) & 0xFF) * inv + 128) >> 8
+                            local db: u32 = ((dp & 0xFF) * inv + 128) >> 8
+                            ctx.fb_va[roff + px] = 0xFF000000 | (dr << 16) | (dg << 8) | db
+                        end
+                    end
+                end
+                px = px + 1
+            end
+            py = py + 1
+        end
+    end
+
+    function _paint_soft_shadow(ctx: *DeskCtx, xy: u64, wh: u32, rad_sp: u32, in_ma: u32)
+        local wx: i32 = (xy >> 32) as u32 as i32
+        local wy: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local ww: i32 = (wh & 0xFFFF) as i32
+        local wh_i: i32 = (wh >> 16) as i32
+        local cr: i32 = (rad_sp & 0xFFFF) as i32
+        local sp: i32 = (rad_sp >> 16) as i32
+        local inset_x: i32 = (in_ma & 0xFFF) as i32
+        local inset_top: i32 = ((in_ma >> 12) & 0xFFF) as i32
+        local max_a: u32 = (in_ma >> 24) & 0xFF
+        if sp < 2 then
+            return
+        end
+        local bx0: i32 = wx + inset_x
+        local bx1: i32 = wx + ww - inset_x
+        local by0: i32 = wy + inset_top
+        local by1: i32 = wy + wh_i
+        if bx1 - bx0 < 4 then
+            bx0 = wx
+            bx1 = wx + ww
+        end
+        if by1 - by0 < 4 then
+            by0 = wy
+            by1 = wy + wh_i
+        end
+        local max_cr_x: i32 = (bx1 - bx0) >> 1
+        local max_cr_y: i32 = (by1 - by0) >> 1
+        if cr > max_cr_x then
+            cr = max_cr_x
+        end
+        if cr > max_cr_y then
+            cr = max_cr_y
+        end
+        local side_ext: i32 = sp - inset_x
+        if side_ext < 0 then
+            side_ext = 0
+        end
+        local top_ext: i32 = sp - inset_top
+        if top_ext < 0 then
+            top_ext = 0
+        end
+        local sp_u: u32 = sp as u32
+        local sp2: u32 = sp_u * sp_u
+
+        // 1. Straight Bottom band (1px horizontal strips with smooth quadratic falloff)
+        local span_x: i32 = (bx1 - cr) - (bx0 + cr)
+        if span_x > 0 then
+            local d: i32 = 0
+            while d < sp do
+                local rem: u32 = sp_u - (d as u32)
+                local a: u32 = _udiv32(max_a * rem * rem, sp2)
+                if a > 0 then
+                    blit.blend_straight_rect(&ctx.surf, bx0 + cr, wy + wh_i + d, span_x, 1, a << 24)
+                end
+                d = d + 1
+            end
+            // 2. Straight Top band (whisper-soft ambient halo if top_ext > 0)
+            local dt: i32 = 0
+            while dt < top_ext do
+                local ed: u32 = (dt + inset_top + 1) as u32
+                if ed < sp_u then
+                    local rem: u32 = sp_u - ed
+                    local a: u32 = _udiv32(max_a * rem * rem, sp2)
+                    if a > 0 then
+                        blit.blend_straight_rect(&ctx.surf, bx0 + cr, wy - 1 - dt, span_x, 1, a << 24)
+                    end
+                end
+                dt = dt + 1
+            end
+        end
+
+        // 3. Straight Left & Right bands (1px vertical strips)
+        local span_y: i32 = (by1 - cr) - (by0 + cr)
+        if span_y > 0 then
+            local ds: i32 = 0
+            while ds < side_ext do
+                local ed: u32 = (ds + inset_x + 1) as u32
+                if ed < sp_u then
+                    local rem: u32 = sp_u - ed
+                    local a: u32 = _udiv32(max_a * rem * rem, sp2)
+                    if a > 0 then
+                        blit.blend_straight_rect(&ctx.surf, wx - 1 - ds, by0 + cr, 1, span_y, a << 24)
+                        blit.blend_straight_rect(&ctx.surf, wx + ww + ds, by0 + cr, 1, span_y, a << 24)
+                    end
+                end
+                ds = ds + 1
+            end
+        end
+
+        // 4. Four Exact 2D Euclidean Corner Patches (silky-smooth rounded shadow corners!)
+        local sp_r_ma: u64 = ((sp_u as u64) << 32) | (((cr as u32) as u64) << 16) | (max_a as u64)
+        local cx0_u: u64 = 0
+        if wx > 0 then
+            cx0_u = (wx as u32) as u64
+        end
+        local cy0_u: u64 = 0
+        if wy > 0 then
+            cy0_u = (wy as u32) as u64
+        end
+        local cx1_u: u64 = 0
+        if wx + ww > 0 then
+            cx1_u = ((wx + ww) as u32) as u64
+        end
+        local cy1_u: u64 = 0
+        if wy + wh_i > 0 then
+            cy1_u = ((wy + wh_i) as u32) as u64
+        end
+        local w_box: u64 = cx0_u | (cy0_u << 16) | (cx1_u << 32) | (cy1_u << 48)
+        _shadow_corner_patch(ctx, _pack_xy(wx - side_ext, wy - top_ext), _pack_xy(bx0 + cr, by0 + cr), _pack_xy(bx0 + cr, by0 + cr), w_box, sp_r_ma)
+        _shadow_corner_patch(ctx, _pack_xy(bx1 - cr, wy - top_ext), _pack_xy(wx + ww + side_ext, by0 + cr), _pack_xy(bx1 - cr - 1, by0 + cr), w_box, sp_r_ma)
+        _shadow_corner_patch(ctx, _pack_xy(wx - side_ext, by1 - cr), _pack_xy(bx0 + cr, wy + wh_i + sp), _pack_xy(bx0 + cr, by1 - cr - 1), w_box, sp_r_ma)
+        _shadow_corner_patch(ctx, _pack_xy(bx1 - cr, by1 - cr), _pack_xy(wx + ww + side_ext, wy + wh_i + sp), _pack_xy(bx1 - cr - 1, by1 - cr - 1), w_box, sp_r_ma)
+    end
+
     // ---- Top Catalina Frosted Glass Menu Bar (Authentic: Global Menus Left, Monochrome Status + Clock Right) ----
     function _paint_menubar(ctx: *DeskCtx)
         _compute_menu_bar_layout(ctx)
@@ -3901,7 +4106,7 @@ region text
             if ctx.theme == THEME_DARK then
                 blit.fill_rect(&ctx.surf, 0, mb - 1, sw, 1, 0xFF0A0C10)
             else
-                blit.fill_rect(&ctx.surf, 0, mb - 1, sw, 1, 0xFFC0C4CC)
+                blit.blend_straight_rect(&ctx.surf, 0, mb - 1, sw, 1, 0x36000000)
             end
         else
             if ctx.theme == THEME_DARK then
@@ -3916,8 +4121,8 @@ region text
         local fg: u32 = 0xFF14161A
         local sub_fg: u32 = 0xFF1D1F24
         if ctx.theme == THEME_DARK then
-            fg = 0xFFF5F7FA
-            sub_fg = 0xFFE6E9F0
+            fg = 0xFFF7F8FA
+            sub_fg = 0xFFECEEF4
         end
 
         local text_h: i32 = ctx.style_gh[STYLE_SANS_UI] as i32
@@ -3936,24 +4141,50 @@ region text
             end
         end
 
-        // Menu 0: Groudon ruby gem emblem (turns crisp white when open!)
-        local gem_sz: i32 = _S(ctx, 13)
-        if gem_sz < 10 then
-            gem_sz = 10
-        end
-        local gem_x: i32 = ctx.menu_x[0] + (((ctx.menu_x[1] - ctx.menu_x[0]) - gem_sz) >> 1)
-        local gem_y: i32 = (mb - gem_sz) >> 1
-        local gem_r: u32 = _S(ctx, 3) as u32
-        if gem_r < 2 then
-            gem_r = 2
-        end
+        // Menu 0: Crisp Monochrome Groudon Crest Silhouette (NO pink square tile — authentic Catalina weight!)
+        local em_cx: i32 = ctx.menu_x[0] + ((ctx.menu_x[1] - ctx.menu_x[0]) >> 1)
+        local em_cy: i32 = (mb >> 1) + _S(ctx, 1)
+        local em_col: u32 = fg
         if ctx.open_menu == 0 then
-            blit.fill_round_rect_aa(&ctx.surf, gem_x, gem_y, _pack_wh(gem_sz, gem_sz), gem_r, 0xFFFFFFFF)
-            blit.fill_disc_aa(&ctx.surf, gem_x + (gem_sz >> 1), gem_y + (gem_sz >> 1), (_S(ctx, 3) as u32), 0xFF0063E1)
-        else
-            blit.fill_round_rect_aa(&ctx.surf, gem_x, gem_y, _pack_wh(gem_sz, gem_sz), gem_r, 0xFFE11D48)
-            blit.fill_disc_aa(&ctx.surf, gem_x + (gem_sz >> 1), gem_y + (gem_sz >> 1), (_S(ctx, 3) as u32), 0xFFFFB3C1)
+            em_col = 0xFFFFFFFF
         end
+        local em_r: i32 = _S(ctx, 6)
+        if em_r < 5 then
+            em_r = 5
+        end
+        // Sculpted monochrome leaf/crown silhouette (exact Catalina system emblem optical weight!)
+        local ey: i32 = -em_r
+        while ey <= em_r do
+            local ay: i32 = ey
+            if ay < 0 then
+                ay = -ay
+            end
+            // Smooth apple/crest half-width profile with top leaf stem & subtle bottom indent
+            local hw: i32 = _sdiv32((em_r * em_r) - _sdiv32(ay * ay * 7, 10), em_r)
+            if ey < -em_r + _S(ctx, 2) then
+                hw = _S(ctx, 2)
+            end
+            if hw > 0 then
+                local rx_l: i32 = em_cx - hw
+                local rx_w: i32 = (hw * 2) + 1
+                // Subtle right-side crescent bite notch for iconic clean silhouette
+                if ey >= -_S(ctx, 2) then
+                    if ey <= _S(ctx, 2) then
+                        local notch: i32 = _S(ctx, 2) - (ay >> 1)
+                        if notch > 0 then
+                            rx_w = rx_w - notch
+                        end
+                    end
+                end
+                if rx_w > 0 then
+                    blit.fill_rect(&ctx.surf, rx_l, em_cy + ey, rx_w, 1, em_col)
+                end
+            end
+            ey = ey + 1
+        end
+        // Crisp angled top stem accent above crest
+        blit.fill_rect(&ctx.surf, em_cx, em_cy - em_r - _S(ctx, 2), _S_min1(ctx, 2), _S(ctx, 2), em_col)
+        blit.fill_rect(&ctx.surf, em_cx + _S_min1(ctx, 1), em_cy - em_r - _S(ctx, 3), _S_min1(ctx, 2), _S_min1(ctx, 1), em_col)
 
         // Menu 1: Active App Title (IBM Plex SemiBold!)
         local app_fg: u32 = fg
@@ -3967,7 +4198,7 @@ region text
             _draw_cstr_styled(ctx, ctx.menu_x[1] + pad_x, ty, "Groudon", STYLE_SANS_BOLD, app_fg)
         end
 
-        // Menus 2..6: File, Edit, View, Window, Help
+        // Menus 2..6: Per-app Catalina menus
         local max_m: i32 = 7
         if sw < 720 then
             max_m = 6
@@ -3982,65 +4213,166 @@ region text
             mi = mi + 1
         end
 
-        // Right-side authentic Catalina status tray (NO theme/mode pills!):
-        // Far right: Notification Center glyph (3 crisp bars)
+        // Right-side authentic Catalina status tray (monochrome uniform optical weight!)
+        // 1. Far right: Notification Center glyph (3 crisp Catalina bulleted list lines)
         local n_x: i32 = sw - _S(ctx, 22)
-        local n_y: i32 = (mb - _S(ctx, 9)) >> 1
-        local lw_s: i32 = _S(ctx, 11)
-        local bh_s: i32 = _S_min1(ctx, 2)
-        blit.fill_rect(&ctx.surf, n_x, n_y, lw_s, bh_s, fg)
-        blit.fill_rect(&ctx.surf, n_x, n_y + _S(ctx, 4), lw_s, bh_s, fg)
-        blit.fill_rect(&ctx.surf, n_x, n_y + _S(ctx, 8), _S(ctx, 8), bh_s, fg)
+        local n_y: i32 = (mb - _S(ctx, 10)) >> 1
+        local dot_w: i32 = _S_min1(ctx, 2)
+        local bh_s: i32 = _S_min1(ctx, 1)
+        local gap_d: i32 = _S(ctx, 3)
+        local bar_w: i32 = _S(ctx, 9)
+        blit.fill_rect(&ctx.surf, n_x, n_y, dot_w, bh_s, fg)
+        blit.fill_rect(&ctx.surf, n_x + gap_d, n_y, bar_w, bh_s, fg)
+        blit.fill_rect(&ctx.surf, n_x, n_y + _S(ctx, 4), dot_w, bh_s, fg)
+        blit.fill_rect(&ctx.surf, n_x + gap_d, n_y + _S(ctx, 4), bar_w, bh_s, fg)
+        blit.fill_rect(&ctx.surf, n_x, n_y + _S(ctx, 8), dot_w, bh_s, fg)
+        blit.fill_rect(&ctx.surf, n_x + gap_d, n_y + _S(ctx, 8), _S(ctx, 6), bh_s, fg)
 
-        // Clock: "Mon 00:00" in crisp Catalina SemiBold!
-        local tot_m: u32 = _udiv32(ctx.uptime_sec, 60)
+        // 2. Spotlight magnifying glass icon (left of Notification Center — true hollow ring over glass!)
+        local sp_cx: i32 = n_x - _S(ctx, 18)
+        local sp_cy: i32 = (mb >> 1) - _S(ctx, 1)
+        local sp_ro: i32 = _S(ctx, 5)
+        if sp_ro < 4 then
+            sp_ro = 4
+        end
+        local sp_ri: i32 = sp_ro - _S_min1(ctx, 1)
+        local sp_ro2: i32 = sp_ro * sp_ro + sp_ro
+        local sp_ri2: i32 = sp_ri * sp_ri - sp_ri
+        local sy_i: i32 = -sp_ro
+        while sy_i <= sp_ro do
+            local sx_i: i32 = -sp_ro
+            while sx_i <= sp_ro do
+                local d2: i32 = (sx_i * sx_i) + (sy_i * sy_i)
+                if d2 <= sp_ro2 then
+                    if d2 >= sp_ri2 then
+                        blit.fill_rect(&ctx.surf, sp_cx + sx_i, sp_cy + sy_i, 1, 1, fg)
+                    end
+                end
+                sx_i = sx_i + 1
+            end
+            sy_i = sy_i + 1
+        end
+        local hd: i32 = 0
+        local hmax: i32 = _S(ctx, 4)
+        local ht: i32 = _S_min1(ctx, 2)
+        while hd < hmax do
+            blit.fill_rect(&ctx.surf, sp_cx + _S(ctx, 3) + hd, sp_cy + _S(ctx, 3) + hd, ht, ht, fg)
+            hd = hd + 1
+        end
+
+        // 3. Clock: authentic Catalina 12-hour format "Mon 10:07 AM" (live-advancing & synced with Clock.app!)
+        local tot_sec: u32 = (10 * 3600) + (7 * 60) + ctx.uptime_sec
+        local tot_m: u32 = _udiv32(tot_sec, 60)
+        local hrs24: u32 = _udiv32(tot_m, 60)
+        hrs24 = hrs24 - (_udiv32(hrs24, 24) * 24)
         local mins: u32 = tot_m - (_udiv32(tot_m, 60) * 60)
-        local secs: u32 = ctx.uptime_sec - (tot_m * 60)
-        local m10: u32 = _udiv32(mins, 10)
-        local s10: u32 = _udiv32(secs, 10)
-        local clk_buf: [10]u8
+        local is_pm: u32 = 0
+        local hrs12: u32 = hrs24
+        if hrs24 >= 12 then
+            is_pm = 1
+            if hrs24 > 12 then
+                hrs12 = hrs24 - 12
+            end
+        elseif hrs24 == 0 then
+            hrs12 = 12
+        end
+        local clk_buf: [14]u8
         clk_buf[0] = 77
         clk_buf[1] = 111
         clk_buf[2] = 110
         clk_buf[3] = 32
-        clk_buf[4] = (48 + m10) as u8
-        clk_buf[5] = (48 + (mins - (m10 * 10))) as u8
-        clk_buf[6] = 58
-        clk_buf[7] = (48 + s10) as u8
-        clk_buf[8] = (48 + (secs - (s10 * 10))) as u8
-        clk_buf[9] = 0
-        local cw_px: i32 = _measure_str_styled(ctx, &clk_buf[0], 9, STYLE_SANS_UI)
-        local clk_x: i32 = n_x - cw_px - _S(ctx, 14)
-        _draw_str_styled(ctx, clk_x, ty, &clk_buf[0], 9 | (STYLE_SANS_UI << 16), fg)
+        local ci: u32 = 4
+        if hrs12 >= 10 then
+            local h10: u32 = _udiv32(hrs12, 10)
+            clk_buf[ci] = (48 + h10) as u8
+            ci = ci + 1
+            clk_buf[ci] = (48 + (hrs12 - (h10 * 10))) as u8
+            ci = ci + 1
+        else
+            clk_buf[ci] = (48 + hrs12) as u8
+            ci = ci + 1
+        end
+        clk_buf[ci] = 58
+        ci = ci + 1
+        local m10: u32 = _udiv32(mins, 10)
+        clk_buf[ci] = (48 + m10) as u8
+        ci = ci + 1
+        clk_buf[ci] = (48 + (mins - (m10 * 10))) as u8
+        ci = ci + 1
+        clk_buf[ci] = 32
+        ci = ci + 1
+        if is_pm ~= 0 then
+            clk_buf[ci] = 80
+        else
+            clk_buf[ci] = 65
+        end
+        ci = ci + 1
+        clk_buf[ci] = 77
+        ci = ci + 1
+        clk_buf[ci] = 0
+        local cw_px: i32 = _measure_str_styled(ctx, &clk_buf[0], ci, STYLE_SANS_UI)
+        local clk_x: i32 = sp_cx - cw_px - _S(ctx, 16)
+        _draw_str_styled(ctx, clk_x, ty, &clk_buf[0], ci | (STYLE_SANS_UI << 16), fg)
 
-        // Spotlight magnifying glass icon (left of clock)
+        // 4. Battery & true curved Wi-Fi arcs (left of Clock!)
         if sw >= 720 then
-            local sp_cx: i32 = clk_x - _S(ctx, 20)
-            local sp_cy: i32 = (mb >> 1) - _S(ctx, 1)
-            local sp_r: u32 = _S(ctx, 5) as u32
-            if sp_r < 3 then
-                sp_r = 3
+            // Authentic Catalina monochrome Battery outline + 85% fill + right terminal nub
+            local bw: i32 = _S(ctx, 20)
+            local bh: i32 = _S(ctx, 10)
+            local bx: i32 = clk_x - bw - _S(ctx, 16)
+            local by: i32 = (mb - bh) >> 1
+            local bt: i32 = _S_min1(ctx, 1)
+            blit.fill_rect(&ctx.surf, bx + 1, by, bw - 2, bt, fg)
+            blit.fill_rect(&ctx.surf, bx + 1, by + bh - bt, bw - 2, bt, fg)
+            blit.fill_rect(&ctx.surf, bx, by + 1, bt, bh - 2, fg)
+            blit.fill_rect(&ctx.surf, bx + bw - bt, by + 1, bt, bh - 2, fg)
+            // Inner charge fill (85%)
+            local pad_b: i32 = bt + _S_min1(ctx, 1)
+            local fill_w: i32 = _sdiv32((bw - (pad_b * 2)) * 85, 100)
+            if fill_w > 1 then
+                blit.fill_rect(&ctx.surf, bx + pad_b, by + pad_b, fill_w, bh - (pad_b * 2), fg)
             end
-            blit.fill_disc_aa(&ctx.surf, sp_cx, sp_cy, sp_r, fg)
-            local cut_col: u32 = 0xFFEFEFF2
-            if ctx.theme == THEME_DARK then
-                cut_col = 0xFF202228
-            end
-            blit.fill_disc_aa(&ctx.surf, sp_cx, sp_cy, sp_r - _S_min1(ctx, 1) as u32, cut_col)
-            local hd: i32 = 0
-            local hmax: i32 = _S(ctx, 4)
-            while hd < hmax do
-                blit.fill_rect(&ctx.surf, sp_cx + _S(ctx, 3) + hd, sp_cy + _S(ctx, 3) + hd, _S_min1(ctx, 2), _S_min1(ctx, 2), fg)
-                hd = hd + 1
-            end
+            // Right terminal nub
+            blit.fill_rect(&ctx.surf, bx + bw + 1, by + _S(ctx, 3), _S_min1(ctx, 2), bh - _S(ctx, 6), fg)
 
-            // Wi-Fi status arcs (left of Spotlight)
-            local wf_cx: i32 = sp_cx - _S(ctx, 22)
-            local wf_by: i32 = (mb >> 1) + _S(ctx, 4)
-            blit.fill_disc_aa(&ctx.surf, wf_cx, wf_by, _S_min1(ctx, 2) as u32, fg)
-            blit.fill_rect(&ctx.surf, wf_cx - _S(ctx, 3), wf_by - _S(ctx, 4), _S(ctx, 6), _S_min1(ctx, 2), fg)
-            blit.fill_rect(&ctx.surf, wf_cx - _S(ctx, 5), wf_by - _S(ctx, 7), _S(ctx, 10), _S_min1(ctx, 2), fg)
-            blit.fill_rect(&ctx.surf, wf_cx - _S(ctx, 7), wf_by - _S(ctx, 10), _S(ctx, 14), _S_min1(ctx, 2), fg)
+            // True curved concentric Catalina Wi-Fi arcs (90-degree upward fan!)
+            local wf_cx: i32 = bx - _S(ctx, 18)
+            local wf_cy: i32 = (mb >> 1) + _S(ctx, 4)
+            blit.fill_disc_aa(&ctx.surf, wf_cx, wf_cy, _S_min1(ctx, 2) as u32, fg)
+            local r_max: i32 = _S(ctx, 11)
+            local r1: i32 = _S(ctx, 4)
+            local r2: i32 = _S(ctx, 7)
+            local r3: i32 = _S(ctx, 10)
+            local arc_t: i32 = _S_min1(ctx, 1)
+            local wy_i: i32 = -r_max
+            while wy_i < -1 do
+                local wx_lim: i32 = -wy_i
+                local wx_i: i32 = -wx_lim
+                while wx_i <= wx_lim do
+                    local rr: i32 = _isqrt32(((wx_i * wx_i) + (wy_i * wy_i)) as u32) as i32
+                    local hit_a: u32 = 0
+                    if rr >= r1 then
+                        if rr <= r1 + arc_t then
+                            hit_a = 1
+                        end
+                    end
+                    if rr >= r2 then
+                        if rr <= r2 + arc_t then
+                            hit_a = 1
+                        end
+                    end
+                    if rr >= r3 then
+                        if rr <= r3 + arc_t then
+                            hit_a = 1
+                        end
+                    end
+                    if hit_a ~= 0 then
+                        blit.fill_rect(&ctx.surf, wf_cx + wx_i, wf_cy + wy_i, 1, 1, fg)
+                    end
+                    wx_i = wx_i + 1
+                end
+                wy_i = wy_i + 1
+            end
         end
     end
 
@@ -4059,20 +4391,24 @@ region text
             mr = 4
         end
 
-        // Soft 3-layer Catalina dropdown shadow
-        blit.fill_round_rect_aa(&ctx.surf, px - _S(ctx, 6), py + _S(ctx, 4), _pack_wh(pw + _S(ctx, 12), ph + _S(ctx, 8)), mr + 3, blit.premul_rgb(0x000000, 0x10))
-        blit.fill_round_rect_aa(&ctx.surf, px - _S(ctx, 3), py + _S(ctx, 2), _pack_wh(pw + _S(ctx, 6), ph + _S(ctx, 4)), mr + 2, blit.premul_rgb(0x000000, 0x18))
-        blit.fill_round_rect_aa(&ctx.surf, px - 1, py, _pack_wh(pw + 2, ph + 1), mr + 1, blit.premul_rgb(0x000000, 0x24))
+        // Continuous soft Catalina dropdown shadow (ZERO stepped dark ledges!)
+        local m_sp: u32 = _S(ctx, 13) as u32
+        local m_ix: u32 = _S(ctx, 3) as u32
+        local m_ma: u32 = 44
+        if ctx.theme == THEME_DARK then
+            m_ma = 64
+        end
+        _paint_soft_shadow(ctx, _pack_xy(px, py), _pack_wh(pw, ph), (m_sp << 16) | mr, (m_ma << 24) | (m_sp << 12) | m_ix)
 
         local bg: u32 = 0xFFF5F5F7
-        local bdr: u32 = 0xFFB8BCC4
+        local bdr: u32 = 0xFFC4C8D0
         local fg: u32 = 0xFF1A1C20
         local sh_fg: u32 = 0xFF7A7E88
-        local sep_col: u32 = 0xFFD8DCE2
+        local sep_col: u32 = 0xFFDCDFE5
         if ctx.theme == THEME_DARK then
             bg = 0xFF282A2F
-            bdr = 0xFF42454E
-            fg = 0xFFF2F4F8
+            bdr = 0xFF454852
+            fg = 0xFFF4F6FA
             sh_fg = 0xFF8E929E
             sep_col = 0xFF3E414A
         end
@@ -4104,19 +4440,21 @@ region text
                     rfg = 0xFFFFFFFF
                     sfg = 0xFFDCEBFF
                 end
-                // Crisp Catalina checkmark (✓) in left 18px column for active radio/toggle items!
+                // Crisp delicate Catalina checkmark (✓) in left state gutter
                 if _menu_row_checked(ctx, ctx.open_menu, r) ~= 0 then
                     local ck_x: i32 = px + _S(ctx, 6)
                     local ck_y: i32 = ry + (row_h >> 1)
-                    local ck_t: i32 = _S_min1(ctx, 2)
+                    local ck_t: i32 = _S_min1(ctx, 1)
                     local k: i32 = 0
-                    while k < _S(ctx, 3) do
-                        blit.fill_rect(&ctx.surf, ck_x + k, ck_y + k, ck_t, ck_t, rfg)
+                    local k1_n: i32 = _S(ctx, 3)
+                    while k <= k1_n do
+                        blit.fill_rect(&ctx.surf, ck_x + k, ck_y + k, ck_t, ck_t + 1, rfg)
                         k = k + 1
                     end
                     local k2: i32 = 0
-                    while k2 < _S(ctx, 6) do
-                        blit.fill_rect(&ctx.surf, ck_x + _S(ctx, 2) + k2, ck_y + _S(ctx, 2) - k2, ck_t, ck_t, rfg)
+                    local k2_n: i32 = _S(ctx, 6)
+                    while k2 <= k2_n do
+                        blit.fill_rect(&ctx.surf, ck_x + k1_n + k2, ck_y + k1_n - k2, ck_t, ck_t + 1, rfg)
                         k2 = k2 + 1
                     end
                 end
@@ -5146,23 +5484,32 @@ region text
             ti = ti + 1
         end
 
-        // Hands synchronized 1:1 with menu bar time (00:MM:SS)!
-        local tot_m: u32 = _udiv32(ctx.uptime_sec, 60)
+        // Hands synchronized 1:1 with menu bar time (10:07:xx AM + uptime_sec)!
+        local tot_sec: u32 = (10 * 3600) + (7 * 60) + ctx.uptime_sec
+        local tot_m: u32 = _udiv32(tot_sec, 60)
+        local hrs24: u32 = _udiv32(tot_m, 60)
+        hrs24 = hrs24 - (_udiv32(hrs24, 24) * 24)
         local mins: u32 = tot_m - (_udiv32(tot_m, 60) * 60)
-        local secs: u32 = ctx.uptime_sec - (tot_m * 60)
+        local secs: u32 = tot_sec - (tot_m * 60)
         local h_len: i32 = _S(ctx, 26)
         local m_len: i32 = _S(ctx, 39)
         local s_len: i32 = _S(ctx, 44)
 
-        // Hour hand at 12 (00:xx), minute hand tracks minutes, orange second hand tracks seconds!
-        local h_idx: u32 = _udiv32(tot_m, 60)
-        h_idx = h_idx - (_udiv32(h_idx, 12) * 12)
+        // Hour hand, minute hand, and orange sweeping second hand!
+        local h_idx: u32 = hrs24 - (_udiv32(hrs24, 12) * 12)
         _draw_clock_hand(ctx, _pack_xy(mid_x, mid_y), _pack_xy(_sdiv32(sx12[h_idx] * h_len, 100), _sdiv32(sy12[h_idx] * h_len, 100)), _pack_wh(20, _S_min1(ctx, 4)), hand_col)
-        local m_idx: u32 = _udiv32(mins, 5)
-        if m_idx >= 12 then
-            m_idx = 0
+        local m_sec: u32 = _udiv32(mins, 5)
+        local m_rem: i32 = (mins - (m_sec * 5)) as i32
+        if m_sec >= 12 then
+            m_sec = 0
         end
-        _draw_clock_hand(ctx, _pack_xy(mid_x, mid_y), _pack_xy(_sdiv32(sx12[m_idx] * m_len, 100), _sdiv32(sy12[m_idx] * m_len, 100)), _pack_wh(28, _S_min1(ctx, 3)), hand_col)
+        local m_nxt: u32 = m_sec + 1
+        if m_nxt >= 12 then
+            m_nxt = 0
+        end
+        local m_vx: i32 = ((sx12[m_sec] * (5 - m_rem)) + (sx12[m_nxt] * m_rem))
+        local m_vy: i32 = ((sy12[m_sec] * (5 - m_rem)) + (sy12[m_nxt] * m_rem))
+        _draw_clock_hand(ctx, _pack_xy(mid_x, mid_y), _pack_xy(_sdiv32(m_vx * m_len, 500), _sdiv32(m_vy * m_len, 500)), _pack_wh(28, _S_min1(ctx, 3)), hand_col)
 
         // Classic macOS orange (#FF9500) sweeping second hand (interpolated smoothly between 12 sectors!)
         local s_sec: u32 = _udiv32(secs, 5)
@@ -5179,21 +5526,56 @@ region text
         _draw_clock_hand(ctx, _pack_xy(mid_x, mid_y), _pack_xy(_sdiv32(s_vx * s_len, 500), _sdiv32(s_vy * s_len, 500)), _pack_wh(32, _S_min1(ctx, 2)), 0xFFFF9500)
         blit.fill_disc_aa(&ctx.surf, mid_x, mid_y, (_S(ctx, 4) as u32), 0xFFFF9500)
 
-        // Centered Digital Time + Uptime caption below dial
+        // Centered Digital Time (12h AM/PM synced with Menu Bar!)
+        local is_pm: u32 = 0
+        local hrs12: u32 = hrs24
+        if hrs24 >= 12 then
+            is_pm = 1
+            if hrs24 > 12 then
+                hrs12 = hrs24 - 12
+            end
+        elseif hrs24 == 0 then
+            hrs12 = 12
+        end
+        local h10: u32 = _udiv32(hrs12, 10)
         local m10: u32 = _udiv32(mins, 10)
         local s10: u32 = _udiv32(secs, 10)
-        local dbuf: [9]u8
-        dbuf[0] = 48
-        dbuf[1] = 48
-        dbuf[2] = 58
-        dbuf[3] = (48 + m10) as u8
-        dbuf[4] = (48 + (mins - (m10 * 10))) as u8
-        dbuf[5] = 58
-        dbuf[6] = (48 + s10) as u8
-        dbuf[7] = (48 + (secs - (s10 * 10))) as u8
-        dbuf[8] = 0
-        local dw_px: i32 = _measure_str_styled(ctx, &dbuf[0], 8, STYLE_MONO)
-        _draw_str_styled(ctx, mid_x - (dw_px >> 1), cy + _S(ctx, 148), &dbuf[0], 8 | (STYLE_MONO << 16), fg)
+        local dbuf: [12]u8
+        local di: u32 = 0
+        if hrs12 >= 10 then
+            dbuf[di] = (48 + h10) as u8
+            di = di + 1
+            dbuf[di] = (48 + (hrs12 - (h10 * 10))) as u8
+            di = di + 1
+        else
+            dbuf[di] = (48 + hrs12) as u8
+            di = di + 1
+        end
+        dbuf[di] = 58
+        di = di + 1
+        dbuf[di] = (48 + m10) as u8
+        di = di + 1
+        dbuf[di] = (48 + (mins - (m10 * 10))) as u8
+        di = di + 1
+        dbuf[di] = 58
+        di = di + 1
+        dbuf[di] = (48 + s10) as u8
+        di = di + 1
+        dbuf[di] = (48 + (secs - (s10 * 10))) as u8
+        di = di + 1
+        dbuf[di] = 32
+        di = di + 1
+        if is_pm ~= 0 then
+            dbuf[di] = 80
+        else
+            dbuf[di] = 65
+        end
+        di = di + 1
+        dbuf[di] = 77
+        di = di + 1
+        dbuf[di] = 0
+        local dw_px: i32 = _measure_str_styled(ctx, &dbuf[0], di, STYLE_MONO)
+        _draw_str_styled(ctx, mid_x - (dw_px >> 1), cy + _S(ctx, 148), &dbuf[0], di | (STYLE_MONO << 16), fg)
         local cap: *const u8 = "Local Time - Catalina"
         local cw_c: i32 = _measure_cstr_styled(ctx, cap, STYLE_SANS_SMALL)
         _draw_cstr_styled(ctx, mid_x - (cw_c >> 1), cy + _S(ctx, 172), cap, STYLE_SANS_SMALL, sec)
@@ -6228,69 +6610,53 @@ region text
         end
         if fully_inside == 0 then
             if is_focus ~= 0 then
-                local s3: i32 = _S(ctx, 10)
-                local s2: i32 = _S(ctx, 6)
-                local s1: i32 = _S(ctx, 3)
-                local b3: i32 = _S(ctx, 14)
-                local b2: i32 = _S(ctx, 9)
-                local b1: i32 = _S(ctx, 4)
-                local top_o: i32 = w.y + _S(ctx, 4)
-                local side_h: i32 = w.h - _S(ctx, 4)
-                // Left outer shadow bands
-                blit.blend_straight_rect(&ctx.surf, w.x - s3, top_o + 4, s3 - s2, side_h, 0x0E000000)
-                blit.blend_straight_rect(&ctx.surf, w.x - s2, top_o + 2, s2 - s1, side_h + 2, 0x1A000000)
-                blit.blend_straight_rect(&ctx.surf, w.x - s1, top_o, s1, side_h + 4, 0x2A000000)
-                // Right outer shadow bands
-                blit.blend_straight_rect(&ctx.surf, w.x + w.w, top_o, s1, side_h + 4, 0x2A000000)
-                blit.blend_straight_rect(&ctx.surf, w.x + w.w + s1, top_o + 2, s2 - s1, side_h + 2, 0x1A000000)
-                blit.blend_straight_rect(&ctx.surf, w.x + w.w + s2, top_o + 4, s3 - s2, side_h, 0x0E000000)
-                // Bottom outer shadow bands
-                blit.blend_straight_rect(&ctx.surf, w.x - s1, w.y + w.h, w.w + (s1 * 2), b1, 0x34000000)
-                blit.blend_straight_rect(&ctx.surf, w.x - s2, w.y + w.h + b1, w.w + (s2 * 2), b2 - b1, 0x1E000000)
-                blit.blend_straight_rect(&ctx.surf, w.x - s3, w.y + w.h + b2, w.w + (s3 * 2), b3 - b2, 0x0E000000)
+                local w_sp: u32 = _S(ctx, 17) as u32
+                local w_ix: u32 = _S(ctx, 4) as u32
+                local w_it: u32 = _S(ctx, 13) as u32
+                local w_ma: u32 = 54
+                if ctx.theme == THEME_DARK then
+                    w_ma = 76
+                end
+                _paint_soft_shadow(ctx, _pack_xy(w.x, w.y), _pack_wh(w.w, w.h), (w_sp << 16) | wr, (w_ma << 24) | (w_it << 12) | w_ix)
             else
-                local u2: i32 = _S(ctx, 5)
-                local u1: i32 = _S(ctx, 2)
-                local ub2: i32 = _S(ctx, 7)
-                local ub1: i32 = _S(ctx, 3)
-                local top_u: i32 = w.y + _S(ctx, 3)
-                local sh_u: i32 = w.h - _S(ctx, 3)
-                blit.blend_straight_rect(&ctx.surf, w.x - u2, top_u + 2, u2 - u1, sh_u, 0x0D000000)
-                blit.blend_straight_rect(&ctx.surf, w.x - u1, top_u, u1, sh_u + 2, 0x1C000000)
-                blit.blend_straight_rect(&ctx.surf, w.x + w.w, top_u, u1, sh_u + 2, 0x1C000000)
-                blit.blend_straight_rect(&ctx.surf, w.x + w.w + u1, top_u + 2, u2 - u1, sh_u, 0x0D000000)
-                blit.blend_straight_rect(&ctx.surf, w.x - u1, w.y + w.h, w.w + (u1 * 2), ub1, 0x20000000)
-                blit.blend_straight_rect(&ctx.surf, w.x - u2, w.y + w.h + ub1, w.w + (u2 * 2), ub2 - ub1, 0x0E000000)
+                local u_sp: u32 = _S(ctx, 9) as u32
+                local u_ix: u32 = _S(ctx, 2) as u32
+                local u_it: u32 = _S(ctx, 7) as u32
+                local u_ma: u32 = 28
+                if ctx.theme == THEME_DARK then
+                    u_ma = 42
+                end
+                _paint_soft_shadow(ctx, _pack_xy(w.x, w.y), _pack_wh(w.w, w.h), (u_sp << 16) | wr, (u_ma << 24) | (u_it << 12) | u_ix)
             end
         end
 
         // 2. Zero-Overdraw Catalina Chrome (ONLY borders + titlebar; NEVER double-fills window body!)
-        local border_col: u32 = 0xFFB4B9C2
-        local tb_top: u32 = 0xFFF3F4F6
+        local border_col: u32 = 0xFFB8BCC4
+        local tb_top: u32 = 0xFFF2F3F5
         local tb_bot: u32 = 0xFFDCDFE4
         local tb_line: u32 = 0xFFC2C6CE
-        local title_col: u32 = 0xFF282A2E
-        local top_hi: u32 = 0x55FFFFFF
+        local title_col: u32 = 0xFF26282E
+        local top_hi: u32 = 0x60FFFFFF
         if ctx.theme == THEME_DARK then
-            border_col = 0xFF101216
-            top_hi = 0x24FFFFFF
+            border_col = 0xFF0A0B0E
+            top_hi = 0x2EFFFFFF
             if is_focus ~= 0 then
                 tb_top = 0xFF3E4046
-                tb_bot = 0xFF303237
+                tb_bot = 0xFF313338
                 tb_line = 0xFF1A1B20
-                title_col = 0xFFECEEF4
+                title_col = 0xFFF0F2F6
             else
-                tb_top = 0xFF2D2E33
-                tb_bot = 0xFF292A2E
+                tb_top = 0xFF2C2D32
+                tb_bot = 0xFF28292D
                 tb_line = 0xFF1A1B20
-                title_col = 0xFF888A94
+                title_col = 0xFF747882
             end
         else
             if is_focus == 0 then
                 tb_top = 0xFFF6F7F8
                 tb_bot = 0xFFEEEFF2
                 tb_line = 0xFFD4D6DC
-                title_col = 0xFF9498A0
+                title_col = 0xFF969AA4
             end
         end
 
@@ -6427,6 +6793,28 @@ region text
                         _eval_draw_list(ctx, w, win_idx)
                     end
                 end
+                // Iconic macOS Catalina Dark Mode 1px inner light-gray hairline border!
+                if ctx.theme == THEME_DARK then
+                    local in_hi: u32 = 0x26FFFFFF
+                    if is_focus ~= 0 then
+                        in_hi = 0x32FFFFFF
+                    end
+                    blit.blend_straight_rect(&ctx.surf, w.x + 1, w.y + th, 1, w.h - th - 1, in_hi)
+                    blit.blend_straight_rect(&ctx.surf, w.x + w.w - 2, w.y + th, 1, w.h - th - 1, in_hi)
+                    blit.blend_straight_rect(&ctx.surf, w.x + 2, w.y + w.h - 2, w.w - 4, 1, in_hi)
+                end
+            end
+        end
+        // Dark Mode 1px inner light hairline on left & right of titlebar too
+        if ctx.theme == THEME_DARK then
+            if ry0 < w.y + th then
+                local in_hi_t: u32 = 0x26FFFFFF
+                if is_focus ~= 0 then
+                    in_hi_t = 0x32FFFFFF
+                end
+                blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
+                blit.blend_straight_rect(&ctx.surf, w.x + 1, w.y + (wr as i32), 1, th - (wr as i32), in_hi_t)
+                blit.blend_straight_rect(&ctx.surf, w.x + w.w - 2, w.y + (wr as i32), 1, th - (wr as i32), in_hi_t)
             end
         end
     end
