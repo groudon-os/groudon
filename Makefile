@@ -518,10 +518,12 @@ GUI_CPU_FLAGS := -cpu qemu64,+smep,+smap,+nx
 else
 GUI_CPU_FLAGS := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-accel kvm -cpu host" || echo "-cpu qemu64,+smep,+smap,+nx")
 endif
+GUI_DISPLAY ?= $(shell $(QEMU_X64) -display help 2>/dev/null | grep -qx gtk && echo "-display gtk,zoom-to-fit=off,show-menubar=off")
 
 run-gui: direct initrd $(DISK_IMG_X64)
 	@$(PYTHON) tools/ci/host_env.py --check-gui
-	$(QEMU_X64) -M q35 $(GUI_CPU_FLAGS) -smp 4 -m 256M -vga none \
+	$(QEMU_X64) -name "Groudon OS" -M q35 $(GUI_CPU_FLAGS) -smp 4 -m 256M -vga none \
+		$(GUI_DISPLAY) \
 		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
 		-drive if=none,id=gfs0,format=raw,file=$(DISK_IMG_X64),cache=writeback \
 		-device virtio-blk-pci,drive=gfs0,disable-legacy=on \
