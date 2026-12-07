@@ -206,8 +206,10 @@ def _qemu_query(cmd_prefix: list[str], flag: str) -> tuple[str, str | None]:
             timeout=5.0,
         )
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        if proc.returncode != 0 and not out.strip():
-            return "", f"{cmd_prefix[0]} {flag} help exited {proc.returncode}"
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            msg = detail[0] if detail else f"exited {proc.returncode}"
+            return out, f"{cmd_prefix[0]} {flag} help failed ({proc.returncode}): {msg}"
         return out, None
     except Exception as exc:
         return "", str(exc)
@@ -285,10 +287,23 @@ def _install_hint(kind: str) -> str:
     )
 
 
-def check_gui_prereqs(arch: str | None = None) -> int:
+def _requested_display_backend(gui_display: str | None) -> str | None:
+    if not gui_display:
+        return None
+    toks = shlex.split(gui_display)
+    for idx, tok in enumerate(toks):
+        if tok == "-display" and idx + 1 < len(toks):
+            return toks[idx + 1].split(",", 1)[0].strip()
+        if tok.startswith("-display="):
+            return tok.split("=", 1)[1].split(",", 1)[0].strip()
+    return None
+
+
+def check_gui_prereqs(arch: str | None = None, gui_display: str | None = None) -> int:
     target = normalize_arch(arch) or default_guest_arch()
     caps = probe_qemu_caps(target)
     binary = "qemu-system-aarch64" if target == "aarch64" else "qemu-system-x86_64"
+    requested = _requested_display_backend(gui_display if gui_display is not None else os.environ.get("GUI_DISPLAY"))
     problems: list[str] = []
     if not caps["exe"]:
         problems.append(f"{binary} not found on PATH {_install_hint('gui')}")
@@ -299,7 +314,15 @@ def check_gui_prereqs(arch: str | None = None) -> int:
             problems.append(
                 f"{binary} is missing VirtIO-GPU PCI device (`virtio-gpu-pci`) {_install_hint('gpu')}"
             )
-        if not caps["local_gui_displays"]:
+        if requested:
+            all_displays = list(caps["gui_displays"]) + ["none", "curses"]
+            if requested not in all_displays:
+                found = ", ".join(caps["gui_displays"]) if caps["gui_displays"] else "none"
+                problems.append(
+                    f"{binary} does not support requested GUI_DISPLAY backend `{requested}` "
+                    f"(available GUI backends: {found}) {_install_hint('gui')}"
+                )
+        elif not caps["local_gui_displays"]:
             found = ", ".join(caps["gui_displays"]) if caps["gui_displays"] else "none"
             problems.append(
                 f"{binary} has no local GUI display backend (cocoa/gtk/sdl; found: {found}) "
@@ -339,7 +362,12 @@ def run_doctor() -> int:
 
     for arch, label in (("x86_64", "QEMU_X64"), ("aarch64", "QEMU_ARM64")):
         caps = probe_qemu_caps(arch)
-        if caps["exe"]:
+        if caps["exe"] and caps["probe_error"]:
+            sev = "FAIL" if arch == target else "WARN"
+            print(f"  [{sev:4s}] {label:15s} = {caps['exe']} (probe failed: {caps['probe_error']})")
+            if arch == target:
+                ok = False
+        elif caps["exe"]:
             gui_list = ", ".join(caps["gui_displays"]) if caps["gui_displays"] else "none"
             gpu_ok = bool(caps["has_virtio_gpu_pci"])
             accel = caps["accel_usable"]
@@ -354,6 +382,8 @@ def run_doctor() -> int:
         elif arch == target:
             print(f"  [FAIL] {label:15s} = not found {_install_hint('gui')}")
             ok = False
+        elif arch == "x86_64":
+            print(f"  [WARN] {label:15s} = not found (required for x86_64 milestone tests) {_install_hint('gui')}")
         else:
             print(f"  [INFO] {label:15s} = not installed ({arch} runtime tests skipped)")
 
@@ -385,9 +415,10 @@ def main() -> int:
     ap.add_argument("--doctor", action="store_true", help="Print full host environment report")
     ap.add_argument("--check-gui", action="store_true", help="Verify QEMU GUI + VirtIO-GPU prereqs")
     ap.add_argument("--arch", default=None, help="Target guest arch for --check-gui (auto|x86_64|aarch64)")
+    ap.add_argument("--display", default=None, help="Override GUI_DISPLAY string to validate")
     args = ap.parse_args()
     if args.check_gui:
-        return check_gui_prereqs(args.arch)
+        return check_gui_prereqs(args.arch, args.display)
     return run_doctor()
 
 
