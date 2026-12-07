@@ -3333,7 +3333,7 @@ end
     contract dev_sys_port_submit_batch
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.volatile_gp, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 1408
         stack_net 0
     end
@@ -6803,7 +6803,7 @@ end
     contract dev_sys_fs_tx_commit
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.volatile_gp, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 576
         stack_net 0
     end
@@ -8031,7 +8031,7 @@ end
     contract disp_submit_present
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0
-        clobbers  abi.volatile_gp, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 512
         stack_net 0
     end
@@ -8605,13 +8605,7 @@ end
                         if hid == 0x39 then             // CapsLock first press toggles MOD_CAPS!
                             addr @a0, in_mod_bits
                             t1:32 = mem32[a0]
-                            a2 = t1
-                            a2 &= 0x100
-                            if a2 ~= 0 then
-                                t1 -= 0x100
-                            else
-                                t1 += 0x100
-                            end
+                            t1 ^= 0x100
                             mem32[a0] = t1:32
                             invoke input_recompute_mods_locked
                         end
@@ -9181,7 +9175,7 @@ end
     contract net_submit_op
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0
-        clobbers  abi.volatile_gp, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 448
         stack_net 0
     end

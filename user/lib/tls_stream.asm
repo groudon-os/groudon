@@ -14,6 +14,7 @@ import "std/crypto/aes_gcm.asm" as aes
 import "std/crypto/chacha20_poly1305.asm" as cc
 import "std/crypto/x25519.asm" as x25519
 import "std/crypto/p256.asm" as p256
+import "std/crypto/p384.asm" as p384
 import "std/crypto/ed25519.asm" as ed25519
 import "std/crypto/rsa_verify.asm" as rsa
 import "std/crypto/x509.asm" as x509
@@ -95,12 +96,12 @@ struct TlsStream, layout=c
     root_ptrs:   u64[16]                // +216   128 B
     root_lens:   u64[16]                // +344   128 B
     host_buf:    u8[256]                // +472   256 B
-    conn:        tls.Tls13Conn          // +728   31872 B -> +32600
-    rx_buf:      u8[16648]              // +32600 16648 B -> +49248
-    tx_buf:      u8[20480]              // +49248 20480 B -> +69728
-    plain_buf:   u8[16640]              // +69728 16640 B -> +86368
+    conn:        tls.Tls13Conn          // +728   33920 B -> +34648 (4 KiB leaf DER + P-384/SHA-384!)
+    rx_buf:      u8[16648]              // +34648 16648 B -> +51296
+    tx_buf:      u8[20480]              // +51296 20480 B -> +71776
+    plain_buf:   u8[16640]              // +71776 16640 B -> +88416
 end
-assert TlsStream.SIZE == 86368
+assert TlsStream.SIZE == 88416
 assert TlsStream.cfg == 0
 assert TlsStream.io == 64
 assert TlsStream.root_count == 112
@@ -118,9 +119,9 @@ assert TlsStream.root_ptrs == 216
 assert TlsStream.root_lens == 344
 assert TlsStream.host_buf == 472
 assert TlsStream.conn == 728
-assert TlsStream.rx_buf == 32600
-assert TlsStream.tx_buf == 49248
-assert TlsStream.plain_buf == 69728
+assert TlsStream.rx_buf == TlsStream.conn + tls.Tls13Conn.SIZE
+assert TlsStream.tx_buf == TlsStream.rx_buf + 16648
+assert TlsStream.plain_buf == TlsStream.tx_buf + 20480
 
 // ============================================================================
 // Contracts & Hydro Typed Signatures
@@ -295,6 +296,7 @@ region rodata, align=16
     emit sha512.rodata
     emit aes.rodata
     emit p256.rodata
+    emit p384.rodata
     emit ed25519.rodata
     emit rsa.rodata
     emit x509.rodata
@@ -1190,6 +1192,7 @@ tls_stream_get_err:
     emit cc.text
     emit x25519.text
     emit p256.text
+    emit p384.text
     emit ed25519.text
     emit rsa.text
     emit x509.text

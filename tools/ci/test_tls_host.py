@@ -258,12 +258,40 @@ def generate_test_pki(pki_dir: Path) -> dict[str, Path]:
         raise AssertionError(f"Generated test_roots.asm failed contract check:\n{res.stdout}")
     print("PASS: P-256 PKI generated & tools/mkroots.py --pem dual-arch check passed")
 
+    # P-384 / SHA-384 root + leaf PKI (verifies upstream sharkkhq/kyogre#58 P-384 + SHA-384 support!)
+    p384_root_key = pki_dir / "p384_root.key"
+    p384_root_pem = pki_dir / "p384_root.pem"
+    p384_root_der = pki_dir / "p384_root.der"
+    p384_leaf_key = pki_dir / "p384_leaf.key"
+    p384_leaf_csr = pki_dir / "p384_leaf.csr"
+    p384_leaf_pem = pki_dir / "p384_leaf.pem"
+    run_cmd(["openssl", "ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", str(p384_root_key)])
+    run_cmd([
+        "openssl", "req", "-x509", "-new", "-sha384", "-days", "365",
+        "-key", str(p384_root_key), "-subj", "/CN=Groudon P384 Root CA",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-out", str(p384_root_pem),
+    ])
+    run_cmd(["openssl", "x509", "-in", str(p384_root_pem), "-outform", "DER", "-out", str(p384_root_der)])
+    run_cmd(["openssl", "ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", str(p384_leaf_key)])
+    run_cmd(["openssl", "req", "-new", "-sha384", "-key", str(p384_leaf_key), "-subj", "/CN=groudon.test", "-out", str(p384_leaf_csr)])
+    run_cmd([
+        "openssl", "x509", "-req", "-in", str(p384_leaf_csr),
+        "-CA", str(p384_root_pem), "-CAkey", str(p384_root_key), "-CAcreateserial",
+        "-days", "180", "-sha384", "-extfile", str(ext_leaf),
+        "-out", str(p384_leaf_pem),
+    ])
+
     return {
         "root_pem": root_pem,
         "root_der": root_der,
         "bad_der": bad_der,
         "leaf_pem": leaf_pem,
         "leaf_key": leaf_key,
+        "p384_root_der": p384_root_der,
+        "p384_leaf_pem": p384_leaf_pem,
+        "p384_leaf_key": p384_leaf_key,
     }
 
 
@@ -511,9 +539,23 @@ def main() -> int:
             raise srv.server_exc
         if res.returncode == 0 or len(res.stdout) != 0:
             raise AssertionError(f"Test 5 DID NOT FAIL CLOSED! rc={res.returncode}, stdout={res.stdout!r}")
-        print(f"PASS [5/5]: Tampered TLS 1.3 ciphertext rejected by AEAD (rc={res.returncode}, 0 plaintext bytes)")
+        print(f"PASS [5/6]: Tampered TLS 1.3 ciphertext rejected by AEAD (rc={res.returncode}, 0 plaintext bytes)")
 
-    print("\n[TLS-HOST-SUITE] ALL CHECKS & 5/5 LIVE TLS 1.3 TESTS PASSED!")
+        # ---- Test 6: Valid TLS 1.3 P-384 / SHA-384 handshake (sharkkhq/kyogre#58) ----
+        print("=== [6/6] Valid TLS 1.3 P-384 / SHA-384 Handshake + Chunked SSE ===")
+        srv = OneShotTls13Server(pki["p384_leaf_pem"], pki["p384_leaf_key"], SSE_HTTP_RESPONSE, frag_size=11)
+        srv.start()
+        res = run_client(bin_path, srv.port, "groudon.test", pki["p384_root_der"], valid_now, "/sse")
+        srv.join()
+        if srv.server_exc:
+            raise srv.server_exc
+        if res.returncode != 0 or res.stdout != SSE_HTTP_RESPONSE:
+            raise AssertionError(
+                f"Test 6 (P-384/SHA-384) failed: rc={res.returncode}, stdout={res.stdout!r}, stderr={res.stderr!r}"
+            )
+        print(f"PASS [6/6]: P-384 / SHA-384 TLS 1.3 + {len(res.stdout)}-byte SSE verified!")
+
+    print("\n[TLS-HOST-SUITE] ALL CHECKS & 6/6 LIVE TLS 1.3 TESTS PASSED!")
     return 0
 
 
