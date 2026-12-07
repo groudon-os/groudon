@@ -29,12 +29,19 @@ BLOCK_CQ_MEDIA               = 1 << 0
 GFS_SUPER_MAGIC              = 0x47524f5544465331 // "GROUDFS1"
 GFS_ROOT_MAGIC               = 0x474653524f4f5431 // "GFSROOT1"
 GFS_ALLOC_MAGIC              = 0x474653414c4f4331 // "GFSALOC1"
+GFS_INDIR_MAGIC              = 0x474653494e445231 // "GFSINDR1"
 GFS_VERSION_1                = 1
+GFS_VERSION_2                = 2
 GFS_BLOCK_SIZE               = 4096
+GFS_MAX_INDIR_BLKS           = 504
+GFS_FILE_VMO_MAX_PAGES       = 64               // 256 KiB per file VMO snapshot
 GFS_F_RDONLY                 = 1 << 0
 GFS_F_CLEAN                  = 1 << 1
 GFS_INO_DIR                  = 1
 GFS_INO_FILE                 = 2
+GFS_INOF_INDIRECT            = 1 << 0           // ext_block points to 4 KiB GfsIndirectBlock
+GFS_INOF_IMMUTABLE           = 1 << 1           // read-only / non-modifiable inode or dir
+FS_TX_F_NO_TRUNC             = 1 << 0           // WRITE_EXTENT keeps max(old_size, off+len)
 FS_TX_OP_CREATE_FILE         = 1
 FS_TX_OP_CREATE_DIR          = 2
 FS_TX_OP_WRITE_EXTENT        = 3
@@ -97,6 +104,17 @@ struct GfsSuperblock, layout=c
     pad:            u8[48]                  // +0x50
 end
 assert GfsSuperblock.SIZE == 128
+
+struct GfsIndirectBlock, layout=c
+    magic:          u64                     // +0x00 GFS_INDIR_MAGIC ("GFSINDR1")
+    generation:     u64                     // +0x08 tx generation when written
+    block_count:    u32                     // +0x10 ceil(size_bytes / 4096), 1..504
+    crc32c:         u32                     // +0x14 CRC32C over entire 4096B with crc32c=0
+    ino:            u32                     // +0x18 owning inode number (anti-misdirection!)
+    pad:            u8[36]                  // +0x1C reserved zero
+    blocks:         u64[504]                // +0x40 data block LBAs (0 = sparse zero page)
+end
+assert GfsIndirectBlock.SIZE == 4096
 
 struct FsTxOp, layout=c
     opcode:      u32                        // +0x00 FS_TX_OP_*
