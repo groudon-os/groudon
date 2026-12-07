@@ -75,6 +75,9 @@ const APP_CLOCK: u32 = 3
 const APP_NOTES: u32 = 4
 const APP_EXTERNAL: u32 = 5
 const APP_ICONS: u32 = 6
+const APP_PREFS: u32 = 7
+const APP_EDITOR: u32 = 8
+const LEDGER_BUF_CAP: u32 = 3840
 
 const DRAG_NONE: u32 = 0
 const DRAG_MOVE: u32 = 1
@@ -316,6 +319,15 @@ struct DeskCtx
     atlas_adv:       [480]u8
     ic_key:          [64]u32
     ic_age:          [64]u32
+    // Wave 6D: Live TOML Icon Ledger (icons.toml) + System Preferences + Built-in Editor
+    ledger_buf:      *u8
+    ledger_len:      u32
+    ledger_dirty:    u32
+    ledger_save_req: u32
+    ledger_status:   u32
+    ed_cur:          u32
+    ed_scroll:       u32
+    role_map:        [33]u32
 end
 
 region text
@@ -1977,12 +1989,444 @@ region text
         end
     end
 
-    function _blit_dock_icon(ctx: *DeskCtx, dx: i32, dy: i32, icon_id: u32)
-        _blit_icon_id(ctx, dx, dy, icon_id, ctx.dock_icon)
+    function _resolve_role_icon(ctx: *DeskCtx, role_id: u32): u32
+        if role_id < 33 then
+            local mapped: u32 = ctx.role_map[role_id]
+            if mapped ~= 0 then
+                return mapped
+            end
+        end
+        return role_id
     end
 
-    function _blit_small_icon(ctx: *DeskCtx, dx: i32, dy: i32, icon_id: u32)
-        _blit_icon_id(ctx, dx, dy, icon_id, ctx.small_icon)
+    function _blit_role_icon(ctx: *DeskCtx, dx: i32, dy: i32, role_id: u32, size_px: i32)
+        local real_id: u32 = _resolve_role_icon(ctx, role_id)
+        _blit_icon_id(ctx, dx, dy, real_id, size_px)
+    end
+
+    function _blit_dock_icon(ctx: *DeskCtx, dx: i32, dy: i32, role_id: u32)
+        _blit_role_icon(ctx, dx, dy, role_id, ctx.dock_icon)
+    end
+
+    function _blit_small_icon(ctx: *DeskCtx, dx: i32, dy: i32, role_id: u32)
+        _blit_role_icon(ctx, dx, dy, role_id, ctx.small_icon)
+    end
+
+    // ---- Wave 6D: Live TOML Icon Ledger (`icons.toml`) Parser, Serializer & Zero-Flash Updater ----
+    function _tolower_ascii(ch: u8): u8
+        if ch >= 65 then
+            if ch <= 90 then
+                return ch + 32
+            end
+        end
+        return ch
+    end
+
+    function _streq_ci(a: *const u8, a_len: u32, b: *const u8): u32
+        local i: u32 = 0
+        while i < a_len do
+            local cb: u8 = b[i]
+            if cb == 0 then
+                return 0
+            end
+            if _tolower_ascii(a[i]) ~= _tolower_ascii(cb) then
+                return 0
+            end
+            i = i + 1
+        end
+        if b[i] ~= 0 then
+            return 0
+        end
+        return 1
+    end
+
+    function _gvp_find_id_by_name(ctx: *DeskCtx, nm: *const u8, nm_len: u32): u32
+        if ctx.has_icons == 0 then
+            return 0xFFFFFFFF
+        end
+        if nm_len == 0 then
+            return 0xFFFFFFFF
+        end
+        local i: u32 = 1
+        while i < ctx.gvp_num_ids do
+            local s: *const u8 = _gvp_icon_name(ctx, i)
+            if _streq_ci(nm, nm_len, s) ~= 0 then
+                return i
+            end
+            i = i + 1
+        end
+        return 0xFFFFFFFF
+    end
+
+    function _role_name_to_id(k: *const u8, klen: u32): u32
+        if _streq_ci(k, klen, "terminal") ~= 0 then
+            return ICON_ID_TERMINAL
+        elseif _streq_ci(k, klen, "files") ~= 0 then
+            return ICON_ID_FILES
+        elseif _streq_ci(k, klen, "info") ~= 0 then
+            return ICON_ID_INFO
+        elseif _streq_ci(k, klen, "clock") ~= 0 then
+            return ICON_ID_CLOCK
+        elseif _streq_ci(k, klen, "notes") ~= 0 then
+            return ICON_ID_NOTES
+        elseif _streq_ci(k, klen, "settings") ~= 0 then
+            return ICON_ID_SETTINGS
+        elseif _streq_ci(k, klen, "folder") ~= 0 then
+            return ICON_ID_FOLDER
+        elseif _streq_ci(k, klen, "trash") ~= 0 then
+            return ICON_ID_TRASH
+        elseif _streq_ci(k, klen, "app") ~= 0 then
+            return ICON_ID_APP
+        elseif _streq_ci(k, klen, "text-file") ~= 0 then
+            return ICON_ID_TEXT_FILE
+        elseif _streq_ci(k, klen, "script") ~= 0 then
+            return ICON_ID_SCRIPT
+        elseif _streq_ci(k, klen, "icons") ~= 0 then
+            return ICON_ID_ICONS
+        end
+        // Also accept numeric role IDs ("1".."32")
+        if klen > 0 then
+            if k[0] >= 48 then
+                if k[0] <= 57 then
+                    local v: u32 = 0
+                    local i: u32 = 0
+                    while i < klen do
+                        if k[i] < 48 then
+                            return 0
+                        end
+                        if k[i] > 57 then
+                            return 0
+                        end
+                        v = (v * 10) + ((k[i] - 48) as u32)
+                        i = i + 1
+                    end
+                    if v >= 1 then
+                        if v < 33 then
+                            return v
+                        end
+                    end
+                end
+            end
+        end
+        return 0
+    end
+
+    function _ledger_reset_defaults(ctx: *DeskCtx)
+        local i: u32 = 0
+        while i < 33 do
+            ctx.role_map[i] = i
+            i = i + 1
+        end
+    end
+
+    function _ledger_append_cstr(ctx: *DeskCtx, s: *const u8)
+        local i: u32 = 0
+        while s[i] ~= 0 do
+            if ctx.ledger_len < LEDGER_BUF_CAP then
+                ctx.ledger_buf[ctx.ledger_len] = s[i]
+                ctx.ledger_len = ctx.ledger_len + 1
+            end
+            i = i + 1
+        end
+    end
+
+    function _ledger_append_u32(ctx: *DeskCtx, val: u32)
+        local tmp: [12]u8
+        local n: u32 = 0
+        local v: u32 = val
+        if v == 0 then
+            if ctx.ledger_len < LEDGER_BUF_CAP then
+                ctx.ledger_buf[ctx.ledger_len] = 48
+                ctx.ledger_len = ctx.ledger_len + 1
+            end
+            return
+        end
+        while v > 0 do
+            local q: u32 = _udiv32(v, 10)
+            local d: u32 = v - (q * 10)
+            tmp[n] = (48 + d) as u8
+            n = n + 1
+            v = q
+        end
+        while n > 0 do
+            n = n - 1
+            if ctx.ledger_len < LEDGER_BUF_CAP then
+                ctx.ledger_buf[ctx.ledger_len] = tmp[n]
+                ctx.ledger_len = ctx.ledger_len + 1
+            end
+        end
+    end
+
+    function _ledger_append_role_line(ctx: *DeskCtx, role_name: *const u8, role_id: u32)
+        _ledger_append_cstr(ctx, role_name)
+        _ledger_append_cstr(ctx, " = ")
+        local mapped: u32 = ctx.role_map[role_id]
+        local nm: *const u8 = _gvp_icon_name(ctx, mapped)
+        if nm[0] ~= 0 then
+            _ledger_append_cstr(ctx, "\"")
+            _ledger_append_cstr(ctx, nm)
+            _ledger_append_cstr(ctx, "\"\n")
+        else
+            _ledger_append_u32(ctx, mapped)
+            _ledger_append_cstr(ctx, "\n")
+        end
+    end
+
+    function _ledger_serialize_toml(ctx: *DeskCtx)
+        if (ctx.ledger_buf as u64) == 0 then
+            return
+        end
+        ctx.ledger_len = 0
+        _ledger_append_cstr(ctx, "# Groudon Desktop Icon Ledger (icons.toml)\n")
+        _ledger_append_cstr(ctx, "# Maps roles to WhiteSur / McMojave names or numeric IDs.\n\n")
+        if ctx.icon_theme == ICON_THEME_MCMOJAVE then
+            _ledger_append_cstr(ctx, "theme = \"mcmojave\"\n\n")
+        else
+            _ledger_append_cstr(ctx, "theme = \"whitesur\"\n\n")
+        end
+        _ledger_append_cstr(ctx, "[icons]\n")
+        _ledger_append_role_line(ctx, "terminal", ICON_ID_TERMINAL)
+        _ledger_append_role_line(ctx, "files", ICON_ID_FILES)
+        _ledger_append_role_line(ctx, "info", ICON_ID_INFO)
+        _ledger_append_role_line(ctx, "clock", ICON_ID_CLOCK)
+        _ledger_append_role_line(ctx, "notes", ICON_ID_NOTES)
+        _ledger_append_role_line(ctx, "settings", ICON_ID_SETTINGS)
+        _ledger_append_role_line(ctx, "folder", ICON_ID_FOLDER)
+        _ledger_append_role_line(ctx, "trash", ICON_ID_TRASH)
+        _ledger_append_role_line(ctx, "app", ICON_ID_APP)
+        _ledger_append_role_line(ctx, "text-file", ICON_ID_TEXT_FILE)
+        _ledger_append_role_line(ctx, "script", ICON_ID_SCRIPT)
+        _ledger_append_role_line(ctx, "icons", ICON_ID_ICONS)
+        if ctx.ed_cur > ctx.ledger_len then
+            ctx.ed_cur = ctx.ledger_len
+        end
+    end
+
+    // Zero-flash minimal damage: updates ONLY Dock + menu pill + icon-bearing windows! Never clears screen!
+    function _damage_icons_no_flash(ctx: *DeskCtx)
+        desk_add_damage(ctx, ctx.dock_x, ctx.scr_h - ctx.dock_h - _S(ctx, 6), ctx.dock_w, ctx.dock_h + _S(ctx, 6))
+        if ctx.scr_w >= 720 then
+            desk_add_damage(ctx, ctx.ic_pill_x, 0, ctx.ic_pill_w, ctx.menubar_h)
+        end
+        local i: u32 = 0
+        while i < MAX_WINS do
+            local w: *DeskWin = _win_ptr(ctx, i)
+            if w.in_use ~= 0 then
+                if (w.flags & WIN_F_VISIBLE) ~= 0 then
+                    if (w.flags & WIN_F_MINIMIZED) == 0 then
+                        if w.app_kind ~= APP_TERMINAL then
+                            if w.app_kind ~= APP_CLOCK then
+                                if w.app_kind ~= APP_NOTES then
+                                    desk_add_damage(ctx, w.x + 1, w.y + ctx.title_h, w.w - 2, w.h - ctx.title_h - 1)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            i = i + 1
+        end
+    end
+
+    // Parses ctx.ledger_buf[0..ledger_len) into ctx.icon_theme + ctx.role_map[] and updates icons live!
+    function _ledger_parse_and_apply(ctx: *DeskCtx): u32
+        if (ctx.ledger_buf as u64) == 0 then
+            return 0
+        end
+        local prev_theme: u32 = ctx.icon_theme
+        local pos: u32 = 0
+        local n: u32 = ctx.ledger_len
+        local applied: u32 = 0
+        while pos < n do
+            local ls: u32 = pos
+            while pos < n do
+                if ctx.ledger_buf[pos] == 10 then
+                    break
+                end
+                pos = pos + 1
+            end
+            local le: u32 = pos
+            if pos < n then
+                pos = pos + 1
+            end
+            // Trim trailing CR/spaces and strip # comment (outside quotes)
+            local in_q: u32 = 0
+            local ci: u32 = ls
+            while ci < le do
+                local ch: u8 = ctx.ledger_buf[ci]
+                if ch == 34 then
+                    in_q = in_q ^ 1
+                elseif ch == 35 then
+                    if in_q == 0 then
+                        le = ci
+                        break
+                    end
+                end
+                ci = ci + 1
+            end
+            while ls < le do
+                local c0: u8 = ctx.ledger_buf[ls]
+                if c0 == 32 then
+                    ls = ls + 1
+                elseif c0 == 9 then
+                    ls = ls + 1
+                elseif c0 == 13 then
+                    ls = ls + 1
+                else
+                    break
+                end
+            end
+            while le > ls do
+                local c1: u8 = ctx.ledger_buf[le - 1]
+                if c1 == 32 then
+                    le = le - 1
+                elseif c1 == 9 then
+                    le = le - 1
+                elseif c1 == 13 then
+                    le = le - 1
+                else
+                    break
+                end
+            end
+            if le > ls then
+                if ctx.ledger_buf[ls] ~= 91 then
+                    // Find '='
+                    local eq: u32 = ls
+                    while eq < le do
+                        if ctx.ledger_buf[eq] == 61 then
+                            break
+                        end
+                        eq = eq + 1
+                    end
+                    if eq < le then
+                        local ks: u32 = ls
+                        local ke: u32 = eq
+                        while ke > ks do
+                            if ctx.ledger_buf[ke - 1] == 32 then
+                                ke = ke - 1
+                            elseif ctx.ledger_buf[ke - 1] == 9 then
+                                ke = ke - 1
+                            else
+                                break
+                            end
+                        end
+                        local vs: u32 = eq + 1
+                        local ve: u32 = le
+                        while vs < ve do
+                            if ctx.ledger_buf[vs] == 32 then
+                                vs = vs + 1
+                            elseif ctx.ledger_buf[vs] == 9 then
+                                vs = vs + 1
+                            else
+                                break
+                            end
+                        end
+                        // Strip optional surrounding quotes on value
+                        local is_quoted: u32 = 0
+                        if ve - vs >= 2 then
+                            if ctx.ledger_buf[vs] == 34 then
+                                if ctx.ledger_buf[ve - 1] == 34 then
+                                    vs = vs + 1
+                                    ve = ve - 1
+                                    is_quoted = 1
+                                end
+                            end
+                        end
+                        local kptr: *const u8 = ((ctx.ledger_buf as u64) + (ks as u64)) as *const u8
+                        local klen: u32 = ke - ks
+                        local vptr: *const u8 = ((ctx.ledger_buf as u64) + (vs as u64)) as *const u8
+                        local vlen: u32 = ve - vs
+                        if _streq_ci(kptr, klen, "theme") ~= 0 then
+                            if _streq_ci(vptr, vlen, "mcmojave") ~= 0 then
+                                ctx.icon_theme = ICON_THEME_MCMOJAVE
+                                applied = applied + 1
+                            elseif _streq_ci(vptr, vlen, "whitesur") ~= 0 then
+                                ctx.icon_theme = ICON_THEME_WHITESUR
+                                applied = applied + 1
+                            end
+                        else
+                            local rid: u32 = _role_name_to_id(kptr, klen)
+                            if rid ~= 0 then
+                                local new_id: u32 = 0xFFFFFFFF
+                                if is_quoted ~= 0 then
+                                    new_id = _gvp_find_id_by_name(ctx, vptr, vlen)
+                                end
+                                if new_id == 0xFFFFFFFF then
+                                    // Try parsing numeric Icon ID (also works if quoted digits!)
+                                    if vlen > 0 then
+                                        if vptr[0] >= 48 then
+                                            if vptr[0] <= 57 then
+                                                local num: u32 = 0
+                                                local di: u32 = 0
+                                                local all_d: u32 = 1
+                                                while di < vlen do
+                                                    if vptr[di] < 48 then
+                                                        all_d = 0
+                                                        break
+                                                    end
+                                                    if vptr[di] > 57 then
+                                                        all_d = 0
+                                                        break
+                                                    end
+                                                    num = (num * 10) + ((vptr[di] - 48) as u32)
+                                                    di = di + 1
+                                                end
+                                                if all_d ~= 0 then
+                                                    new_id = num
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                                if new_id ~= 0xFFFFFFFF then
+                                    if new_id < ctx.gvp_num_ids then
+                                        ctx.role_map[rid] = new_id
+                                        applied = applied + 1
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if ctx.icon_theme ~= prev_theme then
+            _icon_cache_clear(ctx)
+        end
+        return applied
+    end
+
+    // External entrypoint called by screen.asm when supervisor pushes /icons.toml (SUP_MSG_LEDGER_DATA)
+    function desk_load_ledger_toml(ctx: *DeskCtx, src: *const u8, len: u32)
+        if (ctx.ledger_buf as u64) == 0 then
+            return
+        end
+        local n: u32 = len
+        if n > LEDGER_BUF_CAP then
+            n = LEDGER_BUF_CAP
+        end
+        local i: u32 = 0
+        while i < n do
+            ctx.ledger_buf[i] = src[i]
+            i = i + 1
+        end
+        ctx.ledger_len = n
+        ctx.ledger_dirty = 0
+        ctx.ledger_status = 0
+        ctx.ed_cur = 0
+        ctx.ed_scroll = 0
+        _ledger_parse_and_apply(ctx)
+        _damage_icons_no_flash(ctx)
+    end
+
+    function _ledger_commit_live(ctx: *DeskCtx)
+        _ledger_parse_and_apply(ctx)
+        ctx.ledger_dirty = 0
+        ctx.ledger_status = 1
+        ctx.ledger_save_req = 1
+        _damage_icons_no_flash(ctx)
+        _log_reset(ctx)
+        _log_cstr(ctx, "[screen] ledger saved & applied\n")
     end
 
     // ---- O(1) Running-Sum 2-Pass Separable Box Blur + Catalina Vibrancy Tint ----
@@ -2325,12 +2769,22 @@ region text
         // Mount unified WhiteSur + McMojave GVEC icon pack: prefer full 6,758-ID GFS pack (Slot 9),
         // seamlessly falling back to core_icons.gvp in desktop.grd (Slot 8) on diskless boot!
         _icon_cache_clear(ctx)
+        _ledger_reset_defaults(ctx)
         if _gvp_mount(ctx, ctx.full_gvp_va, ctx.full_gvp_len) == 0 then
             local clen: u64 = 0
             local cptr: *const u8 = _grd_find(ctx.assets_va, ctx.assets_len, "core_icons.gvp", &clen)
             if (cptr as u64) ~= 0 then
                 _gvp_mount(ctx, cptr, clen)
             end
+        end
+
+        // Load default icons.toml from desktop.grd (overridden live if /icons.toml exists on GFS disk!)
+        local tlen: u64 = 0
+        local tptr: *const u8 = _grd_find(ctx.assets_va, ctx.assets_len, "icons.toml", &tlen)
+        if (tptr as u64) ~= 0 then
+            desk_load_ledger_toml(ctx, tptr, tlen as u32)
+        else
+            _ledger_serialize_toml(ctx)
         end
     end
 
@@ -3106,13 +3560,14 @@ region text
         icon_ids[6] = ICON_ID_SETTINGS
         icon_ids[7] = ICON_ID_TRASH
 
-        local app_ids: [6]u32
+        local app_ids: [7]u32
         app_ids[0] = APP_TERMINAL
         app_ids[1] = APP_FILES
         app_ids[2] = APP_INFO
         app_ids[3] = APP_CLOCK
         app_ids[4] = APP_NOTES
         app_ids[5] = APP_ICONS
+        app_ids[6] = APP_PREFS
 
         local idx: i32 = 0
         while idx < 8 do
@@ -3140,7 +3595,7 @@ region text
                 end
                 blit.fill_round_rect_aa(&ctx.surf, ix, iy, _pack_wh(ctx.dock_icon, ctx.dock_icon), (_S(ctx, 9) as u32), fb_col)
             end
-            if idx < 6 then
+            if idx < 7 then
                 if _has_app_open(ctx, app_ids[idx as u32]) ~= 0 then
                     blit.fill_disc_aa(&ctx.surf, ix + (ctx.dock_icon >> 1), dot_y, dot_r, dot_col)
                 end
@@ -3277,8 +3732,8 @@ region text
 
         local r3y: i32 = r2y + row_h
         _blit_small_icon(ctx, fx, r3y, ICON_ID_TEXT_FILE)
-        _draw_cstr_styled(ctx, fx + tx_off, r3y + _S(ctx, 2), "notes.txt", STYLE_SANS_UI, fg)
-        _draw_cstr_styled(ctx, kx, r3y + _S(ctx, 2), "Text", STYLE_SANS_SMALL, sec)
+        _draw_cstr_styled(ctx, fx + tx_off, r3y + _S(ctx, 2), "icons.toml", STYLE_SANS_BOLD, acc)
+        _draw_cstr_styled(ctx, kx, r3y + _S(ctx, 2), "Ledger", STYLE_SANS_SMALL, sec)
     end
 
     function _paint_info_content(ctx: *DeskCtx, w: *DeskWin)
@@ -3507,6 +3962,573 @@ region text
         end
     end
 
+    // ---- Built-In System Preferences Window (Live Appearance, Theme & TOML Icon Ledger Editor!) ----
+    function _prefs_role_id(slot: u32): u32
+        if slot == 0 then
+            return ICON_ID_TERMINAL
+        elseif slot == 1 then
+            return ICON_ID_FILES
+        elseif slot == 2 then
+            return ICON_ID_INFO
+        elseif slot == 3 then
+            return ICON_ID_CLOCK
+        elseif slot == 4 then
+            return ICON_ID_NOTES
+        elseif slot == 5 then
+            return ICON_ID_SETTINGS
+        elseif slot == 6 then
+            return ICON_ID_FOLDER
+        end
+        return ICON_ID_TRASH
+    end
+
+    function _prefs_role_label(slot: u32): *const u8
+        if slot == 0 then
+            return "terminal"
+        elseif slot == 1 then
+            return "files"
+        elseif slot == 2 then
+            return "info"
+        elseif slot == 3 then
+            return "clock"
+        elseif slot == 4 then
+            return "notes"
+        elseif slot == 5 then
+            return "settings"
+        elseif slot == 6 then
+            return "folder"
+        end
+        return "trash"
+    end
+
+    function _paint_prefs_content(ctx: *DeskCtx, w: *DeskWin)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + ctx.title_h
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - ctx.title_h - 1
+        local bg: u32 = _resolve_color(ctx.theme, THEME_COL_WINDOW_BG)
+        local card: u32 = _resolve_color(ctx.theme, THEME_COL_CARD_BG)
+        local ctl: u32 = _resolve_color(ctx.theme, THEME_COL_CONTROL_BG)
+        local fg: u32 = _resolve_color(ctx.theme, THEME_COL_LABEL)
+        local sec: u32 = _resolve_color(ctx.theme, THEME_COL_SECONDARY)
+        local acc: u32 = _resolve_color(ctx.theme, THEME_COL_ACCENT)
+        local line: u32 = _resolve_color(ctx.theme, THEME_COL_HAIRLINE)
+
+        blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
+
+        // Header bar: Appearance (Light/Dark) + Icon Theme (WhiteSur/McMojave) + Open icons.toml + Reset
+        local top_h: i32 = _S(ctx, 74)
+        blit.fill_rect(&ctx.surf, cx, cy, cw, top_h, card)
+        blit.fill_rect(&ctx.surf, cx, cy + top_h - 1, cw, 1, line)
+
+        local r1y: i32 = cy + _S(ctx, 10)
+        local r2y: i32 = cy + _S(ctx, 42)
+        local bh: i32 = _S(ctx, 24)
+        local br: u32 = _S(ctx, 6) as u32
+
+        // Row 1: Appearance Light | Dark  +  Open icons.toml
+        _draw_cstr_styled(ctx, cx + _S(ctx, 14), r1y + _S(ctx, 4), "Appearance", STYLE_SANS_BOLD, fg)
+        local b_lt: i32 = cx + _S(ctx, 112)
+        local bw_sm: i32 = _S(ctx, 64)
+        local col_lt: u32 = ctl
+        local fg_lt: u32 = fg
+        local col_dk: u32 = ctl
+        local fg_dk: u32 = fg
+        if ctx.theme == THEME_LIGHT then
+            col_lt = acc
+            fg_lt = 0xFFFFFFFF
+        else
+            col_dk = acc
+            fg_dk = 0xFFFFFFFF
+        end
+        blit.fill_round_rect_aa(&ctx.surf, b_lt, r1y, _pack_wh(bw_sm, bh), br, col_lt)
+        _draw_cstr_styled(ctx, b_lt + _S(ctx, 14), r1y + _S(ctx, 4), "Light", STYLE_SANS_SMALL, fg_lt)
+        local b_dk: i32 = b_lt + bw_sm + _S(ctx, 6)
+        blit.fill_round_rect_aa(&ctx.surf, b_dk, r1y, _pack_wh(bw_sm, bh), br, col_dk)
+        _draw_cstr_styled(ctx, b_dk + _S(ctx, 16), r1y + _S(ctx, 4), "Dark", STYLE_SANS_SMALL, fg_dk)
+
+        local b_ed_w: i32 = _S(ctx, 132)
+        local b_ed_x: i32 = cx + cw - b_ed_w - _S(ctx, 14)
+        blit.fill_round_rect_aa(&ctx.surf, b_ed_x, r1y, _pack_wh(b_ed_w, bh), br, acc)
+        _draw_cstr_styled(ctx, b_ed_x + _S(ctx, 14), r1y + _S(ctx, 4), "Edit icons.toml", STYLE_SANS_BOLD, 0xFFFFFFFF)
+
+        // Row 2: Icon Set WhiteSur | McMojave  +  Reset button
+        _draw_cstr_styled(ctx, cx + _S(ctx, 14), r2y + _S(ctx, 4), "Icon Set", STYLE_SANS_BOLD, fg)
+        local bw_th: i32 = _S(ctx, 78)
+        local col_ws: u32 = ctl
+        local fg_ws: u32 = fg
+        local col_mj: u32 = ctl
+        local fg_mj: u32 = fg
+        if ctx.icon_theme == ICON_THEME_WHITESUR then
+            col_ws = acc
+            fg_ws = 0xFFFFFFFF
+        else
+            col_mj = acc
+            fg_mj = 0xFFFFFFFF
+        end
+        blit.fill_round_rect_aa(&ctx.surf, b_lt, r2y, _pack_wh(bw_th, bh), br, col_ws)
+        _draw_cstr_styled(ctx, b_lt + _S(ctx, 10), r2y + _S(ctx, 4), "WhiteSur", STYLE_SANS_SMALL, fg_ws)
+        local b_mj: i32 = b_lt + bw_th + _S(ctx, 6)
+        blit.fill_round_rect_aa(&ctx.surf, b_mj, r2y, _pack_wh(bw_th, bh), br, col_mj)
+        _draw_cstr_styled(ctx, b_mj + _S(ctx, 10), r2y + _S(ctx, 4), "McMojave", STYLE_SANS_SMALL, fg_mj)
+
+        local b_rst_w: i32 = _S(ctx, 90)
+        local b_rst_x: i32 = cx + cw - b_rst_w - _S(ctx, 14)
+        blit.fill_round_rect_aa(&ctx.surf, b_rst_x, r2y, _pack_wh(b_rst_w, bh), br, ctl)
+        _draw_cstr_styled(ctx, b_rst_x + _S(ctx, 14), r2y + _S(ctx, 4), "Reset IDs", STYLE_SANS_SMALL, fg)
+
+        // Interactive 2x4 Icon Ledger Cards (click < / > to remap any app role live!)
+        local gy0: i32 = cy + top_h + _S(ctx, 10)
+        local pad_x: i32 = _S(ctx, 12)
+        local gap: i32 = _S(ctx, 10)
+        local col_w: i32 = (cw - (pad_x * 2) - gap) >> 1
+        local row_h: i32 = _S(ctx, 54)
+        local ic_dim: i32 = _S(ctx, 32)
+        if ic_dim < 24 then
+            ic_dim = 24
+        end
+        if ic_dim > 48 then
+            ic_dim = 48
+        end
+        local btn_w: i32 = _S(ctx, 22)
+        local btn_h: i32 = _S(ctx, 22)
+
+        local s: u32 = 0
+        while s < 8 do
+            local r: i32 = (s >> 1) as i32
+            local c: i32 = (s & 1) as i32
+            local rx: i32 = cx + pad_x + (c * (col_w + gap))
+            local ry: i32 = gy0 + (r * (row_h + _S(ctx, 8)))
+            if ry + row_h <= cy + ch - _S(ctx, 4) then
+                blit.fill_round_rect_aa(&ctx.surf, rx, ry, _pack_wh(col_w, row_h), (_S(ctx, 8) as u32), card)
+                local rid: u32 = _prefs_role_id(s)
+                local mapped: u32 = _resolve_role_icon(ctx, rid)
+                _blit_role_icon(ctx, rx + _S(ctx, 10), ry + ((row_h - ic_dim) >> 1), rid, ic_dim)
+
+                local tx: i32 = rx + _S(ctx, 16) + ic_dim
+                _draw_cstr_styled(ctx, tx, ry + _S(ctx, 8), _prefs_role_label(s), STYLE_SANS_BOLD, fg)
+                local mname: *const u8 = _gvp_icon_name(ctx, mapped)
+                _draw_str_styled(ctx, tx, ry + _S(ctx, 28), mname, 11 | (STYLE_MONO << 16), sec)
+
+                // < and > steppers on right edge of card
+                local by_s: i32 = ry + ((row_h - btn_h) >> 1)
+                local bx_gt: i32 = rx + col_w - _S(ctx, 8) - btn_w
+                local bx_lt: i32 = bx_gt - _S(ctx, 4) - btn_w
+                blit.fill_round_rect_aa(&ctx.surf, bx_lt, by_s, _pack_wh(btn_w, btn_h), (_S(ctx, 5) as u32), ctl)
+                _draw_cstr_styled(ctx, bx_lt + _S(ctx, 6), by_s + _S(ctx, 3), "<", STYLE_SANS_BOLD, fg)
+                blit.fill_round_rect_aa(&ctx.surf, bx_gt, by_s, _pack_wh(btn_w, btn_h), (_S(ctx, 5) as u32), ctl)
+                _draw_cstr_styled(ctx, bx_gt + _S(ctx, 6), by_s + _S(ctx, 3), ">", STYLE_SANS_BOLD, fg)
+            end
+            s = s + 1
+        end
+    end
+
+    // ---- Built-In Live TOML Editor Window (`/icons.toml`, syntax-colored + Ctrl+S / Save & Apply!) ----
+    function _paint_editor_content(ctx: *DeskCtx, w: *DeskWin)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + ctx.title_h
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - ctx.title_h - 1
+        local card: u32 = _resolve_color(ctx.theme, THEME_COL_CARD_BG)
+        local fg: u32 = _resolve_color(ctx.theme, THEME_COL_LABEL)
+        local sec: u32 = _resolve_color(ctx.theme, THEME_COL_SECONDARY)
+        local acc: u32 = _resolve_color(ctx.theme, THEME_COL_ACCENT)
+        local line: u32 = _resolve_color(ctx.theme, THEME_COL_HAIRLINE)
+
+        // Top toolbar
+        local tb_h: i32 = _S(ctx, 36)
+        blit.fill_rect(&ctx.surf, cx, cy, cw, tb_h, card)
+        blit.fill_rect(&ctx.surf, cx, cy + tb_h - 1, cw, 1, line)
+
+        _draw_cstr_styled(ctx, cx + _S(ctx, 12), cy + _S(ctx, 10), "/icons.toml", STYLE_MONO, fg)
+        if ctx.ledger_dirty ~= 0 then
+            _draw_cstr_styled(ctx, cx + _S(ctx, 124), cy + _S(ctx, 10), "Modified (Ctrl+S)", STYLE_SANS_SMALL, 0xFFF59E0B)
+        elseif ctx.ledger_status == 1 then
+            _draw_cstr_styled(ctx, cx + _S(ctx, 124), cy + _S(ctx, 10), "Saved & Applied", STYLE_SANS_SMALL, 0xFF10B981)
+        else
+            _draw_cstr_styled(ctx, cx + _S(ctx, 124), cy + _S(ctx, 10), "Live Ledger", STYLE_SANS_SMALL, sec)
+        end
+
+        local sb_w: i32 = _S(ctx, 108)
+        local sb_h: i32 = _S(ctx, 24)
+        local sb_x: i32 = cx + cw - sb_w - _S(ctx, 10)
+        local sb_y: i32 = cy + _S(ctx, 6)
+        blit.fill_round_rect_aa(&ctx.surf, sb_x, sb_y, _pack_wh(sb_w, sb_h), (_S(ctx, 6) as u32), acc)
+        _draw_cstr_styled(ctx, sb_x + _S(ctx, 12), sb_y + _S(ctx, 4), "Save & Apply", STYLE_SANS_BOLD, 0xFFFFFFFF)
+
+        // Editor body (crisp dark/light code canvas + line numbers gutter)
+        local ed_y: i32 = cy + tb_h
+        local ed_h: i32 = ch - tb_h
+        local ed_bg: u32 = 0xFF161A22
+        local gut_bg: u32 = 0xFF11141B
+        local col_txt: u32 = 0xFFE6ECF5
+        local col_cmt: u32 = 0xFF6B7487
+        local col_sec: u32 = 0xFF60A5FA
+        local col_str: u32 = 0xFF34D399
+        local col_num: u32 = 0xFFFBBF24
+        if ctx.theme == THEME_LIGHT then
+            ed_bg = 0xFFFFFFFF
+            gut_bg = 0xFFF4F6FA
+            col_txt = 0xFF1E2430
+            col_cmt = 0xFF7B8494
+            col_sec = 0xFF2563EB
+            col_str = 0xFF059669
+            col_num = 0xFFD97706
+        end
+        local gut_w: i32 = _S(ctx, 34)
+        blit.fill_rect(&ctx.surf, cx, ed_y, cw, ed_h, ed_bg)
+        blit.fill_rect(&ctx.surf, cx, ed_y, gut_w, ed_h, gut_bg)
+        blit.fill_rect(&ctx.surf, cx + gut_w, ed_y, 1, ed_h, line)
+
+        if (ctx.ledger_buf as u64) == 0 then
+            return
+        end
+
+        local cw_m: i32 = ctx.term_cw
+        local ch_m: i32 = ctx.term_ch
+        if ch_m < 14 then
+            ch_m = 14
+        end
+        local pad_x: i32 = cx + gut_w + _S(ctx, 8)
+        local pad_y: i32 = ed_y + _S(ctx, 6)
+
+        local pos: u32 = 0
+        local lno: u32 = 0
+        local vis_row: i32 = 0
+        local n: u32 = ctx.ledger_len
+        while pos <= n do
+            local ls: u32 = pos
+            while pos < n do
+                if ctx.ledger_buf[pos] == 10 then
+                    break
+                end
+                pos = pos + 1
+            end
+            local le: u32 = pos
+
+            if lno >= ctx.ed_scroll then
+                local ry: i32 = pad_y + (vis_row * ch_m)
+                if ry + ch_m > cy + ch then
+                    break
+                end
+                _draw_u32_styled(ctx, cx + _S(ctx, 6), ry, lno + 1, STYLE_MONO, col_cmt)
+
+                // Syntax-highlighted line characters + live cursor!
+                local is_cmt: u32 = 0
+                local is_sec: u32 = 0
+                local in_str: u32 = 0
+                local seen_eq: u32 = 0
+                if ls < le then
+                    if ctx.ledger_buf[ls] == 35 then
+                        is_cmt = 1
+                    elseif ctx.ledger_buf[ls] == 91 then
+                        is_sec = 1
+                    end
+                end
+                local ci: u32 = ls
+                local col_i: i32 = 0
+                while ci <= le do
+                    local gx: i32 = pad_x + (col_i * cw_m)
+                    if gx + cw_m > cx + cw - _S(ctx, 6) then
+                        break
+                    end
+                    if ci == ctx.ed_cur then
+                        blit.fill_rect(&ctx.surf, gx, ry, 2, ch_m, acc)
+                    end
+                    if ci < le then
+                        local ch_b: u8 = ctx.ledger_buf[ci]
+                        if ch_b == 61 then
+                            seen_eq = 1
+                        end
+                        local fg_c: u32 = col_txt
+                        if is_cmt ~= 0 then
+                            fg_c = col_cmt
+                        elseif is_sec ~= 0 then
+                            fg_c = col_sec
+                        elseif ch_b == 34 then
+                            fg_c = col_str
+                            in_str = in_str ^ 1
+                        elseif in_str ~= 0 then
+                            fg_c = col_str
+                        elseif seen_eq ~= 0 then
+                            if ch_b >= 48 then
+                                if ch_b <= 57 then
+                                    fg_c = col_num
+                                end
+                            end
+                        end
+                        if ch_b > 32 then
+                            _draw_glyph_styled(ctx, gx, ry, ch_b, STYLE_MONO, fg_c)
+                        end
+                    end
+                    ci = ci + 1
+                    col_i = col_i + 1
+                end
+                vis_row = vis_row + 1
+            end
+
+            if pos >= n then
+                break
+            end
+            pos = pos + 1
+            lno = lno + 1
+        end
+    end
+
+    // ---- Interactive Keyboard Editing for TOML Editor (`APP_EDITOR`) ----
+    function desk_editor_is_focused(ctx: *DeskCtx): u32
+        if ctx.focused_win >= 0 then
+            local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+            if fw.in_use ~= 0 then
+                if fw.app_kind == APP_EDITOR then
+                    return 1
+                end
+            end
+        end
+        return 0
+    end
+
+    function _editor_damage(ctx: *DeskCtx)
+        local i: u32 = 0
+        while i < MAX_WINS do
+            local w: *DeskWin = _win_ptr(ctx, i)
+            if w.in_use ~= 0 then
+                if w.app_kind == APP_EDITOR then
+                    desk_add_damage(ctx, w.x + 1, w.y + ctx.title_h, w.w - 2, w.h - ctx.title_h - 1)
+                end
+            end
+            i = i + 1
+        end
+    end
+
+    function _editor_insert_byte(ctx: *DeskCtx, ch: u8)
+        if ctx.ledger_len >= LEDGER_BUF_CAP then
+            return
+        end
+        if ctx.ed_cur > ctx.ledger_len then
+            ctx.ed_cur = ctx.ledger_len
+        end
+        local i: u32 = ctx.ledger_len
+        while i > ctx.ed_cur do
+            ctx.ledger_buf[i] = ctx.ledger_buf[i - 1]
+            i = i - 1
+        end
+        ctx.ledger_buf[ctx.ed_cur] = ch
+        ctx.ed_cur = ctx.ed_cur + 1
+        ctx.ledger_len = ctx.ledger_len + 1
+        ctx.ledger_dirty = 1
+        ctx.ledger_status = 2
+    end
+
+    function _editor_backspace(ctx: *DeskCtx)
+        if ctx.ed_cur == 0 then
+            return
+        end
+        if ctx.ed_cur > ctx.ledger_len then
+            ctx.ed_cur = ctx.ledger_len
+        end
+        local i: u32 = ctx.ed_cur - 1
+        while i + 1 < ctx.ledger_len do
+            ctx.ledger_buf[i] = ctx.ledger_buf[i + 1]
+            i = i + 1
+        end
+        ctx.ed_cur = ctx.ed_cur - 1
+        ctx.ledger_len = ctx.ledger_len - 1
+        ctx.ledger_dirty = 1
+        ctx.ledger_status = 2
+    end
+
+    function _editor_move_vert(ctx: *DeskCtx, dir: i32)
+        // Find current line start & column
+        local ls: u32 = ctx.ed_cur
+        while ls > 0 do
+            if ctx.ledger_buf[ls - 1] == 10 then
+                break
+            end
+            ls = ls - 1
+        end
+        local col: u32 = ctx.ed_cur - ls
+        if dir < 0 then
+            if ls == 0 then
+                ctx.ed_cur = 0
+                return
+            end
+            local pe: u32 = ls - 1
+            local ps: u32 = pe
+            while ps > 0 do
+                if ctx.ledger_buf[ps - 1] == 10 then
+                    break
+                end
+                ps = ps - 1
+            end
+            local plen: u32 = pe - ps
+            if col > plen then
+                col = plen
+            end
+            ctx.ed_cur = ps + col
+        else
+            local le: u32 = ctx.ed_cur
+            while le < ctx.ledger_len do
+                if ctx.ledger_buf[le] == 10 then
+                    break
+                end
+                le = le + 1
+            end
+            if le >= ctx.ledger_len then
+                ctx.ed_cur = ctx.ledger_len
+                return
+            end
+            local ns: u32 = le + 1
+            local ne: u32 = ns
+            while ne < ctx.ledger_len do
+                if ctx.ledger_buf[ne] == 10 then
+                    break
+                end
+                ne = ne + 1
+            end
+            local nlen: u32 = ne - ns
+            if col > nlen then
+                col = nlen
+            end
+            ctx.ed_cur = ns + col
+        end
+    end
+
+    // Returns 1 if editor changed / needs present!
+    function desk_editor_key(ctx: *DeskCtx, hid: u32, mods: u32): u32
+        local shift: u32 = 0
+        if (mods & 3) ~= 0 then
+            shift = 1
+        end
+        local ctrl: u32 = 0
+        if (mods & 12) ~= 0 then
+            ctrl = 1
+        end
+
+        // Ctrl+S -> Save & Apply TOML live with zero flash!
+        if ctrl ~= 0 then
+            if hid == 0x16 then
+                _ledger_commit_live(ctx)
+                return 1
+            end
+            return 0
+        end
+
+        // Letters A..Z (0x04..0x1D)
+        if hid >= 0x04 then
+            if hid <= 0x1D then
+                local ch: u8 = (97 + (hid - 4)) as u8
+                if shift ~= 0 then
+                    ch = (65 + (hid - 4)) as u8
+                end
+                _editor_insert_byte(ctx, ch)
+                _editor_damage(ctx)
+                return 1
+            end
+        end
+
+        // Digits & shifted symbols (0x1E..0x27)
+        if hid >= 0x1E then
+            if hid <= 0x27 then
+                local ch: u8 = 48
+                if shift == 0 then
+                    if hid == 0x27 then
+                        ch = 48
+                    else
+                        ch = (49 + (hid - 0x1E)) as u8
+                    end
+                else
+                    if hid == 0x20 then
+                        ch = 35
+                    elseif hid == 0x1E then
+                        ch = 33
+                    else
+                        ch = 48
+                    end
+                end
+                _editor_insert_byte(ctx, ch)
+                _editor_damage(ctx)
+                return 1
+            end
+        end
+
+        // Enter (0x28), Backspace (0x2A), Space (0x2C), punctuation
+        if hid == 0x28 then
+            _editor_insert_byte(ctx, 10)
+            _editor_damage(ctx)
+            return 1
+        elseif hid == 0x2A then
+            _editor_backspace(ctx)
+            _editor_damage(ctx)
+            return 1
+        elseif hid == 0x2C then
+            _editor_insert_byte(ctx, 32)
+            _editor_damage(ctx)
+            return 1
+        elseif hid == 0x2D then
+            if shift ~= 0 then
+                _editor_insert_byte(ctx, 95)
+            else
+                _editor_insert_byte(ctx, 45)
+            end
+            _editor_damage(ctx)
+            return 1
+        elseif hid == 0x2E then
+            if shift ~= 0 then
+                _editor_insert_byte(ctx, 43)
+            else
+                _editor_insert_byte(ctx, 61)
+            end
+            _editor_damage(ctx)
+            return 1
+        elseif hid == 0x2F then
+            _editor_insert_byte(ctx, 91)
+            _editor_damage(ctx)
+            return 1
+        elseif hid == 0x30 then
+            _editor_insert_byte(ctx, 93)
+            _editor_damage(ctx)
+            return 1
+        elseif hid == 0x34 then
+            if shift ~= 0 then
+                _editor_insert_byte(ctx, 34)
+            else
+                _editor_insert_byte(ctx, 39)
+            end
+            _editor_damage(ctx)
+            return 1
+        elseif hid == 0x37 then
+            _editor_insert_byte(ctx, 46)
+            _editor_damage(ctx)
+            return 1
+        elseif hid == 0x38 then
+            _editor_insert_byte(ctx, 47)
+            _editor_damage(ctx)
+            return 1
+        elseif hid == 0x50 then
+            if ctx.ed_cur > 0 then
+                ctx.ed_cur = ctx.ed_cur - 1
+                _editor_damage(ctx)
+                return 1
+            end
+        elseif hid == 0x4F then
+            if ctx.ed_cur < ctx.ledger_len then
+                ctx.ed_cur = ctx.ed_cur + 1
+                _editor_damage(ctx)
+                return 1
+            end
+        elseif hid == 0x52 then
+            _editor_move_vert(ctx, -1)
+            _editor_damage(ctx)
+            return 1
+        elseif hid == 0x51 then
+            _editor_move_vert(ctx, 1)
+            _editor_damage(ctx)
+            return 1
+        end
+        return 0
+    end
+
     // ---- Retained Draw-List & Shared-VMO Pixel Client Renderer (Scaled!) ----
     function _eval_draw_list(ctx: *DeskCtx, w: *DeskWin, win_idx: u32)
         local cx: i32 = w.x + 1
@@ -3598,7 +4620,7 @@ region text
                     local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
                     local sz: i32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
                     local iid: u32 = ((p + 12) as *u32)[0]
-                    _blit_icon_id(ctx, cx + rx, cy + ry, iid, sz)
+                    _blit_role_icon(ctx, cx + rx, cy + ry, iid, sz)
                 end
             end
             pos = pos + rec_len
@@ -3863,6 +4885,10 @@ region text
                     _paint_notes_content(ctx, w)
                 elseif w.app_kind == APP_ICONS then
                     _paint_icons_content(ctx, w)
+                elseif w.app_kind == APP_PREFS then
+                    _paint_prefs_content(ctx, w)
+                elseif w.app_kind == APP_EDITOR then
+                    _paint_editor_content(ctx, w)
                 else
                     if w.pix_va ~= 0 then
                         _blit_client_pixels(ctx, w)
@@ -4125,8 +5151,11 @@ region text
             _log_cstr(ctx, "[screen] icon theme: whitesur\n")
         end
         _icon_cache_clear(ctx)
-        ctx.full_dirty = 1
-        ctx.scene_dirty = 1
+        _ledger_serialize_toml(ctx)
+        ctx.ledger_dirty = 0
+        ctx.ledger_status = 1
+        ctx.ledger_save_req = 1
+        _damage_icons_no_flash(ctx)
     end
 
     // ---- Built-In Terminal Feed (ANSI/VT subset matching existing shell output!) ----
@@ -4668,7 +5697,7 @@ region text
                                     _open_or_focus_builtin(ctx, APP_ICONS, _pack_xy(_S(ctx, 120), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 520), _S(ctx, 360)), "Icon Gallery")
                                     return 1
                                 elseif di == 6 then
-                                    desk_toggle_theme(ctx)
+                                    _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 520), _S(ctx, 376)), "System Preferences")
                                     return 1
                                 end
                                 return 0
@@ -4805,6 +5834,236 @@ region text
                         end
                     end
                 end
+            end
+        end
+
+        // Files window: clicking the `icons.toml` row opens it straight in the live TOML Editor!
+        if w.app_kind == APP_FILES then
+            local cy: i32 = w.y + ctx.title_h
+            local side_w: i32 = _S(ctx, 124)
+            local r3y: i32 = cy + _S(ctx, 42) + (_S(ctx, 28) * 3)
+            if px >= w.x + 1 + side_w then
+                if py >= r3y then
+                    if py < r3y + _S(ctx, 28) then
+                        _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 200), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 500), _S(ctx, 360)), "icons.toml")
+                        return 1
+                    end
+                end
+            end
+        end
+
+        // System Preferences interactive controls: Appearance, Icon Set, Edit icons.toml, Reset, & < / > role steppers!
+        if w.app_kind == APP_PREFS then
+            local cx: i32 = w.x + 1
+            local cy: i32 = w.y + ctx.title_h
+            local cw: i32 = w.w - 2
+            local top_h: i32 = _S(ctx, 74)
+            local r1y: i32 = cy + _S(ctx, 10)
+            local r2y: i32 = cy + _S(ctx, 42)
+            local bh: i32 = _S(ctx, 24)
+            local b_lt: i32 = cx + _S(ctx, 112)
+            local bw_sm: i32 = _S(ctx, 64)
+            local b_dk: i32 = b_lt + bw_sm + _S(ctx, 6)
+            local bw_th: i32 = _S(ctx, 78)
+            local b_mj: i32 = b_lt + bw_th + _S(ctx, 6)
+            local b_ed_w: i32 = _S(ctx, 132)
+            local b_ed_x: i32 = cx + cw - b_ed_w - _S(ctx, 14)
+            local b_rst_w: i32 = _S(ctx, 90)
+            local b_rst_x: i32 = cx + cw - b_rst_w - _S(ctx, 14)
+
+            if py >= r1y then
+                if py < r1y + bh then
+                    if px >= b_lt then
+                        if px < b_lt + bw_sm then
+                            if ctx.theme ~= THEME_LIGHT then
+                                desk_toggle_theme(ctx)
+                            end
+                            return 1
+                        end
+                    end
+                    if px >= b_dk then
+                        if px < b_dk + bw_sm then
+                            if ctx.theme ~= THEME_DARK then
+                                desk_toggle_theme(ctx)
+                            end
+                            return 1
+                        end
+                    end
+                    if px >= b_ed_x then
+                        if px < b_ed_x + b_ed_w then
+                            _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 220), ctx.menubar_h + _S(ctx, 56)), _pack_xy(_S(ctx, 500), _S(ctx, 360)), "icons.toml")
+                            return 1
+                        end
+                    end
+                end
+            end
+
+            if py >= r2y then
+                if py < r2y + bh then
+                    if px >= b_lt then
+                        if px < b_lt + bw_th then
+                            if ctx.icon_theme ~= ICON_THEME_WHITESUR then
+                                desk_toggle_icon_theme(ctx)
+                            end
+                            return 1
+                        end
+                    end
+                    if px >= b_mj then
+                        if px < b_mj + bw_th then
+                            if ctx.icon_theme ~= ICON_THEME_MCMOJAVE then
+                                desk_toggle_icon_theme(ctx)
+                            end
+                            return 1
+                        end
+                    end
+                    if px >= b_rst_x then
+                        if px < b_rst_x + b_rst_w then
+                            _ledger_reset_defaults(ctx)
+                            _ledger_serialize_toml(ctx)
+                            ctx.ledger_dirty = 0
+                            ctx.ledger_status = 1
+                            ctx.ledger_save_req = 1
+                            _damage_icons_no_flash(ctx)
+                            _log_reset(ctx)
+                            _log_cstr(ctx, "[screen] ledger reset to defaults\n")
+                            return 1
+                        end
+                    end
+                end
+            end
+
+            // Check < and > steppers on the 8 role cards
+            local gy0: i32 = cy + top_h + _S(ctx, 10)
+            local pad_x: i32 = _S(ctx, 12)
+            local gap: i32 = _S(ctx, 10)
+            local col_w: i32 = (cw - (pad_x * 2) - gap) >> 1
+            local row_h: i32 = _S(ctx, 54)
+            local btn_w: i32 = _S(ctx, 22)
+            local btn_h: i32 = _S(ctx, 22)
+            local s: u32 = 0
+            while s < 8 do
+                local r: i32 = (s >> 1) as i32
+                local c: i32 = (s & 1) as i32
+                local rx: i32 = cx + pad_x + (c * (col_w + gap))
+                local ry: i32 = gy0 + (r * (row_h + _S(ctx, 8)))
+                local by_s: i32 = ry + ((row_h - btn_h) >> 1)
+                local bx_gt: i32 = rx + col_w - _S(ctx, 8) - btn_w
+                local bx_lt: i32 = bx_gt - _S(ctx, 4) - btn_w
+                if py >= by_s then
+                    if py < by_s + btn_h then
+                        local delta: i32 = 0
+                        if px >= bx_lt then
+                            if px < bx_lt + btn_w then
+                                delta = -1
+                            end
+                        end
+                        if px >= bx_gt then
+                            if px < bx_gt + btn_w then
+                                delta = 1
+                            end
+                        end
+                        if delta ~= 0 then
+                            local rid: u32 = _prefs_role_id(s)
+                            local cur_id: u32 = _resolve_role_icon(ctx, rid)
+                            local max_id: u32 = ctx.gvp_num_ids
+                            if max_id < 2 then
+                                max_id = 2
+                            end
+                            local nxt: u32 = cur_id
+                            if delta > 0 then
+                                nxt = cur_id + 1
+                                if nxt >= max_id then
+                                    nxt = 1
+                                end
+                            else
+                                if cur_id <= 1 then
+                                    nxt = max_id - 1
+                                else
+                                    nxt = cur_id - 1
+                                end
+                            end
+                            ctx.role_map[rid] = nxt
+                            _ledger_serialize_toml(ctx)
+                            ctx.ledger_dirty = 0
+                            ctx.ledger_status = 1
+                            ctx.ledger_save_req = 1
+                            _damage_icons_no_flash(ctx)
+                            _log_reset(ctx)
+                            _log_cstr(ctx, "[screen] ledger updated: ")
+                            _log_cstr(ctx, _prefs_role_label(s))
+                            _log_byte(ctx, 61)
+                            _log_cstr(ctx, _gvp_icon_name(ctx, nxt))
+                            _log_byte(ctx, 10)
+                            return 1
+                        end
+                    end
+                end
+                s = s + 1
+            end
+        end
+
+        // Live TOML Editor interactive toolbar (Save & Apply) & click-to-place cursor!
+        if w.app_kind == APP_EDITOR then
+            local cx: i32 = w.x + 1
+            local cy: i32 = w.y + ctx.title_h
+            local cw: i32 = w.w - 2
+            local tb_h: i32 = _S(ctx, 36)
+            local sb_w: i32 = _S(ctx, 108)
+            local sb_h: i32 = _S(ctx, 24)
+            local sb_x: i32 = cx + cw - sb_w - _S(ctx, 10)
+            local sb_y: i32 = cy + _S(ctx, 6)
+            if py >= sb_y then
+                if py < sb_y + sb_h then
+                    if px >= sb_x then
+                        if px < sb_x + sb_w then
+                            _ledger_commit_live(ctx)
+                            return 1
+                        end
+                    end
+                end
+            end
+            // Click in code body -> place cursor at exact (line, col)!
+            if py >= cy + tb_h then
+                local ch_m: i32 = ctx.term_ch
+                if ch_m < 14 then
+                    ch_m = 14
+                end
+                local cw_m: i32 = ctx.term_cw
+                if cw_m < 6 then
+                    cw_m = 6
+                end
+                local gut_w: i32 = _S(ctx, 34)
+                local target_row: u32 = ctx.ed_scroll + _udiv32((py - (cy + tb_h + _S(ctx, 6))) as u32, ch_m as u32)
+                local rel_x: i32 = px - (cx + gut_w + _S(ctx, 8))
+                local target_col: u32 = 0
+                if rel_x > 0 then
+                    target_col = _udiv32(rel_x as u32, cw_m as u32)
+                end
+                local pos: u32 = 0
+                local r_i: u32 = 0
+                while pos < ctx.ledger_len do
+                    if r_i == target_row then
+                        break
+                    end
+                    if ctx.ledger_buf[pos] == 10 then
+                        r_i = r_i + 1
+                    end
+                    pos = pos + 1
+                end
+                local c_i: u32 = 0
+                while pos < ctx.ledger_len do
+                    if ctx.ledger_buf[pos] == 10 then
+                        break
+                    end
+                    if c_i >= target_col then
+                        break
+                    end
+                    pos = pos + 1
+                    c_i = c_i + 1
+                end
+                ctx.ed_cur = pos
+                _editor_damage(ctx)
+                return 1
             end
         end
 

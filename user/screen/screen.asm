@@ -180,6 +180,8 @@ region bss, write, nobits, align=16
     dmg_rects:    reserve u32[16 * 4]
     ptr_save_px:  reserve u32[24 * 38]
     desk_log_buf: reserve u8[128]
+    ledger_buf:   reserve u8[4096]
+    ledger_tx:    reserve u8[4096]
     assets_va:    reserve u64
     assets_len:   reserve u64
     full_gvp_va:  reserve u64
@@ -890,18 +892,31 @@ region text, exec, align=16
                             a5 = 0
                             invoke usys.u_syscall5
                         elseif t0 == devt.IN_KEY then
-                            // Route physical keyboard keys to shell ONLY when Terminal window is focused!
-                            addr @a0, desk_ctx
-                            invoke desk.desk_term_is_focused
-                            if r0 ~= 0 then
-                                t1 = mem16[evp + devt.InputEvent.flags]
-                                t0 = devt.KEY_DOWN | devt.KEY_REPEAT
-                                t1 &= t0
-                                if t1 ~= 0 then
-                                    a0:32 = mem32[evp + devt.InputEvent.code]
-                                    a0 &= 0xffff
-                                    a1:32 = mem32[evp + devt.InputEvent.mods]
-                                    invoke translate_hid_key
+                            // Route physical keyboard keys to focused Terminal OR built-in TOML Editor!
+                            t1 = mem16[evp + devt.InputEvent.flags]
+                            t0 = devt.KEY_DOWN | devt.KEY_REPEAT
+                            t1 &= t0
+                            if t1 ~= 0 then
+                                addr @a0, desk_ctx
+                                invoke desk.desk_editor_is_focused
+                                if r0 ~= 0 then
+                                    addr @a0, desk_ctx
+                                    a1:32 = mem32[evp + devt.InputEvent.code]
+                                    a1 &= 0xffff
+                                    a2:32 = mem32[evp + devt.InputEvent.mods]
+                                    invoke desk.desk_editor_key
+                                    need_draw |= r0
+                                    invoke flush_desk_log
+                                    invoke flush_ledger_save
+                                else
+                                    addr @a0, desk_ctx
+                                    invoke desk.desk_term_is_focused
+                                    if r0 ~= 0 then
+                                        a0:32 = mem32[evp + devt.InputEvent.code]
+                                        a0 &= 0xffff
+                                        a1:32 = mem32[evp + devt.InputEvent.mods]
+                                        invoke translate_hid_key
+                                    end
                                 end
                             end
                         elseif t0 == devt.IN_POINTER_MOVE then
@@ -959,6 +974,7 @@ region text, exec, align=16
                             invoke desk.desk_on_pointer_btn
                             need_draw |= r0
                             invoke flush_desk_log
+                            invoke flush_ledger_save
                             // Forward red-button close request to external IPC client if applicable!
                             addr @t0, desk_ctx
                             a0:32 = mem32[t0 + desk.DeskCtx.last_ev_kind]
@@ -1454,6 +1470,8 @@ region text, exec, align=16
                 mem64[t0 + desk.DeskCtx.cursor_sprite] = t1
                 addr @t1, desk_log_buf
                 mem64[t0 + desk.DeskCtx.log_buf] = t1
+                addr @t1, ledger_buf
+                mem64[t0 + desk.DeskCtx.ledger_buf] = t1
                 addr @t1, assets_va
                 t1 = mem64[t1]
                 mem64[t0 + desk.DeskCtx.assets_va] = t1
@@ -2087,7 +2105,78 @@ region text, exec, align=16
             ret
         end
 
-    // drain_sup_ctl() — accepts newly launched client ChannelEnd handles from PID 1 supervisor (Slot 7)!
+    // flush_ledger_save() — if desk_ctx.ledger_save_req != 0, sends SUP_MSG_SAVE_LEDGER (205) over Slot 7!
+    align 4
+    flush_ledger_save:
+        do
+            let dlen @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, align 16
+                addr @t0, desk_ctx
+                t1:32 = mem32[t0 + desk.DeskCtx.ledger_save_req]
+                if t1:32 == 0 then
+                    goto .done
+                end
+                t1 = 0
+                mem32[t0 + desk.DeskCtx.ledger_save_req] = t1:32
+                addr @t1, has_sup
+                t1 = mem64[t1]
+                if t1 == 0 then
+                    goto .done
+                end
+                dlen:32 = mem32[t0 + desk.DeskCtx.ledger_len]
+                movi @t1, 3900
+                if dlen >u t1 then
+                    dlen := t1
+                end
+
+                addr @t0, ledger_tx
+                t1 = wmsg.SUP_MSG_SAVE_LEDGER
+                mem16[t0 + wmsg.WinMsgHeader.kind] = t1
+                t1 = 0
+                mem16[t0 + wmsg.WinMsgHeader.flags] = t1
+                t1 := dlen
+                t1 += wmsg.WinMsgHeader.SIZE
+                mem32[t0 + wmsg.WinMsgHeader.size] = t1:32
+                t1 = 0
+                mem32[t0 + wmsg.WinMsgHeader.serial] = t1:32
+                mem32[t0 + wmsg.WinMsgHeader.aux] = dlen:32
+
+                t0 += wmsg.WinMsgHeader.SIZE
+                addr @a1, ledger_buf
+                a2 = 0
+                while a2 <u dlen do
+                    t1 = mem8[a1 + a2]
+                    mem8[t0 + a2] = t1
+                    a2 += 1
+                end
+
+                addr @t0, cli_desc
+                addr @t1, ledger_tx
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
+                t1 := dlen
+                t1 += wmsg.WinMsgHeader.SIZE
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                t1 = 0
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
+
+                a0 = sc.SYS_CHAN_SEND
+                movi @a1, H_FB_SUP
+                a2 := t0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+            .done:
+            end
+            ret
+        end
+
+    // drain_sup_ctl() — accepts launched client ChannelEnds & /icons.toml ledger pushes from supervisor (Slot 7)!
     align 4
     drain_sup_ctl:
         do
@@ -2104,7 +2193,7 @@ region text, exec, align=16
                 addr @t0, cli_desc
                 addr @t1, cli_rx_buf
                 mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
-                t1 = 64
+                movi @t1, 4096
                 mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
                 addr @t1, cli_h_rx
                 mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
@@ -2127,6 +2216,22 @@ region text, exec, align=16
                 t0 := r0
                 t0 >>= 32
                 if t0 == 0 then
+                    // Handle non-handle supervisor messages (e.g. SUP_MSG_LEDGER_DATA = 204!)
+                    a2 := r0
+                    movi @t1, 0xffffffff
+                    a2 &= t1
+                    if a2 >=u wmsg.WinMsgHeader.SIZE then
+                        addr @t1, cli_rx_buf
+                        t0 = mem16[t1 + wmsg.WinMsgHeader.kind]
+                        if t0 == wmsg.SUP_MSG_LEDGER_DATA then
+                            a2 -= wmsg.WinMsgHeader.SIZE
+                            addr @a0, desk_ctx
+                            addr @a1, cli_rx_buf
+                            a1 += wmsg.WinMsgHeader.SIZE
+                            invoke desk.desk_load_ledger_toml
+                            invoke try_present_now
+                        end
+                    end
                     goto .loop
                 end
                 addr @t0, cli_h_rx

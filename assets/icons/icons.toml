@@ -1,0 +1,19 @@
+# Groudon Desktop Icon Ledger
+# Maps desktop & app roles to WhiteSur / McMojave icon names or numeric IDs.
+# Edit in System Preferences or directly here; saving updates icons live.
+
+theme = "whitesur"
+
+[icons]
+terminal = "terminal"
+files = "files"
+info = "info"
+clock = "clock"
+notes = "notes"
+settings = "settings"
+folder = "folder"
+trash = "trash"
+app = "app"
+text-file = "text-file"
+script = "script"
+icons = "icons"

@@ -97,6 +97,8 @@ str_netd_gex:   byte "network.gex", 0
 str_init_lua:   byte "startup.lua", 0
 str_desk_grd:   byte "desktop.grd", 0
 str_icon_shd:   byte "icons/00.gvp", 0
+str_icons_toml: byte "icons.toml", 0
+msg_k_ledg_ok:  byte "[supervisor] saved /icons.toml\n", 0
 str_clock_gex:  byte "clock.gex", 0
 str_kahlua_gex: byte "lua.gex", 0
 str_about_gex:  byte "about.gex", 0
@@ -207,6 +209,9 @@ region bss, write, nobits, align=16
     k_gfs_stat_buf: reserve u8[devt.FileStat.SIZE]
     k_shd_path:     reserve u8[16]
     k_shd_sizes:    reserve u64[8]
+    k_ledger_buf:   reserve u8[4096]
+    k_ledger_txop:  reserve u8[devt.FsTxOp.SIZE]
+    k_ledger_ev:    reserve u8[ipc.PortEvent.SIZE]
     k_init_lua_h:   reserve u64
     k_rng_dev_h:    reserve u64
     k_ent_vmo_h:    reserve u64
@@ -5766,6 +5771,322 @@ _start:
             ret
         end
 
+    // overseer_push_icons_toml() — if /icons.toml exists on GFS root, sends SUP_MSG_LEDGER_DATA (204) to screen.gex!
+    align 4
+    overseer_push_icons_toml:
+        do
+            let fh @ abi.s0, fvmo @ abi.s1, fva @ abi.s2, flen @ abi.s3, fmap @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                addr @t0, k_gfs_root_h
+                a1 = mem64[t0]
+                if a1 == 0 then
+                    goto .done
+                end
+                addr @t0, k_screen_ctl_h
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    goto .done
+                end
+
+                a0 = sc.SYS_FILE_OPEN
+                addr @a2, str_icons_toml
+                a3 = 10
+                a4 = typ.RIGHT_READ | typ.RIGHT_INSPECT
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                fh := r0
+
+                a0 = sc.SYS_FILE_STAT
+                a1 := fh
+                addr @a2, k_gfs_stat_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := fh
+                    invoke usys.u_syscall5
+                    goto .done
+                end
+                addr @t0, k_gfs_stat_buf
+                flen = mem64[t0 + devt.FileStat.size_bytes]
+                if flen == 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := fh
+                    invoke usys.u_syscall5
+                    goto .done
+                end
+                movi @t0, 3900
+                if flen >u t0 then
+                    flen := t0
+                end
+
+                a0 = sc.SYS_FILE_AS_VMO
+                a1 := fh
+                a2 = 0
+                invoke usys.u_syscall5
+                t0 := r1
+                fvmo := r0
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := fh
+                invoke usys.u_syscall5
+                if t0 ~= err.OK then
+                    goto .done
+                end
+
+                fmap = flen
+                movi @t0, typ.PAGE_OFFSET_MASK
+                fmap += t0
+                movi @t0, typ.PAGE_MASK
+                fmap &= t0
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                a2 := fvmo
+                a3 = 0
+                a4 := fmap
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := fvmo
+                    invoke usys.u_syscall5
+                    goto .done
+                end
+                fva := r0
+
+                // Build WinMsgHeader (kind=204 SUP_MSG_LEDGER_DATA) + raw TOML bytes in k_ledger_buf
+                addr @t0, k_ledger_buf
+                t1 = 204
+                mem16[t0 + 0] = t1
+                t1 = 0
+                mem16[t0 + 2] = t1
+                t1 := flen
+                t1 += 16
+                mem32[t0 + 4] = t1:32
+                t1 = 0
+                mem32[t0 + 8] = t1:32
+                mem32[t0 + 12] = flen:32
+
+                t0 += 16
+                a2 = 0
+                while a2 <u flen do
+                    t1 = mem8[fva + a2]
+                    mem8[t0 + a2] = t1
+                    a2 += 1
+                end
+
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, H_SELF_SPACE
+                a2 := fva
+                a3 := fmap
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := fvmo
+                invoke usys.u_syscall5
+
+                addr @t0, k_chan_desc
+                addr @t1, k_ledger_buf
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
+                t1 := flen
+                t1 += 16
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                t1 = 0
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
+
+                a0 = sc.SYS_CHAN_SEND
+                addr @t1, k_screen_ctl_h
+                a1 = mem64[t1]
+                a2 := t0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+            .done:
+            end
+            ret
+        end
+
+    // overseer_handle_screen_ctl() — drains k_screen_ctl_h; persists SUP_MSG_SAVE_LEDGER (205) to /icons.toml!
+    align 4
+    overseer_handle_screen_ctl:
+        do
+            let blen @ abi.s0, tx_id @ abi.s1, wpt @ abi.s2, dlen @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            .drain:
+                addr @t0, k_screen_ctl_h
+                a1 = mem64[t0]
+                if a1 == 0 then
+                    goto .done
+                end
+                addr @t0, k_chan_desc
+                addr @t1, k_ledger_buf
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
+                movi @t1, 4096
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                t1 = 0
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
+
+                a0 = sc.SYS_CHAN_RECV
+                a2 := t0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                blen := r0
+                movi @t0, 0xffffffff
+                blen &= t0
+                if blen <u 16 then
+                    goto .drain
+                end
+
+                addr @t0, k_ledger_buf
+                a0 = mem16[t0 + 0]
+                if a0 ~= 205 then                                   // SUP_MSG_SAVE_LEDGER
+                    goto .drain
+                end
+                dlen = blen
+                dlen -= 16
+                movi @t0, 3900
+                if dlen >u t0 then
+                    dlen := t0
+                end
+
+                addr @t0, k_gfs_root_h
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    goto .drain                                     // diskless boot: live in-memory only!
+                end
+
+                // Atomic CoW GFS write to /icons.toml
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 4
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .drain
+                end
+                wpt := r0
+
+                a0 = sc.SYS_FS_TX_BEGIN
+                addr @t0, k_gfs_root_h
+                a1 = mem64[t0]
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := wpt
+                    invoke usys.u_syscall5
+                    goto .drain
+                end
+                tx_id := r0
+
+                // Zero k_ledger_txop & stage CREATE_FILE "icons.toml" (ignore ERR_EXISTS)
+                addr @t0, k_ledger_txop
+                a2 = 0
+                t1 = 0
+                while a2 <u devt.FsTxOp.SIZE do
+                    mem8[t0 + a2] = t1
+                    a2 += 1
+                end
+                t1 = devt.FS_TX_OP_CREATE_FILE
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                addr @t1, str_icons_toml
+                mem64[t0 + devt.FsTxOp.path_ptr] = t1
+                t1 = 10
+                mem32[t0 + devt.FsTxOp.path_len] = t1:32
+                a0 = sc.SYS_FS_TX_STAGE
+                addr @t1, k_gfs_root_h
+                a1 = mem64[t1]
+                a2 := tx_id
+                a3 := t0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+
+                // Stage WRITE_EXTENT "icons.toml" [0..dlen)
+                addr @t0, k_ledger_txop
+                a2 = 0
+                t1 = 0
+                while a2 <u devt.FsTxOp.SIZE do
+                    mem8[t0 + a2] = t1
+                    a2 += 1
+                end
+                t1 = devt.FS_TX_OP_WRITE_EXTENT
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                addr @t1, str_icons_toml
+                mem64[t0 + devt.FsTxOp.path_ptr] = t1
+                t1 = 10
+                mem32[t0 + devt.FsTxOp.path_len] = t1:32
+                addr @t1, k_ledger_buf
+                t1 += 16
+                mem64[t0 + devt.FsTxOp.data_ptr] = t1
+                mem32[t0 + devt.FsTxOp.data_len] = dlen:32
+                t1 = 0
+                mem32[t0 + devt.FsTxOp.file_off] = t1:32
+
+                a0 = sc.SYS_FS_TX_STAGE
+                addr @t1, k_gfs_root_h
+                a1 = mem64[t1]
+                a2 := tx_id
+                a3 := t0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = sc.SYS_FS_TX_ABORT
+                    addr @t1, k_gfs_root_h
+                    a1 = mem64[t1]
+                    a2 := tx_id
+                    invoke usys.u_syscall5
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := wpt
+                    invoke usys.u_syscall5
+                    goto .drain
+                end
+
+                a0 = sc.SYS_FS_TX_COMMIT
+                addr @t1, k_gfs_root_h
+                a1 = mem64[t1]
+                a2 := tx_id
+                a3 := wpt
+                a4 = 1
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    a0 = sc.SYS_PORT_WAIT
+                    a1 := wpt
+                    addr @a2, k_ledger_ev
+                    a3 = 1
+                    a4 = 0
+                    invoke usys.u_syscall5
+                    addr @a0, msg_k_ledg_ok
+                    invoke log_cstr
+                end
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := wpt
+                invoke usys.u_syscall5
+                goto .drain
+            .done:
+            end
+            ret
+        end
+
     // overseer_make_entropy_vmo(arg0=job_h) -> ret0=vmo_h (0 if RNG unavailable)
     // Reads 64 hardware random bytes from k_rng_dev_h into a fresh 4096B NX VmObj:
     //   [0x00..0x08) = u64 64 (valid byte length)
@@ -7561,6 +7882,21 @@ _start:
                 a5 = 0
                 invoke usys.u_syscall5
 
+                // Push /icons.toml from GFS (if present) & bind k_screen_ctl_h (key=3) for live ledger saves!
+                addr @t0, k_screen_ctl_h
+                a2 = mem64[t0]
+                if a2 ~= 0 then
+                    invoke overseer_push_icons_toml
+                    a0 = sc.SYS_PORT_BIND
+                    a1 := pt_h
+                    addr @t0, k_screen_ctl_h
+                    a2 = mem64[t0]
+                    a3 = ipc.SIG_READABLE
+                    a4 = 3
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+
                 // --- Single-Port Supervision Event Loop ---
             .sup_loop:
                 a0 = sc.SYS_PORT_WAIT
@@ -7574,6 +7910,11 @@ _start:
                 end
                 addr @t0, m5_ev_buf
                 r_d = mem64[t0 + ipc.PortEvent.user_key]
+
+                if r_d == 3 then
+                    invoke overseer_handle_screen_ctl
+                    goto .sup_loop
+                end
 
                 if r_d == 2 then
                     // Drain exact control verbs on overseer_ctl!

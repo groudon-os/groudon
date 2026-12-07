@@ -253,7 +253,7 @@ $(ABOUT_ARM64): user/apps/about.asm $(wildcard user/lib/*.asm) $(wildcard src/l0
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
 
 DESKTOP_GRD := $(BUILD_DIR)/desktop.grd
-DESKTOP_ASSETS := $(wildcard assets/desktop/*.ttf assets/desktop/wall_*.png) assets/icons/core_icons.gvp
+DESKTOP_ASSETS := $(wildcard assets/desktop/*.ttf assets/desktop/wall_*.png) assets/icons/core_icons.gvp assets/icons/icons.toml
 
 $(DESKTOP_GRD): $(DESKTOP_ASSETS) tools/mkinitrd.py | $(BUILD_DIR)
 	$(PYTHON) tools/mkinitrd.py -o $@ \
@@ -263,7 +263,8 @@ $(DESKTOP_GRD): $(DESKTOP_ASSETS) tools/mkinitrd.py | $(BUILD_DIR)
 		mono.ttf=assets/desktop/mono.ttf \
 		wall_light.png=assets/desktop/wall_light.png \
 		wall_dark.png=assets/desktop/wall_dark.png \
-		core_icons.gvp=assets/icons/core_icons.gvp
+		core_icons.gvp=assets/icons/core_icons.gvp \
+		icons.toml=assets/icons/icons.toml
 
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
@@ -477,7 +478,7 @@ test-screen: check direct uefi initrd
 test-input: check direct uefi initrd
 	$(PYTHON) tools/ci/test_input_e2e.py
 
-test-desktop: check direct initrd
+test-desktop: check direct initrd $(DISK_IMG_X64)
 	$(PYTHON) tools/ci/test_desktop_e2e.py
 
 test-reclaim: check direct initrd
@@ -486,7 +487,7 @@ test-reclaim: check direct initrd
 icons:
 	$(PYTHON) tools/mkicons.py
 
-$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(ABOUT_X64) | $(BUILD_DIR)
+$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua assets/icons/icons.toml $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(ABOUT_X64) | $(BUILD_DIR)
 	@ICON_SEEDS=""; \
 	if [ -d build/icons/shards ]; then \
 		for f in build/icons/shards/*.gvp; do \
@@ -494,7 +495,7 @@ $(DISK_IMG_X64): tools/mkgfs.py user/startup.lua $(HELLO_X64) $(INFO_X64) $(LUA_
 		done; \
 	fi; \
 	$(PYTHON) tools/mkgfs.py -o $@ --size-mb 16 --ro-dir apps --ro-dir icons \
-		--seed startup.lua=user/startup.lua \
+		--seed startup.lua=user/startup.lua icons.toml=assets/icons/icons.toml \
 		--seed-ro apps/hello.gex=$(HELLO_X64) apps/info.gex=$(INFO_X64) apps/lua.gex=$(LUA_X64) apps/about.gex=$(ABOUT_X64) $$ICON_SEEDS
 
 run: direct initrd $(DISK_IMG_X64)

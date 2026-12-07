@@ -321,18 +321,159 @@ def test_scaled_mode(td: str, xres: int, yres: int, expect_scale: int) -> str:
             qmp.close()
 
 
+def test_ledger_prefs_editor_persistence(td: str) -> str:
+    """Proves System Preferences + Built-In TOML Editor + live zero-flash apply + 2-boot GFS /icons.toml persistence!"""
+    import shutil
+    disk_copy = os.path.join(td, "ledger_disk.img")
+    shutil.copy("build/groudon_disk.img", disk_copy)
+    qmp_sock = os.path.join(td, "qmp_ledger.sock")
+
+    def spawn_with_disk():
+        cmd = qemu_cmd("x86_64") + [
+            "-M", "q35,i8042=off",
+            "-cpu", "qemu64,+smep,+smap,+nx",
+            "-smp", "4", "-m", "256M", "-vga", "none",
+            "-kernel", "build/groudon-pvh.elf",
+            "-initrd", "build/initrd-x64.img",
+            "-drive", f"if=none,id=gfs0,format=raw,file={disk_copy}",
+            "-device", "virtio-blk-pci,drive=gfs0,disable-legacy=on",
+            "-device", "virtio-gpu-pci,xres=1280,yres=800,disable-legacy=on",
+            "-device", "virtio-tablet-pci,disable-legacy=on",
+            "-device", "virtio-keyboard-pci,disable-legacy=on",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+            "-serial", "stdio", "-display", "none", "-no-reboot",
+        ]
+        return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    # Boot 1: System Preferences stepper + Edit icons.toml + Save & Apply + verify GFS disk write!
+    p = spawn_with_disk()
+    fd = p.stdout.fileno()
+    out = ""
+    qmp = None
+    try:
+        ok, out = read_until(fd, "groudon> ", out, timeout=20.0)
+        if not ok:
+            raise RuntimeError("ledger boot 1 did not reach groudon> prompt")
+        b = parse_beacon(out)
+        S = b["S"]
+        qmp = QmpClient(qmp_sock)
+        _, click = make_clicker(qmp, b["w"], b["h"])
+
+        # Open System Preferences via Dock icon 6
+        pos = len(out)
+        click(b["dock_cx"](6), b["dock_cy"])
+        ok, out = read_since(fd, pos, "[screen] opened System Preferences", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("Dock icon 6 did not open System Preferences")
+
+        # Click `>` stepper on `terminal` role -> live ledger update!
+        px0 = S(140) + 1
+        py0 = b["mb"] + S(32) + b["title_h"]
+        cw = S(520) - 2
+        pad_x = S(12)
+        gap = S(10)
+        col_w = (cw - pad_x * 2 - gap) >> 1
+        row_h = S(54)
+        btn_w = S(22)
+        pos = len(out)
+        click(px0 + pad_x + col_w - S(8) - btn_w // 2, py0 + S(74) + S(10) + row_h // 2)
+        ok, out = read_since(fd, pos, "[screen] ledger updated: terminal=", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("System Preferences stepper did not update ledger live")
+
+        # Click `Edit icons.toml` -> opens built-in TOML Editor!
+        pos = len(out)
+        click(px0 + cw - S(132) - S(14) + S(66), py0 + S(10) + S(12))
+        ok, out = read_since(fd, pos, "[screen] opened icons.toml", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("Edit icons.toml button did not open built-in TOML Editor")
+
+        # Type raw TOML override & click Save & Apply!
+        ex0 = S(220) + 1
+        ey0 = b["mb"] + S(56) + b["title_h"]
+        ew = S(500) - 2
+        click(ex0 + S(60), ey0 + S(36) + S(270))
+        time.sleep(0.08)
+        qmp.type_text('\nterminal = "browser"\ntheme = "mcmojave"\n')
+        time.sleep(0.15)
+        pos = len(out)
+        click(ex0 + ew - S(108) - S(10) + S(54), ey0 + S(6) + S(12))
+        ok, out = read_since(fd, pos, "[screen] ledger saved & applied", out, timeout=6.0)
+        if not ok:
+            raise RuntimeError("TOML Editor Save & Apply failed")
+
+        # Verify persisted /icons.toml on GFS disk via shell `read icons.toml`
+        click(b["dock_cx"](0), b["dock_cy"])
+        time.sleep(0.12)
+        pos = len(out)
+        qmp.type_text("read icons.toml\n")
+        ok, out = read_since(fd, pos, 'terminal = "browser"', out, timeout=6.0)
+        if not ok:
+            raise RuntimeError("persisted /icons.toml missing edited terminal = \"browser\" entry")
+
+        qmp.type_text("power off\n")
+        rc = p.wait(timeout=8.0)
+        if rc != 33:
+            raise RuntimeError(f"ledger boot 1 expected rc=33, got {rc}")
+    except Exception:
+        p.kill(); p.wait()
+        print("--- Ledger Boot 1 serial ---", file=sys.stderr)
+        print(out.replace("\r", ""), file=sys.stderr)
+        raise
+    finally:
+        if qmp is not None:
+            qmp.close()
+
+    # Boot 2: Reboot on the SAME GFS disk and verify `/icons.toml` auto-applied McMojave!
+    p2 = spawn_with_disk()
+    fd2 = p2.stdout.fileno()
+    out2 = ""
+    qmp2 = None
+    try:
+        ok, out2 = read_until(fd2, "groudon> ", out2, timeout=20.0)
+        if not ok:
+            raise RuntimeError("ledger boot 2 did not reach groudon> prompt")
+        b2 = parse_beacon(out2)
+        qmp2 = QmpClient(qmp_sock)
+        _, click2 = make_clicker(qmp2, b2["w"], b2["h"])
+        # Toggling icon theme pill once must switch McMojave -> WhiteSur (proving Boot 2 loaded theme="mcmojave"!)
+        pos = len(out2)
+        click2(b2["ic_pill_cx"], b2["mb"] // 2)
+        ok, out2 = read_since(fd2, pos, "[screen] icon theme: whitesur", out2, timeout=6.0)
+        if not ok:
+            raise RuntimeError("Boot 2 did not auto-load persisted theme=\"mcmojave\" from /icons.toml")
+        click2(b2["dock_cx"](0), b2["dock_cy"])
+        time.sleep(0.1)
+        qmp2.type_text("power off\n")
+        rc2 = p2.wait(timeout=8.0)
+        if rc2 != 33:
+            raise RuntimeError(f"ledger boot 2 expected rc=33, got {rc2}")
+        return "Prefs + TOML Editor + zero-flash apply + 2-boot GFS /icons.toml persistence OK"
+    except Exception:
+        p2.kill(); p2.wait()
+        print("--- Ledger Boot 2 serial ---", file=sys.stderr)
+        print(out2.replace("\r", ""), file=sys.stderr)
+        raise
+    finally:
+        if qmp2 is not None:
+            qmp2.close()
+
+
 def main() -> int:
     t0 = time.monotonic()
     with temp_dir(prefix="groudon_desktop_") as td:
         r_1024 = test_full_1024(td)
         r_640 = test_scaled_mode(td, 640, 480, 208)
         r_1080 = test_scaled_mode(td, 1920, 1080, 384)
+        r_ledger = test_ledger_prefs_editor_persistence(td)
         dt = (time.monotonic() - t0) * 1000.0
         print(
-            f"[DESKTOP E2E PASS] Wave 6B Catalina Desktop, WhiteSur Wallpapers, Frost Icons, IBM Plex & Arbitrary Scaling verified! ({dt:.1f} ms)\n"
+            f"[DESKTOP E2E PASS] Wave 6B/6D Catalina Desktop, WhiteSur/McMojave GVEC, TOML Ledger & Scaling verified! ({dt:.1f} ms)\n"
             f"  | 1024x768 (1.00x full WM + IPC): {r_1024}\n"
             f"  | 640x480  (0.81x compact scale): {r_640}\n"
-            f"  | 1920x1080 (1.50x Full HD):      {r_1080}"
+            f"  | 1920x1080 (1.50x Full HD):      {r_1080}\n"
+            f"  | 1280x800 (GFS /icons.toml):     {r_ledger}"
         )
         return 0
 

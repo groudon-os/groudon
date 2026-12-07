@@ -68,7 +68,7 @@ CANONICAL_ICONS = [
     (22, "photos",        ["apps/photos", "apps/eog", "apps/gthumb", "apps/shotwell"]),
     (23, "mail",          ["apps/thunderbird", "apps/geary", "apps/mail-client", "apps/internet-mail"]),
     (24, "store",         ["apps/system-software-install", "apps/software-store", "apps/gnome-software"]),
-    (25, "icons",         ["apps/preferences-desktop-icons", "apps/preferences-desktop-wallpaper", "apps/applications-graphics"]),
+    (25, "icons",         ["preferences/preferences-desktop-icons", "apps/applications-graphics", "apps/preferences-desktop-wallpaper"]),
     (26, "code",          ["apps/vscode", "apps/code", "apps/sublime-text"]),
     (27, "camera",        ["apps/camera", "apps/cheese", "devices/camera-photo"]),
     (28, "weather",       ["apps/weather", "apps/org.gnome.Weather"]),
