@@ -468,10 +468,11 @@ def compute_vertex_normals(contours: list[list[tuple[float, float, int]]]) -> li
     return out_n
 
 
-def detect_primary_hstem(contours: list[list[tuple[float, float, int]]], x_height: int) -> tuple[int, int]:
-    """Detect primary horizontal crossbar/stem (e.g. 'e','H','F','E','A','t') for vertical snapping."""
-    top_edges: list[tuple[float, float]] = []  # (y, length) with outward +y (rightward in CW)
-    bot_edges: list[tuple[float, float]] = []  # (y, length) with outward -y (leftward in CW)
+def detect_hstems(contours: list[list[tuple[float, float, int]]], cap_height: int) -> list[tuple[int, int]]:
+    """Detect up to 3 interior horizontal crossbars/stems (e.g. 'e','H','E','F','A','t','=') for crisp vertical snapping.
+    Explicitly excludes baseline (y<=30) and cap-height (y>=cap_height-35) bars already snapped by blue zones."""
+    top_edges: list[tuple[float, float]] = []
+    bot_edges: list[tuple[float, float]] = []
     for pts in contours:
         n = len(pts)
         for i in range(n):
@@ -483,18 +484,22 @@ def detect_primary_hstem(contours: list[list[tuple[float, float, int]]], x_heigh
                     top_edges.append((0.5 * (y0 + y1), dx))
                 else:
                     bot_edges.append((0.5 * (y0 + y1), -dx))
-    best = (-32768, -32768)
-    best_score = 0.0
+    cands: list[tuple[float, int, int]] = []
     for yt, lt in top_edges:
         for yb, lb in bot_edges:
             w = yt - yb
-            # Authentic horizontal bar thickness in 1000 upem IBM Plex: 45..160 fu, interior (not baseline/cap)
-            if 40.0 <= w <= 170.0 and yb > 40.0 and yt < x_height + 220.0:
-                score = min(lt, lb)
-                if score > best_score:
-                    best_score = score
-                    best = (int(round(yb)), int(round(yt)))
-    return best
+            if 40.0 <= w <= 170.0 and yb > 30.0 and yt < cap_height - 35.0:
+                cands.append((min(lt, lb), int(round(yb)), int(round(yt))))
+    cands.sort(key=lambda t: -t[0])
+    chosen: list[tuple[int, int]] = []
+    for _, yb, yt in cands:
+        # Avoid overlapping/duplicate bands within 24 fu
+        if all(yt < cy0 - 24 or yb > cy1 + 24 for cy0, cy1 in chosen):
+            chosen.append((yb, yt))
+            if len(chosen) >= 3:
+                break
+    chosen.sort()
+    return chosen
 
 
 def color_contour_edges(seg_contours: list[list[tuple[float, float, float, float, float, float, int]]]) -> list[list[int]]:
@@ -757,11 +762,16 @@ void gen_mtsdf_tile(
             if (pG < -1e20) pG = bA.dist;
             if (pB < -1e20) pB = bA.dist;
 
-            // Error correction: if MSDF median disagrees in sign with true SDF outside tiny tolerance, clamp!
-            double m = med3(pR, pG, pB);
+            // Clamp pseudo-distance far from any contour to true SDF so rays never leak into empty air!
             double ta = bA.dist;
-            if ((m > 0.0) != (ta > 0.0) && fabs(ta) > fu_per_texel * 0.15) {
+            if (fabs(ta) > range_fu * 0.42) {
                 pR = pG = pB = ta;
+            } else {
+                // Single-texel sign error correction
+                double m = med3(pR, pG, pB);
+                if ((m > 0.0) != (ta > 0.0) && fabs(ta) > fu_per_texel * 0.12) {
+                    pR = pG = pB = ta;
+                }
             }
 
             int r8 = (int)lround(clampd(0.5 + pR * inv_range, 0.0, 1.0) * 255.0);
@@ -775,6 +785,53 @@ void gen_mtsdf_tile(
             out_rgba[o + 3] = (uint8_t)a8;
         }
     }
+
+    // Chlumsky bilinear-clash artifact error-correction pass!
+    // Detects adjacent texels where two color channels jump past 0.5 in opposite directions
+    // (which causes bilinear median interpolation to invent stray pixels or checkerboard mottling)
+    // and collapses clashing texels cleanly to the true Euclidean SDF stored in A!
+    uint8_t *clash = (uint8_t *)calloc((size_t)w * (size_t)h, 1);
+    const double clash_thr = 255.0 * (1.05 * fu_per_texel * inv_range);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            size_t i0 = ((size_t)y * (size_t)w + (size_t)x) * 4;
+            const int dxs[4] = {-1, 1, 0, 0};
+            const int dys[4] = {0, 0, -1, 1};
+            for (int k = 0; k < 4; k++) {
+                int nx = x + dxs[k], ny = y + dys[k];
+                if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                size_t i1 = ((size_t)ny * (size_t)w + (size_t)nx) * 4;
+                int a0[3] = { out_rgba[i0], out_rgba[i0+1], out_rgba[i0+2] };
+                int a1[3] = { out_rgba[i1], out_rgba[i1+1], out_rgba[i1+2] };
+                int opp = 0;
+                for (int c1 = 0; c1 < 3; c1++) {
+                    for (int c2 = c1 + 1; c2 < 3; c2++) {
+                        double d1 = (double)(a1[c1] - a0[c1]);
+                        double d2 = (double)(a1[c2] - a0[c2]);
+                        if (fabs(d1) > clash_thr && fabs(d2) > clash_thr && (d1 * d2 < 0.0)) {
+                            // Opposite-direction large jumps across two channels -> bilinear clash!
+                            int b0 = (a0[c1] > 127) != (a0[c2] > 127);
+                            int b1 = (a1[c1] > 127) != (a1[c2] > 127);
+                            if (b0 || b1) opp = 1;
+                        }
+                    }
+                }
+                if (opp) {
+                    clash[(size_t)y * (size_t)w + (size_t)x] = 1;
+                    break;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < w * h; i++) {
+        if (clash[i]) {
+            uint8_t ta8 = out_rgba[(size_t)i * 4 + 3];
+            out_rgba[(size_t)i * 4 + 0] = ta8;
+            out_rgba[(size_t)i * 4 + 1] = ta8;
+            out_rgba[(size_t)i * 4 + 2] = ta8;
+        }
+    }
+    free(clash);
 }
 """
 
@@ -793,8 +850,8 @@ def load_mtsdf_lib() -> ctypes.CDLL | None:
     if not cc:
         return None
     tmp = Path("/tmp/opencode") if Path("/tmp/opencode").is_dir() else Path(tempfile.gettempdir())
-    c_path = tmp / "gfnt_mtsdf_v1.c"
-    so_path = tmp / "libgfnt_mtsdf_v1.so"
+    c_path = tmp / "gfnt_mtsdf_v2.c"
+    so_path = tmp / "libgfnt_mtsdf_v2.so"
     if not so_path.exists() or c_path.read_text() != MTSDF_C_SRC if c_path.exists() else True:
         c_path.write_text(MTSDF_C_SRC)
         flags = ["-O3", "-shared", "-fPIC", "-fopenmp", str(c_path), "-o", str(so_path), "-lm"]
@@ -866,7 +923,7 @@ def compile_face(
     style_flags: int,
     repertoire: list[int],
     mtsdf_lib: ctypes.CDLL | None,
-    msdf_density: int = 32,
+    msdf_density: int = 48,
     msdf_pxrange: int = 4,
     enable_msdf: bool = True,
 ) -> tuple[bytes, dict]:
@@ -935,15 +992,20 @@ def compile_face(
         ymin_fu = int(math.floor(min(ys)))
         ymax_fu = int(math.ceil(max(ys)))
 
-        # Pack exact quadratic outline + miter-clamped Q14 normals
+        # Pack exact quadratic outline + miter-clamped Q14 normals + up to 3 interior h-stems!
         normals = compute_vertex_normals(ctrs)
-        hstem_y0, hstem_y1 = detect_primary_hstem(ctrs, sf.x_height)
+        hstems = detect_hstems(ctrs, sf.cap_height)
+        hstem_y0 = hstems[0][0] if hstems else -32768
+        hstem_y1 = hstems[0][1] if hstems else -32768
 
         pad4(outline_blob)
         out_off = len(outline_blob)
         ncont = len(ctrs)
         npts = sum(len(c) for c in ctrs)
-        outline_blob.extend(struct.pack("<HH", ncont, npts))
+        nhst = len(hstems)
+        outline_blob.extend(struct.pack("<HHHH", ncont, npts, nhst, 0))
+        for hy0, hy1 in hstems:
+            outline_blob.extend(struct.pack("<hh", hy0, hy1))
         acc = 0
         for c in ctrs:
             acc += len(c)
@@ -978,8 +1040,8 @@ def compile_face(
             if c_segs:
                 ink_w_tex = (xmax_fu - xmin_fu) / fu_per_texel
                 ink_h_tex = (ymax_fu - ymin_fu) / fu_per_texel
-                tw = min(64, max(8, int(math.ceil(ink_w_tex)) + 2 * pad_tex))
-                th = min(64, max(8, int(math.ceil(ink_h_tex)) + 2 * pad_tex))
+                tw = min(96, max(10, int(math.ceil(ink_w_tex)) + 2 * pad_tex))
+                th = min(96, max(10, int(math.ceil(ink_h_tex)) + 2 * pad_tex))
                 # Center ink box cleanly inside tile texel centers [0..tw-1], [0..th-1]
                 cx_fu = 0.5 * (xmin_fu + xmax_fu)
                 cy_fu = 0.5 * (ymin_fu + ymax_fu)
@@ -1099,6 +1161,53 @@ def compile_face(
     return bytes(face_buf), stats
 
 
+def build_gamma_luts() -> bytes:
+    """Build exact IEC 61966-2-1 12-bit linear-light LUTs + 8-bucket perceptual contrast table (6,656 B):
+      +0x0000: S2L[256]    u16 (512 B)  — sRGB [0..255] -> linear [0..4095]
+      +0x0200: L2S[4096]   u8  (4096 B) — linear [0..4095] -> sRGB [0..255]
+      +0x1200: CC[8][256]  u8  (2048 B) — text-luminance contrast compensation for linear-light AA
+    """
+    def srgb_to_lin(u: float) -> float:
+        return u / 12.92 if u <= 0.04045 else ((u + 0.055) / 1.055) ** 2.4
+
+    def lin_to_srgb(l: float) -> float:
+        return 12.92 * l if l <= 0.0031308 else 1.055 * (l ** (1.0 / 2.4)) - 0.055
+
+    s2l = [min(4095, max(0, int(round(4095.0 * srgb_to_lin(i / 255.0))))) for i in range(256)]
+    l2s = [min(255, max(0, int(round(255.0 * lin_to_srgb(i / 4095.0))))) for i in range(4096)]
+
+    # Verify exact 0..255 round-trip!
+    for i in range(256):
+        assert l2s[s2l[i]] == i, f"sRGB round-trip failed at {i}: {l2s[s2l[i]]}"
+
+    # Verify golden 50% black-on-white linear blend (~188)
+    mid50 = l2s[(s2l[0] * 128 + s2l[255] * 128 + 128) >> 8]
+    assert 186 <= mid50 <= 189, f"unexpected 50% linear blend: {mid50}"
+
+    # Symmetric polarity perceptual contrast compensation across 8 text-luminance buckets:
+    # Dark text on light gets positive boost; light text on dark gets gentle attenuation
+    # so Light and Dark themes achieve balanced optical weight under linear-light blending!
+    k_buckets = [215, 172, 124, 70, 10, -58, -110, -150]
+    cc = bytearray()
+    for k in k_buckets:
+        for a in range(256):
+            if a == 0:
+                cc.append(0)
+            elif a == 255:
+                cc.append(255)
+            else:
+                delta = int(round((a * (255 - a) * k) / (255.0 * 256.0)))
+                cc.append(max(1, min(255, a + delta)))
+
+    out = bytearray()
+    for v in s2l:
+        out.extend(struct.pack("<H", v))
+    out.extend(bytes(l2s))
+    out.extend(cc)
+    assert len(out) == 512 + 4096 + 2048
+    return bytes(out)
+
+
 def build_pack(out_path: Path, enable_msdf: bool = True) -> None:
     t0 = time.monotonic()
     rep = build_repertoire()
@@ -1120,9 +1229,14 @@ def build_pack(out_path: Path, enable_msdf: bool = True) -> None:
         faces_bytes.append(fb)
         all_stats.append(st)
 
-    # Assemble GFNT1 file: 32-byte header + FaceDir[n] (16 B each: off, len, family|wt<<16, flags) + face payloads
+    lut_bytes = build_gamma_luts()
+
+    # Assemble GFNT1 file: 32-byte header + FaceDir[n] (16 B each) + 6.5 KiB Gamma LUT block + face payloads
     nfaces = len(faces_bytes)
     buf = bytearray(32 + nfaces * 16)
+    pad4(buf)
+    lut_off = len(buf)
+    buf.extend(lut_bytes)
     for idx, fb in enumerate(faces_bytes):
         pad4(buf)
         off = len(buf)
@@ -1134,7 +1248,7 @@ def build_pack(out_path: Path, enable_msdf: bool = True) -> None:
     struct.pack_into(
         "<4sHHIIIIII",
         buf, 0,
-        GFNT_MAGIC, GFNT_VERSION, nfaces, len(buf), 32, 0, 0, 0, 0,
+        GFNT_MAGIC, GFNT_VERSION, nfaces, len(buf), 32, lut_off, 0, 0, 0,
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

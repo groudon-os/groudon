@@ -211,14 +211,18 @@ $(LUA_ARM64): user/apps/lua.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
-user/screen/desktop_core.asm: user/screen/desktop_core.hydro
+user/screen/font_service.asm: user/screen/font_service.hydro tools/hydro_export.py
+	$(HYDRO) compile -t portable $< -o $@
+	$(PYTHON) tools/hydro_export.py $< $@
+
+user/screen/desktop_core.asm: user/screen/desktop_core.hydro user/screen/font_service.asm
 	$(HYDRO) compile -t portable $< -o $@
 
-$(SCREEN_X64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SCREEN_X64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font_service.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(SCREEN_ARM64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SCREEN_ARM64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font_service.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
