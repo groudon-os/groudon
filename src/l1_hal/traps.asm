@@ -72,10 +72,10 @@ region text
                 rdmsr
                 or eax, 1
                 wrmsr
-                // IA32_STAR: [63:48]=0x10 (sysretq SS=0x1B, CS=0x23), [47:32]=0x08 (syscall CS=0x08, SS=0x10)
+                // IA32_STAR: [63:48]=0x13 (0x10|3 -> sysretq SS=0x1B, CS=0x23 on BOTH AMD & Intel), [47:32]=0x08 (syscall CS=0x08, SS=0x10)
                 mov ecx, 0xc0000081
                 xor eax, eax
-                mov edx, 0x00100008
+                mov edx, 0x00130008
                 wrmsr
                 // IA32_LSTAR = x64_syscall_entry
                 mov ecx, 0xc0000082
@@ -367,8 +367,16 @@ end
             end
 
             // Check for user-mode (Ring 3 / EL0) synchronous exception -> route to on_user_fault callback!
+            // Never route emergency IST vectors (NMI=2, #DF=8, #MC=18) to user fault handler.
             t0 = 0
             if_arch x86
+                mov @t1, qword [@tf + tt.TrapFrameX64.vector]
+                cmp @t1, 2
+                je .not_user_exc
+                cmp @t1, 8
+                je .not_user_exc
+                cmp @t1, 18
+                je .not_user_exc
                 mov @t1, qword [@tf + tt.TrapFrameX64.cs]
                 and @t1, 3
                 cmp @t1, 3
@@ -644,11 +652,6 @@ if_arch x86
         // Hardware pushed ss/rsp/rflags/cs/rip (+ err_code), stub pushed vector + flags (0=EXC, 1=IRQ)
         cld
         clac
-        // Conditional swapgs iff interrupted CPL == 3 (cs at [rsp + 32])
-        test qword [rsp + 32], 3
-        jz .no_swap_in
-        swapgs
-    .no_swap_in:
         sub rsp, 8                                      // slot for cr2 (TrapFrameX64.cr2)
         push rdi
         push rsi
@@ -665,6 +668,23 @@ if_arch x86
         push r13
         push r14
         push r15                                        // save interrupted r15 BEFORE reloading cpu
+        // Swap GS if interrupted CPL == 3 (fast path, zero MSR reads) OR if a CPL == 0 exception
+        // (e.g. #GP on iretq, NMI, #DF, #MC) landed inside a user-GS swapgs transition window.
+        // Kernel GS is always canonical higher-half (bit 63 == 1); user GS is always lower-half (bit 63 == 0).
+        // Callee-saved rbx tracks: bit 0 = did_swap, bit 1 = was_pinned_cpu (CPL0 & saved r15 == entry CpuLocal).
+        xor ebx, ebx
+        test qword [rsp + tt.TrapFrameX64.cs], 3
+        jnz .do_swap_in
+        cmp qword [rsp + tt.TrapFrameX64.flags], tt.TRAP_KIND_IRQ
+        je .gs_ready                                    // maskable CPL0 IRQ (IF=1) cannot land in IF=0 swapgs window
+        mov ecx, 0xc0000101                             // IA32_GS_BASE
+        rdmsr
+        test edx, edx                                   // bit 63 == 1 -> already kernel GS
+        js .gs_ready
+    .do_swap_in:
+        swapgs
+        mov ebx, 1
+    .gs_ready:
         // Populate cr2 if #PF (vector == 14), else 0
         xor eax, eax
         cmp qword [rsp + tt.TrapFrameX64.vector], 14
@@ -674,8 +694,24 @@ if_arch x86
         mov qword [rsp + tt.TrapFrameX64.cr2], rax
         // Mandatory IRQ/trap reload invariant: unconditionally reload r15 from gs:[0]
         mov r15, qword [gs:0] // advise:ignore pin-clobber
+        // Record whether interrupted CPL0 code held pinned CpuLocal in r15 (for SMP migration refresh)
+        test ebx, 1
+        jnz .not_pinned_kern
+        cmp qword [rsp + tt.TrapFrameX64.r15], r15
+        jne .not_pinned_kern
+        or ebx, 2
+    .not_pinned_kern:
         mov rdi, rsp                                    // arg0 = *TrapFrameX64 (16-byte aligned)
         call trap_dispatch
+        // Refresh saved r15 to current CPU's CpuLocal ONLY if interrupted CPL0 code held pinned CpuLocal
+        // (handles SMP kernel thread migration while preserving temporarily poisoned/spilled r15 verbatim!)
+        test ebx, 2
+        jz .skip_r15_refresh
+        mov rax, qword [gs:0]
+        mov qword [rsp + tt.TrapFrameX64.r15], rax
+    .skip_r15_refresh:
+        // Stash did_swap (bit 0 of callee-saved rbx) into dead cr2 slot before restoring GPRs
+        mov qword [rsp + tt.TrapFrameX64.cr2], rbx
         pop r15 // advise:ignore pin-clobber
         pop r14
         pop r13
@@ -691,14 +727,13 @@ if_arch x86
         pop rdx
         pop rsi
         pop rdi
-        add rsp, 32                                     // discard cr2, flags, vector, err_code
-        test qword [rsp + 8], 3
+        test qword [rsp], 1                             // bit 0 = did_swap from dead cr2 slot
         jz .kern_ret
+        add rsp, 32                                     // discard cr2, flags, vector, err_code
         swapgs
         iretq
     .kern_ret:
-        // Migrated kernel thread MUST keep target CPU's CpuLocal in pinned r15!
-        mov r15, qword [gs:0] // advise:ignore pin-clobber
+        add rsp, 32                                     // discard cr2, flags, vector, err_code
         iretq
 
     // ---- x86_64 SYSCALL / SYSRETQ Fast Path ----
@@ -847,6 +882,13 @@ if_arch x86
     x64_exc_noerr:
         push 0                                          // synthetic err_code
         push 0                                          // vector=0 (#DE / generic)
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_db:
+        push 0
+        push 1                                          // vector=1 (#DB)
         push tt.TRAP_KIND_EXC
         jmp x64_trap_common
 
@@ -1089,6 +1131,7 @@ end
         str x4, [sp, tt.TrapFrameArm64.far_el1]
         str wzr, [sp, tt.TrapFrameArm64.irq_id]
         mrs x28, tpidr_el1 // advise:ignore pin-clobber
+        str x28, [sp, tt.TrapFrameArm64.pad]
 
         // If EL0 (spsr_el1 & 0xF == 0) AND ESR_EL1.EC == 0x15 (SVC64) with imm16 == 0 -> syscall fast path
         tst x2, 0xf
@@ -1193,6 +1236,7 @@ end
         mov w1, tt.TRAP_KIND_IRQ
         str w1, [sp, tt.TrapFrameArm64.flags]
         mrs x28, tpidr_el1 // advise:ignore pin-clobber
+        str x28, [sp, tt.TrapFrameArm64.pad]
         mov x0, sp
         bl trap_dispatch
     a64_trap_ret:
@@ -1201,9 +1245,14 @@ end
         msr sp_el0, x0
         msr elr_el1, x1
         msr spsr_el1, x2
-        // If returning to EL1 (spsr[3:0] != 0), reload target CPU's CpuLocal into saved x28 slot!
+        // If returning to EL1 (spsr[3:0] != 0), reload target CPU's CpuLocal into saved x28 ONLY if
+        // interrupted x28 was the entry CpuLocal (preserving temporarily poisoned/spilled x28!).
         tst x2, 0xf
         b.eq .a64_ret_el0
+        ldr x0, [sp, 224]
+        ldr x1, [sp, tt.TrapFrameArm64.pad]
+        cmp x0, x1
+        b.ne .a64_ret_el0
         mrs x0, tpidr_el1
         str x0, [sp, 224]
     .a64_ret_el0:
@@ -1268,6 +1317,11 @@ end
                     jb .fill_idt
 
                     // Wire architectural exceptions with distinct emergency IST1(#DF), IST2(NMI), IST3(#MC)
+                    mov edi, 1
+                    lea rsi, [rel x64_exc_db]
+                    xor edx, edx
+                    call x64_set_idt_gate
+
                     mov edi, 2
                     lea rsi, [rel x64_exc_nmi]
                     mov edx, 2                          // IST2 = NMI
