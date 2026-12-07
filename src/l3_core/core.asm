@@ -185,10 +185,15 @@ region text
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
-                invoke tlb.tlb_flush_all
+                // Pin calling thread to current CPU across entire shootdown protocol (IRQs stay enabled for IPIs!)
+                t0:32 = mem32[cpu + tt.CpuLocal.preempt_count]
+                t0:32 += 1
+                mem32[cpu + tt.CpuLocal.preempt_count] = t0:32
+
                 addr @t0, core_online_cpus
                 ncpu = mem64[t0]
                 if ncpu <=u 1 then
+                    invoke tlb.tlb_flush_all
                     goto .done
                 end
 
@@ -201,6 +206,9 @@ region text
                     invoke atom.cpu_relax
                     goto .wait_gate
                 end
+
+                // Perform local flush on the exact pinned CPU that records self-ack & broadcasts IPI!
+                invoke tlb.tlb_flush_all
 
                 addr @a0, core_tlb_req
                 invoke traps.traps_set_tlb_req
@@ -246,6 +254,9 @@ region text
                 a1 = 0
                 invoke atom.atomic_store_rel_u64
             .done:
+                t0:32 = mem32[cpu + tt.CpuLocal.preempt_count]
+                t0:32 -= 1
+                mem32[cpu + tt.CpuLocal.preempt_count] = t0:32
             end
             ret
         end
@@ -286,6 +297,25 @@ region text
 
                 addr @t0, core_online_cpus
                 mem64[t0] = ncpu
+
+                // Seed core_tlb_req.gen strictly past any boot smp_stress tlb_gen so runtime shootdowns NEVER reuse boot acks!
+                invoke cpu_hal.cpu_get_table
+                p := r0
+                i = 0
+                a1 = 0
+                while i <u ncpu do
+                    t0 = i
+                    t0 <<= 8
+                    t0 += p
+                    t1 = mem64[t0 + tt.CpuLocal.tlb_gen]
+                    if t1 >u a1 then
+                        a1 := t1
+                    end
+                    i += 1
+                end
+                addr @t0, core_tlb_req
+                mem64[t0 + lt.TlbShootdownReq.gen] = a1
+
                 addr @t0, core_next_id
                 t1 = 1
                 mem64[t0] = t1

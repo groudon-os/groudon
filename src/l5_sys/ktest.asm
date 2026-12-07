@@ -43,6 +43,10 @@ msg_mmap:
     byte " mmap=", 0
 msg_nl:
     byte "\n", 0
+msg_pid1_exit:
+    byte "\n[PID1 EXIT] state=", 0
+msg_pid1_code:
+    byte " code=", 0
 msg_ktest_pass_line:
     byte "[KTEST] PASS ", 0
 msg_ktest_fail_line:
@@ -1018,10 +1022,34 @@ end
 
                 invoke core.core_bsp_run_until_pid1_exits
                 if r0 ~= st.PROC_EXITED then
+                    kva := r0
+                    klen := r1
+                    addr @a0, msg_pid1_exit
+                    invoke serial.write_cstr
+                    a0 := kva
+                    invoke serial.write_hex64
+                    addr @a0, msg_pid1_code
+                    invoke serial.write_cstr
+                    a0 := klen
+                    invoke serial.write_hex64
+                    addr @a0, msg_nl
+                    invoke serial.write_cstr
                     r0 = err.ERR_FAULT
                     goto .done
                 end
                 if r1 ~= 0 then
+                    kva := r0
+                    klen := r1
+                    addr @a0, msg_pid1_exit
+                    invoke serial.write_cstr
+                    a0 := kva
+                    invoke serial.write_hex64
+                    addr @a0, msg_pid1_code
+                    invoke serial.write_cstr
+                    a0 := klen
+                    invoke serial.write_hex64
+                    addr @a0, msg_nl
+                    invoke serial.write_cstr
                     r0 = err.ERR_INVAL
                     goto .done
                 end

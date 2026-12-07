@@ -42,12 +42,19 @@ region text
     tlb_flush_all:
         do
             if_arch x86
-                // Toggle CR4.PGE (bit 7) to flush global entries as well
+                // Toggle CR4.PGE (bit 7) if set; otherwise reload CR3 so APs (booted with PGE=0) ALWAYS flush!
                 mov rax, cr4
+                test rax, 0x80
+                jz .flush_cr3
                 mov r10, rax
                 and rax, ~0x80
                 mov cr4, rax
                 mov cr4, r10
+                jmp .flush_done
+            .flush_cr3:
+                mov rax, cr3
+                mov cr3, rax
+            .flush_done:
             elseif_arch aarch64
                 dsb ishst
                 tlbi vmalle1is

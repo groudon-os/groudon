@@ -10,6 +10,17 @@ if_arch x86
     bits 64
 end
 
+region rodata, align=8
+if_arch x86
+    kpanic_s_hdr: byte "\n[KPANIC] vec=", 0
+    kpanic_s_err: byte " err=", 0
+    kpanic_s_rip: byte " rip=", 0
+    kpanic_s_cr2: byte " cr2=", 0
+    kpanic_s_cpu: byte " cpu=", 0
+    kpanic_s_nl:  byte "\n", 0
+end
+end
+
 region bss, nobits, align=16
     fixup_tbl_ptr:   reserve u64
     fixup_tbl_cnt:   reserve u64
@@ -514,12 +525,37 @@ end
                 end
             end
 
-            // Unhandled fatal kernel exception: exit QEMU with PANIC code (0x12 -> raw 37) and halt
+            // Unhandled fatal kernel exception: emit raw lock-free COM1 crash line, exit QEMU with PANIC (0x12 -> 37), halt
             if_arch x86
+                cli
+                mov r9, @tf
+                // Print "[KPANIC] V="
+                mov rsi, r9
+                lea rsi, [rel kpanic_s_hdr]
+                call x64_panic_cstr
+                mov r8, qword [r9 + tt.TrapFrameX64.vector]
+                call x64_panic_hex64
+                lea rsi, [rel kpanic_s_err]
+                call x64_panic_cstr
+                mov r8, qword [r9 + tt.TrapFrameX64.err_code]
+                call x64_panic_hex64
+                lea rsi, [rel kpanic_s_rip]
+                call x64_panic_cstr
+                mov r8, qword [r9 + tt.TrapFrameX64.rip]
+                call x64_panic_hex64
+                lea rsi, [rel kpanic_s_cr2]
+                call x64_panic_cstr
+                mov r8, qword [r9 + tt.TrapFrameX64.cr2]
+                call x64_panic_hex64
+                lea rsi, [rel kpanic_s_cpu]
+                call x64_panic_cstr
+                mov r8d, dword [r15 + tt.CpuLocal.cpu_id]
+                call x64_panic_hex64
+                lea rsi, [rel kpanic_s_nl]
+                call x64_panic_cstr
                 mov al, typ.KTEST_EXIT_PANIC
                 mov dx, 0xf4
                 out dx, al
-                cli
             .panic_x64:
                 hlt
                 jmp .panic_x64
@@ -532,6 +568,67 @@ end
         end
 
 if_arch x86
+    // Raw lock-free COM1 (0x3F8) panic helpers (0-byte stack, safe inside any fatal exception!)
+    align 4
+    contract x64_panic_cstr
+        inputs    abi.arg1
+        outputs   none
+        clobbers  abi.arg1, abi.arg2, abi.ret0, flags
+        stack_max 0
+        stack_net 0
+    end
+    x64_panic_cstr:
+        mov dx, 0x3fd
+    .pc_loop:
+        mov al, byte [rsi]
+        test al, al
+        jz .pc_done
+    .pc_wait:
+        in al, dx
+        test al, 0x20
+        jz .pc_wait
+        mov dx, 0x3f8
+        mov al, byte [rsi]
+        out dx, al
+        mov dx, 0x3fd
+        inc rsi
+        jmp .pc_loop
+    .pc_done:
+        ret
+
+    align 4
+    contract x64_panic_hex64
+        inputs    abi.arg4
+        outputs   none
+        clobbers  abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    x64_panic_hex64:
+        mov ecx, 16
+    .ph_loop:
+        rol r8, 4
+        mov r10, r8
+        and r10, 0x0f
+        cmp r10b, 10
+        jb .ph_dig
+        add r10b, 55
+        jmp .ph_out
+    .ph_dig:
+        add r10b, 48
+    .ph_out:
+        mov dx, 0x3fd
+    .ph_wait:
+        in al, dx
+        test al, 0x20
+        jz .ph_wait
+        mov dx, 0x3f8
+        mov al, r10b
+        out dx, al
+        dec ecx
+        jnz .ph_loop
+        ret
+
     // ---- x86_64 Naked Exception & IRQ Entry Stubs ----
     // Common frame layout matches TrapFrameX64 (192 bytes) exactly.
     align 16
@@ -757,6 +854,18 @@ if_arch x86
     x64_exc_ud:
         push 0
         push 6
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_ts:
+        push 10                                         // hardware already pushed err_code
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_np:
+        push 11                                         // hardware already pushed err_code
         push tt.TRAP_KIND_EXC
         jmp x64_trap_common
 
@@ -1172,6 +1281,16 @@ end
                     mov edi, 8
                     lea rsi, [rel x64_exc_df]
                     mov edx, 1                          // IST1 = #DF
+                    call x64_set_idt_gate
+
+                    mov edi, 10
+                    lea rsi, [rel x64_exc_ts]
+                    xor edx, edx
+                    call x64_set_idt_gate
+
+                    mov edi, 11
+                    lea rsi, [rel x64_exc_np]
+                    xor edx, edx
                     call x64_set_idt_gate
 
                     mov edi, 12

@@ -152,6 +152,7 @@ emit devices_mod.rodata
 emit std_crc.rodata
 emit serial.rodata
 emit uacc.rodata
+emit traps.rodata
 emit smp_hal.rodata
 end
 
