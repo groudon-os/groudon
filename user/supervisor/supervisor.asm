@@ -96,6 +96,7 @@ str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "network.gex", 0
 str_init_lua:   byte "startup.lua", 0
 str_desk_grd:   byte "desktop.grd", 0
+str_icon_shd:   byte "icons/00.gvp", 0
 str_clock_gex:  byte "clock.gex", 0
 str_kahlua_gex: byte "lua.gex", 0
 str_about_gex:  byte "about.gex", 0
@@ -204,6 +205,8 @@ region bss, write, nobits, align=16
     k_blk_dev_h:    reserve u64
     k_gfs_root_h:   reserve u64
     k_gfs_stat_buf: reserve u8[devt.FileStat.SIZE]
+    k_shd_path:     reserve u8[16]
+    k_shd_sizes:    reserve u64[8]
     k_init_lua_h:   reserve u64
     k_rng_dev_h:    reserve u64
     k_ent_vmo_h:    reserve u64
@@ -5219,7 +5222,7 @@ _start:
                 if t1 <u gex_abi.GexHeader.SIZE then
                     goto .fail
                 end
-                movi @t0, devt.GFS_FILE_VMO_MAX_PAGES * devt.GFS_BLOCK_SIZE
+                movi @t0, 262144
                 if t1 >u t0 then
                     goto .fail
                 end
@@ -5531,6 +5534,234 @@ _start:
                 invoke usys.u_syscall5
             .done:
                 r0 := vmo_h
+            end
+            ret
+        end
+
+    // overseer_load_gfs_icon_pack() -> ret0=vmo_h (0 if diskless or /icons/00.gvp absent)
+    // Reads immutable GFS shards /icons/00.gvp .. 07.gvp and assembles them into ONE read-only NX VmObj:
+    //   [0x00..0x08) = u64 total_bytes
+    //   [0x08..0x08 + total_bytes) = full unified WhiteSur + McMojave GVP1 pack!
+    align 4
+    overseer_load_gfs_icon_pack:
+        do
+            let sh_i @ abi.s0, nshd @ abi.s1, tot @ abi.s2, pack_h @ abi.s3, dst_va @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(psz: u64, cur_off: u64, fh: u64, svmo: u64, sva: u64, smap: u64, slen: u64), align 16
+                pack_h = 0
+                addr @t0, k_gfs_root_h
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    goto .done
+                end
+
+                // Seed k_shd_path = "icons/00.gvp"
+                addr @a0, str_icon_shd
+                addr @a1, k_shd_path
+                t0 = 0
+                while t0 <u 13 do
+                    t1 = mem8[a0 + t0]
+                    mem8[a1 + t0] = t1
+                    t0 += 1
+                end
+
+                // Pass 1: Stat shards 00..07 to compute total pack bytes
+                sh_i = 0
+                nshd = 0
+                tot = 0
+                while sh_i <u 8 do
+                    addr @a2, k_shd_path
+                    t0 = '0'
+                    t0 += sh_i
+                    mem8[a2 + 7] = t0
+                    a0 = sc.SYS_FILE_OPEN
+                    addr @t0, k_gfs_root_h
+                    a1 = mem64[t0]
+                    a3 = 12
+                    a4 = typ.RIGHT_READ | typ.RIGHT_INSPECT
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        break
+                    end
+                    mem64[stack + frame.fh] = r0
+
+                    a0 = sc.SYS_FILE_STAT
+                    a1 := r0
+                    addr @a2, k_gfs_stat_buf
+                    invoke usys.u_syscall5
+                    t0 := r1
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 = mem64[stack + frame.fh]
+                    invoke usys.u_syscall5
+                    if t0 ~= err.OK then
+                        break
+                    end
+                    addr @t0, k_gfs_stat_buf
+                    t1 = mem64[t0 + devt.FileStat.size_bytes]
+                    if t1 == 0 then
+                        break
+                    end
+                    addr @t0, k_shd_sizes
+                    mem64[t0 + sh_i * 8] = t1
+                    tot += t1
+                    nshd += 1
+                    sh_i += 1
+                end
+
+                if nshd == 0 then
+                    goto .done
+                end
+                movi @t0, 8380416                                   // <= 8 MiB VMO cap
+                if tot >u t0 then
+                    goto .done
+                end
+
+                // Create contiguous NX VmObj of page_align(tot + 8) and map RW
+                a2 = tot
+                a2 += 8
+                movi @t0, typ.PAGE_OFFSET_MASK
+                a2 += t0
+                movi @t0, typ.PAGE_MASK
+                a2 &= t0
+                mem64[stack + frame.psz] = a2
+
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_ROOT_JOB
+                a3 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                pack_h := r0
+
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                a2 := pack_h
+                a3 = 0
+                a4 = mem64[stack + frame.psz]
+                a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := pack_h
+                    invoke usys.u_syscall5
+                    pack_h = 0
+                    goto .done
+                end
+                dst_va := r0
+                mem64[dst_va + 0] = tot
+
+                // Pass 2: Copy each shard into dst_va + 8 + cur_off via SYS_FILE_AS_VMO
+                t0 = 0
+                mem64[stack + frame.cur_off] = t0
+                sh_i = 0
+                while sh_i <u nshd do
+                    addr @a2, k_shd_path
+                    t0 = '0'
+                    t0 += sh_i
+                    mem8[a2 + 7] = t0
+                    a0 = sc.SYS_FILE_OPEN
+                    addr @t0, k_gfs_root_h
+                    a1 = mem64[t0]
+                    a3 = 12
+                    a4 = typ.RIGHT_READ | typ.RIGHT_INSPECT
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        goto .unmap_fail
+                    end
+                    mem64[stack + frame.fh] = r0
+
+                    a0 = sc.SYS_FILE_AS_VMO
+                    a1 := r0
+                    a2 = 0
+                    invoke usys.u_syscall5
+                    t0 := r1
+                    mem64[stack + frame.svmo] = r0
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 = mem64[stack + frame.fh]
+                    invoke usys.u_syscall5
+                    if t0 ~= err.OK then
+                        goto .unmap_fail
+                    end
+
+                    addr @t0, k_shd_sizes
+                    a4 = mem64[t0 + sh_i * 8]
+                    mem64[stack + frame.slen] = a4
+                    movi @t0, typ.PAGE_OFFSET_MASK
+                    a4 += t0
+                    movi @t0, typ.PAGE_MASK
+                    a4 &= t0
+                    mem64[stack + frame.smap] = a4
+
+                    movi @a0, H_SELF_SPACE
+                    a1 = 0
+                    a2 = mem64[stack + frame.svmo]
+                    a3 = 0
+                    a5 = mm.VM_PROT_READ
+                    invoke usys.u_sys_vm_map
+                    if r1 ~= err.OK then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        a1 = mem64[stack + frame.svmo]
+                        invoke usys.u_syscall5
+                        goto .unmap_fail
+                    end
+                    mem64[stack + frame.sva] = r0
+
+                    // Fast 8-byte copy
+                    a0 = dst_va
+                    a0 += 8
+                    t0 = mem64[stack + frame.cur_off]
+                    a0 += t0
+                    a1 := r0
+                    a3 = mem64[stack + frame.slen]
+                    a2 = 0
+                    a4 := a3
+                    a4 &= (~7)
+                    while a2 <u a4 do
+                        t0 = mem64[a1 + a2]
+                        mem64[a0 + a2] = t0
+                        a2 += 8
+                    end
+                    while a2 <u a3 do
+                        t0 = mem8[a1 + a2]
+                        mem8[a0 + a2] = t0
+                        a2 += 1
+                    end
+                    t0 = mem64[stack + frame.cur_off]
+                    t0 += a3
+                    mem64[stack + frame.cur_off] = t0
+
+                    a0 = sc.SYS_VM_UNMAP
+                    movi @a1, H_SELF_SPACE
+                    a2 = mem64[stack + frame.sva]
+                    a3 = mem64[stack + frame.smap]
+                    invoke usys.u_syscall5
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 = mem64[stack + frame.svmo]
+                    invoke usys.u_syscall5
+                    sh_i += 1
+                end
+
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, H_SELF_SPACE
+                a2 := dst_va
+                a3 = mem64[stack + frame.psz]
+                invoke usys.u_syscall5
+                goto .done
+
+            .unmap_fail:
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, H_SELF_SPACE
+                a2 := dst_va
+                a3 = mem64[stack + frame.psz]
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := pack_h
+                invoke usys.u_syscall5
+                pack_h = 0
+            .done:
+                r0 := pack_h
             end
             ret
         end
@@ -7044,6 +7275,26 @@ _start:
                             t0 += t1
                             mem64[t0 + st.HandleGrant.src_handle] = r0
                             t1 = 8
+                            mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                            movi @t1, typ.RIGHT_READ | typ.RIGHT_MAP
+                            mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                            t1 = st.GRANT_MOVE
+                            mem32[t0 + st.HandleGrant.flags] = t1:32
+                            t1 = 0
+                            mem32[t0 + st.HandleGrant.pad] = t1:32
+                            r_d += 1
+                        end
+
+                        // Optional Slot 9 (H_FB_FULL_ICONS) = Read-Only full 6,758-ID WhiteSur+McMojave GVP1 pack from GFS!
+                        invoke overseer_load_gfs_icon_pack
+                        if r0 ~= 0 then
+                            t0 := r_d
+                            movi @t1, st.HandleGrant.SIZE
+                            t0 *= t1
+                            addr @t1, grants_buf
+                            t0 += t1
+                            mem64[t0 + st.HandleGrant.src_handle] = r0
+                            t1 = 9
                             mem32[t0 + st.HandleGrant.dst_slot] = t1:32
                             movi @t1, typ.RIGHT_READ | typ.RIGHT_MAP
                             mem32[t0 + st.HandleGrant.rights_mask] = t1:32

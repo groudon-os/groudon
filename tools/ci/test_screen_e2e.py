@@ -144,7 +144,7 @@ def verify_screen(label: str, ppm_path: str) -> str:
     mb_h = max(20, min(44, S(24)))
     d_icon = max(28, min(64, S(42)))
     d_h = min(92, d_icon + S(16))
-    d_w = min(w - 8, S(12) * 2 + d_icon * 7 + max(6, S(10)) * 5 + max(10, S(14)))
+    d_w = min(w - 8, S(12) * 2 + d_icon * 8 + max(6, S(10)) * 6 + max(10, S(14)))
     dx0 = max(0, (w - d_w) // 2)
     # 1. Top frosted Catalina menu bar
     hdr_bright, hdr_cols = count_bright_pixels(w, pixels, 8, 2, w - 8, mb_h - 2)

@@ -63,7 +63,8 @@ def parse_beacon(out: str) -> dict:
         "w": sw, "h": sh, "scale": scale, "mb": mb,
         "dx": dx, "dy": dy, "dw": dw, "dh": dh,
         "title_h": title_h, "tl_x0": tl_x0, "tl_step": tl_step,
-        "pill_cx": sw - S(148) + S(33),
+        "pill_cx": sw - S(146) + S(32),
+        "ic_pill_cx": sw - S(146) - S(8) - S(42),
         "dock_cy": dy + dh // 2,
         "dock_cx": dock_cx,
         "S": S,
@@ -210,6 +211,14 @@ def test_full_1024(td: str) -> str:
         if not ok:
             raise RuntimeError("`open about` did not open isolated graphical About Groudon window")
         time.sleep(0.2)
+
+        # Toggle Icon Theme WhiteSur -> McMojave live via menu bar pill & verify Dock + About re-skin!
+        pos = len(out)
+        click(b["ic_pill_cx"], b["mb"] // 2)
+        ok, out = read_since(fd, pos, "[screen] icon theme: mcmojave", out, timeout=6.0)
+        if not ok:
+            raise RuntimeError("Menu bar WhiteSur -> McMojave live icon theme toggle failed")
+        time.sleep(0.25)
 
         # Toggle Dark mode via top-right pill -> WhiteSur Dark + dark frosted menu bar & Dock!
         pos = len(out)
