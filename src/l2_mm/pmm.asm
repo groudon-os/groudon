@@ -1085,7 +1085,7 @@ region text
     pmm_alloc_zero_page:
         do
             let in_resv @ abi.arg0
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, align 16
                 a1 := in_resv
                 a0 = 0
@@ -1093,11 +1093,11 @@ region text
                 if r1 == err.OK then
                     movi @t0, typ.GROUDON_HHDM_BASE
                     t0 += r0
-                    a0 = t0
+                    a2 = t0
                     t1 = typ.PAGE_SIZE
-                    a0 += t1
+                    a2 += t1
                     t1 = 0
-                    while t0 <u a0 do
+                    while t0 <u a2 do
                         mem64[t0] = t1
                         t0 += 8
                     end

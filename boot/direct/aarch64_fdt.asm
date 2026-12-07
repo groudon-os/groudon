@@ -322,8 +322,8 @@ a64_main:
             if r0 == 0 then
                 goto .fail
             end
-            addr.near @a0, boot_mmap
             a1 := r0
+            addr.near @a0, boot_mmap
             invoke gl.mmap_normalize
             cnt := r0
 
