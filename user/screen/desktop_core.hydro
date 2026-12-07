@@ -5807,54 +5807,32 @@ region text
         end
         _paint_soft_shadow(ctx, _pack_xy(sx, sy), _pack_wh(sw_s, sh_s), (sp << 16) | rad, (ma << 24) | ((_S(ctx, 10) as u32) << 12) | (_S(ctx, 3) as u32))
 
-        local bg_p: u32 = blit.premul_rgb(0xF4F5F8, 0xEA)
-        local bdr: u32 = 0xFFB8BCC6
-        local sep: u32 = 0xFFD4D8E0
-        local fg: u32 = 0xFF1A1C20
-        local ph: u32 = 0xFF828690
+        // Real live blurred frosted-glass Catalina Spotlight panel (16x AA corners + delicate glass rim!)
+        local tint: u32 = (174 << 24) | 0xF4F6FA
+        local sep: u32 = 0x22000000
+        local fg: u32 = 0xFF14161A
+        local ph: u32 = 0xFF727680
+        local hl_s: u32 = 0xEA2B7CF6
         if ctx.theme == THEME_DARK then
-            bg_p = blit.premul_rgb(0x262830, 0xEC)
-            bdr = 0xFF0A0B0E
-            sep = 0xFF424550
+            tint = (182 << 24) | 0x1D212B
+            sep = 0x28FFFFFF
             fg = 0xFFF4F6FA
-            ph = 0xFF8C909C
+            ph = 0xFF969AA6
+            hl_s = 0xEA2474EA
         end
-        blit.fill_round_rect_aa(&ctx.surf, sx, sy, _pack_wh(sw_s, sh_s), rad, bdr)
-        blit.fill_round_rect_aa(&ctx.surf, sx + 1, sy + 1, _pack_wh(sw_s - 2, sh_s - 2), rad - 1, bg_p)
-        if ctx.theme == THEME_DARK then
-            // Authentic Catalina Dark Mode 1px inner light-gray hairline along all 4 sides!
-            blit.blend_straight_rect(&ctx.surf, sx + (rad as i32), sy + 1, sw_s - ((rad as i32) * 2), 1, 0x3CFFFFFF)
-            blit.blend_straight_rect(&ctx.surf, sx + (rad as i32), sy + sh_s - 2, sw_s - ((rad as i32) * 2), 1, 0x26FFFFFF)
-            blit.blend_straight_rect(&ctx.surf, sx + 1, sy + (rad as i32), 1, sh_s - ((rad as i32) * 2), 0x2CFFFFFF)
-            blit.blend_straight_rect(&ctx.surf, sx + sw_s - 2, sy + (rad as i32), 1, sh_s - ((rad as i32) * 2), 0x2CFFFFFF)
-        end
+        _paint_frosted_panel(ctx, _pack_xy(sx, sy), _pack_wh(sw_s, sh_s), rad, tint)
 
-        // Left Spotlight magnifying glass glyph
+        local prev_lcd_s: u32 = ctx.text_lcd_ok
+        ctx.text_lcd_ok = 0
+
+        // Crisp 16x AA Catalina Spotlight magnifying glass glyph
         local gcx: i32 = sx + _S(ctx, 24)
         local gcy: i32 = sy + (bar_h >> 1) - _S(ctx, 1)
-        local ro: i32 = _S(ctx, 8)
-        local ri: i32 = ro - _S_min1(ctx, 2)
-        local ro2: i32 = ro * ro + ro
-        local ri2: i32 = ri * ri - ri
-        local gy_i: i32 = -ro
-        while gy_i <= ro do
-            local gx_i: i32 = -ro
-            while gx_i <= ro do
-                local d2: i32 = (gx_i * gx_i) + (gy_i * gy_i)
-                if d2 <= ro2 then
-                    if d2 >= ri2 then
-                        blit.fill_rect(&ctx.surf, gcx + gx_i, gcy + gy_i, 1, 1, ph)
-                    end
-                end
-                gx_i = gx_i + 1
-            end
-            gy_i = gy_i + 1
+        local gr_s: i32 = _S(ctx, 8)
+        if gr_s < 6 then
+            gr_s = 6
         end
-        local hd: i32 = 0
-        while hd < _S(ctx, 6) do
-            blit.fill_rect(&ctx.surf, gcx + _S(ctx, 5) + hd, gcy + _S(ctx, 5) + hd, _S_min1(ctx, 2), _S_min1(ctx, 2), ph)
-            hd = hd + 1
-        end
+        _ui_draw_search_glyph(ctx, gcx, gcy, gr_s, ph)
 
         // Query text or placeholder + Catalina accent caret
         local qx: i32 = sx + _S(ctx, 46)
@@ -5865,15 +5843,15 @@ region text
         local qy: i32 = sy + ((bar_h - qh) >> 1)
         if ctx.spot_len == 0 then
             _draw_cstr_styled(ctx, qx, qy, "Spotlight Search", STYLE_SANS_UI, ph)
-            blit.fill_rect(&ctx.surf, qx - 1, qy - 1, _S_min1(ctx, 2), qh + 2, 0xFF0063E1)
+            blit.fill_rect(&ctx.surf, qx - 1, qy - 1, _S_min1(ctx, 2), qh + 2, 0xFF2B7CF6)
         else
             local ex_q: i32 = _draw_str_styled(ctx, qx, qy, &ctx.spot_q[0], ctx.spot_len | (STYLE_SANS_BOLD << 16), fg)
-            blit.fill_rect(&ctx.surf, ex_q + 1, qy - 1, _S_min1(ctx, 2), qh + 2, 0xFF0063E1)
+            blit.fill_rect(&ctx.surf, ex_q + 1, qy - 1, _S_min1(ctx, 2), qh + 2, 0xFF2B7CF6)
         end
 
         // Matched results list
         if n_res > 0 then
-            blit.fill_rect(&ctx.surf, sx + 1, sy + bar_h, sw_s - 2, 1, sep)
+            blit.blend_straight_rect(&ctx.surf, sx + 1, sy + bar_h, sw_s - 2, 1, sep)
             local ico_s: i32 = _S(ctx, 20)
             local r_i: i32 = 0
             while r_i < n_res do
@@ -5883,9 +5861,9 @@ region text
                     local rfg: u32 = fg
                     local cfg: u32 = ph
                     if r_i == ctx.spot_sel then
-                        blit.fill_rect(&ctx.surf, sx + 1, ry, sw_s - 2, row_h, 0xFF0063E1)
+                        blit.blend_straight_rect(&ctx.surf, sx + 1, ry, sw_s - 2, row_h, hl_s)
                         rfg = 0xFFFFFFFF
-                        cfg = 0xFFDCEBFF
+                        cfg = 0xFFE6F0FF
                     end
                     _blit_role_icon(ctx, sx + _S(ctx, 16), ry + ((row_h - ico_s) >> 1), _spot_icon(item_id as u32), ico_s)
                     local th_r: i32 = ctx.style_gh[STYLE_SANS_UI] as i32
@@ -5900,6 +5878,7 @@ region text
                 r_i = r_i + 1
             end
         end
+        ctx.text_lcd_ok = prev_lcd_s
     end
 
     // ---- Authentic Catalina Right-Click Desktop Context Menu ----
@@ -6482,143 +6461,90 @@ region text
         end
     end
 
-    // ---- Shared macOS Catalina 10.15 UI Kit Primitives (Reused across all apps for compact W^X binary!) ----
+    // ---- Shared macOS Catalina 10.15 UI Kit Primitives (Backed by Exact AppKit Widget Kit!) ----
     function _cat_toolbar_bg(ctx: *DeskCtx, cx: i32, cy: i32, cw: i32, th: i32)
         if ctx.theme == THEME_DARK then
-            blit.vgrad_rect(&ctx.surf, cx, cy, _pack_wh(cw, th - 1), 0xFF393B40, 0xFF2D2F34)
-            blit.fill_rect(&ctx.surf, cx, cy + th - 1, cw, 1, 0xFF18191D)
+            blit.vgrad_rect(&ctx.surf, cx, cy, _pack_wh(cw, th - 1), 0xFF3E3F41, 0xFF333436)
+            blit.fill_rect(&ctx.surf, cx, cy + th - 1, cw, 1, 0xFF222325)
         else
-            blit.vgrad_rect(&ctx.surf, cx, cy, _pack_wh(cw, th - 1), 0xFFEAEBEF, 0xFFD8DADF)
-            blit.fill_rect(&ctx.surf, cx, cy + th - 1, cw, 1, 0xFFB5B8C0)
+            blit.vgrad_rect(&ctx.surf, cx, cy, _pack_wh(cw, th - 1), 0xFFE6E6E8, 0xFFD2D2D4)
+            blit.fill_rect(&ctx.surf, cx, cy + th - 1, cw, 1, 0xFFB8B8BC)
         end
     end
 
-    // Catalina push button (is_def=0: crisp white/dark push; is_def=1: Catalina blue #1E85FF -> #0063E1 gradient!)
+    // Catalina push button (is_def=0: exact AppKit 3D micro-beveled push; is_def=1: Catalina primary accent blue!)
     function _draw_cat_btn(ctx: *DeskCtx, x: i32, y: i32, wh: u32, txt: *const u8, is_def: u32)
-        local bw: i32 = (wh & 0xFFFF) as i32
-        local bh: i32 = (wh >> 16) as i32
-        local br: u32 = _S(ctx, 4) as u32
-        if br < 3 then
-            br = 3
-        end
-        local fg: u32 = 0xFF1E2024
         if is_def ~= 0 then
-            blit.fill_round_rect_aa(&ctx.surf, x, y, wh, br, 0xFF0055C4)
-            blit.fill_round_rect_aa(&ctx.surf, x + 1, y + 1, _pack_wh(bw - 2, bh - 2), br - 1, 0xFF006EE6)
-            blit.vgrad_rect(&ctx.surf, x + 2, y + 1, _pack_wh(bw - 4, bh - 2), 0xFF1E85FF, 0xFF0063E1)
-            fg = 0xFFFFFFFF
-        elseif ctx.theme == THEME_DARK then
-            blit.fill_round_rect_aa(&ctx.surf, x, y, wh, br, 0xFF1C1D22)
-            blit.fill_round_rect_aa(&ctx.surf, x + 1, y + 1, _pack_wh(bw - 2, bh - 2), br - 1, 0xFF4A4C53)
-            blit.fill_rect(&ctx.surf, x + 3, y + 1, bw - 6, 1, 0xFF5D6068)
-            fg = 0xFFF0F2F6
+            _ui_push_button(ctx, _pack_xy(x, y), wh, 1, txt)
         else
-            blit.fill_round_rect_aa(&ctx.surf, x, y, wh, br, 0xFFB8BCC4)
-            blit.fill_round_rect_aa(&ctx.surf, x + 1, y + 1, _pack_wh(bw - 2, bh - 2), br - 1, 0xFFFFFFFF)
-            blit.vgrad_rect(&ctx.surf, x + 2, y + 1, _pack_wh(bw - 4, bh - 2), 0xFFFFFFFF, 0xFFF0F1F4)
-            fg = 0xFF1E2024
+            _ui_push_button(ctx, _pack_xy(x, y), wh, 0, txt)
         end
-        local st: u32 = STYLE_SANS_SMALL
-        if is_def ~= 0 then
-            st = STYLE_SANS_BOLD
-        end
-        local tw: i32 = _measure_cstr_styled(ctx, txt, st)
-        local th_px: i32 = ctx.style_gh[st] as i32
-        if ctx.has_assets == 0 then
-            th_px = 14
-        end
-        _draw_cstr_styled(ctx, x + ((bw - tw) >> 1), y + ((bh - th_px) >> 1), txt, st, fg)
     end
 
-    // Authentic macOS Catalina 2-segment toolbar control (neutral tactile gray/white — active=0/1 uses Catalina slate #6E717A, active>=2 is neutral nav [< | >]!)
+    // Authentic macOS Catalina 2-segment toolbar control:
+    //   active == 0 or 1: beveled Catalina track + raised neutral active pill (#FCFCFC/#6C6D6E + #878787 top specular!)
+    //   active >= 2:      Catalina raised toolbar button pair (e.g. Finder / Prefs < | > nav controls!)
     function _cat_seg2(ctx: *DeskCtx, xy: u64, wh: u32, lbl0: *const u8, lbl1: *const u8, active: u32)
         local x: i32 = (xy >> 32) as u32 as i32
         local y: i32 = (xy & 0xFFFFFFFF) as u32 as i32
         local bw: i32 = (wh & 0xFFFF) as i32
         local bh: i32 = (wh >> 16) as i32
         local hw: i32 = bw >> 1
-        local br: u32 = _S(ctx, 4) as u32
-        if br < 3 then
-            br = 3
-        end
-        local bdr: u32 = 0xFFB8BCC4
-        local fill_t: u32 = 0xFFFFFFFF
-        local fill_b: u32 = 0xFFEEEFF3
-        local act_bg: u32 = 0xFF6E717A
         local fg: u32 = 0xFF26282E
-        local act_fg: u32 = 0xFFFFFFFF
+        local act_fg: u32 = 0xFF1D1D1F
+        local div_c: u32 = 0xFFC2C2C6
         if ctx.theme == THEME_DARK then
-            bdr = 0xFF1A1B20
-            fill_t = 0xFF4C4F58
-            fill_b = 0xFF40424A
-            act_bg = 0xFF686B76
             fg = 0xFFE6E8EE
             act_fg = 0xFFFFFFFF
+            div_c = 0xFF333437
         end
-        blit.fill_round_rect_aa(&ctx.surf, x, y, wh, br, bdr)
-        blit.fill_round_rect_aa(&ctx.surf, x + 1, y + 1, _pack_wh(bw - 2, bh - 2), br - 1, fill_t)
-        blit.vgrad_rect(&ctx.surf, x + 2, y + 1, _pack_wh(bw - 4, bh - 2), fill_t, fill_b)
-        if active == 0 then
-            blit.fill_round_rect_aa(&ctx.surf, x + 1, y + 1, _pack_wh(hw - 1, bh - 2), br - 1, act_bg)
-            blit.fill_rect(&ctx.surf, x + hw - (br as i32), y + 1, br as i32, bh - 2, act_bg)
-        elseif active == 1 then
-            blit.fill_round_rect_aa(&ctx.surf, x + hw, y + 1, _pack_wh(bw - hw - 1, bh - 2), br - 1, act_bg)
-            blit.fill_rect(&ctx.surf, x + hw, y + 1, br as i32, bh - 2, act_bg)
+        if active >= 2 then
+            _ui_push_button(ctx, xy, wh, 2, 0 as *const u8)
+            blit.fill_rect(&ctx.surf, x + hw, y + 2, 1, bh - 4, div_c)
+        else
+            _ui_seg_track(ctx, xy, wh, 2)
+            if active == 0 then
+                _ui_seg_pill(ctx, _pack_xy(x, y), _pack_wh(hw + 1, bh), 0, 0 as *const u8)
+            else
+                _ui_seg_pill(ctx, _pack_xy(x + hw, y), _pack_wh(bw - hw, bh), 0, 0 as *const u8)
+            end
         end
-        blit.fill_rect(&ctx.surf, x + hw, y + 1, 1, bh - 2, bdr)
-        local th_px: i32 = ctx.style_gh[STYLE_SANS_SMALL] as i32
-        if ctx.has_assets == 0 then
-            th_px = 14
-        end
-        local ty: i32 = y + ((bh - th_px) >> 1)
+        local st0: u32 = STYLE_SANS_SMALL
+        local st1: u32 = STYLE_SANS_SMALL
         local c0: u32 = fg
         local c1: u32 = fg
         if active == 0 then
             c0 = act_fg
+            st0 = STYLE_SANS_BOLD
         elseif active == 1 then
             c1 = act_fg
+            st1 = STYLE_SANS_BOLD
         end
-        local w0: i32 = _measure_cstr_styled(ctx, lbl0, STYLE_SANS_SMALL)
-        local w1: i32 = _measure_cstr_styled(ctx, lbl1, STYLE_SANS_SMALL)
-        _draw_cstr_styled(ctx, x + ((hw - w0) >> 1), ty, lbl0, STYLE_SANS_SMALL, c0)
-        _draw_cstr_styled(ctx, x + hw + (((bw - hw) - w1) >> 1), ty, lbl1, STYLE_SANS_SMALL, c1)
+        local gh0: i32 = ctx.style_gh[st0] as i32
+        local gh1: i32 = ctx.style_gh[st1] as i32
+        if ctx.has_assets == 0 then
+            gh0 = 14
+            gh1 = 14
+        end
+        local w0: i32 = _measure_cstr_styled(ctx, lbl0, st0)
+        local w1: i32 = _measure_cstr_styled(ctx, lbl1, st1)
+        _draw_cstr_styled(ctx, x + ((hw - w0) >> 1), y + ((bh - gh0) >> 1), lbl0, st0, c0)
+        _draw_cstr_styled(ctx, x + hw + (((bw - hw) - w1) >> 1), y + ((bh - gh1) >> 1), lbl1, st1, c1)
     end
 
-    // Catalina rounded search pill
+    // Authentic Catalina recessed search pill (delegates to AppKit _ui_search_field!)
     function _cat_search_pill(ctx: *DeskCtx, x: i32, y: i32, wh: u32)
-        local bw: i32 = (wh & 0xFFFF) as i32
-        local bh: i32 = (wh >> 16) as i32
-        local br: u32 = _S(ctx, 5) as u32
-        local bdr: u32 = 0xFFC0C3CA
-        local bg: u32 = 0xFFFFFFFF
-        local ph: u32 = 0xFF8E929B
-        if ctx.theme == THEME_DARK then
-            bdr = 0xFF1C1D22
-            bg = 0xFF2B2D33
-            ph = 0xFF7D818C
-        end
-        blit.fill_round_rect_aa(&ctx.surf, x, y, wh, br, bdr)
-        blit.fill_round_rect_aa(&ctx.surf, x + 1, y + 1, _pack_wh(bw - 2, bh - 2), br - 1, bg)
-        local gcx: i32 = x + _S(ctx, 11)
-        local gcy: i32 = y + (bh >> 1) - _S(ctx, 1)
-        blit.fill_disc_aa(&ctx.surf, gcx, gcy, _S_min1(ctx, 4) as u32, ph)
-        blit.fill_disc_aa(&ctx.surf, gcx, gcy, _S_min1(ctx, 2) as u32, bg)
-        blit.fill_rect(&ctx.surf, gcx + _S(ctx, 2), gcy + _S(ctx, 2), _S_min1(ctx, 3), _S_min1(ctx, 2), ph)
-        local th_px: i32 = ctx.style_gh[STYLE_SANS_SMALL] as i32
-        if ctx.has_assets == 0 then
-            th_px = 14
-        end
-        _draw_cstr_styled(ctx, x + _S(ctx, 20), y + ((bh - th_px) >> 1), "Search", STYLE_SANS_SMALL, ph)
+        _ui_search_field(ctx, _pack_xy(x, y), wh, 0 as *const u8, "Search")
     end
 
     // Catalina bottom status bar
     function _cat_status_bar(ctx: *DeskCtx, cx: i32, cy: i32, cw: i32, sh: i32, text: *const u8)
-        local bg: u32 = 0xFFF1F2F4
+        local bg: u32 = 0xFFF2F2F4
         local line: u32 = 0xFFD4D6DC
         local fg: u32 = 0xFF666A73
         if ctx.theme == THEME_DARK then
-            bg = 0xFF282A30
-            line = 0xFF1A1B20
+            bg = 0xFF2B2C2E
+            line = 0xFF1C1D20
             fg = 0xFF9498A4
         end
         blit.fill_rect(&ctx.surf, cx, cy, cw, sh, bg)
@@ -6939,9 +6865,13 @@ region text
                 local kfg: u32 = sec
                 if (ri as i32) == ctx.finder_sel then
                     if is_f ~= 0 then
-                        blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, 0xFF0063E1)
+                        local sel_f: u32 = 0xFF2B7CF6
+                        if ctx.theme == THEME_DARK then
+                            sel_f = 0xFF226AE6
+                        end
+                        blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, sel_f)
                         rfg = 0xFFFFFFFF
-                        kfg = 0xFFDCEBFF
+                        kfg = 0xFFE6F0FF
                     else
                         blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, unfocus_sel)
                     end
@@ -6972,7 +6902,11 @@ region text
                 if gy + g_ch <= body_y + body_h then
                     local gfg: u32 = fg
                     if (gi as i32) == ctx.finder_sel then
-                        blit.fill_round_rect_aa(&ctx.surf, gx + _S(ctx, 6), gy, _pack_wh(g_cw - _S(ctx, 12), g_ch - _S(ctx, 6)), (_S(ctx, 6) as u32), 0xFF0063E1)
+                        local sel_c: u32 = 0xFF2B7CF6
+                        if ctx.theme == THEME_DARK then
+                            sel_c = 0xFF226AE6
+                        end
+                        blit.fill_round_rect_aa(&ctx.surf, gx + _S(ctx, 6), gy, _pack_wh(g_cw - _S(ctx, 12), g_ch - _S(ctx, 6)), (_S(ctx, 6) as u32), sel_c)
                         gfg = 0xFFFFFFFF
                     end
                     _blit_role_icon(ctx, gx + ((g_cw - ic_d) >> 1), gy + _S(ctx, 6), _finder_item_icon(ctx.finder_tab, gi), ic_d)
@@ -6984,7 +6918,10 @@ region text
             end
         end
 
-        // 4. Catalina Bottom Status Bar
+        // 4. Catalina Overlay Scrollbar + Bottom Status Bar
+        if is_f ~= 0 then
+            _ui_scrollbar_v(ctx, cx + cw - _S(ctx, 9), body_y + _S(ctx, 26), 0, _S(ctx, 48))
+        end
         _cat_status_bar(ctx, cx, cy + ch - sb_h, cw, sb_h, "5 items  -  GFS CoW Volume")
     end
 
@@ -7083,9 +7020,13 @@ region text
             local sfg: u32 = sec
             if ri == 0 then
                 if is_f_a ~= 0 then
-                    blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, 0xFF0063E1)
+                    local sel_a: u32 = 0xFF2B7CF6
+                    if ctx.theme == THEME_DARK then
+                        sel_a = 0xFF226AE6
+                    end
+                    blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, sel_a)
                     rfg = 0xFFFFFFFF
-                    sfg = 0xFFDCEBFF
+                    sfg = 0xFFE6F0FF
                 else
                     blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, un_sel_a)
                 end
@@ -7203,7 +7144,7 @@ region text
         local nx: i32 = _draw_u32_styled(ctx, rx_s, by0 + _S(ctx, 10), ctx.scr_w as u32, STYLE_MONO, fg)
         nx = _draw_cstr_styled(ctx, nx, by0 + _S(ctx, 10), "x", STYLE_MONO, sec)
         _draw_u32_styled(ctx, nx, by0 + _S(ctx, 10), ctx.scr_h as u32, STYLE_MONO, fg)
-        local ix_s: i32 = _draw_u32_styled(ctx, rx_s, by0 + _S(ctx, 30), ctx.gvp_num_ids, STYLE_MONO, 0xFF0063E1)
+        local ix_s: i32 = _draw_u32_styled(ctx, rx_s, by0 + _S(ctx, 30), ctx.gvp_num_ids, STYLE_MONO, _resolve_color(ctx.theme, THEME_COL_ACCENT))
         _draw_cstr_styled(ctx, ix_s, by0 + _S(ctx, 30), " GVEC IDs", STYLE_SANS_SMALL, sec)
         _draw_cstr_styled(ctx, rx_s, by0 + _S(ctx, 50), "4 CPUs  -  256 MB", STYLE_SANS_SMALL, sec)
     end
@@ -7598,11 +7539,15 @@ region text
         if total_pages < 1 then
             total_pages = 1
         end
+        local acc_ig: u32 = 0xFF0063E1
+        if ctx.theme == THEME_DARK then
+            acc_ig = 0xFF4DA8FF
+        end
         local tx: i32 = bx_n + bw_n + _S(ctx, 14)
         tx = _draw_cstr_styled(ctx, tx, by_t + _S(ctx, 4), "Page ", STYLE_SANS_SMALL, sec)
         tx = _draw_u32_styled(ctx, tx, by_t + _S(ctx, 4), ctx.gallery_page + 1, STYLE_MONO, fg)
         tx = _draw_cstr_styled(ctx, tx, by_t + _S(ctx, 4), " of ", STYLE_SANS_SMALL, sec)
-        _draw_u32_styled(ctx, tx, by_t + _S(ctx, 4), total_pages, STYLE_MONO, 0xFF0063E1)
+        _draw_u32_styled(ctx, tx, by_t + _S(ctx, 4), total_pages, STYLE_MONO, acc_ig)
 
         // 2. Clean 5x3 Catalina Icon Grid with Selection Highlight
         local body_y: i32 = cy + tb_h
@@ -7639,7 +7584,7 @@ region text
             local lfg: u32 = sec
             if idx == ctx.icons_sel then
                 blit.fill_round_rect_aa(&ctx.surf, gx + _S(ctx, 4), gy + _S(ctx, 2), _pack_wh(cell_w - _S(ctx, 8), cell_h - _S(ctx, 4)), (_S(ctx, 6) as u32), sel_bg)
-                lfg = 0xFF0063E1
+                lfg = acc_ig
             end
             local ix: i32 = gx + ((cell_w - ic_sz) >> 1)
             local iy: i32 = gy + _S(ctx, 6)
@@ -7665,7 +7610,7 @@ region text
         blit.fill_rect(&ctx.surf, cx, sb_y, cw, 1, s_ln)
         local sx_i: i32 = cx + _S(ctx, 12)
         sx_i = _draw_cstr_styled(ctx, sx_i, sb_y + _S(ctx, 4), "Icon #", STYLE_SANS_SMALL, sec)
-        sx_i = _draw_u32_styled(ctx, sx_i, sb_y + _S(ctx, 4), sel_id, STYLE_MONO, 0xFF0063E1)
+        sx_i = _draw_u32_styled(ctx, sx_i, sb_y + _S(ctx, 4), sel_id, STYLE_MONO, acc_ig)
         sx_i = _draw_cstr_styled(ctx, sx_i, sb_y + _S(ctx, 4), "  -  ", STYLE_SANS_SMALL, sec)
         _draw_cstr_styled(ctx, sx_i, sb_y + _S(ctx, 4), _gvp_icon_name(ctx, sel_id), STYLE_MONO, fg)
     end
@@ -7736,7 +7681,11 @@ region text
         local th: i32 = (wh >> 16) as i32
         local r: u32 = _S(ctx, 5) as u32
         if selected ~= 0 then
-            blit.fill_round_rect_aa(&ctx.surf, x - 3, y - 3, _pack_wh(tw + 6, th + 6), r + 2, 0xFF0063E1)
+            local ring_sel: u32 = 0xFF2B7CF6
+            if ctx.theme == THEME_DARK then
+                ring_sel = 0xFF2E6BDD
+            end
+            blit.fill_round_rect_aa(&ctx.surf, x - 3, y - 3, _pack_wh(tw + 6, th + 6), r + 2, ring_sel)
         else
             local bdr: u32 = 0xFFC0C4CC
             if ctx.theme == THEME_DARK then
@@ -7763,9 +7712,9 @@ region text
             blit.fill_rect(&ctx.surf, x + _S(ctx, 14), y + _S(ctx, 12), tw - _S(ctx, 20), _S(ctx, 6), 0xFFE4E6EA)
         end
         local ly: i32 = y + _S(ctx, 14)
-        blit.fill_rect(&ctx.surf, x + _S(ctx, 17), ly, _S_min1(ctx, 2), _S_min1(ctx, 2), 0xFFFF5F57)
-        blit.fill_rect(&ctx.surf, x + _S(ctx, 21), ly, _S_min1(ctx, 2), _S_min1(ctx, 2), 0xFFFEBC2E)
-        blit.fill_rect(&ctx.surf, x + _S(ctx, 25), ly, _S_min1(ctx, 2), _S_min1(ctx, 2), 0xFF28C840)
+        blit.fill_rect(&ctx.surf, x + _S(ctx, 17), ly, _S_min1(ctx, 2), _S_min1(ctx, 2), 0xFFED6A5E)
+        blit.fill_rect(&ctx.surf, x + _S(ctx, 21), ly, _S_min1(ctx, 2), _S_min1(ctx, 2), 0xFFF6BE4F)
+        blit.fill_rect(&ctx.surf, x + _S(ctx, 25), ly, _S_min1(ctx, 2), _S_min1(ctx, 2), 0xFF62C454)
     end
 
     function _paint_prefs_content(ctx: *DeskCtx, w: *DeskWin)
