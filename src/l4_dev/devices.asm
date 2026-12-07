@@ -257,6 +257,8 @@ region bss, nobits, align=64
     // GFS Volume State & PMM-backed 4 KiB scratch pages (zero 4 KiB stack buffers!)
     gfs_vol_dr:        reserve u64
     gfs_gen:           reserve u64
+    gfs_cur_root_blk:  reserve u64
+    gfs_cur_alloc_blk: reserve u64
     gfs_total_blks:    reserve u64
     gfs_free_blks:     reserve u64
     gfs_next_tx_id:    reserve u64
@@ -4195,6 +4197,21 @@ end
                     t1 |= r0
                     r0 = mem8[p_a + t0]
                     t1 |= r0
+                    // Also OR in all OTHER active open transactions' bitmaps so concurrent stages NEVER collide on the same LBA!
+                    addr @r0, gfs_tx_pool
+                    r1:32 = mem32[r0 + GfsTxRec.in_use]
+                    if r1:32 ~= 0 then
+                        r1 = mem64[r0 + GfsTxRec.alloc_va]
+                        r1 = mem8[r1 + t0]
+                        t1 |= r1
+                    end
+                    r0 += GfsTxRec.SIZE
+                    r1:32 = mem32[r0 + GfsTxRec.in_use]
+                    if r1:32 ~= 0 then
+                        r1 = mem64[r0 + GfsTxRec.alloc_va]
+                        r1 = mem8[r1 + t0]
+                        t1 |= r1
+                    end
                     r0 = blk
                     r0 &= 7
                     r1 = 1
@@ -4256,12 +4273,13 @@ end
                 lsl @mask, @mask, @t1
             end
             t1 = mem8[tx_a + t0]
-            if_arch x86
-                not @mask
-            elseif_arch aarch64
-                mvn @mask, @mask
+            blk = t1
+            blk &= mask
+            if blk == 0 then
+                // Bit already clear: never double-increment free_blocks!
+                ret
             end
-            t1 &= mask
+            t1 -= mask
             mem8[tx_a + t0] = t1
             t1 = mem64[tx_a + 24]
             t1 += 1
@@ -5051,6 +5069,12 @@ end
                 mem64[t0] = dr
                 addr @t0, gfs_gen
                 mem64[t0] = g0
+                t1 = mem64[stack + frame.r_lba]
+                addr @t0, gfs_cur_root_blk
+                mem64[t0] = t1
+                t1 = mem64[stack + frame.a_lba]
+                addr @t0, gfs_cur_alloc_blk
+                mem64[t0] = t1
                 t1 = mem64[stack + frame.tot]
                 addr @t0, gfs_total_blks
                 mem64[t0] = t1
@@ -5624,7 +5648,7 @@ end
             let txid @ abi.s0, opva @ abi.s1, hidx @ abi.s2, txp @ abi.s3, saved @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(op: u8[64], res_e: u64, dino: u64, blk_s: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(op: u8[64], res_e: u64, dino: u64, blk_s: u64, pidx_s: u64), align 16
                 txid = in_tx
                 opva = in_op
 
@@ -5637,6 +5661,8 @@ end
                     goto .done
                 end
                 hidx := r0
+                invoke core.core_cur_proc_job_idx
+                mem64[stack + frame.pidx_s] = r0
 
                 addr_stack @a0, frame.op
                 a1 := opva
@@ -5666,10 +5692,14 @@ end
                     if t1:32 ~= 0 then
                         t1 = mem64[t0 + GfsTxRec.tx_id]
                         if t1 == txid then
-                            t1:32 = mem32[t0 + GfsTxRec.frozen]
-                            if t1:32 == 0 then
-                                txp := t0
-                                break
+                            t1:32 = mem32[t0 + GfsTxRec.owner_proc]
+                            a1 = mem64[stack + frame.pidx_s]
+                            if t1:32 == a1:32 then
+                                t1:32 = mem32[t0 + GfsTxRec.frozen]
+                                if t1:32 == 0 then
+                                    txp := t0
+                                    break
+                                end
                             end
                         end
                     end
@@ -5913,6 +5943,37 @@ end
                 end
                 t0 := r0
                 mem64[stack + frame.dino] = t0
+                a0:32 = mem32[t0 + GfsInode.ino]
+                if a0:32 == 1 then
+                    t1 = err.ERR_INVAL
+                    mem64[stack + frame.res_e] = t1
+                    goto .rel
+                end
+                // Reject unlinking a non-empty directory so children are never orphaned!
+                t1 = mem16[t0 + GfsInode.kind]
+                if t1 == devt.GFS_INO_DIR then
+                    a1 = 0
+                    while a1 <u GFS_MAX_INODES do
+                        a2 = a1
+                        a2 <<= 6
+                        t1 = mem64[txp + GfsTxRec.root_va]
+                        a2 += t1
+                        a2 += 64
+                        t1:32 = mem32[a2 + GfsInode.ino]
+                        if t1:32 ~= 0 then
+                            if t1:32 ~= a0:32 then
+                                t1:32 = mem32[a2 + GfsInode.parent_ino]
+                                if t1:32 == a0:32 then
+                                    t1 = err.ERR_BUSY
+                                    mem64[stack + frame.res_e] = t1
+                                    goto .rel
+                                end
+                            end
+                        end
+                        a1 += 1
+                    end
+                end
+                t0 = mem64[stack + frame.dino]
                 a1 = mem64[t0 + GfsInode.ext_block]
                 if a1 ~= 0 then
                     a0 = mem64[txp + GfsTxRec.alloc_va]
@@ -6012,7 +6073,7 @@ end
                 r1 = err.ERR_INVAL
                 ret
             end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(uk_s: u64, rid_s: u64, ev: u8[64], r_blk: u64, a_blk: u64, status: u64, dr_s: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(uk_s: u64, rid_s: u64, ev: u8[64], r_blk: u64, a_blk: u64, status: u64, dr_s: u64, pidx_s: u64), align 16
                 txid = in_tx
                 pt_i = in_ph                            // preserve port_h across first resolve!
                 new_gen = 0
@@ -6027,6 +6088,8 @@ end
                     r0 = 0
                     goto .done
                 end
+                invoke core.core_cur_proc_job_idx
+                mem64[stack + frame.pidx_s] = r0
                 a0 := pt_i
                 a1 = typ.OBJ_PORT
                 a2 = typ.RIGHT_WRITE
@@ -6066,8 +6129,12 @@ end
                     if t1:32 ~= 0 then
                         t1 = mem64[t0 + GfsTxRec.tx_id]
                         if t1 == txid then
-                            txp := t0
-                            break
+                            t1:32 = mem32[t0 + GfsTxRec.owner_proc]
+                            a1 = mem64[stack + frame.pidx_s]
+                            if t1:32 == a1:32 then
+                                txp := t0
+                                break
+                            end
                         end
                     end
                     a0 += 1
@@ -6113,6 +6180,20 @@ end
                     goto .abort_tx
                 end
                 mem64[stack + frame.a_blk] = r0
+
+                // Retire outgoing committed Root & Alloc blocks in tx_alloc_va (protected until commit by gfs_alloc_va!)
+                addr @t0, gfs_cur_root_blk
+                a1 = mem64[t0]
+                if a1 >=u 2 then
+                    a0 = mem64[txp + GfsTxRec.alloc_va]
+                    invoke gfs_free_blk_tx_locked
+                end
+                addr @t0, gfs_cur_alloc_blk
+                a1 = mem64[t0]
+                if a1 >=u 2 then
+                    a0 = mem64[txp + GfsTxRec.alloc_va]
+                    invoke gfs_free_blk_tx_locked
+                end
 
                 // Finalize RootBlock header + CRC32C -> write to r_blk
                 a0 = mem64[txp + GfsTxRec.root_va]
@@ -6272,6 +6353,12 @@ end
 
                 addr @t0, gfs_gen
                 mem64[t0] = new_gen
+                t1 = mem64[stack + frame.r_blk]
+                addr @t0, gfs_cur_root_blk
+                mem64[t0] = t1
+                t1 = mem64[stack + frame.a_blk]
+                addr @t0, gfs_cur_alloc_blk
+                mem64[t0] = t1
                 addr @t0, gfs_root_va
                 a0 = mem64[t0]
                 a1 = mem64[txp + GfsTxRec.root_va]
@@ -6335,10 +6422,10 @@ end
     dev_sys_fs_tx_abort:
         do
             let in_dh @ abi.arg0, in_tx @ abi.arg1
-            let txid @ abi.s0, saved @ abi.s1
+            let txid @ abi.s0, saved @ abi.s1, pidx @ abi.s2
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 txid = in_tx
                 a0 := in_dh
                 a1 = typ.OBJ_DIR
@@ -6348,6 +6435,8 @@ end
                     r0 = 0
                     goto .done
                 end
+                invoke core.core_cur_proc_job_idx
+                pidx := r0
                 addr @a0, dev_lock
                 a1 = lt.LOCK_RANK_PROC
                 invoke lck.lock_take
@@ -6364,8 +6453,11 @@ end
                     if t1:32 ~= 0 then
                         t1 = mem64[t0 + GfsTxRec.tx_id]
                         if t1 == txid then
-                            t1 = 0
-                            mem32[t0 + GfsTxRec.in_use] = t1:32
+                            t1:32 = mem32[t0 + GfsTxRec.owner_proc]
+                            if t1:32 == pidx:32 then
+                                t1 = 0
+                                mem32[t0 + GfsTxRec.in_use] = t1:32
+                            end
                         end
                     end
                     a0 += 1
@@ -6403,7 +6495,7 @@ end
                 r1 = err.ERR_INVAL
                 ret
             end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(pva: u64), align 16
                 a0 := in_fh
                 a1 = typ.OBJ_FILE
                 a2 = typ.RIGHT_READ
@@ -6415,6 +6507,21 @@ end
                 hidx := r0
                 invoke core.core_cur_proc_job_idx
                 jidx := r1
+
+                // Create zeroed immutable VMO_KIND_FILE_RO BEFORE dev_lock (strict lock order: core(1) < dev(2)!)
+                // Eliminates SMP cross-file race on shared gfs_data_va!
+                a0 := jidx
+                a1 = 0                                  // zero-filled; populated under dev_lock below
+                a2 = 1                                  // 1 page (4 KiB; multi-page added in 5B-1c)
+                invoke core.core_vmo_create_file_ro
+                if r1 ~= err.OK then
+                    r0 = 0
+                    goto .done
+                end
+                vidx := r0
+                a0 := vidx
+                invoke core.core_vmo_inspect
+                mem64[stack + frame.pva] = r0
 
                 addr @a0, dev_lock
                 a1 = lt.LOCK_RANK_PROC
@@ -6434,11 +6541,8 @@ end
                     goto .rel
                 end
                 a2 = mem64[r0 + GfsInode.ext_block]
-                addr @t0, gfs_data_va
-                a0 = mem64[t0]
-                invoke gfs_page_zero
                 if a2 ~= 0 then
-                    // Read 4 KiB extent from disk into gfs_data_va (copied into immutable VMO below; no pin needed)
+                    // Read 4 KiB extent via permanent bounce page gfs_data_pa, then copy into VMO page 0 under dev_lock!
                     addr @t0, gfs_vol_dr
                     a0 = mem64[t0]
                     a1 = VIRTIO_BLK_T_IN
@@ -6449,6 +6553,13 @@ end
                         res := r0
                         goto .rel
                     end
+                    t0 = mem64[stack + frame.pva]
+                    a0 = mem64[t0 + 0]
+                    movi @t1, typ.GROUDON_HHDM_BASE
+                    a0 += t1
+                    addr @t1, gfs_data_va
+                    a1 = mem64[t1]
+                    invoke gfs_page_copy
                 end
                 res = err.OK
 
@@ -6459,26 +6570,24 @@ end
                 invoke lck.lock_release
 
                 if res ~= err.OK then
+                    a0 := vidx
+                    invoke core.core_vmo_ref_dec
                     r0 = 0
                     r1 := res
                     goto .done
                 end
 
-                // Create immutable VMO_KIND_FILE_RO outside dev_lock!
-                a0 := jidx
-                addr @t0, gfs_data_va
-                a1 = mem64[t0]
-                a2 = 1                                  // 1 page (4 KiB)
-                invoke core.core_vmo_create_file_ro
-                if r1 ~= err.OK then
-                    r0 = 0
-                    goto .done
-                end
-                vidx := r0
                 a0 = typ.OBJ_VMOBJ
                 a1 := vidx
                 a2 = typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT | typ.RIGHT_DUP
                 invoke core.core_handle_alloc_cur
+                if r1 ~= err.OK then
+                    res := r1
+                    a0 := vidx
+                    invoke core.core_vmo_ref_dec
+                    r0 = 0
+                    r1 := res
+                end
             .done:
             end
             ret

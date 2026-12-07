@@ -1753,7 +1753,15 @@ end
                 movi @best_jvr, 0xffffffffffffffff
                 mem64[stack + frame.best_tvr] = best_jvr
 
-                a0 = 0
+                // Once PID 1 (overseer) has terminated, select idle_tid so BSP exits core_bsp_run_until_pid1_exits promptly!
+                addr @t0, procs_pool
+                t0 += st.ProcObj.SIZE
+                t1:32 = mem32[t0 + st.ProcObj.state]
+                if t1:32 ~= st.PROC_ALIVE then
+                    a0 = st.MAX_THREADS                 // skip runnable scan -> stay on idle_tid!
+                else
+                    a0 = 0
+                end
                 while a0 <u st.MAX_THREADS do
                     t0 = a0
                     movi @t1, st.ThreadObj.SIZE
@@ -4267,6 +4275,12 @@ end
                     mem64[stack + frame.err_s] = a0
                     goto .unlock_fail
                 end
+                movi @t1, 262144                        // 256 KiB (order 6) hard cap on GEX1 image size!
+                if a2 >u t1 then
+                    a0 = err.ERR_RANGE
+                    mem64[stack + frame.err_s] = a0
+                    goto .unlock_fail
+                end
                 if a2 >u a3 then
                     a0 = err.ERR_INVAL
                     mem64[stack + frame.err_s] = a0
@@ -4274,7 +4288,7 @@ end
                 end
                 mem64[stack + frame.gbuf_len] = a2
 
-                // Pick smallest buddy order holding size_bytes (order 0..6 -> 4 KiB..256 KiB)
+                // Pick smallest buddy order holding size_bytes (order 0..6 -> 4 KiB..256 KiB; never dip into recovery reserve!)
                 a0 = 0
                 a1 = typ.PAGE_SIZE
                 while a1 <u a2 do
@@ -4282,7 +4296,7 @@ end
                     a1 <<= 1
                 end
                 mem64[stack + frame.gbuf_ord] = a0
-                a1 = 1
+                a1 = 0
                 invoke pmm.pmm_alloc_order
                 if r1 ~= err.OK then
                     mem64[stack + frame.err_s] = r1
@@ -10334,13 +10348,15 @@ end
                 vidx := r0
                 mem64[stack + frame.err_s] = r1
                 if r1 == err.OK then
-                    // Copy bytes from src (np * 4096) into VmObj backing frames & mark VMO_KIND_FILE_RO!
-                    a0 := vidx
-                    a1 = 0
-                    a2 := src
-                    a3 = np
-                    a3 <<= typ.PAGE_SHIFT
-                    invoke core_vmo_write_bytes_locked
+                    // Copy bytes from src (np * 4096) if src != 0; else leave zeroed for caller to populate!
+                    if src ~= 0 then
+                        a0 := vidx
+                        a1 = 0
+                        a2 := src
+                        a3 = np
+                        a3 <<= typ.PAGE_SHIFT
+                        invoke core_vmo_write_bytes_locked
+                    end
                     t0 = vidx
                     t0 <<= 6
                     addr @t1, vmobjs_pool
