@@ -497,7 +497,7 @@ test-reclaim: check direct initrd
 	$(PYTHON) tools/ci/test_reclaim_e2e.py
 
 icons:
-	$(PYTHON) tools/mkicons.py
+	$(PYTHON) tools/mkicons.py --full-out $(BUILD_DIR)/icons/full_icons.gvp --shard-dir $(BUILD_DIR)/icons/shards
 
 fonts:
 	$(PYTHON) tools/mkfonts.py -o assets/desktop/core_fonts.gfnt
@@ -573,16 +573,16 @@ RUN_DISK       := $(DISK_IMG_ARM64)
 RUN_EXTRA_DEVS :=
 RUN_GUI_VGA    :=
 ifeq ($(_RUN_ACCEL),tcg)
-GUI_CPU_FLAGS  := -accel tcg -cpu max
+GUI_CPU_FLAGS  = -accel tcg -cpu max
 else ifeq ($(_RUN_ACCEL),hvf)
-GUI_CPU_FLAGS  := -accel hvf -cpu host
+GUI_CPU_FLAGS  = -accel hvf -cpu host
 else ifeq ($(_RUN_ACCEL),kvm)
-GUI_CPU_FLAGS  := -accel kvm -cpu host
+GUI_CPU_FLAGS  = -accel kvm -cpu host
 else
-GUI_CPU_FLAGS  := $(shell \
+GUI_CPU_FLAGS  = $(shell \
 	if [ "$(_HOST_OS)" = "Darwin" ] && [ "$(_HOST_ARCH)" = "aarch64" ] && $(QEMU_ARM64) -accel help 2>/dev/null | grep -qx hvf; then \
 		echo "-accel hvf -cpu host"; \
-	elif [ "$(_HOST_ARCH)" = "aarch64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then \
+	elif [ "$(_HOST_ARCH)" = "aarch64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ] && $(QEMU_ARM64) -accel help 2>/dev/null | grep -qx kvm; then \
 		echo "-accel kvm -cpu host"; \
 	else \
 		echo "-accel tcg -cpu max"; \
@@ -597,14 +597,14 @@ RUN_DISK       := $(DISK_IMG_X64)
 RUN_EXTRA_DEVS := -device isa-debug-exit,iobase=0xf4,iosize=0x04
 RUN_GUI_VGA    := -vga none
 ifeq ($(_RUN_ACCEL),tcg)
-GUI_CPU_FLAGS  := -accel tcg -cpu qemu64,+smep,+smap,+nx
+GUI_CPU_FLAGS  = -accel tcg -cpu qemu64,+smep,+smap,+nx
 else ifeq ($(_RUN_ACCEL),kvm)
-GUI_CPU_FLAGS  := -accel kvm -cpu host
+GUI_CPU_FLAGS  = -accel kvm -cpu host
 else ifeq ($(_RUN_ACCEL),hvf)
 $(error ACCEL=hvf is not supported for x86_64 guest on $(_HOST_ARCH); use ARCH=aarch64 or ACCEL=tcg)
 else
-GUI_CPU_FLAGS  := $(shell \
-	if [ "$(_HOST_ARCH)" = "x86_64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then \
+GUI_CPU_FLAGS  = $(shell \
+	if [ "$(_HOST_ARCH)" = "x86_64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ] && $(QEMU_X64) -accel help 2>/dev/null | grep -qx kvm; then \
 		echo "-accel kvm -cpu host"; \
 	else \
 		echo "-cpu qemu64,+smep,+smap,+nx"; \
@@ -634,7 +634,7 @@ run: $(RUN_KERNEL) $(RUN_INITRD) $(RUN_DISK)
 		-echr 0x1e -serial mon:stdio -display none -no-reboot
 
 run-gui: $(RUN_KERNEL) $(RUN_INITRD) $(RUN_DISK)
-	@$(PYTHON) tools/ci/host_env.py --check-gui --arch $(RUN_ARCH)
+	@$(PYTHON) tools/ci/host_env.py --check-gui --arch $(RUN_ARCH) --display "$(GUI_DISPLAY)"
 	$(RUN_QEMU) -name "Groudon OS" $(RUN_MACHINE) $(GUI_CPU_FLAGS) -smp 4 -m 256M $(RUN_GUI_VGA) \
 		$(GUI_DISPLAY) \
 		-kernel $(RUN_KERNEL) -initrd $(RUN_INITRD) \
