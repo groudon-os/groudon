@@ -248,7 +248,7 @@ def main() -> int:
 
                 # 1. Bare IP HTTPS without SNI MUST fail closed!
                 pos = len(out)
-                p.stdin.write(f"ai config https://10.0.2.2:{srv.port}/v1/chat/completions gpt-tls sk-tls-key\n".encode())
+                p.stdin.write(f"ai setup https://10.0.2.2:{srv.port}/v1/chat/completions gpt-tls sk-tls-key\n".encode())
                 p.stdin.flush()
                 ok, out = read_since(fd, pos, "https requires DNS hostname", out, timeout=5.0)
                 if not ok:
@@ -257,7 +257,7 @@ def main() -> int:
                 # 2. Valid HTTPS with SNI=groudon.test -> live RFC 8446 TLS 1.3 handshake + decrypted SSE!
                 pos = len(out)
                 p.stdin.write(
-                    f"ai config https://10.0.2.2:{srv.port}/v1/chat/completions gpt-tls sk-tls-key groudon.test\n".encode()
+                    f"ai setup https://10.0.2.2:{srv.port}/v1/chat/completions gpt-tls sk-tls-key groudon.test\n".encode()
                 )
                 p.stdin.flush()
                 ok, out = read_since(fd, pos, "mode=https", out, timeout=5.0)
@@ -285,7 +285,7 @@ def main() -> int:
                 prev_reqs = len(srv.requests)
                 pos = len(out)
                 p.stdin.write(
-                    f"ai config https://10.0.2.2:{srv.port}/v1/chat/completions gpt-tls sk-tls-key wrong.test\n".encode()
+                    f"ai setup https://10.0.2.2:{srv.port}/v1/chat/completions gpt-tls sk-tls-key wrong.test\n".encode()
                 )
                 p.stdin.flush()
                 ok, out = read_since(fd, pos, "mode=https", out, timeout=5.0)
@@ -298,7 +298,7 @@ def main() -> int:
                 if len(srv.requests) != prev_reqs:
                     raise RuntimeError("SECURITY VIOLATION: HTTP request reached server despite wrong SNI!")
 
-                p.stdin.write(b"halt\n")
+                p.stdin.write(b"power off\n")
                 p.stdin.flush()
                 rc = p.wait(timeout=5.0)
                 if rc != 33:
@@ -330,7 +330,7 @@ def main() -> int:
                 ok, out = read_until(fd, "groudon> ", out, timeout=8.0)
                 pos = len(out)
                 p.stdin.write(
-                    f"ai config https://10.0.2.2:{srv.port}/v1/chat/completions gpt-tls sk-tls-key groudon.test\n".encode()
+                    f"ai setup https://10.0.2.2:{srv.port}/v1/chat/completions gpt-tls sk-tls-key groudon.test\n".encode()
                 )
                 p.stdin.flush()
                 ok, out = read_since(fd, pos, "mode=https", out, timeout=5.0)
@@ -340,7 +340,7 @@ def main() -> int:
                 ok, out = read_since(fd, pos, "TLS requires hardware entropy", out, timeout=5.0)
                 if not ok:
                     raise RuntimeError("missing VirtIO-RNG did not fail closed with 'TLS requires hardware entropy'")
-                p.stdin.write(b"halt\n")
+                p.stdin.write(b"power off\n")
                 p.stdin.flush()
                 rc = p.wait(timeout=5.0)
                 if rc != 33:

@@ -3,14 +3,14 @@
 
 print("[startup.lua] Lua workspace ready")
 
--- Helper: display active multiplexer panes and monotonic uptime (sys_uptime() returns ms).
+-- Helper: display active panes and uptime in milliseconds.
 global function info()
-    local panes = mux_count()
-    local up_ms = sys_uptime()
+    local panes = pane_count()
+    local up_ms = uptime_ms()
     print("panes=" .. tostring(panes) .. " uptime_ms=" .. tostring(up_ms))
 end
 
 global function banner()
-    print("Groudon OS — Kahlua Lua 5.5")
+    print("Groudon Workspace")
     info()
 end

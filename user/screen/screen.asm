@@ -86,15 +86,15 @@ ATTR_RED          = 4
 
 region rodata, alloc, align=8
     str_hdr:
-        byte " GROUDON OS v0.1 | VirtIO-GPU / GOP 640x480 | Kahlua Lua 5.5 + AI Harness ", 0
+        byte " Groudon 0.1                                                  Lua + AI Workspace ", 0
     str_ftr:
-        byte " [FBTERM 640x480 80x28] Serial+GPU Mirror Active | Ctrl-A mux | halt to exit ", 0
+        byte " Ctrl-A: panes  |  help: commands  |  power off: shut down                       ", 0
     str_splash_1:
-        byte "Groudon OS Graphical Framebuffer Terminal (640x480 XRGB8888, 80x28)\n", 0
+        byte "Groudon Display Ready (640x480)\n", 0
     str_splash_2:
-        byte "Display: VirtIO-GPU / UEFI GOP | 2-Credit PresentEndpoint Active\n\n", 0
+        byte "Type 'help' for commands or 'power off' to shut down.\n\n", 0
     str_kbd_online:
-        byte "[fbterm] keyboard input active\n", 0
+        byte "[screen] keyboard ready\n", 0
 
     // USB HID Keyboard Usage Page 0x07 (0x1E..0x38, 27 entries) -> unshifted / shifted ASCII
     // 1E..27: 1..9,0 | 28..2C: Enter/Esc/BS/Tab/Spc (handled explicitly) | 2D..38: -=[]\ ;'`,./

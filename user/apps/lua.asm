@@ -28,12 +28,12 @@ OUT_CAP     = 4096
 EVAL_FUEL   = 200000
 
 region rodata, alloc, align=8
-    msg_banner:   byte "Kahlua 5.5 standalone REPL (type 'exit' or Ctrl-D to quit)\nlua> ", 0
+    msg_banner:   byte "Groudon Lua (type 'exit' or Ctrl-D to quit)\nlua> ", 0
     msg_prompt:   byte "lua> ", 0
-    msg_bye:      byte "[kahlua] bye\n", 0
-    msg_fuel:     byte "[kahlua] fuel limit exceeded\n", 0
-    msg_err_pre:  byte "[kahlua error] ", 0
-    msg_init_err: byte "[kahlua] init failed\n", 0
+    msg_bye:      byte "[lua] bye\n", 0
+    msg_fuel:     byte "[lua] script ran too long and was stopped\n", 0
+    msg_err_pre:  byte "[lua error] ", 0
+    msg_init_err: byte "[lua] failed to start\n", 0
     msg_bs:       byte 8, 32, 8, 0
     msg_nl:       byte "\n", 0
     msg_ctrl_c:   byte "^C\n", 0

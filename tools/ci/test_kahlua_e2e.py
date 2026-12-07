@@ -66,7 +66,7 @@ def main() -> int:
             raise RuntimeError("Lua 5.5 named vararg table + table.create failed")
 
         # 3. Host native bindings scripting the live multiplexer (mux_split + mux_count)!
-        p.stdin.write(b"lua mux_split(0); print('panes=' .. tostring(mux_count()))\n")
+        p.stdin.write(b"lua split_pane('right'); print('panes=' .. tostring(pane_count()))\n")
         p.stdin.flush()
         ok, out = read_until(fd, "panes=2", out, timeout=5.0)
         if not ok:
@@ -75,12 +75,12 @@ def main() -> int:
         # 4. Instruction fuel cutoff prevents infinite loop from hanging shell!
         p.stdin.write(b"lua while true do end\n")
         p.stdin.flush()
-        ok, out = read_until(fd, "[kahlua] fuel limit exceeded", out, timeout=5.0)
+        ok, out = read_until(fd, "[lua] script ran too long and was stopped", out, timeout=5.0)
         if not ok:
             raise RuntimeError("Kahlua fuel limit cutoff did not trigger")
 
         # 5. Clean shutdown
-        p.stdin.write(b"halt\n")
+        p.stdin.write(b"power off\n")
         p.stdin.flush()
         rc = p.wait(timeout=5.0)
         out += p.stdout.read().decode("utf-8", errors="replace")

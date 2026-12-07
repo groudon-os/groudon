@@ -156,15 +156,15 @@ def main() -> int:
             "run /bin/missing.gex",
         ):
             q.send(bad_cmd + "\n")
-            mark = q.wait_for("[mux] spawn failed", start=mark)
+            mark = q.wait_for("[panes] could not start app", start=mark)
             mark = q.wait_for("groudon> ", start=mark)
 
         # 4. Immutable binary protection (write & rm must fail cleanly with ERR_ACCESS!)
-        q.send('lua print("IMM_WR=" .. tostring(fs_write("bin/hello.gex", "pwn")))\n')
+        q.send('lua print("IMM_WR=" .. tostring(write_file("bin/hello.gex", "pwn")))\n')
         mark = q.wait_for("IMM_WR=false", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
-        q.send("rm bin/hello.gex\n")
-        mark = q.wait_for("[fs] rm error -3", start=mark)
+        q.send("delete bin/hello.gex\n")
+        mark = q.wait_for("cannot delete: not allowed", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
 
         # 5. Repeated 8x disk-backed execution soak (proves zero handle/VMO/Job leaks in overseer & kernel!)
@@ -177,12 +177,12 @@ def main() -> int:
         q.send(
             'lua local w = "0123456789"; for i=1,10 do w = w .. w end; '
             'w = string.sub(w, 1, 10000); '
-            'print("WR10K=" .. tostring(fs_write("cow_10k.dat", w)))\n'
+            'print("WR10K=" .. tostring(write_file("cow_10k.dat", w)))\n'
         )
         mark = q.wait_for("WR10K=true", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
 
-        q.send("halt\n")
+        q.send("power off\n")
         q.proc.wait(timeout=5.0)
     finally:
         q.close()
@@ -196,7 +196,7 @@ def main() -> int:
     try:
         mark = q2.wait_for("groudon> ", start=0, timeout=10.0)
         q2.send(
-            'lua local r = fs_read("cow_10k.dat"); '
+            'lua local r = read_file("cow_10k.dat"); '
             'print("PERSIST=" .. tostring(r and #r or -1) .. ":" .. (r and string.sub(r, 9991, 10000) or ""))\n'
         )
         mark = q2.wait_for("PERSIST=10000:0123456789", start=mark)
@@ -205,11 +205,11 @@ def main() -> int:
         # Shrink 10 KiB -> 64 B, verify, then unlink!
         q2.send(
             'lua local s = "X"; for i=1,6 do s = s .. s end; '
-            'print("SHRINK=" .. tostring(fs_write("cow_10k.dat", s)))\n'
+            'print("SHRINK=" .. tostring(write_file("cow_10k.dat", s)))\n'
         )
         mark = q2.wait_for("SHRINK=true", start=mark)
         mark = q2.wait_for("groudon> ", start=mark)
-        q2.send("rm cow_10k.dat\n")
+        q2.send("delete cow_10k.dat\n")
         mark = q2.wait_for("groudon> ", start=mark)
 
         # Confirm /bin/hello.gex still runs cleanly after all CoW commits & unlinks!
@@ -217,7 +217,7 @@ def main() -> int:
         mark = q2.wait_for("[hello.gex] confinement s3=- s4=S s5=C s6=- s7=-", start=mark)
         mark = q2.wait_for("groudon> ", start=mark)
 
-        q2.send("halt\n")
+        q2.send("power off\n")
         q2.proc.wait(timeout=5.0)
     finally:
         q2.close()

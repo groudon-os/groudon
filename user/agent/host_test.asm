@@ -54,18 +54,18 @@ region rodata, alloc, align=8
         byte "HTTP/1.1 200 OK", 13, 10
         byte "Content-Type: text/event-stream", 13, 10
         byte 13, 10
-        byte "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c42\",\"function\":{\"name\":\"fs.read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}", 10, 10
-        byte "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"init.lua\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}", 10, 10
+        byte "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c42\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}", 10, 10
+        byte "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"startup.lua\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}", 10, 10
         byte "data: [DONE]", 10, 10
     t1b_http_end:
 
-    t1b_exp_tc: byte "{\"id\":\"c42\",\"name\":\"fs.read\",\"args\":{\"path\":\"init.lua\"}}"
+    t1b_exp_tc: byte "{\"id\":\"c42\",\"name\":\"read_file\",\"args\":{\"path\":\"startup.lua\"}}"
     t1b_exp_tc_end:
 
     // Test 2 payloads
     t2_prompt_pane: byte "please inspect pane 0"
     t2_prompt_pane_end:
-    t2_exp_pane_tc: byte "{\"id\":\"t1\",\"name\":\"pane.snapshot\",\"args\":{\"pane\":0}}"
+    t2_exp_pane_tc: byte "{\"id\":\"t1\",\"name\":\"read_pane\",\"args\":{\"pane\":0}}"
     t2_exp_pane_tc_end:
     t2_tool_res:    byte "{\"id\":\"t1\",\"ok\":true,\"output\":\"groudon> ls\"}"
     t2_tool_res_end:
@@ -173,6 +173,7 @@ region rodata, alloc, align=8
     t8_exp_tls_err_end:
     t8_exp_no_ent:    byte "TLS requires hardware entropy"
     t8_exp_no_ent_end:
+    emit core.rodata
 end
 
 region bss, alloc, write, nobits, align=16

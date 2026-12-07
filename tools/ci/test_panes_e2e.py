@@ -99,7 +99,7 @@ def main() -> int:
 
         # 2. `run kahlua`: standalone isolated Lua 5.5 REPL in its own 4 MiB Job
         pos = len(out)
-        p.stdin.write(b"run kahlua\n")
+        p.stdin.write(b"run lua\n")
         p.stdin.flush()
         ok, out = read_since(fd, pos, "lua> ", out, timeout=5.0)
         if not ok:
@@ -116,7 +116,7 @@ def main() -> int:
         pos_x = len(out)
         p.stdin.write(b"exit\n")
         p.stdin.flush()
-        ok, out = read_since(fd, pos_x, "[kahlua] bye", out, timeout=5.0)
+        ok, out = read_since(fd, pos_x, "[lua] bye", out, timeout=5.0)
         if not ok:
             raise RuntimeError("standalone kahlua.gex did not exit cleanly")
         ok, out = read_since(fd, pos_x, "exited", out, timeout=5.0)
@@ -130,10 +130,10 @@ def main() -> int:
         pos_f = len(out)
         p.stdin.write(b"!")
         p.stdin.flush()
-        ok, out = read_since(fd, pos_f, "faulted", out, timeout=5.0)
+        ok, out = read_since(fd, pos_f, "crashed", out, timeout=5.0)
         if not ok:
             raise RuntimeError("shell did not report child fault")
-        ok, out = read_since(fd, out.rfind("faulted"), "groudon> ", out, timeout=5.0)
+        ok, out = read_since(fd, out.rfind("crashed"), "groudon> ", out, timeout=5.0)
 
         pos_st = len(out)
         p.stdin.write(b"status\n")
@@ -147,16 +147,16 @@ def main() -> int:
         pos_r = len(out)
         p.stdin.write(b"run ../overseer.gex\n")
         p.stdin.flush()
-        ok, out = read_since(fd, pos_r, "spawn failed", out, timeout=5.0)
+        ok, out = read_since(fd, pos_r, "could not start app", out, timeout=5.0)
         if not ok:
             raise RuntimeError("overseer did not reject traversal spawn '../overseer.gex'")
-        ok, out = read_since(fd, out.rfind("spawn failed"), "groudon> ", out, timeout=5.0)
+        ok, out = read_since(fd, out.rfind("could not start app"), "groudon> ", out, timeout=5.0)
 
         # 5. Clean halt
         pos = len(out)
-        p.stdin.write(b"halt\n")
+        p.stdin.write(b"power off\n")
         p.stdin.flush()
-        _, out = read_since(fd, pos, "[overseer] powering off", out, timeout=5.0)
+        _, out = read_since(fd, pos, "[supervisor] powering off", out, timeout=5.0)
         rc = p.wait(timeout=5.0)
         if rc != 33:
             raise RuntimeError(f"expected clean exit rc=33, got {rc}")

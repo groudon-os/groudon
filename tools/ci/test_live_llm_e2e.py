@@ -246,7 +246,7 @@ def main() -> int:
     out = ""
     try:
         fd = p.stdout.fileno()
-        ok, out = read_until(fd, "[overseer] client netd.gex online", out, timeout=8.0)
+        ok, out = read_until(fd, "[supervisor] network ready", out, timeout=8.0)
         if not ok:
             raise RuntimeError("overseer did not start client netd.gex")
         ok, out = read_until(fd, "groudon> ", out, timeout=5.0)
@@ -255,30 +255,30 @@ def main() -> int:
 
         # 1. net status
         pos = len(out)
-        p.stdin.write(b"net status\n")
+        p.stdin.write(b"network status\n")
         p.stdin.flush()
-        ok, out = read_since(fd, pos, "gw=10.0.2.2", out, timeout=5.0)
-        if not ok or "ip=10.0.2.15" not in out[pos:]:
-            raise RuntimeError("net status did not return ip=10.0.2.15 gw=10.0.2.2")
+        ok, out = read_since(fd, pos, "router 10.0.2.2", out, timeout=5.0)
+        if not ok or "address 10.0.2.15" not in out[pos:]:
+            raise RuntimeError("net status did not return address 10.0.2.15 router 10.0.2.2")
 
         # 2. net time against deterministic local UDP SNTP fixture
         pos = len(out)
-        p.stdin.write(f"net time 10.0.2.2 {sntp_srv.port}\n".encode("ascii"))
+        p.stdin.write(f"network time 10.0.2.2 {sntp_srv.port}\n".encode("ascii"))
         p.stdin.flush()
-        ok, out = read_since(fd, pos, f"epoch={TEST_UNIX_EPOCH}", out, timeout=5.0)
+        ok, out = read_since(fd, pos, f"network time: {TEST_UNIX_EPOCH}", out, timeout=5.0)
         if not ok:
             raise RuntimeError(f"net time did not return epoch={TEST_UNIX_EPOCH}")
 
-        # 3. ai config (verifies secret is NOT echoed in ACK or command history!)
+        # 3. ai setup (verifies secret is NOT echoed in ACK or command history!)
         secret_key = "sk-groudon-secret-99"
         pos = len(out)
         p.stdin.write(
-            f"ai config http://10.0.2.2:{sse_srv.port}/v1/chat/completions gpt-test {secret_key}\n".encode("ascii")
+            f"ai setup http://10.0.2.2:{sse_srv.port}/v1/chat/completions gpt-test {secret_key}\n".encode("ascii")
         )
         p.stdin.flush()
         ok, out = read_since(fd, pos, "mode=http", out, timeout=5.0)
         if not ok:
-            raise RuntimeError("agent did not acknowledge ai config with mode=http")
+            raise RuntimeError("agent did not acknowledge ai setup with mode=http")
         # Check ack segment (after echoed input line) does not leak secret
         ack_lines = [ln for ln in out[pos:].splitlines() if "mode=http" in ln]
         if any(secret_key in ln for ln in ack_lines):
@@ -313,14 +313,21 @@ def main() -> int:
             raise RuntimeError(f"expected Bearer token, got {r0['headers'].get('authorization')!r}")
         if not r0["json"] or r0["json"].get("model") != "gpt-test":
             raise RuntimeError(f"bad JSON body on server: {r0['json']!r}")
+        tools_sent = [t.get("function", {}) for t in r0["json"].get("tools", [])]
+        tool_names = [fn.get("name") for fn in tools_sent]
+        if tool_names != ["read_pane", "list_files", "read_file", "write_file"]:
+            raise RuntimeError(f"unexpected OpenAI tool names: {tool_names!r}")
+        for fn in tools_sent:
+            if not fn.get("description") or "properties" not in fn.get("parameters", {}):
+                raise RuntimeError(f"tool {fn.get('name')} missing description/properties: {fn!r}")
 
         # 5. Multi-chunk big SSE stream
         pos = len(out)
-        p.stdin.write(f"ai config http://10.0.2.2:{sse_srv.port}/v1/big gpt-test\n".encode("ascii"))
+        p.stdin.write(f"ai setup http://10.0.2.2:{sse_srv.port}/v1/big gpt-test\n".encode("ascii"))
         p.stdin.flush()
         ok, out = read_since(fd, pos, "mode=http", out, timeout=5.0)
         if not ok:
-            raise RuntimeError("ai config /v1/big failed")
+            raise RuntimeError("ai setup /v1/big failed")
         pos = len(out)
         p.stdin.write(b"ai big stream\n")
         p.stdin.flush()
@@ -333,11 +340,11 @@ def main() -> int:
 
         # 6. Premature EOF before [DONE] MUST report [ai error]
         pos = len(out)
-        p.stdin.write(f"ai config http://10.0.2.2:{sse_srv.port}/v1/trunc gpt-test\n".encode("ascii"))
+        p.stdin.write(f"ai setup http://10.0.2.2:{sse_srv.port}/v1/trunc gpt-test\n".encode("ascii"))
         p.stdin.flush()
         ok, out = read_since(fd, pos, "mode=http", out, timeout=5.0)
         if not ok:
-            raise RuntimeError("ai config /v1/trunc failed")
+            raise RuntimeError("ai setup /v1/trunc failed")
         pos = len(out)
         p.stdin.write(b"ai test eof\n")
         p.stdin.flush()
@@ -349,7 +356,7 @@ def main() -> int:
             raise RuntimeError(f"mock SSE server recorded errors: {sse_srv.errors}")
 
         # 7. Clean shutdown
-        p.stdin.write(b"halt\n")
+        p.stdin.write(b"power off\n")
         p.stdin.flush()
         rc = p.wait(timeout=5.0)
         out += p.stdout.read().decode("utf-8", errors="replace")

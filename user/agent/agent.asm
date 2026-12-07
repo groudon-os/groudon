@@ -47,6 +47,7 @@ BUILD_UNIX_EPOCH     = 1796600000
 region rodata, alloc, align=16
     emit tlss.rodata
     emit tlsr.rodata
+    emit core.rodata
 end
 
 region bss, write, nobits, align=16

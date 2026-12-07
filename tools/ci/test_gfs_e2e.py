@@ -94,16 +94,16 @@ def main() -> int:
     out = ""
     try:
         fd = p.stdout.fileno()
-        ok, out = read_until(fd, "GFS not mounted", out, timeout=8.0)
+        ok, out = read_until(fd, "no disk found; files will not be saved", out, timeout=8.0)
         if not ok:
-            raise RuntimeError("blank disk did not report 'GFS not mounted'")
+            raise RuntimeError("blank disk did not report 'no disk found'")
         ok, out = read_until(fd, "[startup.lua]", out, timeout=5.0)
         if not ok:
             raise RuntimeError("initrd fallback startup.lua did not run on blank disk")
         ok, out = read_until(fd, "groudon> ", out, timeout=5.0)
         if not ok:
             raise RuntimeError("did not reach prompt on blank disk")
-        p.stdin.write(b"halt\n")
+        p.stdin.write(b"power off\n")
         p.stdin.flush()
         rc = p.wait(timeout=5.0)
         if rc != 33:
@@ -131,7 +131,7 @@ def main() -> int:
     out = ""
     try:
         fd = p.stdout.fileno()
-        ok, out = read_until(fd, "[overseer] GFS root mounted", out, timeout=8.0)
+        ok, out = read_until(fd, "[supervisor] disk ready", out, timeout=8.0)
         if not ok:
             raise RuntimeError("overseer did not mount formatted GFS disk")
         ok, out = read_until(fd, "[startup.lua]", out, timeout=5.0)
@@ -143,7 +143,7 @@ def main() -> int:
 
         # ls + cat seeded file
         pos = len(out)
-        p.stdin.write(b"ls\n")
+        p.stdin.write(b"list\n")
         p.stdin.flush()
         ok, out = read_since(fd, pos, "seed.txt", out, timeout=5.0)
         if not ok:
@@ -151,7 +151,7 @@ def main() -> int:
         ok, out = read_since(fd, out.rfind("seed.txt"), "groudon> ", out, timeout=5.0)
 
         pos = len(out)
-        p.stdin.write(b"cat seed.txt\n")
+        p.stdin.write(b"read seed.txt\n")
         p.stdin.flush()
         ok, out = read_since(fd, pos, "seeded_from_host_mkgfs", out, timeout=5.0)
         if not ok:
@@ -165,15 +165,15 @@ def main() -> int:
         ok, out = read_since(fd, pos, "groudon> ", out, timeout=5.0)
 
         pos = len(out)
-        p.stdin.write(b"lua print('READ:' .. tostring(fs_read('note.txt'))); fs_write('startup.lua', 'print(\"[gfs-init] custom persisted startup.lua!\")')\n")
+        p.stdin.write(b"lua print('READ:' .. tostring(read_file('note.txt'))); write_file('startup.lua', 'print(\"[gfs-init] custom persisted startup.lua!\")')\n")
         p.stdin.flush()
         ok, out = read_since(fd, pos, "READ:hello persistent gfs", out, timeout=5.0)
         if not ok:
-            raise RuntimeError("Kahlua fs_read('note.txt') did not return written data")
+            raise RuntimeError("Kahlua read_file('note.txt') did not return written data")
         ok, out = read_since(fd, out.rfind("READ:hello persistent gfs"), "groudon> ", out, timeout=5.0)
 
         pos = len(out)
-        p.stdin.write(b"luafile startup.lua\n")
+        p.stdin.write(b"run startup.lua\n")
         p.stdin.flush()
         ok, out = read_since(fd, pos, "[gfs-init] custom persisted startup.lua!", out, timeout=5.0)
         if not ok:
@@ -181,11 +181,11 @@ def main() -> int:
         ok, out = read_since(fd, out.rfind("[gfs-init]"), "groudon> ", out, timeout=5.0)
 
         pos = len(out)
-        p.stdin.write(b"rm seed.txt\n")
+        p.stdin.write(b"delete seed.txt\n")
         p.stdin.flush()
         ok, out = read_since(fd, pos, "groudon> ", out, timeout=5.0)
 
-        p.stdin.write(b"halt\n")
+        p.stdin.write(b"power off\n")
         p.stdin.flush()
         rc = p.wait(timeout=5.0)
         if rc != 33:
@@ -212,7 +212,7 @@ def main() -> int:
             raise RuntimeError("Boot 2 did not reach prompt")
 
         pos = len(out)
-        p.stdin.write(b"cat note.txt\n")
+        p.stdin.write(b"read note.txt\n")
         p.stdin.flush()
         ok, out = read_since(fd, pos, "hello persistent gfs", out, timeout=5.0)
         if not ok:
@@ -230,7 +230,7 @@ def main() -> int:
         if "safe mode" not in out[pos:]:
             raise RuntimeError("shell did not enter safe mode after 2 crashes!")
 
-        p.stdin.write(b"halt\n")
+        p.stdin.write(b"power off\n")
         p.stdin.flush()
         rc = p.wait(timeout=5.0)
         if rc != 33:

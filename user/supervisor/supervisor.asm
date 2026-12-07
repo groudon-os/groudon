@@ -70,13 +70,13 @@ msg_m7_2:       byte "[OVERSEER] PASS M7 2/4 ring_monotonic_index_and_midbatch_t
 msg_m7_3:       byte "[OVERSEER] PASS M7 3/4 smp_toctou_mutator_torture_4cpu\n", 0
 msg_m7_4:       byte "[OVERSEER] PASS M7 4/4 spsc_ring_vs_submit_batch_2x_benchmark\n", 0
 msg_m7_all:     byte "[OVERSEER] ALL M7 SPSC PORT RING + HYDRO PILOT CHECKS PASSED!\n", 0
-msg_k_online:   byte "[overseer] Groudon PID 1 online (single-Port supervisor)\n", 0
-msg_k_spawn:    byte "[overseer] starting shell in bounded 48 MiB Job\n", 0
-msg_k_crash:    byte "[overseer] shell crashed (fault); respawning...\n", 0
-msg_k_clean:    byte "[overseer] shell exited cleanly; powering off\n", 0
-msg_k_poff:     byte "[overseer] powering off\n", 0
-msg_k_st_pre:   byte "pid1=overseer shell=ready restarts=", 0
-msg_k_ok_rng:   byte "ok rng\n", 0
+msg_k_online:   byte "[supervisor] Groudon supervisor ready\n", 0
+msg_k_spawn:    byte "[supervisor] starting shell\n", 0
+msg_k_crash:    byte "[supervisor] shell crashed; restarting\n", 0
+msg_k_clean:    byte "[supervisor] shell exited; powering off\n", 0
+msg_k_poff:     byte "[supervisor] powering off\n", 0
+msg_k_st_pre:   byte "supervisor=ready shell=ready restarts=", 0
+msg_k_ok_rng:   byte "random generator ready\n", 0
 msg_k_unavail:  byte "unavailable\n", 0
 msg_k_unknown:  byte "unknown\n", 0
 msg_k_ok:       byte "ok\n", 0
@@ -84,22 +84,22 @@ msg_k_err:      byte "err\n", 0
 str_verb_status: byte "status", 0
 str_verb_poff:  byte "power off", 0
 str_verb_halt:  byte "halt", 0
-str_verb_askrng: byte "ask rng", 0
-str_verb_spawn_pfx: byte "spawn ", 0
-str_verb_spawn_clock: byte "spawn clock", 0
-str_verb_spawn_kahlua: byte "spawn kahlua", 0
-str_verb_spawn_bin: byte "spawn /bin/", 0
+str_verb_askrng: byte "random", 0
+str_verb_spawn_pfx: byte "start ", 0
+str_verb_spawn_clock: byte "start clock", 0
+str_verb_spawn_kahlua: byte "start lua", 0
+str_verb_spawn_bin: byte "start /bin/", 0
 str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "network.gex", 0
 str_init_lua:   byte "startup.lua", 0
 str_clock_gex:  byte "clock.gex", 0
 str_kahlua_gex: byte "lua.gex", 0
 str_fbterm_gex: byte "screen.gex", 0
-msg_k_agent:    byte "[overseer] isolated agent.gex online (0 console/fs handles)\n", 0
-msg_k_netd:     byte "[overseer] client netd.gex online (10.0.2.15)\n", 0
-msg_k_fbterm:   byte "[overseer] graphical fbterm.gex online (640x480 display + serial mirror)\n", 0
-msg_k_gfs_ok:   byte "[overseer] GFS root mounted\n", 0
-msg_k_gfs_eph:  byte "[overseer] GFS not mounted (ephemeral mode)\n", 0
+msg_k_agent:    byte "[supervisor] AI helper ready (no file or screen access)\n", 0
+msg_k_netd:     byte "[supervisor] network ready (10.0.2.15)\n", 0
+msg_k_fbterm:   byte "[supervisor] display ready (640x480)\n", 0
+msg_k_gfs_ok:   byte "[supervisor] disk ready\n", 0
+msg_k_gfs_eph:  byte "[supervisor] no disk found; files will not be saved\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0
 str_gfs_beta:   byte "beta.txt", 0
 str_gfs_bad1:   byte "/etc", 0

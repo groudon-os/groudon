@@ -140,8 +140,8 @@ def run_virtio_kbd_matrix() -> str:
                 raise RuntimeError("VirtIO-Kbd: missing Modern VirtIO-Input online log")
             if "[DEV] PS/2 i8042 keyboard online" in out:
                 raise RuntimeError("VirtIO-Kbd: PS/2 unexpectedly reported online with i8042=off")
-            if "[fbterm] keyboard input active" not in out:
-                ok2, out = read_until(fd, "[fbterm] keyboard input active", out, timeout=5.0)
+            if "[screen] keyboard ready" not in out:
+                ok2, out = read_until(fd, "[screen] keyboard ready", out, timeout=5.0)
                 if not ok2:
                     raise RuntimeError("VirtIO-Kbd: fbterm did not report keyboard input active")
 
@@ -150,7 +150,7 @@ def run_virtio_kbd_matrix() -> str:
             # 1. Type `status\n` purely over VirtIO-Keyboard
             pos = len(out)
             qmp.type_text("status\n")
-            ok, out = read_since(fd, pos, "pid1=overseer shell=ready restarts=0", out, timeout=8.0)
+            ok, out = read_since(fd, pos, "supervisor=ready shell=ready restarts=0", out, timeout=8.0)
             if not ok:
                 raise RuntimeError("VirtIO-Kbd: status command output not observed")
 
@@ -166,7 +166,7 @@ def run_virtio_kbd_matrix() -> str:
             screen_summary = verify_screen("VirtIO-Kbd+GPU", ppm_path)
 
             # 3. Type `halt\n` purely over VirtIO-Keyboard
-            qmp.type_text("halt\n")
+            qmp.type_text("power off\n")
             rc = p.wait(timeout=8.0)
             if rc != 33:
                 raise RuntimeError(f"VirtIO-Kbd: expected rc=33 on halt, got {rc}")
@@ -229,8 +229,8 @@ def run_ps2_uefi_matrix() -> str:
                 raise RuntimeError("UEFI+PS/2: missing UEFI GOP online log")
             if "[DEV] PS/2 i8042 keyboard online" not in out:
                 raise RuntimeError("UEFI+PS/2: missing PS/2 i8042 online log")
-            if "[fbterm] keyboard input active" not in out:
-                ok2, out = read_until(fd, "[fbterm] keyboard input active", out, timeout=5.0)
+            if "[screen] keyboard ready" not in out:
+                ok2, out = read_until(fd, "[screen] keyboard ready", out, timeout=5.0)
                 if not ok2:
                     raise RuntimeError("UEFI+PS/2: fbterm did not report keyboard input active")
 
@@ -238,7 +238,7 @@ def run_ps2_uefi_matrix() -> str:
 
             pos = len(out)
             qmp.type_text("status\n")
-            ok, out = read_since(fd, pos, "pid1=overseer shell=ready restarts=0", out, timeout=8.0)
+            ok, out = read_since(fd, pos, "supervisor=ready shell=ready restarts=0", out, timeout=8.0)
             if not ok:
                 raise RuntimeError("UEFI+PS/2: status command output not observed")
 
@@ -246,7 +246,7 @@ def run_ps2_uefi_matrix() -> str:
             qmp.screendump(ppm_path)
             screen_summary = verify_screen("UEFI-GOP+PS/2", ppm_path)
 
-            qmp.type_text("halt\n")
+            qmp.type_text("power off\n")
             rc = p.wait(timeout=8.0)
             if rc != 33:
                 raise RuntimeError(f"UEFI+PS/2: expected rc=33 on halt, got {rc}")
@@ -287,7 +287,7 @@ def run_no_i8042_headless() -> str:
             raise RuntimeError("no-i8042 headless: did not reach groudon> prompt")
         if "[DEV] PS/2 i8042 keyboard online" in out:
             raise RuntimeError("no-i8042 headless: PS/2 falsely detected")
-        p.stdin.write(b"halt\n")
+        p.stdin.write(b"power off\n")
         p.stdin.flush()
         rc = p.wait(timeout=8.0)
         if rc != 33:

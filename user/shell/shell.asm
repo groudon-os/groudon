@@ -18,6 +18,7 @@ import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "user/lib/system_calls.asm" as usys
 import "user/lib/helpers.asm" as uuser
+import "user/lib/error_text.asm" as errt
 import "user/lib/console_messages.asm" as pcon
 import "user/lib/agent_messages.asm" as pagent
 import "user/lib/network_messages.asm" as pnet
@@ -49,23 +50,23 @@ DRAW_COALESCE_NS   = 33000000       // 33 ms (~30 FPS dirty-diff coalescing)
 ESC_DISAMBIG_NS    = 25000000       // 25 ms ESC vs CSI disambiguation
 
 region rodata, alloc, align=8
-    msg_banner:     byte "\nGroudon bare-metal console ready. Type 'help' for commands.\n", 0
-    str_nat_mcnt:   byte "mux_count", 0
-    str_nat_mspl:   byte "mux_split", 0
-    str_nat_up:     byte "sys_uptime", 0
-    str_nat_fsls:   byte "fs_ls", 0
-    str_nat_fsrd:   byte "fs_read", 0
-    str_nat_fswr:   byte "fs_write", 0
-    str_nat_fsrm:   byte "fs_rm", 0
-    str_nat_mfoc:   byte "mux_focus", 0
+    msg_banner:     byte "\nWelcome to Groudon. Type 'help' to see commands.\n", 0
+    str_nat_mcnt:   byte "pane_count", 0
+    str_nat_mspl:   byte "split_pane", 0
+    str_nat_up:     byte "uptime_ms", 0
+    str_nat_fsls:   byte "list_files", 0
+    str_nat_fsrd:   byte "read_file", 0
+    str_nat_fswr:   byte "write_file", 0
+    str_nat_fsrm:   byte "delete_file", 0
+    str_nat_mfoc:   byte "focus_pane", 0
     str_init_lua:   byte "startup.lua", 0
     msg_safe_mode:  byte "[shell] safe mode (restarts >= 2): skipping startup.lua\n", 0
     msg_init_err:   byte "[startup.lua error] ", 0
     msg_init_fuel:  byte "[startup.lua error] script ran too long\n", 0
     msg_init_rderr: byte "[startup.lua error] could not read file\n", 0
-    msg_lua_err:    byte "[kahlua error] ", 0
-    msg_lua_fuel:   byte "[kahlua] fuel limit exceeded\n", 0
-    msg_brk_tc:     byte "[broker] tool_call: ", 0
+    msg_lua_err:    byte "[lua error] ", 0
+    msg_lua_fuel:   byte "[lua] script ran too long and was stopped\n", 0
+    msg_brk_tc:     byte "[ai] tool: ", 0
     str_tr_id_pre:  byte "{\"id\":\"", 0
     str_tr_mid:     byte "\",\"ok\":true,\"output\":\"", 0
     str_tr_mid_f:   byte "\",\"ok\":false,\"output\":\"", 0
@@ -74,159 +75,168 @@ region rodata, alloc, align=8
     str_key_name:   byte "name", 0
     str_key_path:   byte "path", 0
     str_key_cont:   byte "content", 0
-    str_t_snap:     byte "pane.snapshot", 0
-    str_t_fls:      byte "fs.list", 0
-    str_t_frd:      byte "fs.read", 0
-    str_t_fwr:      byte "fs.write", 0
-    str_t_fap:      byte "fs.apply", 0
-    str_brk_deny:   byte "denied: protected or invalid path", 0
-    str_brk_nogfs:  byte "GFS not mounted", 0
-    str_brk_lserr:  byte "fs.list failed", 0
-    str_brk_rderr:  byte "fs.read failed", 0
-    str_brk_wrerr:  byte "fs.write failed", 0
+    str_t_snap:     byte "read_pane", 0
+    str_t_fls:      byte "list_files", 0
+    str_t_frd:      byte "read_file", 0
+    str_t_fwr:      byte "write_file", 0
+    str_brk_deny:   byte "not allowed: protected or invalid path", 0
+    str_brk_nogfs:  byte "no disk attached", 0
+    str_brk_lserr:  byte "could not list files", 0
+    str_brk_rderr:  byte "could not read file", 0
+    str_brk_wrerr:  byte "could not write file", 0
     str_brk_unk:    byte "unknown tool", 0
     str_brk_userdn: byte "denied by user", 0
-    str_brk_busy:   byte "confirmation already pending", 0
-    str_brk_nocnt:  byte "missing content", 0
-    str_brk_wr1:    byte "wrote ", 0
-    str_brk_wr2:    byte " B", 0
-    msg_brk_ask1:   byte "\n[broker] ALLOW fs.write '", 0
+    str_brk_busy:   byte "approval already waiting", 0
+    str_brk_nocnt:  byte "missing file content", 0
+    str_brk_wr1:    byte "saved ", 0
+    str_brk_wr2:    byte " bytes", 0
+    msg_brk_ask1:   byte "\n[ai] Allow AI to write '", 0
     msg_brk_ask2:   byte "' (", 0
-    msg_brk_ask3:   byte " B)? [y/N]: ", 0
+    msg_brk_ask3:   byte " bytes)? [y/N]: ", 0
     msg_yes_nl:     byte "yes\n", 0
     msg_no_nl:      byte "no\n", 0
-    msg_fs_unmnt:   byte "[fs] GFS not mounted\n", 0
+    msg_fs_unmnt:   byte "no disk attached\n", 0
     msg_fs_empty:   byte "(empty)\n", 0
-    msg_cat_usage:  byte "Usage: cat <path>\n", 0
-    msg_wr_usage:   byte "Usage: write <path> <text>\n", 0
-    msg_rm_usage:   byte "Usage: rm <path>\n", 0
-    msg_lf_usage:   byte "Usage: luafile <path>\n", 0
-    msg_fs_ls_err:  byte "[fs] ls error ", 0
-    msg_fs_cat_err: byte "[fs] cat error ", 0
-    msg_fs_wr_err:  byte "[fs] write error ", 0
-    msg_fs_rm_err:  byte "[fs] rm error ", 0
-    msg_fs_lf_err:  byte "[fs] luafile error ", 0
-    msg_fs_wrote1:  byte "[fs] wrote ", 0
-    msg_fs_wrote2:  byte " B to ", 0
-    msg_fs_rm_ok:   byte "[fs] removed ", 0
+    msg_cat_usage:  byte "Usage: read <file>\n", 0
+    msg_wr_usage:   byte "Usage: write <file> <text>\n", 0
+    msg_rm_usage:   byte "Usage: delete <path>\n", 0
+    msg_lf_usage:   byte "Usage: run <file.lua>\n", 0
+    msg_fs_ls_err:  byte "cannot list files: ", 0
+    msg_fs_cat_err: byte "cannot read file: ", 0
+    msg_fs_wr_err:  byte "cannot save file: ", 0
+    msg_fs_rm_err:  byte "cannot delete: ", 0
+    msg_fs_not_emp: byte "cannot delete: folder is not empty\n", 0
+    msg_fs_lf_err:  byte "cannot run script: ", 0
+    msg_fs_wrote1:  byte "saved ", 0
+    msg_fs_wrote2:  byte " bytes to ", 0
+    msg_fs_rm_ok:   byte "deleted ", 0
     str_cfg_http1:  byte "{\"mode\":\"http\",\"url\":\"", 0
     str_cfg_http2:  byte "\",\"model\":\"", 0
     str_cfg_http3:  byte "\",\"key\":\"", 0
     str_cfg_sni:    byte "\",\"sni\":\"", 0
     str_cfg_mock:   byte "{\"mode\":\"mock\"}", 0
-    str_ai_redact:  byte "ai config <redacted>", 0
+    str_ai_redact:  byte "ai setup <redacted>", 0
     emit klua.rodata
     emit gfs.rodata
+    emit errt.rodata
     msg_prompt:     byte "groudon> ", 0
-    msg_help:       byte "Commands: help, status, uptime, ask <rng>, history, size <c> <r>,\n"
-                    byte "          ls, cat <path>, write <path> <text>, rm <path>, luafile <path>,\n"
-                    byte "          run <clock|kahlua|/bin/app.gex>,\n"
-                    byte "          mux [split v|h | list | focus <id> | close | snap <id> | off],\n"
-                    byte "          net <status | dns <host> | time [ip] [port]>, lua <expr>,\n"
-                    byte "          ai <config <url> <model> [key] | mock | cancel | <prompt>>,\n"
-                    byte "          crash, halt (or power off)\n"
-                    byte "Mux keys: Ctrl-A v/h (split), n/p (focus), a (AI), x (close), m (toggle), q (line)\n", 0
-    msg_mux_keys:   byte "[mux] Keys: Ctrl-A v=vsplit h=hsplit n=next p=prev a=AI x=close m=toggle q=line\n", 0
-    msg_unknown:    byte "Unknown command (try: help, status, uptime, ls, cat, write, rm, luafile, run, mux, net, lua, ai, size, ask, history, crash, halt)\n", 0
+    msg_help:       byte "Files:   list, read <file>, write <file> <text>, delete <path>\n"
+                    byte "Apps:    run <clock | lua | /bin/app.gex | file.lua>, lua <code>\n"
+                    byte "Panes:   panes [split right|down | list | focus <n> | close | peek <n> | off]\n"
+                    byte "Network: network <status | lookup <host> | time [ip] [port]>\n"
+                    byte "AI:      ai <question | setup <url> <model> [key] | demo | stop>\n"
+                    byte "System:  help, status, uptime, history, resize <cols> <rows>, random, power off\n"
+                    byte "Keys:    Ctrl-A then r/d (split), n/p (next/prev), a (AI), x (close), m (toggle)\n", 0
+    msg_mux_keys:   byte "[panes] Keys: Ctrl-A r=right d=down n=next p=prev a=AI x=close m=toggle q=line\n", 0
+    msg_unknown:    byte "Unknown command. Type 'help' to see commands.\n", 0
+    msg_hint_pre:   byte "Did you mean '", 0
+    msg_hint_suf:   byte "'?\n", 0
     msg_bs:         byte 8, 32, 8, 0
     msg_nl:         byte "\n", 0
     msg_ctrl_c:     byte "^C\n", 0
-    msg_mux_off:    byte "\n[mux] returned to line-console mode\n", 0
-    msg_mux_full:   byte "[mux] max 4 panes active\n", 0
-    msg_mux_opened: byte "[mux] opened pane #", 0
-    msg_mux_vsp:    byte " (vsplit)\n", 0
-    msg_mux_hsp:    byte " (hsplit)\n", 0
-    msg_mux_foc:    byte "[mux] focused pane #", 0
-    msg_mux_badid:  byte "[mux] invalid pane id\n", 0
-    msg_mux_closed: byte "[mux] closed pane #", 0
-    msg_mux_last:   byte "[mux] cannot close last pane\n", 0
-    msg_mux_exited: byte "[mux] child pane exited\n", 0
-    msg_run_usage:  byte "Usage: run <clock|kahlua|/bin/<app>.gex>\n", 0
-    msg_run_busy:   byte "[mux] spawn already in flight\n", 0
-    msg_run_reqerr: byte "[mux] spawn request failed\n", 0
-    msg_run_sp1:    byte "[mux] spawning ", 0
-    msg_run_sp2:    byte " in pane #", 0
+    msg_mux_off:    byte "\n[panes] returned to single-pane mode\n", 0
+    msg_mux_full:   byte "[panes] maximum 4 panes open\n", 0
+    msg_mux_opened: byte "[panes] opened pane ", 0
+    msg_mux_vsp:    byte " (side by side)\n", 0
+    msg_mux_hsp:    byte " (top and bottom)\n", 0
+    msg_mux_foc:    byte "[panes] focused pane ", 0
+    msg_mux_badid:  byte "[panes] invalid pane number\n", 0
+    msg_mux_closed: byte "[panes] closed pane ", 0
+    msg_mux_last:   byte "[panes] cannot close the last pane\n", 0
+    msg_mux_exited: byte "[panes] app exited\n", 0
+    msg_run_usage:  byte "Usage: run <clock | lua | /bin/<app>.gex | file.lua>\n", 0
+    msg_run_busy:   byte "[panes] another app is already starting\n", 0
+    msg_run_reqerr: byte "[panes] could not send start request\n", 0
+    msg_run_sp1:    byte "[panes] starting ", 0
+    msg_run_sp2:    byte " in pane ", 0
     msg_run_sp3:    byte "...\n", 0
-    msg_pane_hdr:   byte "[mux] pane #", 0
+    msg_pane_hdr:   byte "[panes] pane ", 0
     msg_pane_run:   byte " running\n", 0
     msg_pane_exit:  byte " exited\n", 0
-    msg_pane_fault: byte " faulted\n", 0
-    msg_run_fail:   byte "[mux] spawn failed\n", 0
-    str_spawn_pre:  byte "spawn ", 0
-    msg_mux_size:   byte "[mux] resized to ", 0
-    msg_mux_usage:  byte "Usage: mux [split v|h | list | focus <id> | close | snap <id> | off]\n", 0
-    msg_size_usage: byte "Usage: size <cols> <rows> (20..120 x 6..40)\n", 0
-    msg_ask_usage:  byte "Usage: ask <rng>\n", 0
-    msg_snap_hdr:   byte "--- snap #", 0
+    msg_pane_fault: byte " crashed\n", 0
+    msg_run_fail:   byte "[panes] could not start app\n", 0
+    str_spawn_pre:  byte "start ", 0
+    msg_mux_size:   byte "[panes] resized to ", 0
+    msg_mux_usage:  byte "Usage: panes [split right|down | list | focus <n> | close | peek <n> | off]\n", 0
+    msg_size_usage: byte "Usage: resize <cols> <rows> (20..120 x 6..40)\n", 0
+    msg_ask_usage:  byte "Usage: random\n", 0
+    msg_snap_hdr:   byte "--- pane ", 0
     msg_snap_hdr2:  byte " ---\n", 0
-    msg_snap_end:   byte "--- end snap ---\n", 0
+    msg_snap_end:   byte "--- end pane ---\n", 0
     msg_uptime_pre: byte "uptime: ", 0
-    msg_pane_pre:   byte "pane #", 0
-    msg_kind_repl:  byte " [REPL] ", 0
-    msg_kind_ai:    byte " [AI]   ", 0
-    msg_kind_proc:  byte " [PROC] ", 0
-    msg_st_active:  byte "active ", 0
-    msg_st_bg:      byte "bg     ", 0
-    msg_gen_pre:    byte " gen=", 0
+    msg_pane_pre:   byte "pane ", 0
+    msg_kind_repl:  byte " [shell] ", 0
+    msg_kind_ai:    byte " [ai]    ", 0
+    msg_kind_proc:  byte " [app]   ", 0
+    msg_st_active:  byte "focused ", 0
+    msg_st_bg:      byte "idle    ", 0
+    msg_gen_pre:    byte " updates=", 0
     msg_hist_empty: byte "(history empty)\n", 0
-    msg_lua_hook:   byte "[kahlua] Wave-2 hook ready: ", 0
-    msg_ai_hook:    byte "[ai] Wave-2 agent hook ready: ", 0
-    msg_ai_sent:    byte "[ai] prompt dispatched to agent.gex\n", 0
+    msg_lua_hook:   byte "[lua] ready: ", 0
+    msg_ai_hook:    byte "[ai] ready: ", 0
+    msg_ai_sent:    byte "[ai] question sent\n", 0
     msg_ai_pre:     byte "[ai] ", 0
     msg_ai_err:     byte "[ai error] ", 0
-    msg_ai_cfg_snt: byte "[ai] config sent\n", 0
-    msg_ai_can_snt: byte "[ai] cancel sent\n", 0
-    msg_ai_unavail: byte "[ai] agent unavailable\n", 0
-    msg_ai_usage:   byte "Usage: ai <prompt | config <url> <model> [key] | mock | cancel>\n", 0
-    msg_ai_cfg_use: byte "Usage: ai config <url> <model> [key]\n", 0
-    msg_net_unav:   byte "[net] netd unavailable\n", 0
-    msg_net_usage:  byte "Usage: net <status | dns <hostname> | time [ip] [port]>\n", 0
-    msg_net_dns_u:  byte "Usage: net dns <hostname>\n", 0
-    msg_net_tm_u:   byte "Usage: net time [ip] [port]\n", 0
-    msg_net_tx_err: byte "[net] request send failed\n", 0
-    str_net_lnk_up: byte "[net] link=up mac=", 0
-    str_net_lnk_dn: byte "[net] link=down mac=", 0
-    str_net_ip:     byte " ip=", 0
-    str_net_gw:     byte " gw=", 0
-    str_net_tcp:    byte " tcp=", 0
-    str_net_st_err: byte "[net] status error ", 0
-    str_net_dns_ok: byte "[net] dns ", 0
-    str_net_dns_er: byte "[net] dns error ", 0
-    str_net_sntp_k: byte "[net] sntp epoch=", 0
-    str_net_sntp_e: byte "[net] sntp error ", 0
+    msg_ai_cfg_snt: byte "[ai] setup saved\n", 0
+    msg_ai_can_snt: byte "[ai] stopped\n", 0
+    msg_ai_unavail: byte "[ai] helper unavailable\n", 0
+    msg_ai_usage:   byte "Usage: ai <question | setup <url> <model> [key] | demo | stop>\n", 0
+    msg_ai_cfg_use: byte "Usage: ai setup <url> <model> [key]\n", 0
+    msg_net_unav:   byte "[network] unavailable\n", 0
+    msg_net_usage:  byte "Usage: network <status | lookup <host> | time [ip] [port]>\n", 0
+    msg_net_dns_u:  byte "Usage: network lookup <host>\n", 0
+    msg_net_tm_u:   byte "Usage: network time [ip] [port]\n", 0
+    msg_net_tx_err: byte "[network] request failed\n", 0
+    str_net_lnk_up: byte "connected | mac ", 0
+    str_net_lnk_dn: byte "disconnected | mac ", 0
+    str_net_ip:     byte " | address ", 0
+    str_net_gw:     byte " | router ", 0
+    str_net_tcp:    byte " | connections ", 0
+    str_net_st_err: byte "network status error: ", 0
+    str_net_dns_ok: byte "lookup ", 0
+    str_net_dns_er: byte "lookup failed: ", 0
+    str_net_sntp_k: byte "network time: ", 0
+    str_net_sntp_e: byte "network time error: ", 0
     verb_status:    byte "status", 0
     verb_poff:      byte "power off", 0
+    verb_random:    byte "random", 0
     cmd_help:       byte "help", 0
     cmd_status:     byte "status", 0
     cmd_crash:      byte "crash", 0
-    cmd_halt:       byte "halt", 0
     cmd_poff:       byte "power off", 0
     cmd_uptime:     byte "uptime", 0
     cmd_history:    byte "history", 0
-    cmd_mux:        byte "mux", 0
-    cmd_size:       byte "size", 0
-    cmd_ask:        byte "ask", 0
+    cmd_mux:        byte "panes", 0
+    cmd_size:       byte "resize", 0
+    cmd_ask:        byte "random", 0
     cmd_lua:        byte "lua", 0
     cmd_ai:         byte "ai", 0
-    cmd_net:        byte "net", 0
-    cmd_ls:         byte "ls", 0
-    cmd_cat:        byte "cat", 0
+    cmd_net:        byte "network", 0
+    cmd_ls:         byte "list", 0
+    cmd_cat:        byte "read", 0
     cmd_write:      byte "write", 0
-    cmd_rm:         byte "rm", 0
-    cmd_luafile:    byte "luafile", 0
+    cmd_rm:         byte "delete", 0
     cmd_run:        byte "run", 0
+    // Old Unix/jargon words for friendly "Did you mean '...'?" hints
+    hint_ls:        byte "ls", 0
+    hint_cat:       byte "cat", 0
+    hint_rm:        byte "rm", 0
+    hint_mux:       byte "mux", 0
+    hint_net:       byte "net", 0
+    hint_halt:      byte "halt", 0
+    hint_size:      byte "size", 0
     sub_split:      byte "split", 0
     sub_list:       byte "list", 0
     sub_focus:      byte "focus", 0
     sub_close:      byte "close", 0
-    sub_snap:       byte "snap", 0
+    sub_snap:       byte "peek", 0
     sub_off:        byte "off", 0
     sub_on:         byte "on", 0
-    sub_config:     byte "config", 0
-    sub_mock:       byte "mock", 0
-    sub_cancel:     byte "cancel", 0
+    sub_config:     byte "setup", 0
+    sub_mock:       byte "demo", 0
+    sub_cancel:     byte "stop", 0
     sub_status:     byte "status", 0
-    sub_dns:        byte "dns", 0
+    sub_dns:        byte "lookup", 0
     sub_time:       byte "time", 0
 end
 
@@ -2189,17 +2199,10 @@ region text, exec, align=16
                         goto .loop
                     end
 
-                    // ---- 4. "fs.write" (and "fs.apply" alias) with hard deny + interactive [y/N] gate! ----
+                    // ---- 4. "write_file" with hard deny + interactive [y/N] gate! ----
                     addr @a0, tool_name_buf
                     a1 = mem64[stack + frame.nlen_s]
                     addr @a2, str_t_fwr
-                    invoke buf_eq_cstr
-                    if r0 ~= 0 then
-                        goto .tc_do_fswrite
-                    end
-                    addr @a0, tool_name_buf
-                    a1 = mem64[stack + frame.nlen_s]
-                    addr @a2, str_t_fap
                     invoke buf_eq_cstr
                     if r0 ~= 0 then
                     .tc_do_fswrite:
@@ -3108,12 +3111,24 @@ region text, exec, align=16
                     mem64[slot + 8] = r0
                     r0 = 1
                 elseif nid == 101 then
-                    // mux_split(is_horiz: 0=v, 1=h) -> new pane_id
+                    // split_pane("right"|"down" or 0|1) -> new pane_id
                     a2 = 0
                     if nargs >=u 1 then
                         t0:32 = mem32[slot + 0]
                         if t0:32 == 2 then
                             a2 = mem64[slot + 8]
+                        elseif t0:32 == 4 then
+                            t1 = mem64[slot + 8]
+                            a0 = mem64[t1 + 24]         // KStr.ptr
+                            a1:32 = mem32[t1 + 16]      // KStr.len
+                            if a1 >=u 1 then
+                                t0 = mem8[a0]
+                                if t0 == 'd' then
+                                    a2 = 1
+                                elseif t0 == 'h' then
+                                    a2 = 1
+                                end
+                            end
                         end
                     end
                     addr @a0, mux_ctx
@@ -3625,7 +3640,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // ---- 1. `ai config <url> <model> [key]` ----
+                // ---- 1. `ai setup <url> <model> [key]` ----
                 a0 := ap
                 a1 := alen
                 addr @a2, sub_config
@@ -3634,7 +3649,7 @@ region text, exec, align=16
                     // Token 1: <url>
                     a0 := ap
                     a1 := alen
-                    a2 = 6
+                    a2 = 5
                     invoke next_token
                     if r1 == 0 then
                         a0 := pid
@@ -3976,7 +3991,7 @@ region text, exec, align=16
                     goto .do_send
                 end
 
-                // ---- 2. `net dns <hostname>` ----
+                // ---- 2. `network lookup <hostname>` ----
                 a0 := ap
                 a1 := alen
                 addr @a2, sub_dns
@@ -3984,7 +3999,7 @@ region text, exec, align=16
                 if r0 ~= 0 then
                     a0 := ap
                     a1 := alen
-                    a2 = 3
+                    a2 = 6
                     invoke next_token
                     if r1 == 0 then
                         a0 := pid
@@ -4489,7 +4504,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // "split v" / "split h"
+                // "split right" / "split down"
                 a0 := ap
                 a1 := alen
                 addr @a2, sub_split
@@ -4502,7 +4517,9 @@ region text, exec, align=16
                     t1 = 0
                     if r0 <u alen then
                         t0 = mem8[ap + r0]
-                        if t0 == 'h' then
+                        if t0 == 'd' then
+                            t1 = 1
+                        elseif t0 == 'h' then
                             t1 = 1
                         end
                     end
@@ -4810,12 +4827,13 @@ region text, exec, align=16
     // ========================================================================
 
     // pane_out_fs_err(arg0=pane_id, arg1=prefix_cstr, arg2=err_i32)
+    // Prints "<prefix><plain-English error_text(err)>\n"
     align 4
     pane_out_fs_err:
         do
             let pid @ abi.s0, pre @ abi.s1, ec @ abi.s2
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
-            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let r0 @ abi.ret0
             frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 pid = a0
                 pre = a1
@@ -4824,17 +4842,13 @@ region text, exec, align=16
                 a1 := pre
                 invoke pane_out_cstr
                 a0 := ec
-                addr @a1, tmp_buf
-                invoke i32_to_dec
-                addr @t0, tmp_buf
-                t1 = 10
-                mem8[t0 + r0] = t1
-                t0 := r0
-                t0 += 1
+                invoke errt.error_text
+                a1 := r0
                 a0 := pid
-                addr @a1, tmp_buf
-                a2 := t0
-                invoke pane_out_bytes
+                invoke pane_out_cstr
+                a0 := pid
+                addr @a1, msg_nl
+                invoke pane_out_cstr
             end
             ret
         end
@@ -5075,10 +5089,17 @@ region text, exec, align=16
                 invoke gfs.fs_rm
                 if r0 ~= err.OK then
                     t0 := r0
-                    a0 := pid
-                    addr @a1, msg_fs_rm_err
-                    a2 := t0
-                    invoke pane_out_fs_err
+                    a1 = err.ERR_BUSY
+                    if t0 == a1 then
+                        a0 := pid
+                        addr @a1, msg_fs_not_emp
+                        invoke pane_out_cstr
+                    else
+                        a0 := pid
+                        addr @a1, msg_fs_rm_err
+                        a2 := t0
+                        invoke pane_out_fs_err
+                    end
                     goto .done
                 end
                 a0 := pid
@@ -5186,6 +5207,31 @@ region text, exec, align=16
                 end
                 name_p += r0
                 name_n = r1
+
+                // If argument ends with ".lua", execute Lua script file directly!
+                if name_n >=u 5 then
+                    t0 = name_p
+                    t0 += name_n
+                    t0 -= 4
+                    t1 = mem8[t0 + 0]
+                    if t1 == '.' then
+                        t1 = mem8[t0 + 1]
+                        if t1 == 'l' then
+                            t1 = mem8[t0 + 2]
+                            if t1 == 'u' then
+                                t1 = mem8[t0 + 3]
+                                if t1 == 'a' then
+                                    a0 := pid
+                                    a1 := name_p
+                                    a2 := name_n
+                                    invoke cmd_do_luafile
+                                    r0 = 0
+                                    goto .done
+                                end
+                            end
+                        end
+                    end
+                end
 
                 // 2. Reject if another spawn is already in flight (pending_spawn_pane != -1)
                 addr @t0, pending_spawn_pane
@@ -5445,7 +5491,7 @@ region text, exec, align=16
                             addr @a0, mux_ctx
                             a1 := pid
                             addr @a2, str_ai_redact
-                            a3 = 20
+                            a3 = 19
                             invoke mux.mux_hist_push
                             goto .hist_done
                         end
@@ -5498,20 +5544,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 4. halt / power off (async power off -> overseer shuts down VM cleanly rc=33)
-                a0 := lbuf
-                a1 := llen
-                addr @a2, cmd_halt
-                invoke match_word
-                if r0 ~= 0 then
-                    addr @a0, verb_poff
-                    a1 = 9
-                    a2 := pid
-                    a3 = 1
-                    invoke send_overseer_verb
-                    r0 = 1
-                    goto .done
-                end
+                // 4. power off (async power off -> supervisor shuts down VM cleanly rc=33)
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_poff
@@ -5550,25 +5583,14 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 7. ask <rng|blk> (async live capability brokering with overseer!)
+                // 7. random (live hardware random check with supervisor)
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_ask
                 invoke match_word
                 if r0 ~= 0 then
-                    a0 := lbuf
-                    a1 := llen
-                    a2 = 3
-                    invoke skip_spaces
-                    if r0 >=u llen then
-                        a0 := pid
-                        addr @a1, msg_ask_usage
-                        invoke pane_out_cstr
-                        r0 = 0
-                        goto .done
-                    end
-                    a0 := lbuf
-                    a1 := llen
+                    addr @a0, verb_random
+                    a1 = 6
                     a2 := pid
                     a3 = 0
                     invoke send_overseer_verb
@@ -5576,7 +5598,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 8. mux [...]
+                // 8. panes [...]
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_mux
@@ -5584,7 +5606,7 @@ region text, exec, align=16
                 if r0 ~= 0 then
                     a0 := lbuf
                     a1 := llen
-                    a2 = 3
+                    a2 = 5
                     invoke skip_spaces
                     off = r0
                     a0 := pid
@@ -5596,7 +5618,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 9. size <cols> <rows>
+                // 9. resize <cols> <rows>
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_size
@@ -5604,7 +5626,7 @@ region text, exec, align=16
                 if r0 ~= 0 then
                     a0 := lbuf
                     a1 := llen
-                    a2 = 4
+                    a2 = 6
                     invoke skip_spaces
                     off = r0
                     a0 := pid
@@ -5617,7 +5639,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 10. lua <expr> (Wave-2 Kahlua hook)
+                // 10. lua <code>
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_lua
@@ -5638,7 +5660,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 11. ai <config | mock | cancel | prompt>
+                // 11. ai <setup | demo | stop | question>
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_ai
@@ -5659,7 +5681,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 12. net <status | dns <host> | time [ip] [port]> (non-blocking netd v2 IPC)
+                // 12. network <status | lookup <host> | time [ip] [port]>
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_net
@@ -5667,7 +5689,7 @@ region text, exec, align=16
                 if r0 ~= 0 then
                     a0 := lbuf
                     a1 := llen
-                    a2 = 3
+                    a2 = 7
                     invoke skip_spaces
                     off = r0
                     a0 := pid
@@ -5679,7 +5701,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 13. ls
+                // 13. list
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_ls
@@ -5691,7 +5713,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 14. cat <path>
+                // 14. read <path>
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_cat
@@ -5699,7 +5721,7 @@ region text, exec, align=16
                 if r0 ~= 0 then
                     a0 := lbuf
                     a1 := llen
-                    a2 = 3
+                    a2 = 4
                     invoke skip_spaces
                     off = r0
                     a0 := pid
@@ -5733,7 +5755,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 16. rm <path>
+                // 16. delete <path>
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_rm
@@ -5741,7 +5763,7 @@ region text, exec, align=16
                 if r0 ~= 0 then
                     a0 := lbuf
                     a1 := llen
-                    a2 = 2
+                    a2 = 6
                     invoke skip_spaces
                     off = r0
                     a0 := pid
@@ -5754,28 +5776,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 17. luafile <path>
-                a0 := lbuf
-                a1 := llen
-                addr @a2, cmd_luafile
-                invoke match_word
-                if r0 ~= 0 then
-                    a0 := lbuf
-                    a1 := llen
-                    a2 = 7
-                    invoke skip_spaces
-                    off = r0
-                    a0 := pid
-                    a1 := lbuf
-                    a1 += off
-                    a2 := llen
-                    a2 -= off
-                    invoke cmd_do_luafile
-                    r0 = 0
-                    goto .done
-                end
-
-                // 18. run <prog>
+                // 17. run <app | file.lua>
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_run
@@ -5795,8 +5796,80 @@ region text, exec, align=16
                     goto .done
                 end
 
+                // Friendly "Did you mean '...'?" hints for traditional Unix names
+                a0 := lbuf
+                a1 := llen
+                addr @a2, hint_ls
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @a2, cmd_ls
+                    goto .show_hint
+                end
+                a0 := lbuf
+                a1 := llen
+                addr @a2, hint_cat
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @a2, cmd_cat
+                    goto .show_hint
+                end
+                a0 := lbuf
+                a1 := llen
+                addr @a2, hint_rm
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @a2, cmd_rm
+                    goto .show_hint
+                end
+                a0 := lbuf
+                a1 := llen
+                addr @a2, hint_mux
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @a2, cmd_mux
+                    goto .show_hint
+                end
+                a0 := lbuf
+                a1 := llen
+                addr @a2, hint_net
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @a2, cmd_net
+                    goto .show_hint
+                end
+                a0 := lbuf
+                a1 := llen
+                addr @a2, hint_halt
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @a2, cmd_poff
+                    goto .show_hint
+                end
+                a0 := lbuf
+                a1 := llen
+                addr @a2, hint_size
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @a2, cmd_size
+                    goto .show_hint
+                end
+
                 a0 := pid
                 addr @a1, msg_unknown
+                invoke pane_out_cstr
+                r0 = 0
+                goto .done
+
+            .show_hint:
+                off := a2
+                a0 := pid
+                addr @a1, msg_hint_pre
+                invoke pane_out_cstr
+                a0 := pid
+                a1 := off
+                invoke pane_out_cstr
+                a0 := pid
+                addr @a1, msg_hint_suf
                 invoke pane_out_cstr
                 r0 = 0
             .done:
@@ -5912,7 +5985,10 @@ region text, exec, align=16
                 if t1 ~= 0 then
                     t1 = 0
                     mem64[t0] = t1
-                    if bch == 'v' then
+                    if bch == 'r' then
+                        goto .ctrl_a_right
+                    elseif bch == 'v' then
+                    .ctrl_a_right:
                         addr @a0, mux_ctx
                         a1 = mux.PANE_REPL
                         a2 = 0
@@ -5930,7 +6006,10 @@ region text, exec, align=16
                         mem32[t0 + mux.MuxCtx.force_full] = t1:32
                         invoke flush_mux_frame
                         goto .done
+                    elseif bch == 'd' then
+                        goto .ctrl_a_down
                     elseif bch == 'h' then
+                    .ctrl_a_down:
                         addr @a0, mux_ctx
                         a1 = mux.PANE_REPL
                         a2 = 1
@@ -6455,42 +6534,42 @@ _start:
                     invoke klua.kahlua_set_host_dispatch
                     addr @a0, kahlua_vm
                     addr @a1, str_nat_mcnt
-                    a2 = 9
+                    a2 = 10                             // "pane_count"
                     a3 = 100
                     invoke klua.kahlua_register_native
                     addr @a0, kahlua_vm
                     addr @a1, str_nat_mspl
-                    a2 = 9
+                    a2 = 10                             // "split_pane"
                     a3 = 101
                     invoke klua.kahlua_register_native
                     addr @a0, kahlua_vm
                     addr @a1, str_nat_up
-                    a2 = 10
+                    a2 = 9                              // "uptime_ms"
                     a3 = 102
                     invoke klua.kahlua_register_native
                     addr @a0, kahlua_vm
                     addr @a1, str_nat_fsls
-                    a2 = 5
+                    a2 = 10                             // "list_files"
                     a3 = 103
                     invoke klua.kahlua_register_native
                     addr @a0, kahlua_vm
                     addr @a1, str_nat_fsrd
-                    a2 = 7
+                    a2 = 9                              // "read_file"
                     a3 = 104
                     invoke klua.kahlua_register_native
                     addr @a0, kahlua_vm
                     addr @a1, str_nat_fswr
-                    a2 = 8
+                    a2 = 10                             // "write_file"
                     a3 = 105
                     invoke klua.kahlua_register_native
                     addr @a0, kahlua_vm
                     addr @a1, str_nat_fsrm
-                    a2 = 5
+                    a2 = 11                             // "delete_file"
                     a3 = 106
                     invoke klua.kahlua_register_native
                     addr @a0, kahlua_vm
                     addr @a1, str_nat_mfoc
-                    a2 = 9
+                    a2 = 10                             // "focus_pane"
                     a3 = 107
                     invoke klua.kahlua_register_native
                     addr @t0, kahlua_ready
@@ -6601,6 +6680,7 @@ _start:
     end
 
 emit uuser.text
+emit errt.text
 emit vt.text
 emit ansi.text
 emit mux.text

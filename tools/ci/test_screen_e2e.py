@@ -154,7 +154,7 @@ def run_case(label: str, cmd: list[str], qmp_sock: str, out_ppm: str) -> str:
     out = ""
     try:
         fd = p.stdout.fileno()
-        ok, out = read_until(fd, "[overseer] graphical fbterm.gex online", out, timeout=15.0)
+        ok, out = read_until(fd, "[supervisor] display ready", out, timeout=15.0)
         if not ok:
             raise RuntimeError(f"[{label}] overseer did not start graphical fbterm.gex")
         ok, out = read_until(fd, "groudon> ", out, timeout=10.0)
@@ -174,7 +174,7 @@ def run_case(label: str, cmd: list[str], qmp_sock: str, out_ppm: str) -> str:
         qmp_screendump(qmp_sock, out_ppm)
         screen_summary = verify_screen(label, out_ppm)
 
-        p.stdin.write(b"halt\n")
+        p.stdin.write(b"power off\n")
         p.stdin.flush()
         rc = p.wait(timeout=6.0)
         if rc != 33:

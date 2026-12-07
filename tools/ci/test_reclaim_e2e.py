@@ -71,7 +71,7 @@ def main() -> int:
             pos = len(out)
             if i % 5 == 0:
                 # Every 5th cycle: isolated Kahlua 5.5 REPL eval + exit
-                send("run kahlua\n")
+                send("run lua\n")
                 ok, out = read_since(fd, pos, "lua> ", out, timeout=6.0)
                 if not ok:
                     raise RuntimeError(f"cycle {i}/{pane_cycles}: run kahlua failed to start")
@@ -82,7 +82,7 @@ def main() -> int:
                     raise RuntimeError(f"cycle {i}/{pane_cycles}: kahlua eval mismatch")
                 p3 = len(out)
                 send("exit\n")
-                ok, out = read_since(fd, p3, "[mux] pane #1 exited", out, timeout=6.0)
+                ok, out = read_since(fd, p3, "[panes] pane 1 exited", out, timeout=6.0)
                 if not ok:
                     raise RuntimeError(f"cycle {i}/{pane_cycles}: kahlua did not exit")
             elif i % 4 == 0:
@@ -93,10 +93,10 @@ def main() -> int:
                     raise RuntimeError(f"cycle {i}/{pane_cycles}: run clock (fault) failed to start")
                 p2 = len(out)
                 send("!")
-                ok, out = read_since(fd, p2, "faulted", out, timeout=6.0)
+                ok, out = read_since(fd, p2, "crashed", out, timeout=6.0)
                 if not ok:
-                    raise RuntimeError(f"cycle {i}/{pane_cycles}: faulted clock did not report faulted")
-                ok, out = read_since(fd, out.rfind("faulted"), "groudon> ", out, timeout=6.0)
+                    raise RuntimeError(f"cycle {i}/{pane_cycles}: crashed clock did not report crashed")
+                ok, out = read_since(fd, out.rfind("crashed"), "groudon> ", out, timeout=6.0)
                 if not ok:
                     raise RuntimeError(f"cycle {i}/{pane_cycles}: prompt did not return after child fault")
             else:
@@ -107,14 +107,14 @@ def main() -> int:
                     raise RuntimeError(f"cycle {i}/{pane_cycles}: run clock failed to start")
                 p2 = len(out)
                 send("q")
-                ok, out = read_since(fd, p2, "[mux] pane #1 exited", out, timeout=6.0)
+                ok, out = read_since(fd, p2, "[panes] pane 1 exited", out, timeout=6.0)
                 if not ok:
                     raise RuntimeError(f"cycle {i}/{pane_cycles}: clock did not exit cleanly")
 
         # 2. Verify shell stayed alive (restarts=0) across all 40 child pane cycles!
         pos = len(out)
         send("status\n")
-        ok, out = read_since(fd, pos, "pid1=overseer shell=ready restarts=0", out, timeout=6.0)
+        ok, out = read_since(fd, pos, "supervisor=ready shell=ready restarts=0", out, timeout=6.0)
         if not ok:
             raise RuntimeError("shell did not stay alive (restarts=0) after 40 child cycles")
 
@@ -122,7 +122,7 @@ def main() -> int:
         for r in range(1, 4):
             pos = len(out)
             send("crash\n")
-            ok, out = read_since(fd, pos, "[overseer] shell crashed (fault); respawning...", out, timeout=8.0)
+            ok, out = read_since(fd, pos, "[supervisor] shell crashed; restarting", out, timeout=8.0)
             if not ok:
                 raise RuntimeError(f"crash-respawn {r}/3: missing overseer crash notice")
             ok, out = read_since(fd, pos, "groudon> ", out, timeout=8.0)
@@ -131,7 +131,7 @@ def main() -> int:
 
         pos = len(out)
         send("status\n")
-        ok, out = read_since(fd, pos, "pid1=overseer shell=ready restarts=3", out, timeout=6.0)
+        ok, out = read_since(fd, pos, "supervisor=ready shell=ready restarts=3", out, timeout=6.0)
         if not ok:
             raise RuntimeError("expected restarts=3 after 3 crash-respawn cycles")
 
@@ -143,11 +143,11 @@ def main() -> int:
             raise RuntimeError("post-respawn run clock failed")
         p2 = len(out)
         send("q")
-        ok, out = read_since(fd, p2, "[mux] pane #1 exited", out, timeout=6.0)
+        ok, out = read_since(fd, p2, "[panes] pane 1 exited", out, timeout=6.0)
         if not ok:
             raise RuntimeError("post-respawn clock did not exit")
 
-        send("halt\n")
+        send("power off\n")
         rc = p.wait(timeout=8.0)
         if rc != 33:
             raise RuntimeError(f"expected rc=33 on halt, got {rc}")

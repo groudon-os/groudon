@@ -1314,49 +1314,14 @@ region text
         local buf: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
         local n: u64 = 0
         if mode == MOCK_PANE then
-            // {"id":"t1","name":"pane.snapshot","args":{"pane":0}} (52 B)
-            buf[0] = 123  buf[1] = 34   buf[2] = 105  buf[3] = 100  buf[4] = 34   buf[5] = 58
-            buf[6] = 34   buf[7] = 116  buf[8] = 49   buf[9] = 34   buf[10] = 44  buf[11] = 34
-            buf[12] = 110 buf[13] = 97  buf[14] = 109 buf[15] = 101 buf[16] = 34  buf[17] = 58
-            buf[18] = 34  buf[19] = 112 buf[20] = 97  buf[21] = 110 buf[22] = 101 buf[23] = 46
-            buf[24] = 115 buf[25] = 110 buf[26] = 97  buf[27] = 112 buf[28] = 115 buf[29] = 104
-            buf[30] = 111 buf[31] = 116 buf[32] = 34  buf[33] = 44  buf[34] = 34  buf[35] = 97
-            buf[36] = 114 buf[37] = 103 buf[38] = 115 buf[39] = 34  buf[40] = 58  buf[41] = 123
-            buf[42] = 34  buf[43] = 112 buf[44] = 97  buf[45] = 110 buf[46] = 101 buf[47] = 34
-            buf[48] = 58  buf[49] = 48  buf[50] = 125 buf[51] = 125
-            n = 52
+            local s: *u8 = "{\"id\":\"t1\",\"name\":\"read_pane\",\"args\":{\"pane\":0}}" as *u8
+            n = ac_push_cstr(buf, 0, 256, s)
         elseif mode == MOCK_READ then
-            // {"id":"t2","name":"fs.read","args":{"path":"startup.lua"}} (55 B)
-            buf[0] = 123  buf[1] = 34   buf[2] = 105  buf[3] = 100  buf[4] = 34   buf[5] = 58
-            buf[6] = 34   buf[7] = 116  buf[8] = 50   buf[9] = 34   buf[10] = 44  buf[11] = 34
-            buf[12] = 110 buf[13] = 97  buf[14] = 109 buf[15] = 101 buf[16] = 34  buf[17] = 58
-            buf[18] = 34  buf[19] = 102 buf[20] = 115 buf[21] = 46  buf[22] = 114 buf[23] = 101
-            buf[24] = 97  buf[25] = 100 buf[26] = 34  buf[27] = 44  buf[28] = 34  buf[29] = 97
-            buf[30] = 114 buf[31] = 103 buf[32] = 115 buf[33] = 34  buf[34] = 58  buf[35] = 123
-            buf[36] = 34  buf[37] = 112 buf[38] = 97  buf[39] = 116 buf[40] = 104 buf[41] = 34
-            buf[42] = 58  buf[43] = 34  buf[44] = 105 buf[45] = 110 buf[46] = 105 buf[47] = 116
-            buf[48] = 46  buf[49] = 108 buf[50] = 117 buf[51] = 97  buf[52] = 34  buf[53] = 125
-            buf[54] = 125
-            n = 55
+            local s: *u8 = "{\"id\":\"t2\",\"name\":\"read_file\",\"args\":{\"path\":\"startup.lua\"}}" as *u8
+            n = ac_push_cstr(buf, 0, 256, s)
         else
-            // {"id":"t3","name":"fs.apply","args":{"path":"note.txt","content":"hello from kahlua ai\n"}} (91 B)
-            buf[0] = 123  buf[1] = 34   buf[2] = 105  buf[3] = 100  buf[4] = 34   buf[5] = 58
-            buf[6] = 34   buf[7] = 116  buf[8] = 51   buf[9] = 34   buf[10] = 44  buf[11] = 34
-            buf[12] = 110 buf[13] = 97  buf[14] = 109 buf[15] = 101 buf[16] = 34  buf[17] = 58
-            buf[18] = 34  buf[19] = 102 buf[20] = 115 buf[21] = 46  buf[22] = 97  buf[23] = 112
-            buf[24] = 112 buf[25] = 108 buf[26] = 121 buf[27] = 34  buf[28] = 44  buf[29] = 34
-            buf[30] = 97  buf[31] = 114 buf[32] = 103 buf[33] = 115 buf[34] = 34  buf[35] = 58
-            buf[36] = 123 buf[37] = 34  buf[38] = 112 buf[39] = 97  buf[40] = 116 buf[41] = 104
-            buf[42] = 34  buf[43] = 58  buf[44] = 34  buf[45] = 110 buf[46] = 111 buf[47] = 116
-            buf[48] = 101 buf[49] = 46  buf[50] = 116 buf[51] = 120 buf[52] = 116 buf[53] = 34
-            buf[54] = 44  buf[55] = 34  buf[56] = 99  buf[57] = 111 buf[58] = 110 buf[59] = 116
-            buf[60] = 101 buf[61] = 110 buf[62] = 116 buf[63] = 34  buf[64] = 58  buf[65] = 34
-            buf[66] = 104 buf[67] = 101 buf[68] = 108 buf[69] = 108 buf[70] = 111 buf[71] = 32
-            buf[72] = 102 buf[73] = 114 buf[74] = 111 buf[75] = 109 buf[76] = 32  buf[77] = 107
-            buf[78] = 97  buf[79] = 104 buf[80] = 108 buf[81] = 117 buf[82] = 97  buf[83] = 32
-            buf[84] = 97  buf[85] = 105 buf[86] = 92  buf[87] = 110 buf[88] = 34  buf[89] = 125
-            buf[90] = 125
-            n = 91
+            local s: *u8 = "{\"id\":\"t3\",\"name\":\"write_file\",\"args\":{\"path\":\"note.txt\",\"content\":\"hello from groudon ai\\n\"}}" as *u8
+            n = ac_push_cstr(buf, 0, 256, s)
         end
         ctx_append(st, ROLE_TOOL_CALL, st.active_turn_id, buf, n as u32)
         agent_emit_frame(st, AGENT_MSG_TOOL_CALL, st.active_turn_id, buf, n)
@@ -1399,33 +1364,28 @@ region text
         return 1
     end
 
-    // Append one OpenAI tool schema object: {"type":"function","function":{"name":"<name>","parameters":{"type":"object"}}}
-    function ac_push_tool_schema(dst: *u8, pos: u64, cap: u64, name: *u8, nlen: u64): u64
+    // Append one OpenAI-compliant function tool schema (description + parameter schema)
+    function ac_push_cstr(dst: *u8, pos: u64, cap: u64, s: *u8): u64
         local p: u64 = pos
-        // {"type":"function","function":{"name":" (39 B)
-        if p + 40 < cap then
-            dst[p] = 123    dst[p+1] = 34   dst[p+2] = 116  dst[p+3] = 121  dst[p+4] = 112
-            dst[p+5] = 101  dst[p+6] = 34   dst[p+7] = 58   dst[p+8] = 34   dst[p+9] = 102
-            dst[p+10] = 117 dst[p+11] = 110 dst[p+12] = 99  dst[p+13] = 116 dst[p+14] = 105
-            dst[p+15] = 111 dst[p+16] = 110 dst[p+17] = 34  dst[p+18] = 44  dst[p+19] = 34
-            dst[p+20] = 102 dst[p+21] = 117 dst[p+22] = 110 dst[p+23] = 99  dst[p+24] = 116
-            dst[p+25] = 105 dst[p+26] = 111 dst[p+27] = 110 dst[p+28] = 34  dst[p+29] = 58
-            dst[p+30] = 123 dst[p+31] = 34  dst[p+32] = 110 dst[p+33] = 97  dst[p+34] = 109
-            dst[p+35] = 101 dst[p+36] = 34  dst[p+37] = 58  dst[p+38] = 34
-            p = p + 39
+        local i: u64 = 0
+        while s[i] ~= 0 do
+            if p >= cap then break end
+            dst[p] = s[i]
+            p = p + 1
+            i = i + 1
         end
-        p = ac_buf_push_slice(dst, p, cap, name, nlen)
-        // ","parameters":{"type":"object"}}} (34 B)
-        if p + 35 < cap then
-            dst[p] = 34     dst[p+1] = 44   dst[p+2] = 34   dst[p+3] = 112  dst[p+4] = 97
-            dst[p+5] = 114  dst[p+6] = 97   dst[p+7] = 109  dst[p+8] = 101  dst[p+9] = 116
-            dst[p+10] = 101 dst[p+11] = 114 dst[p+12] = 115 dst[p+13] = 34  dst[p+14] = 58
-            dst[p+15] = 123 dst[p+16] = 34  dst[p+17] = 116 dst[p+18] = 121 dst[p+19] = 112
-            dst[p+20] = 101 dst[p+21] = 34  dst[p+22] = 58  dst[p+23] = 34  dst[p+24] = 111
-            dst[p+25] = 98  dst[p+26] = 106 dst[p+27] = 101 dst[p+28] = 99  dst[p+29] = 116
-            dst[p+30] = 34  dst[p+31] = 125 dst[p+32] = 125 dst[p+33] = 125
-            p = p + 34
-        end
+        return p
+    end
+
+    function ac_push_tool_schema(dst: *u8, pos: u64, cap: u64, name: *u8, desc: *u8, params: *u8): u64
+        local p: u64 = pos
+        p = ac_push_cstr(dst, p, cap, "{\"type\":\"function\",\"function\":{\"name\":\"" as *u8)
+        p = ac_push_cstr(dst, p, cap, name)
+        p = ac_push_cstr(dst, p, cap, "\",\"description\":\"" as *u8)
+        p = ac_push_cstr(dst, p, cap, desc)
+        p = ac_push_cstr(dst, p, cap, "\",\"parameters\":" as *u8)
+        p = ac_push_cstr(dst, p, cap, params)
+        p = ac_push_cstr(dst, p, cap, "}}" as *u8)
         return p
     end
 
@@ -1521,26 +1481,14 @@ region text
         end
 
         // ],"tools":[
-        if bp + 12 < bcap then
-            body[bp] = 93     body[bp+1] = 44  body[bp+2] = 34  body[bp+3] = 116
-            body[bp+4] = 111  body[bp+5] = 111 body[bp+6] = 108 body[bp+7] = 115
-            body[bp+8] = 34   body[bp+9] = 58  body[bp+10] = 91
-            bp = bp + 11
-        end
-        local tnb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-        // "pane.snapshot" (13 B)
-        tnb[0] = 112 tnb[1] = 97  tnb[2] = 110 tnb[3] = 101 tnb[4] = 46
-        tnb[5] = 115 tnb[6] = 110 tnb[7] = 97  tnb[8] = 112 tnb[9] = 115
-        tnb[10] = 104 tnb[11] = 111 tnb[12] = 116
-        bp = ac_push_tool_schema(body, bp, bcap, tnb, 13)
-        bp = ac_buf_push_byte(body, bp, bcap, 44) // ,
-        // "fs.read" (7 B)
-        tnb[0] = 102 tnb[1] = 115 tnb[2] = 46 tnb[3] = 114 tnb[4] = 101 tnb[5] = 97 tnb[6] = 100
-        bp = ac_push_tool_schema(body, bp, bcap, tnb, 7)
-        bp = ac_buf_push_byte(body, bp, bcap, 44) // ,
-        // "fs.apply" (8 B)
-        tnb[0] = 102 tnb[1] = 115 tnb[2] = 46 tnb[3] = 97 tnb[4] = 112 tnb[5] = 112 tnb[6] = 108 tnb[7] = 121
-        bp = ac_push_tool_schema(body, bp, bcap, tnb, 8)
+        bp = ac_push_cstr(body, bp, bcap, "],\"tools\":[" as *u8)
+        bp = ac_push_tool_schema(body, bp, bcap, "read_pane" as *u8, "Read recent text from a workspace pane" as *u8, "{\"type\":\"object\",\"properties\":{\"pane\":{\"type\":\"integer\"}},\"required\":[\"pane\"]}" as *u8)
+        bp = ac_buf_push_byte(body, bp, bcap, 44)
+        bp = ac_push_tool_schema(body, bp, bcap, "list_files" as *u8, "List files in a folder" as *u8, "{\"type\":\"object\",\"properties\":{\"folder\":{\"type\":\"string\"}}}" as *u8)
+        bp = ac_buf_push_byte(body, bp, bcap, 44)
+        bp = ac_push_tool_schema(body, bp, bcap, "read_file" as *u8, "Read text from a file" as *u8, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}" as *u8)
+        bp = ac_buf_push_byte(body, bp, bcap, 44)
+        bp = ac_push_tool_schema(body, bp, bcap, "write_file" as *u8, "Save text to a file (asks the user first)" as *u8, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}" as *u8)
         // ]}
         bp = ac_buf_push_byte(body, bp, bcap, 93)
         bp = ac_buf_push_byte(body, bp, bcap, 125)
