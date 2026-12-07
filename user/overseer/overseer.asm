@@ -14,6 +14,7 @@ import "l0/ipc_types.asm" as ipc
 import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
+import "std/abi/gex.asm" as gex_abi
 import "user/lib/groudon_sys.asm" as usys
 
 if_arch x86
@@ -87,6 +88,7 @@ str_verb_askrng: byte "ask rng", 0
 str_verb_spawn_pfx: byte "spawn ", 0
 str_verb_spawn_clock: byte "spawn clock", 0
 str_verb_spawn_kahlua: byte "spawn kahlua", 0
+str_verb_spawn_bin: byte "spawn /bin/", 0
 str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "netd.gex", 0
 str_init_lua:   byte "init.lua", 0
@@ -195,6 +197,7 @@ region bss, write, nobits, align=16
     k_net_s_cli:    reserve u64
     k_blk_dev_h:    reserve u64
     k_gfs_root_h:   reserve u64
+    k_gfs_stat_buf: reserve u8[devt.FileStat.SIZE]
     k_init_lua_h:   reserve u64
     k_rng_dev_h:    reserve u64
     k_ent_vmo_h:    reserve u64
@@ -5058,6 +5061,9 @@ _start:
                 a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
                 invoke usys.u_sys_vm_map
                 if r1 ~= err.OK then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := vmo_h
+                    invoke usys.u_syscall5
                     vmo_h = 0
                     goto .done
                 end
@@ -5084,10 +5090,231 @@ _start:
                 a1 := vmo_h
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := vmo_h
+                    invoke usys.u_syscall5
                     vmo_h = 0
                 end
             .done:
                 r0 := vmo_h
+            end
+            ret
+        end
+
+    // overseer_load_gfs_gex(arg0=rel_ptr, arg1=rel_len) -> ret0=sealed_exec_vmo_h (0 on error)
+    // Loads a disk-backed GEX1 binary from GFS (e.g. "bin/hello.gex") WITHOUT ever granting EXEC on
+    // VMO_KIND_FILE_RO: maps file VMO RO, validates GEX1 header & file_bytes (64..262144 B), copies into
+    // a fresh anonymous VmObj, unmaps both, closes file/fvmo, and calls SYS_VMOBJ_SEAL_EXEC.
+    // Guarantees zero leaked handles or VM mappings on EVERY success and error exit path!
+    align 4
+    overseer_load_gfs_gex:
+        do
+            let rel_p @ abi.s0, rel_l @ abi.s1, fh @ abi.s2, fvmo_h @ abi.s3, exec_h @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fsize: u64, map_len: u64, src_va: u64, dst_va: u64, fbytes: u64), align 16
+                rel_p = a0
+                rel_l = a1
+                fh = 0
+                fvmo_h = 0
+                exec_h = 0
+                t0 = 0
+                mem64[stack + frame.map_len] = t0
+                mem64[stack + frame.src_va] = t0
+                mem64[stack + frame.dst_va] = t0
+
+                addr @t0, k_gfs_root_h
+                a1 = mem64[t0]
+                if a1 == 0 then
+                    goto .fail
+                end
+
+                // 1. Open file on GFS root DirHandle (READ | INSPECT only)
+                a0 = sc.SYS_FILE_OPEN
+                a2 := rel_p
+                a3 := rel_l
+                a4 = typ.RIGHT_READ | typ.RIGHT_INSPECT
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                fh := r0
+
+                // 2. Stat file & enforce [64 .. 262144] byte bounds
+                a0 = sc.SYS_FILE_STAT
+                a1 := fh
+                addr @a2, k_gfs_stat_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                addr @t0, k_gfs_stat_buf
+                t1 = mem64[t0 + devt.FileStat.size_bytes]
+                if t1 <u gex_abi.GexHeader.SIZE then
+                    goto .fail
+                end
+                movi @t0, devt.GFS_FILE_VMO_MAX_PAGES * devt.GFS_BLOCK_SIZE
+                if t1 >u t0 then
+                    goto .fail
+                end
+                mem64[stack + frame.fsize] = t1
+
+                // Compute page-aligned mapping size
+                a4 = t1
+                movi @t0, typ.PAGE_OFFSET_MASK
+                a4 += t0
+                movi @t0, typ.PAGE_MASK
+                a4 &= t0
+                mem64[stack + frame.map_len] = a4
+
+                // 3. Snapshot file into strictly NX VMO_KIND_FILE_RO & map RO
+                a0 = sc.SYS_FILE_AS_VMO
+                a1 := fh
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                fvmo_h := r0
+
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                a2 := fvmo_h
+                a3 = 0
+                a4 = mem64[stack + frame.map_len]
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                mem64[stack + frame.src_va] = r0
+
+                // 4. Pre-check GEX1 magic & logical file_bytes <= fsize
+                t0:32 = mem32[r0 + gex_abi.GexHeader.magic]
+                movi @t1, gex_abi.GEX_MAGIC
+                if t0:32 ~= t1:32 then
+                    goto .fail
+                end
+                t0 = mem64[r0 + gex_abi.GexHeader.file_bytes]
+                if t0 <u gex_abi.GexHeader.SIZE then
+                    goto .fail
+                end
+                t1 = mem64[stack + frame.fsize]
+                if t0 >u t1 then
+                    goto .fail
+                end
+                mem64[stack + frame.fbytes] = t0
+
+                // 5. Allocate fresh anonymous VMO in H_ROOT_JOB, map RW, copy file_bytes!
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = mem64[stack + frame.map_len]
+                a3 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                exec_h := r0
+
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                a2 := exec_h
+                a3 = 0
+                a4 = mem64[stack + frame.map_len]
+                a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                mem64[stack + frame.dst_va] = r0
+
+                // Copy fbytes from src_va -> dst_va (8-byte words + tail bytes)
+                a0 := r0
+                a1 = mem64[stack + frame.src_va]
+                a2 = mem64[stack + frame.fbytes]
+                a3 = 0
+                t1 = a2
+                t1 &= ~7
+                while a3 <u t1 do
+                    t0 = mem64[a1 + a3]
+                    mem64[a0 + a3] = t0
+                    a3 += 8
+                end
+                while a3 <u a2 do
+                    t0 = mem8[a1 + a3]
+                    mem8[a0 + a3] = t0
+                    a3 += 1
+                end
+
+                // 6. Unmap BOTH mappings & close file/fvmo BEFORE sealing exec_h!
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, H_SELF_SPACE
+                a2 = mem64[stack + frame.dst_va]
+                a3 = mem64[stack + frame.map_len]
+                invoke usys.u_syscall5
+                t0 = 0
+                mem64[stack + frame.dst_va] = t0
+
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, H_SELF_SPACE
+                a2 = mem64[stack + frame.src_va]
+                a3 = mem64[stack + frame.map_len]
+                invoke usys.u_syscall5
+                t0 = 0
+                mem64[stack + frame.src_va] = t0
+
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := fvmo_h
+                invoke usys.u_syscall5
+                fvmo_h = 0
+
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := fh
+                invoke usys.u_syscall5
+                fh = 0
+
+                // 7. Seal anonymous VMO W^X -> RO+X!
+                a0 = sc.SYS_VMOBJ_SEAL_EXEC
+                a1 := exec_h
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                r0 := exec_h
+                goto .done
+
+            .fail:
+                a2 = mem64[stack + frame.dst_va]
+                if a2 ~= 0 then
+                    a0 = sc.SYS_VM_UNMAP
+                    movi @a1, H_SELF_SPACE
+                    a3 = mem64[stack + frame.map_len]
+                    invoke usys.u_syscall5
+                end
+                a2 = mem64[stack + frame.src_va]
+                if a2 ~= 0 then
+                    a0 = sc.SYS_VM_UNMAP
+                    movi @a1, H_SELF_SPACE
+                    a3 = mem64[stack + frame.map_len]
+                    invoke usys.u_syscall5
+                end
+                if fvmo_h ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := fvmo_h
+                    invoke usys.u_syscall5
+                end
+                if fh ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := fh
+                    invoke usys.u_syscall5
+                end
+                if exec_h ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := exec_h
+                    invoke usys.u_syscall5
+                end
+                r0 = 0
+            .done:
             end
             ret
         end
@@ -5505,7 +5732,7 @@ _start:
             let mlen @ abi.s0, hcnt @ abi.s1, io_h @ abi.s2, ctl_h @ abi.s3, cjob_h @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(img_h: u64, cproc_h: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(img_h: u64, cproc_h: u64, own_img: u64), align 16
                 mlen = a0
                 hcnt = a1
                 io_h = 0
@@ -5514,6 +5741,7 @@ _start:
                 t1 = 0
                 mem64[stack + frame.img_h] = t1
                 mem64[stack + frame.cproc_h] = t1
+                mem64[stack + frame.own_img] = t1
 
                 // 1. Require exact hcnt == 2 (k_h_rx[0] = child_io_h, k_h_rx[1] = child_ctl_h)!
                 if hcnt ~= 2 then
@@ -5546,7 +5774,7 @@ _start:
                     goto .fail
                 end
 
-                // 2. Match exact allowlisted basename (rejecting any '/', '..', or unknown name!)
+                // 2. Match exact builtin allowlist ("clock", "kahlua") OR explicit disk path "/bin/<name>.gex"!
                 addr @a0, k_msg_buf
                 a1 := mlen
                 addr @a2, str_verb_spawn_clock
@@ -5564,6 +5792,89 @@ _start:
                         addr @t0, k_kahlua_img_h
                         t1 = mem64[t0]
                         mem64[stack + frame.img_h] = t1
+                    else
+                        // Explicit disk-backed GEX1 path: "spawn /bin/<name>.gex" (16..38 bytes)
+                        if mlen >=u 16 then
+                            if mlen <=u 38 then
+                                addr @a0, k_msg_buf
+                                a1 = 11
+                                addr @a2, str_verb_spawn_bin
+                                invoke overseer_streq
+                                if r0 ~= 0 then
+                                    // Validate single component k_msg_buf[11..mlen):
+                                    // - first char != '.' (prevents '.gex', '.', '..')
+                                    // - every char in [A-Za-z0-9._-] (rejects '/', '..', NUL, spaces)
+                                    // - ends with exact ".gex"
+                                    addr @a0, k_msg_buf
+                                    t0 = mem8[a0 + 11]
+                                    if t0 == '.' then
+                                        goto .fail
+                                    end
+                                    a1 = 11
+                                    while a1 <u mlen do
+                                        t0 = mem8[a0 + a1]
+                                        t1 = 0
+                                        if t0 >=u 'a' then
+                                            if t0 <=u 'z' then
+                                                t1 = 1
+                                            end
+                                        end
+                                        if t0 >=u 'A' then
+                                            if t0 <=u 'Z' then
+                                                t1 = 1
+                                            end
+                                        end
+                                        if t0 >=u '0' then
+                                            if t0 <=u '9' then
+                                                t1 = 1
+                                            end
+                                        end
+                                        if t0 == '.' then
+                                            t1 = 1
+                                        elseif t0 == '_' then
+                                            t1 = 1
+                                        elseif t0 == '-' then
+                                            t1 = 1
+                                        end
+                                        if t1 == 0 then
+                                            goto .fail
+                                        end
+                                        a1 += 1
+                                    end
+                                    a1 = mlen
+                                    a1 -= 4
+                                    a0 += a1
+                                    t0 = mem8[a0 + 0]
+                                    if t0 ~= '.' then
+                                        goto .fail
+                                    end
+                                    t0 = mem8[a0 + 1]
+                                    if t0 ~= 'g' then
+                                        goto .fail
+                                    end
+                                    t0 = mem8[a0 + 2]
+                                    if t0 ~= 'e' then
+                                        goto .fail
+                                    end
+                                    t0 = mem8[a0 + 3]
+                                    if t0 ~= 'x' then
+                                        goto .fail
+                                    end
+
+                                    // Pass relative GFS path "bin/<name>.gex" = &k_msg_buf[7], len = mlen - 7
+                                    addr @a0, k_msg_buf
+                                    a0 += 7
+                                    a1 = mlen
+                                    a1 -= 7
+                                    invoke overseer_load_gfs_gex
+                                    if r0 ~= 0 then
+                                        mem64[stack + frame.img_h] = r0
+                                        t1 = 1
+                                        mem64[stack + frame.own_img] = t1
+                                    end
+                                end
+                            end
+                        end
                     end
                 end
 
@@ -5670,7 +5981,17 @@ _start:
                     goto .fail
                 end
 
-                // 7. Close child_job_h (child owns Slot 2 H_SLOT_SELF_JOB; k_job_h owns it in job tree!)
+                // 7. Close ephemeral disk-backed exec VMO (if own_img != 0) & child_job_h!
+                t0 = mem64[stack + frame.own_img]
+                if t0 ~= 0 then
+                    a1 = mem64[stack + frame.img_h]
+                    if a1 ~= 0 then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        invoke usys.u_syscall5
+                        t1 = 0
+                        mem64[stack + frame.img_h] = t1
+                    end
+                end
                 a0 = sc.SYS_HANDLE_CLOSE
                 a1 := cjob_h
                 invoke usys.u_syscall5
@@ -5692,6 +6013,14 @@ _start:
                 goto .done
 
             .fail:
+                t0 = mem64[stack + frame.own_img]
+                if t0 ~= 0 then
+                    a1 = mem64[stack + frame.img_h]
+                    if a1 ~= 0 then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        invoke usys.u_syscall5
+                    end
+                end
                 if io_h ~= 0 then
                     a0 = sc.SYS_HANDLE_CLOSE
                     a1 := io_h

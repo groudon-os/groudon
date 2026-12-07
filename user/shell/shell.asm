@@ -120,7 +120,7 @@ region rodata, alloc, align=8
     msg_prompt:     byte "groudon> ", 0
     msg_help:       byte "Commands: help, status, uptime, ask <rng>, history, size <c> <r>,\n"
                     byte "          ls, cat <path>, write <path> <text>, rm <path>, luafile <path>,\n"
-                    byte "          run <clock|kahlua>,\n"
+                    byte "          run <clock|kahlua|/bin/app.gex>,\n"
                     byte "          mux [split v|h | list | focus <id> | close | snap <id> | off],\n"
                     byte "          net <status | dns <host> | time [ip] [port]>, lua <expr>,\n"
                     byte "          ai <config <url> <model> [key] | mock | cancel | <prompt>>,\n"
@@ -141,7 +141,7 @@ region rodata, alloc, align=8
     msg_mux_closed: byte "[mux] closed pane #", 0
     msg_mux_last:   byte "[mux] cannot close last pane\n", 0
     msg_mux_exited: byte "[mux] child pane exited\n", 0
-    msg_run_usage:  byte "Usage: run <clock|kahlua>\n", 0
+    msg_run_usage:  byte "Usage: run <clock|kahlua|/bin/<app>.gex>\n", 0
     msg_run_busy:   byte "[mux] spawn already in flight\n", 0
     msg_run_reqerr: byte "[mux] spawn request failed\n", 0
     msg_run_sp1:    byte "[mux] spawning ", 0
@@ -1146,12 +1146,12 @@ region text, exec, align=16
             ret
         end
 
-    // is_protected_path(arg0=ptr, arg1=len) -> ret0 = 1 if invalid or protected ("init.lua"), else 0
+    // is_protected_path(arg0=ptr, arg1=len) -> ret0 = 1 if invalid or protected ("init.lua", "bin/*", "*.gex"), else 0
     align 4
     is_protected_path:
         do
             let p @ abi.s0, n @ abi.s1
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, align 16
                 p = a0
                 n = a1
@@ -1167,6 +1167,53 @@ region text, exec, align=16
                 if r0 ~= 0 then
                     r0 = 1
                     goto .done
+                end
+                // Hard-deny "bin" or "bin/..." (executable namespace)
+                if n >=u 3 then
+                    t0 = mem8[p + 0]
+                    t0 |= 0x20
+                    if t0 == 'b' then
+                        t0 = mem8[p + 1]
+                        t0 |= 0x20
+                        if t0 == 'i' then
+                            t0 = mem8[p + 2]
+                            t0 |= 0x20
+                            if t0 == 'n' then
+                                if n == 3 then
+                                    r0 = 1
+                                    goto .done
+                                end
+                                t0 = mem8[p + 3]
+                                if t0 == '/' then
+                                    r0 = 1
+                                    goto .done
+                                end
+                            end
+                        end
+                    end
+                end
+                // Hard-deny any "*.gex" executable suffix (case-insensitive)
+                if n >=u 4 then
+                    t1 = p
+                    t1 += n
+                    t1 -= 4
+                    t0 = mem8[t1 + 0]
+                    if t0 == '.' then
+                        t0 = mem8[t1 + 1]
+                        t0 |= 0x20
+                        if t0 == 'g' then
+                            t0 = mem8[t1 + 2]
+                            t0 |= 0x20
+                            if t0 == 'e' then
+                                t0 = mem8[t1 + 3]
+                                t0 |= 0x20
+                                if t0 == 'x' then
+                                    r0 = 1
+                                    goto .done
+                                end
+                            end
+                        end
+                    end
                 end
                 r0 = 0
             .done:

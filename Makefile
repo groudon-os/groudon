@@ -33,6 +33,8 @@ KAHLUA_X64   := $(BUILD_DIR)/x64/kahlua.gex
 KAHLUA_ARM64 := $(BUILD_DIR)/arm64/kahlua.gex
 FBTERM_X64   := $(BUILD_DIR)/x64/fbterm.gex
 FBTERM_ARM64 := $(BUILD_DIR)/arm64/fbterm.gex
+HELLO_X64    := $(BUILD_DIR)/x64/hello.gex
+HELLO_ARM64  := $(BUILD_DIR)/arm64/hello.gex
 INITRD_X64   := $(BUILD_DIR)/initrd-x64.img
 INITRD_ARM64 := $(BUILD_DIR)/initrd-arm64.img
 OVMF_CODE    ?= /usr/share/OVMF/OVMF_CODE_4M.fd
@@ -40,9 +42,9 @@ OVMF_VARS    ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 AAVMF_CODE   ?= /usr/share/AAVMF/AAVMF_CODE.fd
 AAVMF_VARS   ?= /usr/share/AAVMF/AAVMF_VARS.fd
 
-.PHONY: all kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-net-client test-live-llm test-gfs test-tls test-panes test-fbterm test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-net-client test-live-llm test-gfs test-gfs-exec test-tls test-panes test-fbterm test-input test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
-all: kernel direct uefi initrd
+all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -155,6 +157,16 @@ $(FBTERM_X64): user/fbterm/fbterm.asm user/fbterm/font8x16.asm $(wildcard user/l
 $(FBTERM_ARM64): user/fbterm/fbterm.asm user/fbterm/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+
+$(HELLO_X64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/x64
+	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+
+$(HELLO_ARM64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/arm64
+	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
 
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
@@ -350,6 +362,9 @@ test-live-llm: check direct initrd
 test-gfs: check direct initrd
 	$(PYTHON) tools/ci/test_gfs_e2e.py
 
+test-gfs-exec: check direct initrd $(HELLO_X64) $(HELLO_ARM64)
+	$(PYTHON) tools/ci/test_gfs_exec_e2e.py
+
 test-tls: check direct initrd
 	$(PYTHON) tools/ci/test_tls_host.py
 	$(PYTHON) tools/ci/test_https_e2e.py
@@ -366,8 +381,8 @@ test-input: check direct uefi initrd
 test-reclaim: check direct initrd
 	$(PYTHON) tools/ci/test_reclaim_e2e.py
 
-run: direct initrd
-	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4; fi
+run: direct initrd $(HELLO_X64)
+	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4 --seed-ro bin/hello.gex=$(HELLO_X64) bin/kahlua.gex=$(KAHLUA_X64); fi
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M \
 		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
 		-drive if=none,id=gfs0,format=raw,file=$(BUILD_DIR)/groudon_disk.img,cache=writeback \
@@ -379,8 +394,8 @@ run: direct initrd
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
 		-echr 0x1e -serial mon:stdio -display none -no-reboot
 
-run-gui: direct initrd
-	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4; fi
+run-gui: direct initrd $(HELLO_X64)
+	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4 --seed-ro bin/hello.gex=$(HELLO_X64) bin/kahlua.gex=$(KAHLUA_X64); fi
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M -vga none \
 		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
 		-drive if=none,id=gfs0,format=raw,file=$(BUILD_DIR)/groudon_disk.img,cache=writeback \
