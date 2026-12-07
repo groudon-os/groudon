@@ -282,6 +282,58 @@ region text, exec, align=16
             ret
         end
 
+    // win_draw_text_styled(arg0=buf, arg1=pos, arg2=(x<<16)|y, arg3=color, arg4=sptr, arg5=(ppem_pt<<8)|face) -> ret0=new_pos
+    // Uses Groudon's general desktop FontService (exact area + ClearType LCD + GPOS kerning + MTSDF >= 28px + 12-bit linear gamma!)
+    align 4
+    win_draw_text_styled:
+        do
+            let bptr @ abi.s0, pos @ abi.s1, sptr @ abi.s2, n @ abi.s3, dptr @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                bptr = a0
+                pos = a1
+                sptr = a4
+                dptr := bptr
+                dptr += pos
+                t1 = wmsg.DRAW_OP_TEXT_STYLED
+                mem8[dptr + 0] = t1
+                t1 := a5
+                t1 &= 0xFF
+                mem8[dptr + 1] = t1
+                t1 := a2
+                t1 >>= 16
+                mem16[dptr + 4] = t1
+                mem16[dptr + 6] = a2
+                mem32[dptr + 8] = a3:32
+                t1 := a5
+                t1 >>= 8
+                t1 &= 0xFFFF
+                mem16[dptr + 12] = t1
+                t0 = 0
+                mem32[dptr + 16] = t0:32
+                n = 0
+                a0 := dptr
+                a0 += 20
+                while n <u 128 do
+                    t0 = mem8[sptr + n]
+                    if t0 == 0 then
+                        break
+                    end
+                    mem8[a0 + n] = t0
+                    n += 1
+                end
+                mem16[dptr + 14] = n
+                t1 := n
+                t1 += 23
+                t1 &= (~3)
+                mem16[dptr + 2] = t1
+                r0 := pos
+                r0 += t1
+            end
+            ret
+        end
+
     // win_show_drawing(arg0=win_h, arg1=msg_buf_with_16B_hdr_reserved, arg2=draw_bytes, arg3=serial) -> ret0=err
     // Caller writes draw ops starting at msg_buf + 16; this stamps the 16B WinMsgHeader and sends!
     align 4

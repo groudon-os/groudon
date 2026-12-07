@@ -55,6 +55,13 @@ DRAW_OP_LINE_H         = 4                   // {x:i16, y:i16, w:u16, pad:u16, c
 DRAW_OP_GRAD_V         = 5                   // {x:i16, y:i16, w:u16, h:u16, top_col:u32, bot_col:u32} (20 B)
 DRAW_OP_CIRCLE         = 6                   // {cx:i16, cy:i16, r:u16, pad:u16, color:u32} (16 B)
 DRAW_OP_ICON           = 7                   // {x:i16, y:i16, size:u16, flags:u16, icon_id:u32} (16 B)
+DRAW_OP_TEXT_STYLED    = 8                   // {x:i16, y:i16, color:u32, ppem_pt:u16, text_len:u16, fs_flags:u32, utf8[...]} (20+align4)
+
+// ---- General Desktop FontService Face IDs (for DRAW_OP_TEXT_STYLED) ----
+FONT_FACE_SANS         = 0                   // IBM Plex Sans Regular
+FONT_FACE_SANS_BOLD    = 1                   // IBM Plex Sans SemiBold
+FONT_FACE_SERIF        = 2                   // IBM Plex Serif Regular
+FONT_FACE_MONO         = 3                   // IBM Plex Mono Regular
 
 // ---- Icon Theme IDs & Canonical System Icon IDs (apps consume u32 IDs, never paths or image copies!) ----
 ICON_THEME_WHITESUR    = 0

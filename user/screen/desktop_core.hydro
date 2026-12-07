@@ -92,6 +92,7 @@ const DRAW_OP_LINE_H: u8 = 4
 const DRAW_OP_GRAD_V: u8 = 5
 const DRAW_OP_CIRCLE: u8 = 6
 const DRAW_OP_ICON: u8 = 7
+const DRAW_OP_TEXT_STYLED: u8 = 8
 
 const DRAW_COL_RAW: u32 = 0x80000000
 const THEME_COL_WINDOW_BG: u32 = 1
@@ -7514,6 +7515,42 @@ region text
                     local sz: i32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
                     local iid: u32 = ((p + 12) as *u32)[0]
                     _blit_role_icon(ctx, cx + rx, cy + ry, iid, sz)
+                end
+            elseif op == DRAW_OP_TEXT_STYLED then
+                if rec_len >= 20 then
+                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
+                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
+                    local col: u32 = _resolve_color(ctx.theme, ((p + 8) as *u32)[0])
+                    local ppem_pt: i32 = ((p + 12) as *u16)[0] as i32
+                    local tlen: u32 = ((p + 14) as *u16)[0] as u32
+                    local xflags: u32 = ((p + 16) as *u32)[0]
+                    local face_i: u32 = buf[pos + 1] as u32
+                    if 20 + tlen <= rec_len then
+                        if ctx.has_assets ~= 0 then
+                            local sp: FsDrawParams
+                            sp.face = face_i
+                            local pq6: i32 = _S(ctx, ppem_pt * 64)
+                            if pq6 < (8 * 64) then
+                                pq6 = 8 * 64
+                            end
+                            sp.ppem_q6 = pq6 as u32
+                            sp.x_q6 = ((cx + rx) << 6) as u32
+                            sp.base_y = (cy + ry) as u32
+                            sp.fg_argb = 0xFF000000 | (col & 0x00FFFFFF)
+                            local fl: u32 = xflags | FS_FLAG_TOP_Y
+                            if ctx.text_lcd_ok ~= 0 then
+                                if ctx.ui_scale <= 384 then
+                                    fl = fl | FS_FLAG_LCD_RGB
+                                end
+                            end
+                            sp.flags = fl
+                            sp.cell_w = 0
+                            sp._pad = 0
+                            fsvc.fs_draw_utf8(&ctx.fsvc, (&ctx.surf as u64) as *FsSurface, (p + 20) as *const u8, tlen, &sp as *const FsDrawParams)
+                        else
+                            _draw_str_styled(ctx, cx + rx, cy + ry, (p + 20) as *const u8, tlen | (STYLE_SANS_UI << 16), col)
+                        end
+                    end
                 end
             end
             pos = pos + rec_len

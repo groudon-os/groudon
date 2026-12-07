@@ -142,25 +142,25 @@ region text, exec, align=16
             invoke win.win_draw_icon
             pos := r0
 
-            // Right Header: Bold "Groudon OS" + Version caption
+            // Right Header: 26pt SemiBold MTSDF Display Hero "Groudon OS" + 12pt Version caption
             addr @a0, msg_buf
             a0 += wmsg.WinMsgHeader.SIZE
             a1 := pos
-            movi @a2, (166 << 16) | 56
+            movi @a2, (166 << 16) | 46
             a3 = wmsg.THEME_COL_LABEL
             addr @a4, str_h1
-            a5 = 1
-            invoke win.win_draw_text
+            movi @a5, (26 << 8) | wmsg.FONT_FACE_SANS_BOLD
+            invoke win.win_draw_text_styled
             pos := r0
 
             addr @a0, msg_buf
             a0 += wmsg.WinMsgHeader.SIZE
             a1 := pos
-            movi @a2, (166 << 16) | 76
+            movi @a2, (166 << 16) | 78
             a3 = wmsg.THEME_COL_SECONDARY
             addr @a4, str_ver
-            a5 = 0
-            invoke win.win_draw_text
+            movi @a5, (12 << 8) | wmsg.FONT_FACE_SANS
+            invoke win.win_draw_text_styled
             pos := r0
 
             // Two-column Catalina Hardware Specs
