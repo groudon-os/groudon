@@ -232,6 +232,7 @@ region rodata, alloc, align=8
     cmd_mkdir:      byte "newfolder", 0
     cmd_rename:     byte "rename", 0
     cmd_run:        byte "run", 0
+    cmd_open:       byte "open", 0
     // Old Unix/jargon words for friendly "Did you mean '...'?" hints
     hint_ls:        byte "ls", 0
     hint_cat:       byte "cat", 0
@@ -5838,6 +5839,21 @@ region text, exec, align=16
                 if r0 ~= 0 then
                     addr @a0, verb_random
                     a1 = 6
+                    a2 := pid
+                    a3 = 0
+                    invoke send_overseer_verb
+                    r0 = 1
+                    goto .done
+                end
+
+                // 7b. open <app> (launch standalone graphical app window via supervisor!)
+                a0 := lbuf
+                a1 := llen
+                addr @a2, cmd_open
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
                     a2 := pid
                     a3 = 0
                     invoke send_overseer_verb

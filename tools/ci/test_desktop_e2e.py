@@ -136,7 +136,16 @@ def main() -> int:
             if not ok:
                 raise RuntimeError("Red close on Clock failed")
 
-            # 6. Click top-right Dark appearance pill (909, 12) -> verify Dark menu bar pixel!
+            # 6. Refocus Terminal via Dock (398, 735) and type `open about` -> launches isolated graphical app!
+            click(qmp, 398, 735)
+            pos = len(out)
+            qmp.type_text("open about\n")
+            ok, out = read_since(fd, pos, "[screen] opened app: About Groudon", out, timeout=6.0)
+            if not ok:
+                raise RuntimeError("`open about` did not open isolated graphical About Groudon window")
+            time.sleep(0.2)
+
+            # 7. Click top-right Dark appearance pill (909, 12) -> About Groudon auto-recolors to Dark Catalina!
             pos = len(out)
             click(qmp, 909, 12)
             ok, out = read_since(fd, pos, "[screen] appearance: dark", out, timeout=5.0)
@@ -149,7 +158,14 @@ def main() -> int:
             if sum(dark_bar) > 200:
                 raise RuntimeError(f"Dark menu bar pixel too bright: {dark_bar}")
 
-            # 7. Refocus Terminal via Dock (398, 735) and shut down cleanly via keyboard!
+            # 8. Click red close button on external "About Groudon" window (136+14=150, 76+12=88) -> clean exit!
+            pos = len(out)
+            click(qmp, 150, 88)
+            ok, out = read_since(fd, pos, "[screen] closed app", out, timeout=5.0)
+            if not ok:
+                raise RuntimeError("Red close button on About Groudon did not cleanly disconnect/exit app")
+
+            # 9. Refocus Terminal via Dock (398, 735) and shut down cleanly via keyboard!
             pos = len(out)
             click(qmp, 398, 735)
             ok, out = read_since(fd, pos, "[screen] restored Terminal", out, timeout=5.0)
@@ -161,7 +177,7 @@ def main() -> int:
                 raise RuntimeError(f"expected rc=33, got {rc}")
             dt = (time.monotonic() - t0) * 1000.0
             print(
-                f"[DESKTOP E2E PASS] Catalina Light+Dark desktop, Dock, drag, minimize, zoom, close verified! ({dt:.1f} ms, rc={rc})\n"
+                f"[DESKTOP E2E PASS] Catalina Light+Dark desktop, Dock, drag, minimize, zoom, close & isolated IPC app verified! ({dt:.1f} ms, rc={rc})\n"
                 f"  | {light_summary}\n"
                 f"  | close_btn={red_px} light_bar={light_bar} dark_bar={dark_bar}"
             )

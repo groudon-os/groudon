@@ -26,6 +26,7 @@ import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "std/gfx/blit.asm" as blit
 import "user/lib/system_calls.asm" as usys
+import "user/lib/window_messages.asm" as wmsg
 import "user/screen/font8x16.asm" as font
 import "user/screen/desktop_core.asm" as desk
 
@@ -42,6 +43,7 @@ H_FB_DISP         = (1 << 16) | 3
 H_FB_SERIAL       = (1 << 16) | 4
 H_FB_SHELL_IO     = (1 << 16) | 5
 H_FB_INPUT        = (1 << 16) | 6
+H_FB_SUP          = (1 << 16) | 7
 
 // ---- Port User Keys ----
 KEY_SERIAL        = 1
@@ -50,6 +52,10 @@ KEY_PRESENT       = 3
 KEY_RETRY_TIMER   = 4
 KEY_INPUT         = 5
 KEY_CLOCK_TIMER   = 6
+KEY_SUP           = 7
+KEY_CLIENT_BASE   = 10                      // 10..15 -> client slots 0..5
+
+MAX_CLIENTS       = 6
 
 // ---- Constants ----
 RETRY_DELAY_NS    = 8000000                 // 8 ms retry if present busy/ERR_AGAIN
@@ -67,6 +73,10 @@ region rodata, alloc, align=8
         byte "[screen] keyboard ready\n", 0
     str_desk_pre:
         byte "[screen] desktop ready ", 0
+    str_cli_open:
+        byte "[screen] opened app: ", 0
+    str_cli_bye:
+        byte "[screen] closed app\n", 0
 
     // Classic macOS 12x19 arrow cursor sprite (0=transparent, 1=white outline, 2=black fill)
     ptr_sprite_ro:
@@ -110,6 +120,7 @@ region bss, write, nobits, align=16
     has_serial:   reserve u64
     has_shell_io: reserve u64
     has_input:    reserve u64
+    has_sup:      reserve u64
     disp_ready:   reserve u64
     in_ready:     reserve u64
     shell_eof:    reserve u64
@@ -156,6 +167,19 @@ region bss, write, nobits, align=16
     dmg_rects:    reserve u32[16 * 4]
     ptr_save_px:  reserve u32[12 * 19]
     desk_log_buf: reserve u8[128]
+
+    // External Graphical Client Window Table (MAX_CLIENTS = 6)
+    cli_in_use:   reserve u64[MAX_CLIENTS]
+    cli_chan_h:   reserve u64[MAX_CLIENTS]
+    cli_win_idx:  reserve u64[MAX_CLIENTS]
+    cli_vmo_h:    reserve u64[MAX_CLIENTS]
+    cli_vmo_va:   reserve u64[MAX_CLIENTS]
+    cli_vmo_len:  reserve u64[MAX_CLIENTS]
+    cli_bufs:     reserve u64[MAX_CLIENTS]
+    cli_desc:     reserve u8[ipc.ChanMsgDesc.SIZE]
+    cli_h_rx:     reserve u64[4]
+    cli_rx_buf:   reserve u8[4096]
+    cli_tx_buf:   reserve u8[64]
 end
 
 region text, exec, align=16
@@ -914,6 +938,13 @@ region text, exec, align=16
                             invoke desk.desk_on_pointer_btn
                             need_draw |= r0
                             invoke flush_desk_log
+                            // Forward red-button close request to external IPC client if applicable!
+                            addr @t0, desk_ctx
+                            a0:32 = mem32[t0 + desk.DeskCtx.last_ev_kind]
+                            if a0 == wmsg.WIN_MSG_PLEASE_CLOSE then
+                                a0:32 = mem32[t0 + desk.DeskCtx.last_ev_win]
+                                invoke notify_client_close
+                            end
                         end
                         idx += 1
                     end
@@ -1258,6 +1289,579 @@ region text, exec, align=16
             ret
         end
 
+    // ---- External Graphical Client IPC Server (MAX_CLIENTS = 6, Wayland+X11 hybrid!) ----
+    // client_send_simple(arg0=chan_h, arg1=kind, arg2=serial, arg3=aux)
+    align 4
+    client_send_simple:
+        do
+            let h @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, align 16
+                h = a0
+                addr @t0, cli_tx_buf
+                mem16[t0 + wmsg.WinMsgHeader.kind] = a1
+                t1 = 0
+                mem16[t0 + wmsg.WinMsgHeader.flags] = t1
+                t1 = wmsg.WinMsgHeader.SIZE
+                mem32[t0 + wmsg.WinMsgHeader.size] = t1:32
+                mem32[t0 + wmsg.WinMsgHeader.serial] = a2:32
+                mem32[t0 + wmsg.WinMsgHeader.aux] = a3:32
+
+                addr @t1, cli_desc
+                mem64[t1 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                a0 = wmsg.WinMsgHeader.SIZE
+                mem32[t1 + ipc.ChanMsgDesc.bytes_len] = a0:32
+                a0 = 0
+                mem64[t1 + ipc.ChanMsgDesc.handles_ptr] = a0
+                mem32[t1 + ipc.ChanMsgDesc.handles_len] = a0:32
+                mem32[t1 + ipc.ChanMsgDesc.flags] = a0:32
+                mem32[t1 + ipc.ChanMsgDesc.pad] = a0:32
+
+                a0 = sc.SYS_CHAN_SEND
+                a1 := h
+                a2 := t1
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+            end
+            ret
+        end
+
+    // client_disconnect(arg0=cslot) — safely closes window, unmaps RO VMO, closes channel, frees slot!
+    align 4
+    client_disconnect:
+        do
+            let c @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, align 16
+                c = a0
+                if c >=u MAX_CLIENTS then
+                    goto .done
+                end
+                addr @t0, cli_in_use
+                t1 = mem64[t0 + c * 8]
+                if t1 == 0 then
+                    goto .done
+                end
+                t1 = 0
+                mem64[t0 + c * 8] = t1
+
+                // Close desktop window if still open
+                addr @t0, cli_win_idx
+                a1 = mem64[t0 + c * 8]
+                movi @t1, 0xffffffff
+                mem64[t0 + c * 8] = t1
+                if a1 <u desk.MAX_WINS then
+                    addr @a0, desk_ctx
+                    invoke desk.desk_close_window
+                end
+
+                // Unmap & close RO pixel VMO if attached
+                addr @t0, cli_vmo_va
+                a2 = mem64[t0 + c * 8]
+                t1 = 0
+                mem64[t0 + c * 8] = t1
+                if a2 ~= 0 then
+                    a0 = sc.SYS_VM_UNMAP
+                    movi @a1, H_SLOT_SELF_SPACE
+                    addr @t0, cli_vmo_len
+                    a3 = mem64[t0 + c * 8]
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+                addr @t0, cli_vmo_h
+                a1 = mem64[t0 + c * 8]
+                t1 = 0
+                mem64[t0 + c * 8] = t1
+                if a1 ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+
+                // Close client ChannelEnd
+                addr @t0, cli_chan_h
+                a1 = mem64[t0 + c * 8]
+                t1 = 0
+                mem64[t0 + c * 8] = t1
+                if a1 ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+                addr @a0, str_cli_bye
+                invoke serial_write_cstr
+                invoke try_present_now
+            .done:
+            end
+            ret
+        end
+
+    // notify_client_close(arg0=win_idx) — sends WIN_MSG_PLEASE_CLOSE to client owning win_idx
+    align 4
+    notify_client_close:
+        do
+            let wi @ abi.s0, c @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                wi = a0
+                c = 0
+                while c <u MAX_CLIENTS do
+                    addr @t0, cli_in_use
+                    t1 = mem64[t0 + c * 8]
+                    if t1 ~= 0 then
+                        addr @t0, cli_win_idx
+                        t1 = mem64[t0 + c * 8]
+                        if t1 == wi then
+                            addr @t0, cli_chan_h
+                            a0 = mem64[t0 + c * 8]
+                            a1 = wmsg.WIN_MSG_PLEASE_CLOSE
+                            a2 = 0
+                            a3 = 0
+                            invoke client_send_simple
+                            break
+                        end
+                    end
+                    c += 1
+                end
+            end
+            ret
+        end
+
+    // drain_client(arg0=cslot) — drains framed window protocol messages from client slot c!
+    align 4
+    drain_client:
+        do
+            let c @ abi.s0, chan @ abi.s1, blen @ abi.s2, nh @ abi.s3, need_draw @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                c = a0
+                need_draw = 0
+                if c >=u MAX_CLIENTS then
+                    goto .done
+                end
+                addr @t0, cli_in_use
+                t1 = mem64[t0 + c * 8]
+                if t1 == 0 then
+                    goto .done
+                end
+                addr @t0, cli_chan_h
+                chan = mem64[t0 + c * 8]
+
+            .rx_loop:
+                addr @t0, cli_desc
+                addr @t1, cli_rx_buf
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
+                movi @t1, 4096
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                addr @t1, cli_h_rx
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                t1 = 4
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                t1 = 0
+                mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
+
+                a0 = sc.SYS_CHAN_RECV
+                a1 := chan
+                addr @a2, cli_desc
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    movi @t0, err.ERR_PEER_CLOSED
+                    if r1 == t0 then
+                        a0 := c
+                        invoke client_disconnect
+                    end
+                    goto .finish
+                end
+
+                blen := r0
+                movi @t0, 0xffffffff
+                blen &= t0
+                nh := r0
+                nh >>= 32
+                if nh >u 4 then
+                    nh = 4
+                end
+
+                if blen <u wmsg.WinMsgHeader.SIZE then
+                    // Malformed tiny message -> close any handles & disconnect hostile client!
+                    a0 = 0
+                    while a0 <u nh do
+                        addr @t0, cli_h_rx
+                        a1 = mem64[t0 + a0 * 8]
+                        a0 += 1
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        a2 = 0
+                        a3 = 0
+                        a4 = 0
+                        a5 = 0
+                        invoke usys.u_syscall5
+                        break
+                    end
+                    a0 := c
+                    invoke client_disconnect
+                    goto .finish
+                end
+
+                addr @t0, cli_rx_buf
+                a0 = mem16[t0 + wmsg.WinMsgHeader.kind]
+
+                if a0 == wmsg.WIN_MSG_OPEN then
+                    if blen <u wmsg.WinOpenReq.SIZE then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    // Validate dimensions (bounded 160..960 x 100..640)
+                    a1:32 = mem32[t0 + wmsg.WinOpenReq.width]
+                    a2:32 = mem32[t0 + wmsg.WinOpenReq.height]
+                    if a1 <u 160 then
+                        a1 = 160
+                    end
+                    if a1 >u 960 then
+                        a1 = 960
+                    end
+                    if a2 <u 100 then
+                        a2 = 100
+                    end
+                    if a2 >u 640 then
+                        a2 = 640
+                    end
+                    // Add 24px Catalina titlebar height to content height!
+                    a2 += 24
+                    // NUL-terminate title safely at +title + min(title_len, 47)
+                    a3:32 = mem32[t0 + wmsg.WinOpenReq.title_len]
+                    if a3 >u 47 then
+                        a3 = 47
+                    end
+                    a3 += wmsg.WinOpenReq.title
+                    t1 = 0
+                    mem8[t0 + a3] = t1
+
+                    // Cascade position (x = 136 + c*36, y = 76 + c*28)
+                    a3 := c
+                    t1 = 36
+                    a3 *= t1
+                    a3 += 136
+                    a3 <<= 32
+                    a4 := c
+                    t1 = 28
+                    a4 *= t1
+                    a4 += 76
+                    a3 |= a4                                // xy = (x<<32)|y
+                    a1 <<= 32
+                    a1 |= a2                                // wh = (w<<32)|h
+
+                    a4:32 = mem32[t0 + wmsg.WinOpenReq.win_flags]
+                    a4 |= wmsg.WIN_F_CLOSABLE
+                    addr @a5, cli_rx_buf
+                    a5 += wmsg.WinOpenReq.title
+                    addr @a0, desk_ctx
+                    a2 := a3                                // arg2 = xy
+                    a3 := a1                                // arg3 = wh
+                    a1 = desk.APP_EXTERNAL                  // arg1 = app_kind
+                    invoke desk.desk_create_window
+                    if r0 <s 0 then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    addr @t0, cli_win_idx
+                    mem64[t0 + c * 8] = r0
+                    need_draw = 1
+
+                    // Log "[screen] opened app: <title>\n"
+                    addr @a0, str_cli_open
+                    invoke serial_write_cstr
+                    addr @a0, cli_rx_buf
+                    a0 += wmsg.WinOpenReq.title
+                    invoke serial_write_cstr
+                    addr @t0, num_buf
+                    t1 = 10
+                    mem8[t0] = t1
+                    addr @t0, has_serial
+                    t0 = mem64[t0]
+                    if t0 ~= 0 then
+                        movi @a0, H_FB_SERIAL
+                        addr @a1, num_buf
+                        a2 = 1
+                        invoke stream_write_all
+                    end
+
+                    // Reply WIN_MSG_READY
+                    a0 := chan
+                    a1 = wmsg.WIN_MSG_READY
+                    a2 = 0
+                    a3 = 0
+                    invoke client_send_simple
+                elseif a0 == wmsg.WIN_MSG_SHOW_DRAWING then
+                    addr @t1, cli_win_idx
+                    a1 = mem64[t1 + c * 8]
+                    if a1 <u desk.MAX_WINS then
+                        a2 := t0
+                        a2 += wmsg.WinMsgHeader.SIZE
+                        a3 := blen
+                        a3 -= wmsg.WinMsgHeader.SIZE
+                        addr @a0, desk_ctx
+                        invoke desk.desk_set_draw_list
+                        need_draw = 1
+                        a0 := chan
+                        a1 = wmsg.WIN_MSG_FRAME_SHOWN
+                        addr @t0, cli_rx_buf
+                        a2:32 = mem32[t0 + wmsg.WinMsgHeader.serial]
+                        a3 = 0
+                        invoke client_send_simple
+                    end
+                elseif a0 == wmsg.WIN_MSG_USE_PIXELS then
+                    if blen <u wmsg.WinPixelsReq.SIZE then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    if nh == 0 then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    // Inspect attached RO VMO size and map strictly READ-ONLY into screen.gex!
+                    addr @t1, cli_h_rx
+                    a1 = mem64[t1]                          // vmo_h
+                    addr @t1, cli_vmo_h
+                    mem64[t1 + c * 8] = a1
+                    a0 = sc.SYS_HANDLE_INSPECT
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    // r0 = VMO size (page-aligned); validate >= stride * h * buffers!
+                    addr @t0, cli_rx_buf
+                    a2:32 = mem32[t0 + wmsg.WinPixelsReq.stride_bytes]
+                    a3:32 = mem32[t0 + wmsg.WinPixelsReq.height]
+                    a4:32 = mem32[t0 + wmsg.WinPixelsReq.buffers]
+                    if a4 == 0 then
+                        a4 = 1
+                    end
+                    if a4 >u 2 then
+                        a4 = 2
+                    end
+                    addr @t1, cli_bufs
+                    mem64[t1 + c * 8] = a4
+                    a5 := a2
+                    a5 *= a3
+                    if a5 == 0 then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    // Page-aligned map length = min(needed rounded up, 4 MiB)
+                    a5 *= a4
+                    a5 += 4095
+                    a5 >>= 12
+                    a5 <<= 12
+                    addr @t1, cli_vmo_len
+                    mem64[t1 + c * 8] = a5
+
+                    movi @a0, H_SLOT_SELF_SPACE
+                    a1 = 0
+                    addr @t1, cli_vmo_h
+                    a2 = mem64[t1 + c * 8]
+                    a3 = 0
+                    a4 := a5
+                    a5 = mm.VM_PROT_READ                    // strictly READ-ONLY mapping!
+                    invoke usys.u_sys_vm_map
+                    if r1 ~= err.OK then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    addr @t1, cli_vmo_va
+                    mem64[t1 + c * 8] = r0
+
+                    // Attach pixel surface to window via desk_set_pixels(ctx, win_idx, va, (pw<<32)|ph, stride, slot_off)
+                    addr @t0, cli_rx_buf
+                    a2 := r0                                // va
+                    a3:32 = mem32[t0 + wmsg.WinPixelsReq.width]
+                    a3 <<= 32
+                    t1:32 = mem32[t0 + wmsg.WinPixelsReq.height]
+                    a3 |= t1                                // wh
+                    a4:32 = mem32[t0 + wmsg.WinPixelsReq.stride_bytes]
+                    a5 = mem64[t0 + wmsg.WinPixelsReq.slot_stride]
+                    addr @t1, cli_win_idx
+                    a1 = mem64[t1 + c * 8]
+                    addr @a0, desk_ctx
+                    invoke desk.desk_set_pixels
+                    need_draw = 1
+                elseif a0 == wmsg.WIN_MSG_SHOW_PIXELS then
+                    if blen <u wmsg.WinShowPixelsReq.SIZE then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    a2:32 = mem32[t0 + wmsg.WinShowPixelsReq.slot]
+                    addr @t1, cli_bufs
+                    t1 = mem64[t1 + c * 8]
+                    if a2 >=u t1 then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    addr @t1, cli_win_idx
+                    a1 = mem64[t1 + c * 8]
+                    if a1 <u desk.MAX_WINS then
+                        addr @a0, desk_ctx
+                        invoke desk.desk_show_pixel_slot
+                        need_draw = 1
+                        a0 := chan
+                        a1 = wmsg.WIN_MSG_FRAME_SHOWN
+                        addr @t0, cli_rx_buf
+                        a2:32 = mem32[t0 + wmsg.WinMsgHeader.serial]
+                        a3 = 0
+                        invoke client_send_simple
+                        a0 := chan
+                        a1 = wmsg.WIN_MSG_PIXELS_FREE
+                        addr @t0, cli_rx_buf
+                        a2:32 = mem32[t0 + wmsg.WinMsgHeader.serial]
+                        a3:32 = mem32[t0 + wmsg.WinShowPixelsReq.slot]
+                        invoke client_send_simple
+                    end
+                elseif a0 == wmsg.WIN_MSG_CLOSE then
+                    a0 := c
+                    invoke client_disconnect
+                    goto .finish
+                end
+                goto .rx_loop
+
+            .finish:
+                if need_draw ~= 0 then
+                    invoke try_present_now
+                end
+            .done:
+            end
+            ret
+        end
+
+    // drain_sup_ctl() — accepts newly launched client ChannelEnd handles from PID 1 supervisor (Slot 7)!
+    align 4
+    drain_sup_ctl:
+        do
+            let c @ abi.s0, new_h @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                addr @t0, has_sup
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    goto .done
+                end
+            .loop:
+                addr @t0, cli_desc
+                addr @t1, cli_rx_buf
+                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
+                t1 = 64
+                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                addr @t1, cli_h_rx
+                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                t1 = 4
+                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                t1 = 0
+                mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
+                mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
+
+                a0 = sc.SYS_CHAN_RECV
+                movi @a1, H_FB_SUP
+                addr @a2, cli_desc
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                t0 := r0
+                t0 >>= 32
+                if t0 == 0 then
+                    goto .loop
+                end
+                addr @t0, cli_h_rx
+                new_h = mem64[t0]
+
+                // Find free client slot 0..MAX_CLIENTS-1
+                c = 0
+                while c <u MAX_CLIENTS do
+                    addr @t0, cli_in_use
+                    t1 = mem64[t0 + c * 8]
+                    if t1 == 0 then
+                        goto .got_slot
+                    end
+                    c += 1
+                end
+                // No free client slot -> close handle cleanly
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := new_h
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                goto .loop
+
+            .got_slot:
+                t1 = 1
+                addr @t0, cli_in_use
+                mem64[t0 + c * 8] = t1
+                addr @t0, cli_chan_h
+                mem64[t0 + c * 8] = new_h
+                movi @t1, 0xffffffff
+                addr @t0, cli_win_idx
+                mem64[t0 + c * 8] = t1
+                t1 = 0
+                addr @t0, cli_vmo_h
+                mem64[t0 + c * 8] = t1
+                addr @t0, cli_vmo_va
+                mem64[t0 + c * 8] = t1
+                addr @t0, cli_vmo_len
+                mem64[t0 + c * 8] = t1
+
+                // Bind client ChannelEnd to Port (KEY_CLIENT_BASE + c)
+                a0 = sc.SYS_PORT_BIND
+                addr @t0, port_h
+                a1 = mem64[t0]
+                a2 := new_h
+                a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
+                a4 := c
+                a4 += KEY_CLIENT_BASE
+                a5 = 0
+                invoke usys.u_syscall5
+
+                a0 := c
+                invoke drain_client
+                goto .loop
+            .done:
+            end
+            ret
+        end
+
     // flush_and_exit() — finishes any final in-flight frame cleanly and exits 0
     align 4
     flush_and_exit:
@@ -1329,6 +1933,11 @@ region text, exec, align=16
             movi @a0, H_FB_INPUT
             invoke probe_handle
             addr @t0, has_input
+            mem64[t0] = r0
+
+            movi @a0, H_FB_SUP
+            invoke probe_handle
+            addr @t0, has_sup
             mem64[t0] = r0
 
             // 2. Zero runtime flags
@@ -1432,6 +2041,19 @@ region text, exec, align=16
                 invoke usys.u_syscall5
             end
 
+            addr @t0, has_sup
+            t1 = mem64[t0]
+            if t1 ~= 0 then
+                a0 = sc.SYS_PORT_BIND
+                addr @t0, port_h
+                a1 = mem64[t0]
+                movi @a2, H_FB_SUP
+                a3 = ipc.SIG_READABLE
+                a4 = KEY_SUP
+                a5 = 0
+                invoke usys.u_syscall5
+            end
+
             // 6. Present initial Catalina desktop frame immediately!
             invoke try_present_now
 
@@ -1527,6 +2149,20 @@ region text, exec, align=16
                     end
                 elseif ev_key == KEY_INPUT then
                     invoke drain_input
+                elseif ev_key == KEY_SUP then
+                    invoke drain_sup_ctl
+                elseif ev_key >=u KEY_CLIENT_BASE then
+                    a0 := ev_key
+                    a0 -= KEY_CLIENT_BASE
+                    if a0 <u MAX_CLIENTS then
+                        t0 = mem64[ev_ptr + ipc.PortEvent.result0]
+                        t0 &= ipc.SIG_PEER_CLOSED
+                        if t0 ~= 0 then
+                            invoke client_disconnect
+                        else
+                            invoke drain_client
+                        end
+                    end
                 elseif ev_key == KEY_SERIAL then
                     invoke drain_serial
                 elseif ev_key == KEY_SHELL_IO then

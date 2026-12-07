@@ -89,11 +89,15 @@ str_verb_spawn_pfx: byte "start ", 0
 str_verb_spawn_clock: byte "start clock", 0
 str_verb_spawn_kahlua: byte "start lua", 0
 str_verb_spawn_bin: byte "start /apps/", 0
+str_verb_open_pfx:  byte "open ", 0
+str_verb_open_about: byte "open about", 0
+str_verb_open_bin:  byte "open /apps/", 0
 str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "network.gex", 0
 str_init_lua:   byte "startup.lua", 0
 str_clock_gex:  byte "clock.gex", 0
 str_kahlua_gex: byte "lua.gex", 0
+str_about_gex:  byte "about.gex", 0
 str_fbterm_gex: byte "screen.gex", 0
 msg_k_agent:    byte "[supervisor] AI helper ready (no file or screen access)\n", 0
 msg_k_netd:     byte "[supervisor] network ready (10.0.2.15)\n", 0
@@ -182,6 +186,7 @@ region bss, write, nobits, align=16
     k_gr_one:       reserve u8[st.HandleGrant.SIZE]
     k_chan_desc:    reserve u8[ipc.ChanMsgDesc.SIZE]
     k_h_rx:         reserve u64[8]
+    k_h_tx:         reserve u64[2]
     k_initrd_va:    reserve u64
     k_agent_img_h:  reserve u64
     k_netd_img_h:   reserve u64
@@ -203,6 +208,9 @@ region bss, write, nobits, align=16
     k_ent_vmo_h:    reserve u64
     k_rng_buf:      reserve u8[64]
     k_fbterm_img_h: reserve u64
+    k_about_img_h:  reserve u64
+    k_screen_ctl_h: reserve u64
+    k_open_hdr:     reserve u8[16]
     k_disp_dev_h:   reserve u64
     k_in_dev_h:     reserve u64
     k_fbterm_job_h: reserve u64
@@ -6111,6 +6119,248 @@ _start:
             ret
         end
 
+    // overseer_handle_open_gui(arg0=mlen) — launches graphical app with ONLY Slot 3 H_APP_WINDOW!
+    // Supports "open about" (initrd about.gex) or "open /apps/<name>.gex" (GFS disk).
+    align 4
+    overseer_handle_open_gui:
+        do
+            let in_mlen @ abi.arg0
+            let mlen @ abi.s0, cjob_h @ abi.s1, comp_h @ abi.s2, app_h @ abi.s3, cproc_h @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(img_h: u64, img_owned: u64), align 16
+                mlen = in_mlen
+                cjob_h = 0
+                comp_h = 0
+                app_h = 0
+                cproc_h = 0
+                t0 = 0
+                mem64[stack + frame.img_h] = t0
+                mem64[stack + frame.img_owned] = t0
+
+                // Require active screen.gex supervisor channel!
+                addr @t0, k_screen_ctl_h
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    goto .fail
+                end
+
+                // Resolve image: "open about" -> k_about_img_h, or "open /apps/<name>.gex" -> GFS disk
+                addr @a0, k_msg_buf
+                a1 := mlen
+                addr @a2, str_verb_open_about
+                invoke overseer_streq
+                if r0 ~= 0 then
+                    addr @t0, k_about_img_h
+                    t0 = mem64[t0]
+                    mem64[stack + frame.img_h] = t0
+                elseif mlen >=u 16 then
+                    if mlen <=u 38 then
+                        addr @a0, k_msg_buf
+                        a1 = 11
+                        addr @a2, str_verb_open_bin
+                        invoke overseer_streq
+                        if r0 ~= 0 then
+                            addr @a0, k_msg_buf
+                            a0 += 6                         // "apps/<name>.gex"
+                            a1 := mlen
+                            a1 -= 6
+                            invoke overseer_load_gfs_gex
+                            if r0 ~= 0 then
+                                mem64[stack + frame.img_h] = r0
+                                t0 = 1
+                                mem64[stack + frame.img_owned] = t0
+                            end
+                        end
+                    end
+                end
+                t0 = mem64[stack + frame.img_h]
+                if t0 == 0 then
+                    goto .fail
+                end
+
+                // Create fresh window ChannelEnd pair (comp_h -> screen.gex, app_h -> child Slot 3)
+                a0 = sc.SYS_CHAN_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 16
+                a3 = 0
+                addr @a4, k_h_tx
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                addr @t0, k_h_tx
+                comp_h = mem64[t0 + 0]
+                app_h  = mem64[t0 + 8]
+
+                // Create bounded 4 MiB child Job (16 handles max)
+                a0 = sc.SYS_JOB_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                cjob_h := r0
+                addr @t0, quota_buf
+                movi @t1, 4194304
+                mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
+                t1 = 100
+                mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
+                t1 = 16
+                mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
+                t1 = 0
+                mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
+                mem64[t0 + st.JobQuotaDesc.flags] = t1
+                a0 = sc.SYS_JOB_SET_QUOTA
+                a1 := cjob_h
+                addr @a2, quota_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+
+                // Single grant: ONLY Slot 3 (H_APP_WINDOW) = app_h (GRANT_MOVE)!
+                addr @t0, grants_buf
+                mem64[t0 + st.HandleGrant.src_handle] = app_h
+                t1 = 3
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                addr @t0, desc_buf
+                addr @t1, grants_buf
+                mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                t1 = 1
+                mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                t1 = 0
+                mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                movi @t1, 32768
+                mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+                t1 = 0
+                mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
+                mem64[t0 + st.ProcSpawnDesc.exception_port] = t1
+                mem64[t0 + st.ProcSpawnDesc.name_ptr] = t1
+                mem32[t0 + st.ProcSpawnDesc.name_len] = t1:32
+                mem32[t0 + st.ProcSpawnDesc.pad] = t1:32
+
+                a0 = sc.SYS_PROC_SPAWN
+                a1 := cjob_h
+                a2 = mem64[stack + frame.img_h]
+                addr @a3, desc_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                cproc_h := r0
+                app_h = 0                                   // moved into child
+
+                // Hand comp_h to screen.gex over k_screen_ctl_h (SUP_MSG_APP_STARTED = 202) via HandleGrant!
+                addr @t0, k_open_hdr
+                t1 = 202
+                mem16[t0 + 0] = t1
+                t1 = 0
+                mem16[t0 + 2] = t1
+                t1 = 16
+                mem32[t0 + 4] = t1:32
+                t1 = 0
+                mem64[t0 + 8] = t1
+                addr @t1, k_gr_one
+                mem64[t1 + st.HandleGrant.src_handle] = comp_h
+                a0 = 0
+                mem32[t1 + st.HandleGrant.dst_slot] = a0:32
+                movi @a0, typ.RIGHT_ALL
+                mem32[t1 + st.HandleGrant.rights_mask] = a0:32
+                a0 = st.GRANT_MOVE
+                mem32[t1 + st.HandleGrant.flags] = a0:32
+                a0 = 0
+                mem32[t1 + st.HandleGrant.pad] = a0:32
+                addr @a2, k_chan_desc
+                mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                a0 = 16
+                mem32[a2 + ipc.ChanMsgDesc.bytes_len] = a0:32
+                mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
+                a0 = 1
+                mem32[a2 + ipc.ChanMsgDesc.handles_len] = a0:32
+                a0 = 0
+                mem32[a2 + ipc.ChanMsgDesc.flags] = a0:32
+                mem32[a2 + ipc.ChanMsgDesc.pad] = a0:32
+                a0 = sc.SYS_CHAN_SEND
+                addr @t0, k_screen_ctl_h
+                a1 = mem64[t0]
+                a3 = 0
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                comp_h = 0                                  // moved to screen.gex
+
+                // Drop supervisor's temp handles (app continues running independently in its Job!)
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := cproc_h
+                invoke usys.u_syscall5
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := cjob_h
+                invoke usys.u_syscall5
+                t0 = mem64[stack + frame.img_owned]
+                if t0 ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 = mem64[stack + frame.img_h]
+                    invoke usys.u_syscall5
+                end
+                addr @a0, msg_k_ok
+                a1 = 0
+                a2 = 0
+                invoke overseer_send_reply
+                goto .done
+
+            .fail:
+                t0 = mem64[stack + frame.img_owned]
+                if t0 ~= 0 then
+                    a1 = mem64[stack + frame.img_h]
+                    if a1 ~= 0 then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        invoke usys.u_syscall5
+                    end
+                end
+                if comp_h ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := comp_h
+                    invoke usys.u_syscall5
+                end
+                if app_h ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := app_h
+                    invoke usys.u_syscall5
+                end
+                if cjob_h ~= 0 then
+                    a0 = sc.SYS_JOB_KILL
+                    a1 := cjob_h
+                    invoke usys.u_syscall5
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := cjob_h
+                    invoke usys.u_syscall5
+                end
+                if cproc_h ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := cproc_h
+                    invoke usys.u_syscall5
+                end
+                addr @a0, msg_k_err
+                a1 = 0
+                a2 = 0
+                invoke overseer_send_reply
+            .done:
+            end
+            ret
+        end
+
     align 4
     run_pid1_supervisor:
         do
@@ -6210,6 +6460,11 @@ _start:
                 addr @a0, str_fbterm_gex
                 invoke overseer_load_initrd_gex
                 addr @t0, k_fbterm_img_h
+                mem64[t0] = r0
+
+                addr @a0, str_about_gex
+                invoke overseer_load_initrd_gex
+                addr @t0, k_about_img_h
                 mem64[t0] = r0
 
                 // Open DEV_KIND_BLK ONCE with flags = 0 (non-exclusive; NEVER auto-format!)
@@ -6676,7 +6931,7 @@ _start:
                         mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
                         t1 = 100
                         mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
-                        t1 = 24
+                        t1 = 48
                         mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
                         t1 = 0
                         mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
@@ -6722,7 +6977,7 @@ _start:
                         t1 = 0
                         mem32[t0 + st.HandleGrant.pad] = t1:32
 
-                        // Optional Slot 6 = k_in_dev_h (DEV_KIND_INPUT, GRANT_DUP) for physical keyboard input!
+                        // Optional Slot 6 = k_in_dev_h (DEV_KIND_INPUT, GRANT_DUP) for physical keyboard+pointer input!
                         r_d = 3
                         addr @a0, k_in_dev_h
                         t1 = mem64[a0]
@@ -6736,7 +6991,38 @@ _start:
                             t1 = 0                          // GRANT_DUP
                             mem32[t0 + st.HandleGrant.flags] = t1:32
                             mem32[t0 + st.HandleGrant.pad] = t1:32
-                            r_d = 4
+                            r_d += 1
+                        end
+
+                        // Slot 7 (H_FB_SUP) = private supervisor->screen ChannelEnd for launching GUI apps!
+                        a0 = sc.SYS_CHAN_CREATE
+                        movi @a1, H_ROOT_JOB
+                        a2 = 16
+                        a3 = 0
+                        addr @a4, k_h_tx
+                        invoke usys.u_syscall5
+                        if r1 == err.OK then
+                            addr @a0, k_h_tx
+                            t1 = mem64[a0 + 0]
+                            addr @a1, k_screen_ctl_h
+                            mem64[a1] = t1
+                            t0 := r_d
+                            movi @t1, st.HandleGrant.SIZE
+                            t0 *= t1
+                            addr @t1, grants_buf
+                            t0 += t1
+                            addr @a0, k_h_tx
+                            t1 = mem64[a0 + 8]              // screen end -> Slot 7 (GRANT_MOVE)
+                            mem64[t0 + st.HandleGrant.src_handle] = t1
+                            t1 = 7
+                            mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                            movi @t1, typ.RIGHT_ALL
+                            mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                            t1 = st.GRANT_MOVE
+                            mem32[t0 + st.HandleGrant.flags] = t1:32
+                            t1 = 0
+                            mem32[t0 + st.HandleGrant.pad] = t1:32
+                            r_d += 1
                         end
 
                         addr @t0, desc_buf
@@ -7065,6 +7351,21 @@ _start:
                         a0 := r_e
                         a1 := r_b
                         invoke overseer_handle_spawn
+                        goto .drain_ctl
+                    end
+
+                    // 0b. Check for "open " (5-byte prefix) — graphical app launcher!
+                    r_c = 0
+                    if r_e >=u 6 then
+                        addr @a0, k_msg_buf
+                        a1 = 5
+                        addr @a2, str_verb_open_pfx
+                        invoke overseer_streq
+                        r_c := r0
+                    end
+                    if r_c ~= 0 then
+                        a0 := r_e
+                        invoke overseer_handle_open_gui
                         goto .drain_ctl
                     end
 
