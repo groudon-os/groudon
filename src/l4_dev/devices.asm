@@ -40,13 +40,26 @@ PCI_DEV_RNG_MODERN       = 0x1044
 PCI_DEV_GPU_MODERN       = 0x1050
 PCI_DEV_INPUT_MODERN     = 0x1052
 
-VIRTIO_INPUT_CFG_EV_BITS = 0x11
-EV_SYN                   = 0
-EV_KEY                   = 1
-SYN_DROPPED              = 3
-IN_RING_CAP              = 64
-IN_RING_MASK             = 63
-IN_READ_MAX              = 8
+VIRTIO_INPUT_CFG_EV_BITS  = 0x11
+VIRTIO_INPUT_CFG_ABS_INFO = 0x12
+EV_SYN                    = 0
+EV_KEY                    = 1
+EV_REL                    = 2
+EV_ABS                    = 3
+SYN_REPORT                = 0
+SYN_DROPPED               = 3
+REL_X                     = 0
+REL_Y                     = 1
+REL_WHEEL                 = 8
+ABS_X                     = 0
+ABS_Y                     = 1
+BTN_LEFT                  = 0x110
+BTN_RIGHT                 = 0x111
+BTN_MIDDLE                = 0x112
+IN_RING_CAP               = 64
+IN_RING_MASK              = 63
+IN_READ_MAX               = 8
+MAX_VIN_DEVS              = 4
 
 VIRTIO_CAP_COMMON_CFG    = 1
 VIRTIO_CAP_NOTIFY_CFG    = 2
@@ -211,6 +224,7 @@ region rodata
     str_dev_gpu:  byte "[DEV] Modern VirtIO-GPU online\n", 0
     str_dev_gop:  byte "[DEV] UEFI GOP Display online\n", 0
     str_dev_vin:  byte "[DEV] Modern VirtIO-Input keyboard online\n", 0
+    str_dev_vptr: byte "[DEV] Modern VirtIO-Input pointer online\n", 0
     str_dev_ps2:  byte "[DEV] PS/2 i8042 keyboard online\n", 0
     str_rparen:   byte ")\n", 0
 
@@ -244,7 +258,24 @@ region bss, nobits, align=64
     dev_net_idx:       reserve u32
     dev_disp_idx:      reserve u32
     dev_in_idx:        reserve u32
-    dev_vin_idx:       reserve u32          // VirtIO-Input keyboard backend DevRec idx (0 if none)
+    dev_vin_idx:       reserve u32          // first VirtIO-Input DevRec idx (compat)
+    dev_vin_cnt:       reserve u32          // count of active VirtIO-Input devices (0..MAX_VIN_DEVS)
+    dev_vin_devs:      reserve u32[MAX_VIN_DEVS] // DevRec indices for keyboard + tablet/mouse in any PCI order
+    vin_abs_min_x:     reserve u32[MAX_VIN_DEVS]
+    vin_abs_max_x:     reserve u32[MAX_VIN_DEVS]
+    vin_abs_min_y:     reserve u32[MAX_VIN_DEVS]
+    vin_abs_max_y:     reserve u32[MAX_VIN_DEVS]
+    in_lease_sidx:     reserve u32          // session idx holding active DEV_KIND_INPUT lease (0 if none)
+    ptr_dx:            reserve u32          // signed i32 accumulated relative X in current SYN_REPORT frame
+    ptr_dy:            reserve u32          // signed i32 accumulated relative Y in current SYN_REPORT frame
+    ptr_abs_x:         reserve u32          // latest scaled 0..32767 absolute X
+    ptr_abs_y:         reserve u32          // latest scaled 0..32767 absolute Y
+    ptr_has_abs:       reserve u32
+    ptr_has_rel:       reserve u32
+    ptr_wheel:         reserve u32          // signed i32 wheel delta in current SYN_REPORT frame
+    ptr_btn_cnt:       reserve u32          // queued button edges (0..4) before SYN_REPORT
+    ptr_btn_code:      reserve u8[4]
+    ptr_btn_down:      reserve u8[4]
     ps2_present:       reserve u32          // 1 if x86 i8042 PS/2 keyboard initialized
     ps2_e0:            reserve u32          // 1 if previous PS/2 byte was 0xE0
     ps2_e1_rem:        reserve u32          // remaining bytes to swallow in 0xE1 Pause sequence
@@ -812,13 +843,15 @@ end
                     goto .done
                 end
 
-                // For VirtIO-Input (0x1052), verify keyboard capability via EV_BITS(EV_KEY) bit 30 (KEY_A)!
+                // For VirtIO-Input (0x1052), classify by EV_BITS: 1=keyboard (KEY_A), 2=tablet (ABS_X), 3=mouse (REL_X)!
                 if dkind == devt.DEV_KIND_INPUT then
                     t1 = mem64[dr + DevRec.devcfg_va]
                     if t1 == 0 then
                         r0 = 0
                         goto .done
                     end
+                    a2 = 0                              // detected subtype: 1=kbd, 2=tablet, 3=mouse
+                    // Check EV_KEY bit 30 (KEY_A)
                     a0 := t1
                     a1 = VIRTIO_INPUT_CFG_EV_BITS
                     invoke mmio.mmio_write8
@@ -829,18 +862,64 @@ end
                     a0 = mem64[dr + DevRec.devcfg_va]
                     a0 += 2
                     invoke mmio.mmio_read8
-                    if r0 <u 4 then
+                    if r0 >=u 4 then
+                        a0 = mem64[dr + DevRec.devcfg_va]
+                        a0 += 11                        // bitmap byte 3 -> keys 24..31, bit 6 = KEY_A(30)
+                        invoke mmio.mmio_read8
+                        r0 &= (1 << 6)
+                        if r0 ~= 0 then
+                            a2 = 1
+                        end
+                    end
+                    // Else check EV_ABS bit 0 (ABS_X) -> tablet
+                    if a2 == 0 then
+                        a0 = mem64[dr + DevRec.devcfg_va]
+                        a1 = VIRTIO_INPUT_CFG_EV_BITS
+                        invoke mmio.mmio_write8
+                        a0 = mem64[dr + DevRec.devcfg_va]
+                        a0 += 1
+                        a1 = EV_ABS
+                        invoke mmio.mmio_write8
+                        a0 = mem64[dr + DevRec.devcfg_va]
+                        a0 += 2
+                        invoke mmio.mmio_read8
+                        if r0 >=u 1 then
+                            a0 = mem64[dr + DevRec.devcfg_va]
+                            a0 += 8                     // bitmap byte 0, bit 0 = ABS_X
+                            invoke mmio.mmio_read8
+                            r0 &= 1
+                            if r0 ~= 0 then
+                                a2 = 2
+                            end
+                        end
+                    end
+                    // Else check EV_REL bit 0 (REL_X) -> relative mouse
+                    if a2 == 0 then
+                        a0 = mem64[dr + DevRec.devcfg_va]
+                        a1 = VIRTIO_INPUT_CFG_EV_BITS
+                        invoke mmio.mmio_write8
+                        a0 = mem64[dr + DevRec.devcfg_va]
+                        a0 += 1
+                        a1 = EV_REL
+                        invoke mmio.mmio_write8
+                        a0 = mem64[dr + DevRec.devcfg_va]
+                        a0 += 2
+                        invoke mmio.mmio_read8
+                        if r0 >=u 1 then
+                            a0 = mem64[dr + DevRec.devcfg_va]
+                            a0 += 8                     // bitmap byte 0, bit 0 = REL_X
+                            invoke mmio.mmio_read8
+                            r0 &= 1
+                            if r0 ~= 0 then
+                                a2 = 3
+                            end
+                        end
+                    end
+                    if a2 == 0 then
                         r0 = 0
                         goto .done
                     end
-                    a0 = mem64[dr + DevRec.devcfg_va]
-                    a0 += 11                            // bitmap byte 3 -> keys 24..31, bit 6 = KEY_A(30)
-                    invoke mmio.mmio_read8
-                    r0 &= (1 << 6)
-                    if r0 == 0 then
-                        r0 = 0
-                        goto .done
-                    end
+                    mem32[dr + DevRec.aux2] = a2:32     // store subtype (1=kbd, 2=tablet, 3=mouse)
                 end
 
                 // Modern VirtIO 1.x Init Sequence:
@@ -1118,7 +1197,7 @@ end
                     addr @a0, str_dev_gpu
                     invoke serial.write_cstr
                 elseif dkind == devt.DEV_KIND_INPUT then
-                    // Kick Q0 so host device can start delivering keyboard events immediately!
+                    // Kick Q0 so host device can start delivering events immediately!
                     a0 = mem64[dr + DevRec.notify_va]
                     t0:32 = mem32[dr + DevRec.q0_notify]
                     a0 += t0
@@ -1130,7 +1209,92 @@ end
                         addr @a0, dev_vin_idx
                         mem32[a0] = didx:32
                     end
-                    addr @a0, str_dev_vin
+                    addr @a2, dev_vin_cnt
+                    t0:32 = mem32[a2]
+                    if t0 <u MAX_VIN_DEVS then
+                        addr @t1, dev_vin_devs
+                        mem32[t1 + t0 * 4] = didx:32
+                        // Default ABS axis range 0..32767; query ABS_INFO (0x12) for tablet subtype (aux2==2)
+                        a0 = 0
+                        addr @t1, vin_abs_min_x
+                        mem32[t1 + t0 * 4] = a0:32
+                        addr @t1, vin_abs_min_y
+                        mem32[t1 + t0 * 4] = a0:32
+                        movi @a0, 32767
+                        addr @t1, vin_abs_max_x
+                        mem32[t1 + t0 * 4] = a0:32
+                        addr @t1, vin_abs_max_y
+                        mem32[t1 + t0 * 4] = a0:32
+                        a1:32 = mem32[dr + DevRec.aux2]
+                        if a1:32 == 2 then
+                            // Query ABS_X (subsel=0)
+                            a0 = mem64[dr + DevRec.devcfg_va]
+                            a1 = VIRTIO_INPUT_CFG_ABS_INFO
+                            invoke mmio.mmio_write8
+                            a0 = mem64[dr + DevRec.devcfg_va]
+                            a0 += 1
+                            a1 = ABS_X
+                            invoke mmio.mmio_write8
+                            a0 = mem64[dr + DevRec.devcfg_va]
+                            a0 += 2
+                            invoke mmio.mmio_read8
+                            if r0 >=u 8 then
+                                a0 = mem64[dr + DevRec.devcfg_va]
+                                a0 += 8
+                                invoke mmio.mmio_read32
+                                a2 := r0
+                                a0 = mem64[dr + DevRec.devcfg_va]
+                                a0 += 12
+                                invoke mmio.mmio_read32
+                                if r0 >u a2 then
+                                    addr @t1, dev_vin_cnt
+                                    t0:32 = mem32[t1]
+                                    addr @t1, vin_abs_min_x
+                                    mem32[t1 + t0 * 4] = a2:32
+                                    addr @t1, vin_abs_max_x
+                                    mem32[t1 + t0 * 4] = r0:32
+                                end
+                            end
+                            // Query ABS_Y (subsel=1)
+                            a0 = mem64[dr + DevRec.devcfg_va]
+                            a1 = VIRTIO_INPUT_CFG_ABS_INFO
+                            invoke mmio.mmio_write8
+                            a0 = mem64[dr + DevRec.devcfg_va]
+                            a0 += 1
+                            a1 = ABS_Y
+                            invoke mmio.mmio_write8
+                            a0 = mem64[dr + DevRec.devcfg_va]
+                            a0 += 2
+                            invoke mmio.mmio_read8
+                            if r0 >=u 8 then
+                                a0 = mem64[dr + DevRec.devcfg_va]
+                                a0 += 8
+                                invoke mmio.mmio_read32
+                                a2 := r0
+                                a0 = mem64[dr + DevRec.devcfg_va]
+                                a0 += 12
+                                invoke mmio.mmio_read32
+                                if r0 >u a2 then
+                                    addr @t1, dev_vin_cnt
+                                    t0:32 = mem32[t1]
+                                    addr @t1, vin_abs_min_y
+                                    mem32[t1 + t0 * 4] = a2:32
+                                    addr @t1, vin_abs_max_y
+                                    mem32[t1 + t0 * 4] = r0:32
+                                end
+                            end
+                        end
+                        addr @a2, dev_vin_cnt
+                        t0:32 = mem32[a2]
+                        t0 += 1
+                        mem32[a2] = t0:32
+                    end
+                    a1:32 = mem32[dr + DevRec.aux2]
+                    if a1:32 == 1 then
+                        addr @a0, str_dev_vin
+                    else
+                        addr @a0, str_dev_vptr
+                    end
                     invoke serial.write_cstr
                 end
 
@@ -2133,6 +2297,11 @@ end
                                 mem32[rec + DevSession.in_use] = t0:32
                                 mem32[rec + DevSession.has_lease] = t0:32
                                 mem32[rec + DevSession.owner_proc] = t0:32
+                                addr @t1, in_lease_sidx
+                                a0:32 = mem32[t1]
+                                if a0:32 == i:32 then
+                                    mem32[t1] = t0:32
+                                end
                             end
                         end
                         i += 1
@@ -2157,42 +2326,49 @@ end
             ret
         end
 
-    // dev_poll_all(cpu) — matches lt.cb_dev_poll_fn (drains VirtIO-Net Q0 RX completions into Ports!)
+    // dev_poll_all_body(cpu) -> ret0=in_notify_sidx (0 if none)
     align 4
-    contract dev_poll_all
+    contract dev_poll_all_body
         inputs    cpu
-        outputs   none
+        outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 384
+        stack_max 352
         stack_net 0
     end
-    dev_poll_all:
+    dev_poll_all_body:
         do
             let dr @ abi.s0, qva @ abi.s1, saved @ abi.s2, uid @ abi.s3, ulen @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
-            // Fast exit only when NEITHER VirtIO-Net NOR VirtIO-Input NOR PS/2 keyboard is active!
-            addr @t0, dev_net_idx
-            a0:32 = mem32[t0]
-            addr @t0, dev_vin_idx
-            a1:32 = mem32[t0]
-            a0 |= a1
-            addr @t0, ps2_present
-            a1:32 = mem32[t0]
-            a0 |= a1
-            if a0 == 0 then
-                ret
-            end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ev: u8[64], pt_s: u64, drop_vmo: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ev: u8[64], pt_s: u64, drop_vmo: u64, in_sidx: u64), align 16
                 movi @t0, 0xffffffff
                 mem64[stack + frame.drop_vmo] = t0
+                t0 = 0
+                mem64[stack + frame.in_sidx] = t0
                 addr @a0, dev_lock
                 a1 = lt.LOCK_RANK_PROC
                 invoke lck.lock_take
                 saved := r0
 
-                // 1. Poll physical keyboard sources (VirtIO-Input + x86 PS/2 i8042)
+                // 1. Poll physical input sources (all VirtIO-Input devices + x86 PS/2 i8042)
                 invoke dev_poll_input_locked
+                addr @t0, in_lease_sidx
+                a0:32 = mem32[t0]
+                if a0:32 ~= 0 then
+                    addr @t0, in_ring_head
+                    t1:32 = mem32[t0]
+                    addr @t0, in_ring_tail
+                    a1:32 = mem32[t0]
+                    if t1:32 ~= a1:32 then
+                        mem64[stack + frame.in_sidx] = a0
+                    else
+                        addr @t0, in_ovf_pending
+                        t1:32 = mem32[t0]
+                        if t1:32 ~= 0 then
+                            mem64[stack + frame.in_sidx] = a0
+                        end
+                    end
+                end
 
                 // 2. Poll VirtIO-Net async RX queue if NIC is present
                 addr @t0, dev_net_idx
@@ -2343,6 +2519,43 @@ end
                 movi @t0, 0xffffffff
                 if a0 ~= t0 then
                     invoke core.core_vmo_ref_dec
+                end
+                r0 = mem64[stack + frame.in_sidx]
+            end
+            ret
+        end
+
+    // dev_poll_all(cpu) — matches lt.cb_dev_poll_fn (drains VirtIO-Input/PS2 + VirtIO-Net + wakes input Port!)
+    align 4
+    contract dev_poll_all
+        inputs    cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 384
+        stack_net 0
+    end
+    dev_poll_all:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0
+            // Fast exit only when NEITHER VirtIO-Net NOR VirtIO-Input NOR PS/2 keyboard is active!
+            addr @t0, dev_net_idx
+            a0:32 = mem32[t0]
+            addr @t0, dev_vin_cnt
+            a1:32 = mem32[t0]
+            a0 |= a1
+            addr @t0, ps2_present
+            a1:32 = mem32[t0]
+            a0 |= a1
+            if a0 == 0 then
+                ret
+            end
+            frame save abi.lr, align 16
+                invoke dev_poll_all_body
+                if r0 ~= 0 then
+                    a1 := r0
+                    a0 = typ.OBJ_DEVICE
+                    a2 = ipc.SIG_READABLE
+                    invoke core.core_ipc_notify_locked
                 end
             end
             ret
@@ -3399,6 +3612,11 @@ end
                     t1 = 1
                     mem32[t0 + DevSession.has_lease] = t1:32
                     mem64[t0 + DevSession.lease_epoch] = ep
+                    t1:32 = mem32[r0 + DevRec.kind]
+                    if t1:32 == devt.DEV_KIND_INPUT then
+                        addr @t1, in_lease_sidx
+                        mem32[t1] = sidx:32
+                    end
                 end
 
                 addr @a0, dev_lock
@@ -3460,6 +3678,12 @@ end
                     ep = mem64[t1 + DevRec.lease_epoch]
                     ep += 1
                     mem64[t1 + DevRec.lease_epoch] = ep
+                    a0:32 = mem32[t1 + DevRec.kind]
+                    if a0:32 == devt.DEV_KIND_INPUT then
+                        addr @a0, in_lease_sidx
+                        t0 = 0
+                        mem32[a0] = t0:32
+                    end
                     res = err.OK
                 end
 
@@ -9251,113 +9475,569 @@ end
             ret
         end
 
-    // dev_poll_input_locked() — drains VirtIO-Input Q0 + x86 PS/2 i8042 under dev_lock
+    // input_post_ptr_sync_locked() — flushes accumulated pointer frame on SYN_REPORT:
+    // 1) Coalesced IN_POINTER_MOVE (move before button so clicks land at post-move coordinates!)
+    // 2) IN_POINTER_BTN edges updating authoritative in_btn_mask
+    // 3) IN_POINTER_WHEEL (if any)
+    align 4
+    contract input_post_ptr_sync_locked
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 64
+        stack_net 0
+    end
+    input_post_ptr_sync_locked:
+        do
+            let i @ abi.s0, cnt @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                addr @t0, in_paused
+                t1:32 = mem32[t0]
+                if t1:32 ~= 0 then
+                    goto .clear
+                end
+
+                // 1. Pointer motion (absolute and/or relative) with in-place coalescing!
+                addr @t0, ptr_has_abs
+                a0:32 = mem32[t0]
+                addr @t0, ptr_has_rel
+                a1:32 = mem32[t0]
+                a0 |= a1
+                if a0 ~= 0 then
+                    addr @t0, in_ring_head
+                    a0:32 = mem32[t0]
+                    addr @t1, in_ring_tail
+                    a1:32 = mem32[t1]
+                    // Check if newest unread entry is already IN_POINTER_MOVE -> coalesce in-place!
+                    if a0:32 ~= a1:32 then
+                        a2 = a0
+                        a2 -= 1
+                        a2 &= IN_RING_MASK
+                        t0 = a2
+                        t1 = devt.InputEvent.SIZE
+                        t0 *= t1
+                        addr @t1, in_ring
+                        t0 += t1
+                        a3 = mem16[t0 + devt.InputEvent.kind]
+                        if a3 == devt.IN_POINTER_MOVE then
+                            addr @t1, ptr_dx
+                            a3:32 = mem32[t1]
+                            a2:32 = mem32[t0 + devt.InputEvent.a]
+                            a2:32 += a3:32
+                            mem32[t0 + devt.InputEvent.a] = a2:32
+                            addr @t1, ptr_dy
+                            a3:32 = mem32[t1]
+                            a2:32 = mem32[t0 + devt.InputEvent.b]
+                            a2:32 += a3:32
+                            mem32[t0 + devt.InputEvent.b] = a2:32
+                            addr @t1, ptr_has_abs
+                            a3:32 = mem32[t1]
+                            if a3:32 ~= 0 then
+                                addr @t1, ptr_abs_x
+                                a2:32 = mem32[t1]
+                                mem32[t0 + devt.InputEvent.c] = a2:32
+                                addr @t1, ptr_abs_y
+                                a2:32 = mem32[t1]
+                                mem32[t0 + devt.InputEvent.d] = a2:32
+                                a2 = mem16[t0 + devt.InputEvent.flags]
+                                a2 |= devt.PTR_F_ABS
+                                mem16[t0 + devt.InputEvent.flags] = a2
+                            end
+                            goto .do_btns
+                        end
+                    end
+
+                    // Otherwise enqueue new IN_POINTER_MOVE slot (reserve 1 slot for overflow sentinel!)
+                    a2 = a0
+                    a2 += 1
+                    a2 &= IN_RING_MASK
+                    a3 = a2
+                    a3 += 1
+                    a3 &= IN_RING_MASK
+                    if a2 == a1 then
+                        goto .ptr_ovf
+                    end
+                    if a3 == a1 then
+                    .ptr_ovf:
+                        addr @t0, in_dropped
+                        t1:32 = mem32[t0]
+                        t1:32 += 1
+                        mem32[t0] = t1:32
+                        addr @t0, in_ovf_pending
+                        t1 = 1
+                        mem32[t0] = t1:32
+                        addr @t0, in_paused
+                        mem32[t0] = t1:32
+                        invoke input_enqueue_ovf_locked
+                        goto .clear
+                    end
+
+                    t0 = a0
+                    t1 = devt.InputEvent.SIZE
+                    t0 *= t1
+                    addr @t1, in_ring
+                    t0 += t1
+                    a1 = 0
+                    mem64[t0 + devt.InputEvent.timestamp_ns] = a1
+                    addr @t1, in_seq
+                    a1 = mem64[t1]
+                    a1 += 1
+                    mem64[t1] = a1
+                    mem64[t0 + devt.InputEvent.seq] = a1
+                    a1 = devt.IN_POINTER_MOVE
+                    mem16[t0 + devt.InputEvent.kind] = a1
+                    addr @t1, ptr_has_abs
+                    a1:32 = mem32[t1]
+                    if a1:32 ~= 0 then
+                        a1 = devt.PTR_F_ABS
+                    else
+                        a1 = 0
+                    end
+                    mem16[t0 + devt.InputEvent.flags] = a1
+                    addr @t1, in_mods
+                    a1:32 = mem32[t1]
+                    mem32[t0 + devt.InputEvent.mods] = a1:32
+                    a1 = 3                                  // device_id 3 = pointer
+                    mem32[t0 + devt.InputEvent.device_id] = a1:32
+                    a1 = 0
+                    mem32[t0 + devt.InputEvent.code] = a1:32
+                    addr @t1, ptr_dx
+                    a1:32 = mem32[t1]
+                    mem32[t0 + devt.InputEvent.a] = a1:32
+                    addr @t1, ptr_dy
+                    a1:32 = mem32[t1]
+                    mem32[t0 + devt.InputEvent.b] = a1:32
+                    addr @t1, ptr_abs_x
+                    a1:32 = mem32[t1]
+                    mem32[t0 + devt.InputEvent.c] = a1:32
+                    addr @t1, ptr_abs_y
+                    a1:32 = mem32[t1]
+                    mem32[t0 + devt.InputEvent.d] = a1:32
+                    addr @t0, in_ring_head
+                    mem32[t0] = a2:32
+                end
+
+            .do_btns:
+                addr @t0, ptr_btn_cnt
+                cnt:32 = mem32[t0]
+                i = 0
+                while i <u cnt do
+                    addr @t0, ptr_btn_code
+                    a0 = mem8[t0 + i]                       // 1=left, 2=right, 3=middle
+                    addr @t0, ptr_btn_down
+                    a1 = mem8[t0 + i]                       // 1=down, 0=up
+                    // Update authoritative in_btn_mask
+                    if a0 >=u 1 then
+                        if a0 <=u 3 then
+                            a2 = 1
+                            a3 = a0
+                            a3 -= 1
+                            if a3 == 1 then
+                                a2 = 2
+                            elseif a3 == 2 then
+                                a2 = 4
+                            end
+                            addr @t0, in_btn_mask
+                            t1:32 = mem32[t0]
+                            if a1 ~= 0 then
+                                t1 |= a2
+                            else
+                                a2 = ~a2
+                                t1 &= a2
+                            end
+                            mem32[t0] = t1:32
+                        end
+                    end
+
+                    // Enqueue IN_POINTER_BTN
+                    addr @t0, in_ring_head
+                    a2:32 = mem32[t0]
+                    addr @t1, in_ring_tail
+                    a3:32 = mem32[t1]
+                    t0 = a2
+                    t0 += 1
+                    t0 &= IN_RING_MASK
+                    t1 = t0
+                    t1 += 1
+                    t1 &= IN_RING_MASK
+                    if t0 == a3 then
+                        goto .btn_ovf
+                    end
+                    if t1 == a3 then
+                    .btn_ovf:
+                        addr @t0, in_dropped
+                        t1:32 = mem32[t0]
+                        t1:32 += 1
+                        mem32[t0] = t1:32
+                        addr @t0, in_ovf_pending
+                        t1 = 1
+                        mem32[t0] = t1:32
+                        addr @t0, in_paused
+                        mem32[t0] = t1:32
+                        invoke input_enqueue_ovf_locked
+                        goto .clear
+                    end
+
+                    // Save next_head in a3
+                    a3 := t0
+                    t0 = a2
+                    t1 = devt.InputEvent.SIZE
+                    t0 *= t1
+                    addr @t1, in_ring
+                    t0 += t1
+                    a2 = 0
+                    mem64[t0 + devt.InputEvent.timestamp_ns] = a2
+                    addr @t1, in_seq
+                    a2 = mem64[t1]
+                    a2 += 1
+                    mem64[t1] = a2
+                    mem64[t0 + devt.InputEvent.seq] = a2
+                    a2 = devt.IN_POINTER_BTN
+                    mem16[t0 + devt.InputEvent.kind] = a2
+                    if a1 ~= 0 then
+                        a2 = devt.KEY_DOWN
+                    else
+                        a2 = devt.KEY_UP
+                    end
+                    mem16[t0 + devt.InputEvent.flags] = a2
+                    addr @t1, in_mods
+                    a2:32 = mem32[t1]
+                    mem32[t0 + devt.InputEvent.mods] = a2:32
+                    a2 = 3
+                    mem32[t0 + devt.InputEvent.device_id] = a2:32
+                    mem32[t0 + devt.InputEvent.code] = a0:32
+                    addr @t1, ptr_abs_x
+                    a2:32 = mem32[t1]
+                    mem32[t0 + devt.InputEvent.a] = a2:32
+                    addr @t1, ptr_abs_y
+                    a2:32 = mem32[t1]
+                    mem32[t0 + devt.InputEvent.b] = a2:32
+                    addr @t1, in_btn_mask
+                    a2:32 = mem32[t1]
+                    mem32[t0 + devt.InputEvent.c] = a2:32
+                    a2 = 0
+                    mem32[t0 + devt.InputEvent.d] = a2:32
+                    addr @t0, in_ring_head
+                    mem32[t0] = a3:32
+                    i += 1
+                end
+
+                // 3. Wheel delta (if any)
+                addr @t0, ptr_wheel
+                a0:32 = mem32[t0]
+                if a0:32 ~= 0 then
+                    addr @t0, in_ring_head
+                    a2:32 = mem32[t0]
+                    addr @t1, in_ring_tail
+                    a3:32 = mem32[t1]
+                    t0 = a2
+                    t0 += 1
+                    t0 &= IN_RING_MASK
+                    t1 = t0
+                    t1 += 1
+                    t1 &= IN_RING_MASK
+                    if t0 ~= a3 then
+                        if t1 ~= a3 then
+                            a3 := t0
+                            t0 = a2
+                            t1 = devt.InputEvent.SIZE
+                            t0 *= t1
+                            addr @t1, in_ring
+                            t0 += t1
+                            a2 = 0
+                            mem64[t0 + devt.InputEvent.timestamp_ns] = a2
+                            addr @t1, in_seq
+                            a2 = mem64[t1]
+                            a2 += 1
+                            mem64[t1] = a2
+                            mem64[t0 + devt.InputEvent.seq] = a2
+                            a2 = devt.IN_POINTER_WHEEL
+                            mem16[t0 + devt.InputEvent.kind] = a2
+                            a2 = 0
+                            mem16[t0 + devt.InputEvent.flags] = a2
+                            addr @t1, in_mods
+                            a2:32 = mem32[t1]
+                            mem32[t0 + devt.InputEvent.mods] = a2:32
+                            a2 = 3
+                            mem32[t0 + devt.InputEvent.device_id] = a2:32
+                            a2 = 0
+                            mem32[t0 + devt.InputEvent.code] = a2:32
+                            mem32[t0 + devt.InputEvent.a] = a2:32
+                            a1 = 0
+                            a1:32 -= a0:32
+                            t1 = 120
+                            a1:32 *= t1:32
+                            mem32[t0 + devt.InputEvent.b] = a1:32
+                            mem32[t0 + devt.InputEvent.c] = a2:32
+                            mem32[t0 + devt.InputEvent.d] = a2:32
+                            addr @t0, in_ring_head
+                            mem32[t0] = a3:32
+                        end
+                    end
+                end
+
+            .clear:
+                t0 = 0
+                addr @t1, ptr_dx
+                mem32[t1] = t0:32
+                addr @t1, ptr_dy
+                mem32[t1] = t0:32
+                addr @t1, ptr_has_abs
+                mem32[t1] = t0:32
+                addr @t1, ptr_has_rel
+                mem32[t1] = t0:32
+                addr @t1, ptr_wheel
+                mem32[t1] = t0:32
+                addr @t1, ptr_btn_cnt
+                mem32[t1] = t0:32
+            end
+            ret
+        end
+
+    // dev_poll_input_locked() — drains ALL probed VirtIO-Input devices (kbd + tablet/mouse) + x86 PS/2 i8042 under dev_lock
     align 4
     contract dev_poll_input_locked
         inputs    none
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 128
+        stack_max 160
         stack_net 0
     end
     dev_poll_input_locked:
         do
-            let dr @ abi.s0, qva @ abi.s1, cnt @ abi.s2, aidx @ abi.s3
+            let dr @ abi.s0, qva @ abi.s1, cnt @ abi.s2, aidx @ abi.s3, vslot @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
-                // 1. Drain Modern VirtIO-Input keyboard Q0 (bounded to 64 events per poll)
-                addr @t0, dev_vin_idx
-                dr:32 = mem32[t0]
-                if dr:32 ~= 0 then
-                    movi @t1, DevRec.SIZE
-                    dr *= t1
-                    addr @t1, devs_pool
-                    dr += t1
-                    qva = mem64[dr + DevRec.q0_va]
-                    aidx:32 = mem32[dr + DevRec.q0_avail_idx]
-                    cnt = 0
-                    while cnt <u VIRTQ_SIZE do
-                        if_arch aarch64
-                            dmb oshld
-                        elseif_arch x86
-                            lfence
-                        end
-                        t0 = qva
-                        t0 += VIRTQ_USED_IDX_OFF
-                        t1 = mem16[t0]
-                        a0:32 = mem32[dr + DevRec.q0_last_used]
-                        if t1 == a0 then
-                            break
-                        end
-                        a1 = a0
-                        a1 &= (VIRTQ_SIZE - 1)
-                        a1 <<= 3
-                        t0 = qva
-                        t0 += VIRTQ_USED_RING_OFF
-                        a2:32 = mem32[t0 + a1]          // uid
-                        a1 += 4
-                        a3:32 = mem32[t0 + a1]          // ulen
-                        a0 += 1
-                        a0 &= 0xffff
-                        mem32[dr + DevRec.q0_last_used] = a0:32
-
-                        if a2 <u VIRTQ_SIZE then
-                            if a3 >=u 8 then
-                                t0 = a2
-                                t0 <<= 3
-                                t1 = mem64[dr + DevRec.scratch_va]
-                                t0 += t1                // &virtio_input_event { type: u16, code: u16, value: u32 }
-                                a0 = mem16[t0 + 0]      // type
-                                a1 = mem16[t0 + 2]      // code
-                                a3:32 = mem32[t0 + 4]   // value
-                                // Re-post descriptor a2 into avail.ring BEFORE invoking helper (which clobbers a2!)
-                                t0 = aidx
-                                t0 &= (VIRTQ_SIZE - 1)
-                                t0 <<= 1
-                                t0 += VIRTQ_AVAIL_RING_OFF
-                                mem16[qva + t0] = a2
-                                aidx += 1
-                                aidx &= 0xffff
-                                if a0 == EV_KEY then
-                                    if a1 <u 128 then
-                                        a0 = 0          // src 0 = VirtIO-Input
-                                        a2 := a3
-                                        invoke input_post_evdev_locked
-                                    end
-                                elseif a0 == EV_SYN then
-                                    if a1 == SYN_DROPPED then
-                                        a0 = 0
-                                        a1 = 1
-                                        invoke input_inject_sat_locked
-                                    end
-                                end
-                            else
-                                t0 = aidx
-                                t0 &= (VIRTQ_SIZE - 1)
-                                t0 <<= 1
-                                t0 += VIRTQ_AVAIL_RING_OFF
-                                mem16[qva + t0] = a2
-                                aidx += 1
-                                aidx &= 0xffff
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                // 1. Drain ALL probed Modern VirtIO-Input devices (keyboard, tablet, mouse in any order!)
+                vslot = 0
+                while vslot <u MAX_VIN_DEVS do
+                    addr @t0, dev_vin_cnt
+                    t1:32 = mem32[t0]
+                    if vslot >=u t1 then
+                        break
+                    end
+                    addr @t0, dev_vin_devs
+                    dr:32 = mem32[t0 + vslot * 4]
+                    if dr:32 ~= 0 then
+                        movi @t1, DevRec.SIZE
+                        dr *= t1
+                        addr @t1, devs_pool
+                        dr += t1
+                        qva = mem64[dr + DevRec.q0_va]
+                        aidx:32 = mem32[dr + DevRec.q0_avail_idx]
+                        cnt = 0
+                        while cnt <u VIRTQ_SIZE do
+                            if_arch aarch64
+                                dmb oshld
+                            elseif_arch x86
+                                lfence
                             end
+                            t0 = qva
+                            t0 += VIRTQ_USED_IDX_OFF
+                            t1 = mem16[t0]
+                            a0:32 = mem32[dr + DevRec.q0_last_used]
+                            if t1 == a0 then
+                                break
+                            end
+                            a1 = a0
+                            a1 &= (VIRTQ_SIZE - 1)
+                            a1 <<= 3
+                            t0 = qva
+                            t0 += VIRTQ_USED_RING_OFF
+                            a2:32 = mem32[t0 + a1]          // uid
+                            a1 += 4
+                            a3:32 = mem32[t0 + a1]          // ulen
+                            a0 += 1
+                            a0 &= 0xffff
+                            mem32[dr + DevRec.q0_last_used] = a0:32
+
+                            if a2 <u VIRTQ_SIZE then
+                                if a3 >=u 8 then
+                                    t0 = a2
+                                    t0 <<= 3
+                                    t1 = mem64[dr + DevRec.scratch_va]
+                                    t0 += t1                // &virtio_input_event { type: u16, code: u16, value: u32 }
+                                    a0 = mem16[t0 + 0]      // type
+                                    a1 = mem16[t0 + 2]      // code
+                                    a3:32 = mem32[t0 + 4]   // value
+                                    // Re-post descriptor a2 into avail.ring BEFORE invoking helper!
+                                    t0 = aidx
+                                    t0 &= (VIRTQ_SIZE - 1)
+                                    t0 <<= 1
+                                    t0 += VIRTQ_AVAIL_RING_OFF
+                                    mem16[qva + t0] = a2
+                                    aidx += 1
+                                    aidx &= 0xffff
+                                    if a0 == EV_KEY then
+                                        if a1 <u 128 then
+                                            a0 = 0          // src 0 = VirtIO-Input keyboard
+                                            a2 := a3
+                                            invoke input_post_evdev_locked
+                                        elseif a1 >=u BTN_LEFT then
+                                            if a1 <=u BTN_MIDDLE then
+                                                addr @t0, ptr_btn_cnt
+                                                t1:32 = mem32[t0]
+                                                if t1 <u 4 then
+                                                    a1 -= BTN_LEFT
+                                                    a1 += 1         // 1=left, 2=right, 3=middle
+                                                    addr @a2, ptr_btn_code
+                                                    mem8[a2 + t1] = a1
+                                                    if a3:32 ~= 0 then
+                                                        a3 = 1
+                                                    else
+                                                        a3 = 0
+                                                    end
+                                                    addr @a2, ptr_btn_down
+                                                    mem8[a2 + t1] = a3
+                                                    t1 += 1
+                                                    mem32[t0] = t1:32
+                                                end
+                                            end
+                                        end
+                                    elseif a0 == EV_REL then
+                                        if a1 == REL_X then
+                                            addr @t0, ptr_dx
+                                            t1:32 = mem32[t0]
+                                            t1:32 += a3:32
+                                            mem32[t0] = t1:32
+                                            addr @t0, ptr_has_rel
+                                            t1 = 1
+                                            mem32[t0] = t1:32
+                                        elseif a1 == REL_Y then
+                                            addr @t0, ptr_dy
+                                            t1:32 = mem32[t0]
+                                            t1:32 += a3:32
+                                            mem32[t0] = t1:32
+                                            addr @t0, ptr_has_rel
+                                            t1 = 1
+                                            mem32[t0] = t1:32
+                                        elseif a1 == REL_WHEEL then
+                                            addr @t0, ptr_wheel
+                                            t1:32 = mem32[t0]
+                                            t1:32 += a3:32
+                                            mem32[t0] = t1:32
+                                        end
+                                    elseif a0 == EV_ABS then
+                                        if a1 == ABS_X then
+                                            // Clamp/scale ABS_X into 0..32767 using probed range
+                                            addr @t0, vin_abs_min_x
+                                            a0:32 = mem32[t0 + vslot * 4]
+                                            addr @t0, vin_abs_max_x
+                                            a2:32 = mem32[t0 + vslot * 4]
+                                            if a3 <u a0 then
+                                                a3 := a0
+                                            end
+                                            if a3 >u a2 then
+                                                a3 := a2
+                                            end
+                                            a3 -= a0
+                                            a2 -= a0
+                                            if a2 ~= 0 then
+                                                movi @t0, 32767
+                                                if a2 ~= t0 then
+                                                    a3 *= t0
+                                                    if_arch x86
+                                                        mov @t1, @a2
+                                                        mov rax, @a3
+                                                        xor edx, edx
+                                                        div @t1
+                                                        mov @a3, rax
+                                                    elseif_arch aarch64
+                                                        udiv @a3, @a3, @a2
+                                                    end
+                                                end
+                                            end
+                                            addr @t0, ptr_abs_x
+                                            mem32[t0] = a3:32
+                                            addr @t0, ptr_has_abs
+                                            t1 = 1
+                                            mem32[t0] = t1:32
+                                        elseif a1 == ABS_Y then
+                                            addr @t0, vin_abs_min_y
+                                            a0:32 = mem32[t0 + vslot * 4]
+                                            addr @t0, vin_abs_max_y
+                                            a2:32 = mem32[t0 + vslot * 4]
+                                            if a3 <u a0 then
+                                                a3 := a0
+                                            end
+                                            if a3 >u a2 then
+                                                a3 := a2
+                                            end
+                                            a3 -= a0
+                                            a2 -= a0
+                                            if a2 ~= 0 then
+                                                movi @t0, 32767
+                                                if a2 ~= t0 then
+                                                    a3 *= t0
+                                                    if_arch x86
+                                                        mov @t1, @a2
+                                                        mov rax, @a3
+                                                        xor edx, edx
+                                                        div @t1
+                                                        mov @a3, rax
+                                                    elseif_arch aarch64
+                                                        udiv @a3, @a3, @a2
+                                                    end
+                                                end
+                                            end
+                                            addr @t0, ptr_abs_y
+                                            mem32[t0] = a3:32
+                                            addr @t0, ptr_has_abs
+                                            t1 = 1
+                                            mem32[t0] = t1:32
+                                        end
+                                    elseif a0 == EV_SYN then
+                                        if a1 == SYN_REPORT then
+                                            invoke input_post_ptr_sync_locked
+                                        elseif a1 == SYN_DROPPED then
+                                            t0 = 0
+                                            addr @t1, ptr_dx
+                                            mem32[t1] = t0:32
+                                            addr @t1, ptr_dy
+                                            mem32[t1] = t0:32
+                                            addr @t1, ptr_has_abs
+                                            mem32[t1] = t0:32
+                                            addr @t1, ptr_has_rel
+                                            mem32[t1] = t0:32
+                                            addr @t1, ptr_wheel
+                                            mem32[t1] = t0:32
+                                            addr @t1, ptr_btn_cnt
+                                            mem32[t1] = t0:32
+                                            a0 = 0
+                                            a1 = 1
+                                            invoke input_inject_sat_locked
+                                        end
+                                    end
+                                else
+                                    t0 = aidx
+                                    t0 &= (VIRTQ_SIZE - 1)
+                                    t0 <<= 1
+                                    t0 += VIRTQ_AVAIL_RING_OFF
+                                    mem16[qva + t0] = a2
+                                    aidx += 1
+                                    aidx &= 0xffff
+                                end
+                            end
+                            cnt += 1
                         end
-                        cnt += 1
-                    end
-                    if cnt ~= 0 then
-                        if_arch aarch64
-                            dsb oshst
-                        elseif_arch x86
-                            sfence
+                        if cnt ~= 0 then
+                            if_arch aarch64
+                                dsb oshst
+                            elseif_arch x86
+                                sfence
+                            end
+                            mem16[qva + VIRTQ_AVAIL_IDX_OFF] = aidx
+                            mem32[dr + DevRec.q0_avail_idx] = aidx:32
+                            a0 = mem64[dr + DevRec.notify_va]
+                            t0:32 = mem32[dr + DevRec.q0_notify]
+                            a0 += t0
+                            a1 = 0
+                            invoke mmio.mmio_write16
                         end
-                        mem16[qva + VIRTQ_AVAIL_IDX_OFF] = aidx
-                        mem32[dr + DevRec.q0_avail_idx] = aidx:32
-                        a0 = mem64[dr + DevRec.notify_va]
-                        t0:32 = mem32[dr + DevRec.q0_notify]
-                        a0 += t0
-                        a1 = 0
-                        invoke mmio.mmio_write16
                     end
+                    vslot += 1
                 end
 
                 // 2. Drain x86 PS/2 i8042 keyboard FIFO (bounded to 32 bytes per poll; no-op on aarch64!)

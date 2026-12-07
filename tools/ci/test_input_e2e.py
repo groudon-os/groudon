@@ -98,6 +98,17 @@ class QmpClient:
     def screendump(self, out_ppm: str) -> None:
         self.cmd("screendump", {"filename": out_ppm})
 
+    def pointer_abs(self, ax: int, ay: int) -> None:
+        self.cmd("input-send-event", {"events": [
+            {"type": "abs", "data": {"axis": "x", "value": ax}},
+            {"type": "abs", "data": {"axis": "y", "value": ay}},
+        ]})
+
+    def pointer_btn(self, btn: str, down: bool) -> None:
+        self.cmd("input-send-event", {"events": [
+            {"type": "btn", "data": {"button": btn, "down": down}},
+        ]})
+
     def close(self) -> None:
         try:
             self.f.close()
@@ -120,6 +131,7 @@ def run_virtio_kbd_matrix() -> str:
             "-kernel", "build/groudon-pvh.elf",
             "-initrd", "build/initrd-x64.img",
             "-device", "virtio-gpu-pci,disable-legacy=on",
+            "-device", "virtio-tablet-pci,disable-legacy=on",
             "-device", "virtio-keyboard-pci,disable-legacy=on",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-qmp", f"unix:{qmp_sock},server=on,wait=off",
@@ -138,6 +150,8 @@ def run_virtio_kbd_matrix() -> str:
                 raise RuntimeError("VirtIO-Kbd: did not reach groudon> prompt")
             if "[DEV] Modern VirtIO-Input keyboard online" not in out:
                 raise RuntimeError("VirtIO-Kbd: missing Modern VirtIO-Input online log")
+            if "[DEV] Modern VirtIO-Input pointer online" not in out:
+                raise RuntimeError("VirtIO-Kbd: missing Modern VirtIO-Input pointer online log")
             if "[DEV] PS/2 i8042 keyboard online" in out:
                 raise RuntimeError("VirtIO-Kbd: PS/2 unexpectedly reported online with i8042=off")
             if "[screen] keyboard ready" not in out:
@@ -161,9 +175,35 @@ def run_virtio_kbd_matrix() -> str:
             if not ok:
                 raise RuntimeError('VirtIO-Kbd: lua print("HI!") output not observed')
 
+            # 2b. Burst 100 absolute pointer moves (tests in-place coalescing, zero overflow!) to center (16384,16384) -> (320,240)
+            for step in range(100):
+                qmp.pointer_abs(8000 + step * 80, 8000 + step * 80)
+            qmp.pointer_abs(16384, 16384)
+            pos = len(out)
+            qmp.pointer_btn("left", True)
+            qmp.pointer_btn("left", False)
+            ok, out = read_since(fd, pos, "[screen] click", out, timeout=5.0)
+            if not ok:
+                raise RuntimeError("VirtIO-Kbd+Ptr: left click not observed")
+
             time.sleep(0.25)
             qmp.screendump(ppm_path)
             screen_summary = verify_screen("VirtIO-Kbd+GPU", ppm_path)
+            # Verify software arrow cursor tip at (320, 240): white outline at (320,240), black fill at (321,242)!
+            with open(ppm_path, "rb") as pf:
+                hdr = b""
+                while len(hdr.split()) < 4:
+                    hdr += pf.readline()
+                parts = hdr.split()
+                pw, ph = int(parts[1]), int(parts[2])
+                pix = pf.read(pw * ph * 3)
+            def get_rgb(x: int, y: int) -> tuple[int, int, int]:
+                o = (y * pw + x) * 3
+                return (pix[o], pix[o + 1], pix[o + 2])
+            if get_rgb(320, 240) != (255, 255, 255) or get_rgb(321, 242) != (0, 0, 0):
+                raise RuntimeError(
+                    f"VirtIO-Kbd+Ptr: cursor pixels wrong at (320,240)={get_rgb(320,240)}, (321,242)={get_rgb(321,242)}"
+                )
 
             # 3. Type `halt\n` purely over VirtIO-Keyboard
             qmp.type_text("power off\n")

@@ -95,6 +95,30 @@ region rodata, alloc, align=8
         byte "Type 'help' for commands or 'power off' to shut down.\n\n", 0
     str_kbd_online:
         byte "[screen] keyboard ready\n", 0
+    str_ptr_click:
+        byte "[screen] click\n", 0
+
+    // Classic macOS 12x19 arrow cursor sprite (0=transparent, 1=white outline, 2=black fill)
+    ptr_sprite_ro:
+        byte 1,0,0,0,0,0,0,0,0,0,0,0
+        byte 1,1,0,0,0,0,0,0,0,0,0,0
+        byte 1,2,1,0,0,0,0,0,0,0,0,0
+        byte 1,2,2,1,0,0,0,0,0,0,0,0
+        byte 1,2,2,2,1,0,0,0,0,0,0,0
+        byte 1,2,2,2,2,1,0,0,0,0,0,0
+        byte 1,2,2,2,2,2,1,0,0,0,0,0
+        byte 1,2,2,2,2,2,2,1,0,0,0,0
+        byte 1,2,2,2,2,2,2,2,1,0,0,0
+        byte 1,2,2,2,2,2,2,2,2,1,0,0
+        byte 1,2,2,2,2,2,2,2,2,2,1,0
+        byte 1,2,2,2,2,2,1,1,1,1,1,1
+        byte 1,2,2,1,2,2,1,0,0,0,0,0
+        byte 1,2,1,0,1,2,2,1,0,0,0,0
+        byte 1,1,0,0,1,2,2,1,0,0,0,0
+        byte 1,0,0,0,0,1,2,2,1,0,0,0
+        byte 0,0,0,0,0,1,2,2,1,0,0,0
+        byte 0,0,0,0,0,0,1,1,0,0,0,0
+        byte 0,0,0,0,0,0,0,0,0,0,0,0
 
     // USB HID Keyboard Usage Page 0x07 (0x1E..0x38, 27 entries) -> unshifted / shifted ASCII
     // 1E..27: 1..9,0 | 28..2C: Enter/Esc/BS/Tab/Spc (handled explicitly) | 2D..38: -=[]\ ;'`,./
@@ -163,6 +187,15 @@ region bss, write, nobits, align=16
     term_cells:   reserve u8[TERM_CELLS]
     term_attr:    reserve u8[TERM_CELLS]
     row_dirty:    reserve u8[TERM_ROWS]
+
+    // Software pointer cursor state (save-under 12x19)
+    ptr_vis:      reserve u64
+    ptr_saved:    reserve u64
+    ptr_x:        reserve u64
+    ptr_y:        reserve u64
+    ptr_old_x:    reserve u64
+    ptr_old_y:    reserve u64
+    ptr_save_px:  reserve u32[12 * 19]
 end
 
 region text, exec, align=16
@@ -498,6 +531,167 @@ region text, exec, align=16
             ret
         end
 
+    // add_damage_rect(arg0=x, arg1=y, arg2=w, arg3=h) — appends clipped rect to dmg_rects (if room < 16)
+    align 4
+    add_damage_rect:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let t0 @ abi.t0, t1 @ abi.t1
+            addr @t0, dmg_cnt
+            t1 = mem64[t0]
+            if t1 >=u 16 then
+                ret
+            end
+            t1 <<= 4
+            addr @t0, dmg_rects
+            t0 += t1
+            mem32[t0 + devt.RectU32.x] = a0:32
+            mem32[t0 + devt.RectU32.y] = a1:32
+            mem32[t0 + devt.RectU32.w] = a2:32
+            mem32[t0 + devt.RectU32.h] = a3:32
+            addr @t0, dmg_cnt
+            t1 = mem64[t0]
+            t1 += 1
+            mem64[t0] = t1
+            ret
+        end
+
+    // cursor_restore() — restores save-under pixels at (ptr_old_x, ptr_old_y) and marks 12x19 damaged
+    align 4
+    cursor_restore:
+        do
+            let px @ abi.s0, py @ abi.s1, row @ abi.s2, col @ abi.s3, fb @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                addr @t0, ptr_saved
+                t1 = mem64[t0]
+                if t1 == 0 then
+                    goto .done
+                end
+                t1 = 0
+                mem64[t0] = t1
+                addr @t0, fb_va
+                fb = mem64[t0]
+                if fb == 0 then
+                    goto .done
+                end
+                addr @t0, ptr_old_x
+                px = mem64[t0]
+                addr @t0, ptr_old_y
+                py = mem64[t0]
+                row = 0
+                while row <u 19 do
+                    a0 = py
+                    a0 += row
+                    if a0 >=u FB_H then
+                        break
+                    end
+                    movi @t0, FB_STRIDE
+                    a0 *= t0
+                    a0 += fb
+                    col = 0
+                    while col <u 12 do
+                        a1 = px
+                        a1 += col
+                        if a1 >=u FB_W then
+                            break
+                        end
+                        a2 = row
+                        t0 = 12
+                        a2 *= t0
+                        a2 += col
+                        addr @t0, ptr_save_px
+                        t1:32 = mem32[t0 + a2 * 4]
+                        mem32[a0 + a1 * 4] = t1:32
+                        col += 1
+                    end
+                    row += 1
+                end
+                a0 := px
+                a1 := py
+                a2 = 12
+                a3 = 19
+                invoke add_damage_rect
+            .done:
+            end
+            ret
+        end
+
+    // cursor_paint() — saves pixels under (ptr_x, ptr_y), draws 12x19 arrow sprite, marks 12x19 damaged
+    align 4
+    cursor_paint:
+        do
+            let px @ abi.s0, py @ abi.s1, row @ abi.s2, col @ abi.s3, fb @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                addr @t0, ptr_vis
+                t1 = mem64[t0]
+                if t1 == 0 then
+                    goto .done
+                end
+                addr @t0, fb_va
+                fb = mem64[t0]
+                if fb == 0 then
+                    goto .done
+                end
+                addr @t0, ptr_x
+                px = mem64[t0]
+                addr @t0, ptr_y
+                py = mem64[t0]
+                addr @t0, ptr_old_x
+                mem64[t0] = px
+                addr @t0, ptr_old_y
+                mem64[t0] = py
+                addr @t0, ptr_saved
+                t1 = 1
+                mem64[t0] = t1
+                row = 0
+                while row <u 19 do
+                    a0 = py
+                    a0 += row
+                    if a0 >=u FB_H then
+                        break
+                    end
+                    movi @t0, FB_STRIDE
+                    a0 *= t0
+                    a0 += fb
+                    col = 0
+                    while col <u 12 do
+                        a1 = px
+                        a1 += col
+                        if a1 >=u FB_W then
+                            break
+                        end
+                        a2 = row
+                        t0 = 12
+                        a2 *= t0
+                        a2 += col
+                        t1:32 = mem32[a0 + a1 * 4]
+                        addr @t0, ptr_save_px
+                        mem32[t0 + a2 * 4] = t1:32
+                        addr @t0, ptr_sprite_ro
+                        t0 = mem8[t0 + a2]
+                        if t0 == 1 then
+                            movi @t1, 0x00FFFFFF
+                            mem32[a0 + a1 * 4] = t1:32
+                        elseif t0 == 2 then
+                            t1 = 0x00000000
+                            mem32[a0 + a1 * 4] = t1:32
+                        end
+                        col += 1
+                    end
+                    row += 1
+                end
+                a0 := px
+                a1 := py
+                a2 = 12
+                a3 = 19
+                invoke add_damage_rect
+            .done:
+            end
+            ret
+        end
+
     // render_fb() — Renders header/footer (if needed) and all dirty console rows into fb_va.
     align 4
     render_fb:
@@ -512,10 +706,13 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // Reset damage rect list (full frame when hdr_drawn == 0, else exact dirty row spans!)
+                // Reset damage rect list (full frame when hdr_drawn == 0, else exact dirty row spans + cursor!)
                 addr @t0, dmg_cnt
                 t1 = 0
                 mem64[t0] = t1
+
+                // Restore previous cursor save-under before updating any cells!
+                invoke cursor_restore
 
                 // Draw Row 0 header bar and Row 29 bottom status bar (page #290+!)
                 addr @t0, hdr_drawn
@@ -613,6 +810,8 @@ region text, exec, align=16
                     end
                     r += 1
                 end
+                // Paint software pointer cursor on top of updated framebuffer
+                invoke cursor_paint
                 addr @t0, dmg_cnt
                 t1 = mem64[t0]
                 if t1 >u 16 then
@@ -1395,7 +1594,7 @@ region text, exec, align=16
                 if t1 ~= 0 then
                     movi @a0, H_FB_SERIAL
                     addr @a1, str_kbd_online
-                    a2 = 31                         // "[fbterm] keyboard input active\n"
+                    a2 = 24                         // "[screen] keyboard ready\n"
                     invoke stream_write_all
                 end
             .done:
@@ -1663,12 +1862,98 @@ region text, exec, align=16
                                 a1:32 = mem32[evp + devt.InputEvent.mods]
                                 invoke translate_hid_key
                             end
+                        elseif t0 == devt.IN_POINTER_MOVE then
+                            t1 = mem16[evp + devt.InputEvent.flags]
+                            t1 &= devt.PTR_F_ABS
+                            if t1 ~= 0 then
+                                // Scale 0..32767 -> 0..FB_W-1 / 0..FB_H-1
+                                a0:32 = mem32[evp + devt.InputEvent.c]
+                                movi @t0, FB_W
+                                a0 *= t0
+                                a0 >>= 15
+                                movi @t0, FB_W - 1
+                                if a0 >u t0 then
+                                    a0 := t0
+                                end
+                                addr @t0, ptr_x
+                                mem64[t0] = a0
+                                a0:32 = mem32[evp + devt.InputEvent.d]
+                                movi @t0, FB_H
+                                a0 *= t0
+                                a0 >>= 15
+                                movi @t0, FB_H - 1
+                                if a0 >u t0 then
+                                    a0 := t0
+                                end
+                                addr @t0, ptr_y
+                                mem64[t0] = a0
+                            else
+                                // Signed i32 relative delta a/b clamped to [0, FB_W-1] / [0, FB_H-1]
+                                a0:32 = mem32[evp + devt.InputEvent.a]
+                                a1 := a0
+                                movi @t0, 0x80000000
+                                a1 &= t0
+                                if a1 ~= 0 then
+                                    movi @t0, 0xffffffff00000000
+                                    a0 |= t0
+                                end
+                                addr @t0, ptr_x
+                                t1 = mem64[t0]
+                                t1 += a0
+                                if t1 <s 0 then
+                                    t1 = 0
+                                end
+                                movi @a1, FB_W - 1
+                                if t1 >s a1 then
+                                    t1 := a1
+                                end
+                                mem64[t0] = t1
+                                a0:32 = mem32[evp + devt.InputEvent.b]
+                                a1 := a0
+                                movi @t0, 0x80000000
+                                a1 &= t0
+                                if a1 ~= 0 then
+                                    movi @t0, 0xffffffff00000000
+                                    a0 |= t0
+                                end
+                                addr @t0, ptr_y
+                                t1 = mem64[t0]
+                                t1 += a0
+                                if t1 <s 0 then
+                                    t1 = 0
+                                end
+                                movi @a1, FB_H - 1
+                                if t1 >s a1 then
+                                    t1 := a1
+                                end
+                                mem64[t0] = t1
+                            end
+                            addr @t0, ptr_vis
+                            t1 = 1
+                            mem64[t0] = t1
+                            addr @t0, dirty
+                            mem64[t0] = t1
+                        elseif t0 == devt.IN_POINTER_BTN then
+                            t1 = mem16[evp + devt.InputEvent.flags]
+                            t1 &= devt.KEY_DOWN
+                            if t1 ~= 0 then
+                                addr @t0, has_serial
+                                t0 = mem64[t0]
+                                if t0 ~= 0 then
+                                    movi @a0, H_FB_SERIAL
+                                    addr @a1, str_ptr_click
+                                    a2 = 15
+                                    invoke stream_write_all
+                                end
+                            end
                         end
                         idx += 1
                     end
                     tries += 1
                 end
                 invoke flush_shell_tx
+                // Immediately present cursor/input updates without waiting for a timer!
+                invoke try_present_now
             .done:
             end
             ret
@@ -2129,10 +2414,24 @@ region text, exec, align=16
                 invoke usys.u_syscall5
             end
 
+            // 6b. Bind H_FB_INPUT (SIG_READABLE, KEY_INPUT=5) for instant port-readiness wake-up!
+            addr @t0, in_ready
+            t1 = mem64[t0]
+            if t1 ~= 0 then
+                a0 = sc.SYS_PORT_BIND
+                addr @t0, port_h
+                a1 = mem64[t0]
+                movi @a2, H_FB_INPUT
+                a3 = ipc.SIG_READABLE
+                a4 = KEY_INPUT
+                a5 = 0
+                invoke usys.u_syscall5
+            end
+
             // 7. Present initial splash frame IMMEDIATELY at startup so QMP screendump sees it!
             invoke try_present_now
 
-            // 8. Initial drain of any already-queued shell/serial bytes
+            // 8. Initial drain of any already-queued shell/serial/input events
             addr @t0, has_shell_io
             t1 = mem64[t0]
             if t1 ~= 0 then
@@ -2143,9 +2442,7 @@ region text, exec, align=16
             if t1 ~= 0 then
                 invoke drain_serial
             end
-
-            // 8b. Start 16 ms physical keyboard poll timer (if Slot 6 DEV_KIND_INPUT active)
-            invoke arm_input_timer
+            invoke drain_input
 
             // 9. Single-Port Event Loop (0% Idle CPU)
         .event_loop:
@@ -2215,6 +2512,8 @@ region text, exec, align=16
                         mem64[t0] = t1
                         invoke try_present_now
                     end
+                elseif ev_key == KEY_INPUT then
+                    invoke drain_input
                 elseif ev_key == KEY_SERIAL then
                     invoke drain_serial
                 elseif ev_key == KEY_SHELL_IO then

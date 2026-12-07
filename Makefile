@@ -420,8 +420,9 @@ run-gui: direct initrd $(DISK_IMG_X64)
 		-device virtio-rng-pci,rng=rng0,disable-legacy=on \
 		-netdev user,id=net0 \
 		-device virtio-net-pci,netdev=net0,disable-legacy=on \
-		-device virtio-gpu-pci,disable-legacy=on \
+		-device virtio-gpu-pci,xres=1024,yres=768,disable-legacy=on \
 		-device virtio-keyboard-pci,disable-legacy=on \
+		-device virtio-tablet-pci,disable-legacy=on \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
 		-echr 0x1e -serial mon:stdio -no-reboot
 
