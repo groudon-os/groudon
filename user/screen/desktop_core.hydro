@@ -1045,9 +1045,9 @@ region text
         blit.fill_round_rect_aa(&ctx.surf, fx, cy + 70, _pack_wh(14, 12), 3, 0xFF10B981)
         _draw_cstr(ctx, fx + 22, cy + 68, "startup.lua        Script", fg, 0)
         blit.fill_round_rect_aa(&ctx.surf, fx, cy + 96, _pack_wh(14, 12), 3, 0xFF8B5CF6)
-        _draw_cstr(ctx, fx + 22, cy + 94, "apps/hello.gex     App", fg, 0)
-        blit.fill_round_rect_aa(&ctx.surf, fx, cy + 122, _pack_wh(14, 12), 3, 0xFF8B5CF6)
-        _draw_cstr(ctx, fx + 22, cy + 120, "apps/info.gex      App", fg, 0)
+        _draw_cstr(ctx, fx + 22, cy + 94, "apps/about.gex     App", fg, 0)
+        blit.fill_round_rect_aa(&ctx.surf, fx, cy + 122, _pack_wh(14, 12), 3, 0xFF64748B)
+        _draw_cstr(ctx, fx + 22, cy + 120, "notes.txt          Text", fg, 0)
     end
 
     function _paint_info_content(ctx: *DeskCtx, w: *DeskWin)
