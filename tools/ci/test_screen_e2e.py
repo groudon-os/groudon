@@ -145,7 +145,7 @@ def verify_screen(label: str, ppm_path: str) -> str:
     def S(v: int) -> int:
         return (v * scale + 128) >> 8
     mb_h = max(20, min(36, S(22)))
-    d_icon = max(28, min(64, S(42)))
+    d_icon = max(32, min(64, S(48)))
     d_h = min(92, d_icon + S(16))
     d_w = min(w - 8, S(12) * 2 + d_icon * 8 + max(6, S(10)) * 6 + max(10, S(14)))
     dx0 = max(0, (w - d_w) // 2)

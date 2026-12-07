@@ -105,7 +105,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 ===========================================================
 2. Groudon Catalina Island Day & Night Wallpapers (`wall_light.png`, `wall_dark.png`)
    Source: Original 3D raymarched procedural coastal island renders created for Groudon OS
-   (960x540 RGB PNGs — sunlit California coastal headland Day & moonlit Night scenes).
+   (native 1920x1080 2x2 SSAA RGB PNGs — sunlit California coastal headland Day & moonlit Night scenes).
    License: MIT License (Groudon Project)
 
 ===========================================================

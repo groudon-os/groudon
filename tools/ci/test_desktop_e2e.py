@@ -46,7 +46,7 @@ def parse_beacon(out: str) -> dict:
     def S(v: int) -> int:
         return (v * scale + 128) >> 8
 
-    d_icon = max(28, min(64, S(42)))
+    d_icon = max(32, min(64, S(48)))
     d_gap = max(6, S(10))
     d_pad = max(8, S(12))
     d_sep = max(10, S(14))

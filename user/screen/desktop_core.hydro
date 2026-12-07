@@ -274,6 +274,8 @@ struct DeskCtx
     ttf_ws_va:       *u8
     png_tmp_va:      *u8
     png_tmp_cap:     u64
+    png_rgba_va:     *u8
+    png_rgba_cap:    u64
     wall_light_ptr:  *const u8
     wall_light_len:  u64
     wall_dark_ptr:   *const u8
@@ -577,9 +579,9 @@ region text
             ctx.title_h = 22
         end
 
-        ctx.dock_icon = _S(ctx, 42)
-        if ctx.dock_icon < 28 then
-            ctx.dock_icon = 28
+        ctx.dock_icon = _S(ctx, 48)
+        if ctx.dock_icon < 32 then
+            ctx.dock_icon = 32
         end
         if ctx.dock_icon > 64 then
             ctx.dock_icon = 64
@@ -649,9 +651,9 @@ region text
         ctx.ic_pill_x = ctx.pill_x - ctx.ic_pill_w - _S(ctx, 8)
 
         // Style pixel heights (all cleanly <= TTF_MAX_GW = 32 for 1:1 square scaling!)
-        local gh_ui: u32 = _S(ctx, 15) as u32
-        if gh_ui < 12 then
-            gh_ui = 12
+        local gh_ui: u32 = _S(ctx, 16) as u32
+        if gh_ui < 13 then
+            gh_ui = 13
         end
         if gh_ui > 28 then
             gh_ui = 28
@@ -2721,6 +2723,9 @@ region text
         if (ctx.png_tmp_va as u64) == 0 then
             return
         end
+        if (ctx.png_rgba_va as u64) == 0 then
+            return
+        end
         local pptr: *const u8 = ctx.wall_light_ptr
         local plen: u64 = ctx.wall_light_len
         if ctx.theme == THEME_DARK then
@@ -2733,10 +2738,10 @@ region text
 
         local info: PngInfo
         local sc: PngScratch
-        local raw_rgba: *u8 = ctx.png_tmp_va
-        local rgba_cap: u64 = 2359296
-        sc.buf = (ctx.png_tmp_va as u64) + rgba_cap
-        sc.cap = ctx.png_tmp_cap - rgba_cap
+        local raw_rgba: *u8 = ctx.png_rgba_va
+        local rgba_cap: u64 = ctx.png_rgba_cap
+        sc.buf = ctx.png_tmp_va as u64
+        sc.cap = ctx.png_tmp_cap
         local ok: bool = png.png_decode(pptr, plen as usize, raw_rgba, rgba_cap as usize, &info, &sc as *const PngScratch)
         if not ok then
             return
@@ -2753,81 +2758,98 @@ region text
         local sh_s: u32 = info.height
         local dw: u32 = ctx.scr_w as u32
         local dh: u32 = ctx.scr_h as u32
-        local crop_w: u32 = sw_s
-        local crop_h: u32 = sh_s
-        local crop_x0: u32 = 0
-        local crop_y0: u32 = 0
-        if (sw_s * dh) > (dw * sh_s) then
-            // Source is wider than screen -> center-crop horizontally
-            crop_w = _udiv32(sh_s * dw, dh)
-            if crop_w < 2 then
-                crop_w = 2
-            end
-            if crop_w > sw_s then
-                crop_w = sw_s
-            end
-            crop_x0 = (sw_s - crop_w) >> 1
-        elseif (sh_s * dw) > (dh * sw_s) then
-            // Source is taller than screen -> center-crop vertically
-            crop_h = _udiv32(sw_s * dh, dw)
-            if crop_h < 2 then
-                crop_h = 2
-            end
-            if crop_h > sh_s then
-                crop_h = sh_s
-            end
-            crop_y0 = (sh_s - crop_h) >> 1
-        end
-
-        // Smooth 16.16 fixed-point 2D bilinear resampling into ctx.wall_va (runs once per boot/theme -> silky-smooth 1080p!)
-        local step_x: u32 = _udiv32((crop_w - 1) << 16, dw - 1)
-        local step_y: u32 = _udiv32((crop_h - 1) << 16, dh - 1)
-        local row_bytes: u32 = sw_s << 2
-        local max_sx: u32 = sw_s - 1
-        local max_sy: u32 = sh_s - 1
-        local base_x16: u32 = crop_x0 << 16
-        local fy16: u32 = crop_y0 << 16
-        local dy: u32 = 0
-        while dy < dh do
-            local iy0: u32 = fy16 >> 16
-            local iy1: u32 = iy0 + 1
-            if iy1 > max_sy then
-                iy1 = max_sy
-            end
-            local wy: u32 = (fy16 >> 8) & 0xFF
-            local iwy: u32 = 256 - wy
-            local r0_off: u32 = iy0 * row_bytes
-            local r1_off: u32 = iy1 * row_bytes
-            local dst_row: u32 = dy * dw
-            local fx16: u32 = base_x16
-            local dx: u32 = 0
-            while dx < dw do
-                local ix0: u32 = fx16 >> 16
-                local ix1: u32 = ix0 + 1
-                if ix1 > max_sx then
-                    ix1 = max_sx
+        if sw_s == dw then
+            if sh_s == dh then
+                // Native 1:1 pixel-exact copy (zero resampling blur at 1920x1080!)
+                local npix: u32 = dw * dh
+                local pi: u32 = 0
+                while pi < npix do
+                    local off4: u32 = pi << 2
+                    local rv: u32 = raw_rgba[off4] as u32
+                    local gv: u32 = raw_rgba[off4 + 1] as u32
+                    local bv: u32 = raw_rgba[off4 + 2] as u32
+                    ctx.wall_va[pi] = 0xFF000000 | (rv << 16) | (gv << 8) | bv
+                    pi = pi + 1
                 end
-                local wx: u32 = (fx16 >> 8) & 0xFF
-                local iwx: u32 = 256 - wx
-                local o00: u32 = r0_off + (ix0 << 2)
-                local o10: u32 = r0_off + (ix1 << 2)
-                local o01: u32 = r1_off + (ix0 << 2)
-                local o11: u32 = r1_off + (ix1 << 2)
-                local r_top: u32 = ((raw_rgba[o00] as u32) * iwx) + ((raw_rgba[o10] as u32) * wx)
-                local r_bot: u32 = ((raw_rgba[o01] as u32) * iwx) + ((raw_rgba[o11] as u32) * wx)
-                local rv: u32 = ((r_top * iwy) + (r_bot * wy) + 32768) >> 16
-                local g_top: u32 = ((raw_rgba[o00 + 1] as u32) * iwx) + ((raw_rgba[o10 + 1] as u32) * wx)
-                local g_bot: u32 = ((raw_rgba[o01 + 1] as u32) * iwx) + ((raw_rgba[o11 + 1] as u32) * wx)
-                local gv: u32 = ((g_top * iwy) + (g_bot * wy) + 32768) >> 16
-                local b_top: u32 = ((raw_rgba[o00 + 2] as u32) * iwx) + ((raw_rgba[o10 + 2] as u32) * wx)
-                local b_bot: u32 = ((raw_rgba[o01 + 2] as u32) * iwx) + ((raw_rgba[o11 + 2] as u32) * wx)
-                local bv: u32 = ((b_top * iwy) + (b_bot * wy) + 32768) >> 16
-                ctx.wall_va[dst_row + dx] = 0xFF000000 | (rv << 16) | (gv << 8) | bv
-                fx16 = fx16 + step_x
-                dx = dx + 1
             end
-            fy16 = fy16 + step_y
-            dy = dy + 1
+        end
+        if (sw_s ~= dw) or (sh_s ~= dh) then
+            local crop_w: u32 = sw_s
+            local crop_h: u32 = sh_s
+            local crop_x0: u32 = 0
+            local crop_y0: u32 = 0
+            if (sw_s * dh) > (dw * sh_s) then
+                // Source is wider than screen -> center-crop horizontally
+                crop_w = _udiv32(sh_s * dw, dh)
+                if crop_w < 2 then
+                    crop_w = 2
+                end
+                if crop_w > sw_s then
+                    crop_w = sw_s
+                end
+                crop_x0 = (sw_s - crop_w) >> 1
+            elseif (sh_s * dw) > (dh * sw_s) then
+                // Source is taller than screen -> center-crop vertically
+                crop_h = _udiv32(sw_s * dh, dw)
+                if crop_h < 2 then
+                    crop_h = 2
+                end
+                if crop_h > sh_s then
+                    crop_h = sh_s
+                end
+                crop_y0 = (sh_s - crop_h) >> 1
+            end
+
+            // Smooth 16.16 fixed-point 2D bilinear resampling into ctx.wall_va
+            local step_x: u32 = _udiv32((crop_w - 1) << 16, dw - 1)
+            local step_y: u32 = _udiv32((crop_h - 1) << 16, dh - 1)
+            local row_bytes: u32 = sw_s << 2
+            local max_sx: u32 = sw_s - 1
+            local max_sy: u32 = sh_s - 1
+            local base_x16: u32 = crop_x0 << 16
+            local fy16: u32 = crop_y0 << 16
+            local dy: u32 = 0
+            while dy < dh do
+                local iy0: u32 = fy16 >> 16
+                local iy1: u32 = iy0 + 1
+                if iy1 > max_sy then
+                    iy1 = max_sy
+                end
+                local wy: u32 = (fy16 >> 8) & 0xFF
+                local iwy: u32 = 256 - wy
+                local r0_off: u32 = iy0 * row_bytes
+                local r1_off: u32 = iy1 * row_bytes
+                local dst_row: u32 = dy * dw
+                local fx16: u32 = base_x16
+                local dx: u32 = 0
+                while dx < dw do
+                    local ix0: u32 = fx16 >> 16
+                    local ix1: u32 = ix0 + 1
+                    if ix1 > max_sx then
+                        ix1 = max_sx
+                    end
+                    local wx: u32 = (fx16 >> 8) & 0xFF
+                    local iwx: u32 = 256 - wx
+                    local o00: u32 = r0_off + (ix0 << 2)
+                    local o10: u32 = r0_off + (ix1 << 2)
+                    local o01: u32 = r1_off + (ix0 << 2)
+                    local o11: u32 = r1_off + (ix1 << 2)
+                    local r_top: u32 = ((raw_rgba[o00] as u32) * iwx) + ((raw_rgba[o10] as u32) * wx)
+                    local r_bot: u32 = ((raw_rgba[o01] as u32) * iwx) + ((raw_rgba[o11] as u32) * wx)
+                    local rv: u32 = ((r_top * iwy) + (r_bot * wy) + 32768) >> 16
+                    local g_top: u32 = ((raw_rgba[o00 + 1] as u32) * iwx) + ((raw_rgba[o10 + 1] as u32) * wx)
+                    local g_bot: u32 = ((raw_rgba[o01 + 1] as u32) * iwx) + ((raw_rgba[o11 + 1] as u32) * wx)
+                    local gv: u32 = ((g_top * iwy) + (g_bot * wy) + 32768) >> 16
+                    local b_top: u32 = ((raw_rgba[o00 + 2] as u32) * iwx) + ((raw_rgba[o10 + 2] as u32) * wx)
+                    local b_bot: u32 = ((raw_rgba[o01 + 2] as u32) * iwx) + ((raw_rgba[o11 + 2] as u32) * wx)
+                    local bv: u32 = ((b_top * iwy) + (b_bot * wy) + 32768) >> 16
+                    ctx.wall_va[dst_row + dx] = 0xFF000000 | (rv << 16) | (gv << 8) | bv
+                    fx16 = fx16 + step_x
+                    dx = dx + 1
+                end
+                fy16 = fy16 + step_y
+                dy = dy + 1
+            end
         end
 
         // Pre-build frosted glass blurred strips for Menu Bar & Dock (zero per-frame blur!)
@@ -2850,7 +2872,7 @@ region text
             _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (144 << 24) | 0x161B26, ctx.dock_va)
         else
             _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (202 << 24) | 0xF5F6F8, ctx.bar_va)
-            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (132 << 24) | 0xEDF1F7, ctx.dock_va)
+            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (112 << 24) | 0xE8EEF6, ctx.dock_va)
         end
         ctx.vec_chunk_cid = 0xFFFFFFFF
         ctx.has_wall = 1
@@ -4336,33 +4358,29 @@ region text
             end
         end
 
-        // Menu 0: 4x4 Subpixel-Antialiased Monochrome Catalina Crest Silhouette!
+        // Menu 0: 4x4 Subpixel-Antialiased Monochrome Catalina Crest Silhouette (authentic ~14x17 px at 1080p!)
         local em_cx: i32 = ctx.menu_x[0] + ((ctx.menu_x[1] - ctx.menu_x[0]) >> 1)
-        local em_cy: i32 = (mb >> 1) + _S(ctx, 1)
+        local em_cy: i32 = (mb >> 1) + 1
         local em_col: u32 = fg
         if ctx.open_menu == 0 then
             em_col = 0xFFFFFFFF
         end
-        local em_rad: i32 = _S(ctx, 7)
-        if em_rad < 6 then
-            em_rad = 6
+        local em_rad: i32 = _S(ctx, 9)
+        if em_rad < 8 then
+            em_rad = 8
         end
-        // Scale factor mapping 1/4-pixel grid to normalized [-130..130] emblem space
-        local em_step: i32 = _sdiv32(280, em_rad * 4)
-        if em_step < 1 then
-            em_step = 1
-        end
-        local ey_p: i32 = -(em_rad + 2)
+        local em_den: i32 = em_rad * 4
+        local ey_p: i32 = -em_rad
         while ey_p <= em_rad do
             local ex_p: i32 = -em_rad
             while ex_p <= em_rad do
                 local hits: u32 = 0
                 local sy_s: i32 = 0
                 while sy_s < 4 do
-                    local v: i32 = ((ey_p * 4) + sy_s - 2) * em_step
+                    local v: i32 = _sdiv32(((ey_p * 4) + sy_s - 2) * 118, em_den)
                     local sx_s: i32 = 0
                     while sx_s < 4 do
-                        local u: i32 = ((ex_p * 4) + sx_s - 2) * em_step
+                        local u: i32 = _sdiv32(((ex_p * 4) + sx_s - 2) * 118, em_den)
                         local ins: u32 = 0
                         // Tilted top leaf above dimple
                         local lu: i32 = ((u - 14) * 7) - ((v + 94) * 7)
@@ -4437,38 +4455,51 @@ region text
             mi = mi + 1
         end
 
-        // Right-side authentic Catalina status tray (uniform crisp subpixel-AA monochrome weight!)
-        // 1. Far right: Notification Center glyph (3 crisp Catalina bulleted list lines)
-        local n_x: i32 = sw - _S(ctx, 21)
+        // Right-side authentic Catalina status tray (uniform crisp subpixel-AA monochrome weight & shared centerline!)
+        // 1. Far right: Notification Center glyph (3 crisp Catalina bulleted list lines, ~17x12 px at 1080p!)
+        local n_x: i32 = sw - _S(ctx, 26)
         local n_gap_y: i32 = _S(ctx, 4)
         local n_y: i32 = (mb - ((n_gap_y * 2) + 2)) >> 1
         local dot_w: i32 = _S_min1(ctx, 2)
-        local bh_s: i32 = 1
-        if ctx.ui_scale >= 320 then
-            bh_s = 2
+        local gap_d: i32 = _S(ctx, 4)
+        local bar_w: i32 = _S(ctx, 11)
+        local bar_w3: i32 = _S(ctx, 8)
+        local nr: i32 = 0
+        while nr < 3 do
+            local ryy: i32 = n_y + (nr * n_gap_y)
+            local rbw: i32 = bar_w
+            if nr == 2 then
+                rbw = bar_w3
+            end
+            // 1.4px crisp antialiased optical weight (1px full + subtle 110-alpha lower fringe!)
+            blit.fill_rect(&ctx.surf, n_x, ryy, dot_w, 1, fg)
+            blit.fill_rect(&ctx.surf, n_x + gap_d, ryy, rbw, 1, fg)
+            local fi: i32 = 0
+            while fi < dot_w do
+                _blend_px_cov(ctx, n_x + fi, ryy + 1, fg, 115)
+                fi = fi + 1
+            end
+            fi = 0
+            while fi < rbw do
+                _blend_px_cov(ctx, n_x + gap_d + fi, ryy + 1, fg, 115)
+                fi = fi + 1
+            end
+            nr = nr + 1
         end
-        local gap_d: i32 = _S(ctx, 3)
-        local bar_w: i32 = _S(ctx, 9)
-        blit.fill_rect(&ctx.surf, n_x, n_y, dot_w, bh_s, fg)
-        blit.fill_rect(&ctx.surf, n_x + gap_d, n_y, bar_w, bh_s, fg)
-        blit.fill_rect(&ctx.surf, n_x, n_y + n_gap_y, dot_w, bh_s, fg)
-        blit.fill_rect(&ctx.surf, n_x + gap_d, n_y + n_gap_y, bar_w, bh_s, fg)
-        blit.fill_rect(&ctx.surf, n_x, n_y + (n_gap_y * 2), dot_w, bh_s, fg)
-        blit.fill_rect(&ctx.surf, n_x + gap_d, n_y + (n_gap_y * 2), _S(ctx, 6), bh_s, fg)
 
         // 2. Spotlight magnifying glass icon (exact 1/16-px SDF AA thin ring + rounded-cap 45-deg handle!)
         local sp_cx: i32 = n_x - _S(ctx, 18)
-        local sp_cy: i32 = (mb >> 1) - _S(ctx, 1)
-        local sp_rm16: i32 = _S(ctx, 68)
-        if sp_rm16 < 56 then
-            sp_rm16 = 56
+        local sp_cy: i32 = (mb >> 1) - 1
+        local sp_rm16: i32 = _S(ctx, 64)
+        if sp_rm16 < 54 then
+            sp_rm16 = 54
         end
         local sp_ht16: i32 = _S(ctx, 10)
         if sp_ht16 < 9 then
             sp_ht16 = 9
         end
         local sp_h0: i32 = sp_rm16 + 4
-        local sp_h1: i32 = sp_rm16 + _S(ctx, 68)
+        local sp_h1: i32 = sp_rm16 + _S(ctx, 62)
         local sp_lim: i32 = ((sp_h1 + sp_ht16) >> 4) + 2
         local sy_i: i32 = -((sp_rm16 + sp_ht16) >> 4) - 2
         while sy_i <= sp_lim do
@@ -4561,23 +4592,20 @@ region text
         ci = ci + 1
         clk_buf[ci] = 0
         local cw_px: i32 = _measure_str_styled(ctx, &clk_buf[0], ci, STYLE_SANS_UI)
-        local clk_x: i32 = sp_cx - cw_px - _S(ctx, 16)
+        local clk_x: i32 = sp_cx - cw_px - _S(ctx, 14)
         _draw_str_styled(ctx, clk_x, ty, &clk_buf[0], ci | (STYLE_SANS_UI << 16), fg)
 
         // 4. Battery & true SDF-AA curved Wi-Fi arcs (left of Clock!)
         if sw >= 720 then
-            // Authentic Catalina monochrome Battery: crisp AA rounded outline + 85% charge fill + rounded terminal nub
-            local bw: i32 = _S(ctx, 20)
-            local bh: i32 = _S(ctx, 10)
-            local bx: i32 = clk_x - bw - _S(ctx, 15)
+            // Authentic Catalina monochrome Battery: crisp 1px AA rounded outline + clear 1px inner margin + 85% charge fill
+            local bw: i32 = _S(ctx, 21)
+            local bh: i32 = _S(ctx, 11)
+            local bx: i32 = clk_x - bw - _S(ctx, 13)
             local by: i32 = (mb - bh) >> 1
             local b_hx16: i32 = (bw * 8)
             local b_hy16: i32 = (bh * 8)
             local b_rad16: i32 = _S(ctx, 32)
-            local b_st16: i32 = _S(ctx, 17)
-            if b_st16 < 16 then
-                b_st16 = 16
-            end
+            local b_st16: i32 = 16
             local b_oy: i32 = 0
             while b_oy < bh do
                 local py16: i32 = ((b_oy * 16) + 8) - b_hy16
@@ -4620,19 +4648,16 @@ region text
                         if sd_band > -8 then
                             cov_b = ((((8 - sd_band) * 255) + 8) >> 4) as u32
                         end
-                        // Catalina battery frame is slightly softer (82% opacity) than inner charge bar
-                        cov_b = (cov_b * 210) >> 8
+                        // Catalina battery frame is slightly softer (78% opacity) so inner charge bar stays crisp!
+                        cov_b = (cov_b * 198) >> 8
                         _blend_px_cov(ctx, bx + b_ox, by + b_oy, fg, cov_b)
                     end
                     b_ox = b_ox + 1
                 end
                 b_oy = b_oy + 1
             end
-            // Inner charge fill (85%) with clean 1px inset inside outline
+            // Inner charge fill (85%) with clean 1px transparent gap inside outline
             local pad_b: i32 = 2
-            if ctx.ui_scale >= 320 then
-                pad_b = 3
-            end
             local fill_w: i32 = _sdiv32((bw - (pad_b * 2)) * 85, 100)
             local fill_h: i32 = bh - (pad_b * 2)
             if fill_w > 1 then
@@ -4640,24 +4665,29 @@ region text
                     blit.fill_rect(&ctx.surf, bx + pad_b, by + pad_b, fill_w, fill_h, fg)
                 end
             end
-            // Right terminal nub (soft AA rounded cap)
+            // Right terminal nub (solid AA rounded cap across all rows, zero center notch!)
             local nub_h: i32 = bh - _S(ctx, 6)
             if nub_h < 3 then
                 nub_h = 3
             end
             local nub_y: i32 = by + ((bh - nub_h) >> 1)
-            blit.fill_rect(&ctx.surf, bx + bw + 1, nub_y, _S_min1(ctx, 1), nub_h, fg)
-            _blend_px_cov(ctx, bx + bw + 1 + _S_min1(ctx, 1), nub_y, fg, 110)
-            _blend_px_cov(ctx, bx + bw + 1 + _S_min1(ctx, 1), nub_y + nub_h - 1, fg, 110)
-            if nub_h > 2 then
-                _blend_px_cov(ctx, bx + bw + 1 + _S_min1(ctx, 1), nub_y + 1, fg, 180)
-                if nub_h > 3 then
-                    _blend_px_cov(ctx, bx + bw + 1 + _S_min1(ctx, 1), nub_y + nub_h - 2, fg, 180)
+            local nub_w: i32 = _S_min1(ctx, 1)
+            blit.fill_rect(&ctx.surf, bx + bw + 1, nub_y, nub_w, nub_h, fg)
+            local nub_rx: i32 = bx + bw + 1 + nub_w
+            local ni: i32 = 0
+            while ni < nub_h do
+                local ncov: u32 = 195
+                if ni == 0 then
+                    ncov = 115
+                elseif ni == nub_h - 1 then
+                    ncov = 115
                 end
+                _blend_px_cov(ctx, nub_rx, nub_y + ni, fg, ncov)
+                ni = ni + 1
             end
 
             // True SDF-AA concentric Catalina Wi-Fi arcs (smooth 86-deg upward fan + crisp dot!)
-            local wf_cx: i32 = bx - _S(ctx, 16)
+            local wf_cx: i32 = bx - _S(ctx, 15)
             local wf_cy: i32 = (mb >> 1) + _S(ctx, 4)
             local r_dot16: i32 = _S(ctx, 21)
             local r1_16: i32 = _S(ctx, 60)
@@ -5438,6 +5468,20 @@ region text
             if ctx.hover_dock_idx == idx then
                 iy = iy - lift_px
             end
+            // Soft 3-layer feathered contact shadow under each Dock icon (zero hard horizontal ledge!)
+            local sh_a0: u32 = 0x0B
+            local sh_a1: u32 = 0x10
+            local sh_a2: u32 = 0x14
+            if ctx.theme == THEME_DARK then
+                sh_a0 = 0x14
+                sh_a1 = 0x1C
+                sh_a2 = 0x22
+            end
+            local sh_w: i32 = ctx.dock_icon - _S(ctx, 12)
+            local sh_y: i32 = iy + ctx.dock_icon - _S(ctx, 3)
+            blit.fill_round_rect_aa(&ctx.surf, ix + _S(ctx, 4), sh_y - 1, _pack_wh(sh_w + _S(ctx, 4), 7), 3, blit.premul_rgb(0x000000, sh_a0))
+            blit.fill_round_rect_aa(&ctx.surf, ix + _S(ctx, 6), sh_y, _pack_wh(sh_w, 5), 2, blit.premul_rgb(0x000000, sh_a1))
+            blit.fill_round_rect_aa(&ctx.surf, ix + _S(ctx, 8), sh_y + 1, _pack_wh(sh_w - _S(ctx, 4), 3), 1, blit.premul_rgb(0x000000, sh_a2))
             if ctx.has_icons ~= 0 then
                 _blit_dock_icon(ctx, ix, iy, icon_ids[idx as u32])
             else
@@ -5537,23 +5581,83 @@ region text
     end
 
     // ---- Iconic macOS Catalina Desktop Mounted Volume Icon ("Groudon HD", Top-Right) ----
+    // Freeform brushed-aluminum Catalina drive silhouette floating over wallpaper (no black app-tile box!)
     function _paint_desktop_icons(ctx: *DeskCtx)
         if ctx.scr_w < 800 then
             return
         end
-        local ico_sz: i32 = _S(ctx, 48)
-        local cx: i32 = ctx.scr_w - _S(ctx, 56)
-        local iy: i32 = ctx.menubar_h + _S(ctx, 18)
+        local ico_sz: i32 = _S(ctx, 54)
+        local cx: i32 = ctx.scr_w - _S(ctx, 58)
+        local iy: i32 = ctx.menubar_h + _S(ctx, 16)
         local ix: i32 = cx - (ico_sz >> 1)
         if ctx.desk_vol_sel ~= 0 then
             blit.fill_round_rect_aa(&ctx.surf, ix - _S(ctx, 5), iy - _S(ctx, 4), _pack_wh(ico_sz + _S(ctx, 10), ico_sz + _S(ctx, 8)), _S(ctx, 5) as u32, blit.premul_rgb(0x000000, 0x42))
             blit.fill_round_rect_aa(&ctx.surf, ix - _S(ctx, 4), iy - _S(ctx, 3), _pack_wh(ico_sz + _S(ctx, 8), ico_sz + _S(ctx, 6)), _S(ctx, 4) as u32, blit.premul_rgb(0xFFFFFF, 0x26))
         end
-        if ctx.has_icons ~= 0 then
-            _blit_role_icon(ctx, ix, iy, ICON_ID_DISK, ico_sz)
-        else
-            blit.fill_round_rect_aa(&ctx.surf, ix, iy, _pack_wh(ico_sz, ico_sz), _S(ctx, 8) as u32, 0xFFD4D7DE)
+
+        // Authentic freeform Catalina brushed-silver aluminum HD chassis + recessed front bezel + soft shadow!
+        local dw: i32 = ico_sz - _S(ctx, 8)
+        local dh: i32 = ico_sz - _S(ctx, 6)
+        local dx: i32 = cx - (dw >> 1)
+        local dy: i32 = iy + _S(ctx, 3)
+        local rad: u32 = _S(ctx, 6) as u32
+        if rad < 4 then
+            rad = 4
         end
+        local face_h: i32 = _S(ctx, 11)
+        if face_h < 8 then
+            face_h = 8
+        end
+        // Soft floating drop shadow directly onto wallpaper
+        blit.fill_round_rect_aa(&ctx.surf, dx - 2, dy + 4, _pack_wh(dw + 4, dh + 1), rad + 2, blit.premul_rgb(0x000000, 0x1E))
+        blit.fill_round_rect_aa(&ctx.surf, dx - 1, dy + 2, _pack_wh(dw + 2, dh + 1), rad + 1, blit.premul_rgb(0x000000, 0x36))
+        // Subtle metallic rim + brushed aluminum top enclosure
+        blit.fill_round_rect_aa(&ctx.surf, dx, dy, _pack_wh(dw, dh), rad, 0xFF8C9199)
+        blit.fill_round_rect_aa(&ctx.surf, dx + 1, dy + 1, _pack_wh(dw - 2, dh - 2), rad - 1, 0xFFDDE1E7)
+        // Smooth vertical brushed-metal gradient across top aluminum surface
+        local top_h: i32 = dh - face_h - 1
+        local gy: i32 = 1
+        while gy < top_h do
+            local t256: u32 = _udiv32((gy as u32) * 255, top_h as u32)
+            // Brushed silver sheen: luminous #ECEFF3 top -> subtle cool #C4C9D2 lower body
+            local cr: u32 = 236 - ((t256 * 38) >> 8)
+            local cg: u32 = 239 - ((t256 * 36) >> 8)
+            local cb: u32 = 243 - ((t256 * 32) >> 8)
+            local row_c: u32 = 0xFF000000 | (cr << 16) | (cg << 8) | cb
+            local inset_x: i32 = 1
+            if gy < (rad as i32) then
+                local dr_y: i32 = (rad as i32) - gy
+                local chord: i32 = _isqrt32((((rad as i32) * (rad as i32)) - (dr_y * dr_y)) as u32) as i32
+                inset_x = (rad as i32) - chord + 1
+            end
+            if dw - (inset_x * 2) > 0 then
+                blit.fill_rect(&ctx.surf, dx + inset_x, dy + gy, dw - (inset_x * 2), 1, row_c)
+            end
+            gy = gy + 1
+        end
+        // Crisp specular top highlight bevel
+        blit.blend_straight_rect(&ctx.surf, dx + (rad as i32), dy + 1, dw - ((rad as i32) * 2), 1, 0xCCFFFFFF)
+        // Subtle engraved circular aluminum drive platter hint on upper surface
+        local pl_cx: i32 = cx
+        local pl_cy: i32 = dy + (top_h >> 1)
+        local pl_r: u32 = _S(ctx, 11) as u32
+        if pl_r < 8 then
+            pl_r = 8
+        end
+        blit.fill_disc_aa(&ctx.surf, pl_cx, pl_cy, pl_r, blit.premul_rgb(0xA6ACB6, 0x48))
+        blit.fill_disc_aa(&ctx.surf, pl_cx, pl_cy, pl_r - 1, blit.premul_rgb(0xE8ECF2, 0x55))
+        blit.fill_disc_aa(&ctx.surf, pl_cx, pl_cy, _S(ctx, 4) as u32, blit.premul_rgb(0x8E94A0, 0x58))
+        // Recessed darker metallic front bezel at bottom of drive
+        local fy: i32 = dy + dh - face_h
+        blit.fill_round_rect_aa(&ctx.surf, dx + 1, fy - 2, _pack_wh(dw - 2, face_h + 1), rad - 1, 0xFF7B818B)
+        blit.fill_rect(&ctx.surf, dx + 1, fy - 2, dw - 2, 2, 0xFF9EA4AE)
+        blit.blend_straight_rect(&ctx.surf, dx + 2, fy - 2, dw - 4, 1, 0x90FFFFFF)
+        // Horizontal dark drive vent/slot + subtle activity LED on front face
+        local slot_w: i32 = dw - _S(ctx, 14)
+        local slot_h: i32 = _S_min1(ctx, 2)
+        blit.fill_round_rect_aa(&ctx.surf, dx + _S(ctx, 5), fy + ((face_h - slot_h) >> 1) - 1, _pack_wh(slot_w, slot_h), 1, 0xFF474C55)
+        blit.fill_disc_aa(&ctx.surf, dx + dw - _S(ctx, 6), fy + (face_h >> 1) - 1, _S_min1(ctx, 1) as u32, 0xFF4CD964)
+
         local lbl: *const u8 = "Groudon HD"
         local lw: i32 = _measure_cstr_styled(ctx, lbl, STYLE_SANS_BOLD)
         local lh: i32 = ctx.style_gh[STYLE_SANS_BOLD] as i32
@@ -5561,16 +5665,18 @@ region text
             lh = 14
         end
         local lx: i32 = cx - (lw >> 1)
-        local ly: i32 = iy + ico_sz + _S(ctx, 5)
+        local ly: i32 = iy + ico_sz + _S(ctx, 3)
         if ctx.desk_vol_sel ~= 0 then
             blit.fill_round_rect_aa(&ctx.surf, lx - _S(ctx, 5), ly - _S(ctx, 2), _pack_wh(lw + _S(ctx, 10), lh + _S(ctx, 4)), _S(ctx, 4) as u32, 0xFF0063E1)
             _draw_cstr_styled(ctx, lx, ly, lbl, STYLE_SANS_BOLD, 0xFFFFFFFF)
         else
-            // Authentic boxless Catalina bold white desktop label with soft feathered drop shadow!
+            // Authentic boxless Catalina bold white desktop label with smooth feathered drop shadow!
+            _draw_cstr_shadow_pass(ctx, lx - 1, ly + 2, lbl, STYLE_SANS_BOLD, 0x22)
+            _draw_cstr_shadow_pass(ctx, lx + 1, ly + 2, lbl, STYLE_SANS_BOLD, 0x22)
             _draw_cstr_shadow_pass(ctx, lx - 1, ly + 1, lbl, STYLE_SANS_BOLD, 0x30)
             _draw_cstr_shadow_pass(ctx, lx + 1, ly + 1, lbl, STYLE_SANS_BOLD, 0x30)
-            _draw_cstr_shadow_pass(ctx, lx, ly + 2, lbl, STYLE_SANS_BOLD, 0x38)
-            _draw_cstr_shadow_pass(ctx, lx, ly + 1, lbl, STYLE_SANS_BOLD, 0x72)
+            _draw_cstr_shadow_pass(ctx, lx, ly + 2, lbl, STYLE_SANS_BOLD, 0x3E)
+            _draw_cstr_shadow_pass(ctx, lx, ly + 1, lbl, STYLE_SANS_BOLD, 0x7A)
             _draw_cstr_styled(ctx, lx, ly, lbl, STYLE_SANS_BOLD, 0xFFFFFFFF)
         end
     end

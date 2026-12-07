@@ -190,6 +190,7 @@ region bss, write, nobits, align=16
     gfx_cache_va: reserve u64
     ttf_ws_va:    reserve u64
     png_tmp_va:   reserve u64
+    png_rgba_va:  reserve u64
 
     // External Graphical Client Window Table (MAX_CLIENTS = 6)
     cli_in_use:   reserve u64[MAX_CLIENTS]
@@ -1438,7 +1439,7 @@ region text, exec, align=16
 
                 a0 = sc.SYS_VMOBJ_CREATE
                 movi @a1, H_SLOT_SELF_JOB
-                movi @a2, 4718592                           // 4.5 MiB transient PNG decode + blur scratch
+                movi @a2, 8388608                           // 8.0 MiB (2048 pages) PNG inflate + blur + vector scratch
                 a3 = 0
                 a4 = 0
                 a5 = 0
@@ -1448,11 +1449,32 @@ region text, exec, align=16
                     movi @a0, H_SLOT_SELF_SPACE
                     a1 = 0
                     a3 = 0
-                    movi @a4, 4718592
+                    movi @a4, 8388608
                     a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
                     invoke usys.u_sys_vm_map
                     if r1 == err.OK then
                         addr @t0, png_tmp_va
+                        mem64[t0] = r0
+                    end
+                end
+
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_SLOT_SELF_JOB
+                movi @a2, 8388608                           // 8.0 MiB (2048 pages) 1920x1080 RGBA wallpaper decode buffer
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    a2 := r0
+                    movi @a0, H_SLOT_SELF_SPACE
+                    a1 = 0
+                    a3 = 0
+                    movi @a4, 8388608
+                    a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                    invoke usys.u_sys_vm_map
+                    if r1 == err.OK then
+                        addr @t0, png_rgba_va
                         mem64[t0] = r0
                     end
                 end
@@ -1525,8 +1547,13 @@ region text, exec, align=16
                 addr @t1, png_tmp_va
                 t1 = mem64[t1]
                 mem64[t0 + desk.DeskCtx.png_tmp_va] = t1
-                movi @t1, 4718592
+                movi @t1, 8388608
                 mem64[t0 + desk.DeskCtx.png_tmp_cap] = t1
+                addr @t1, png_rgba_va
+                t1 = mem64[t1]
+                mem64[t0 + desk.DeskCtx.png_rgba_va] = t1
+                movi @t1, 8388608
+                mem64[t0 + desk.DeskCtx.png_rgba_cap] = t1
 
                 addr @a0, desk_ctx
                 a1 := w
