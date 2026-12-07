@@ -160,11 +160,11 @@ region text
     end
     traps_get_fixup_hits:
         do
-            let p @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1
-            addr @p, fixup_hit_count
-            r0 = mem64[p]
-            addr @p, last_fault_addr
-            r1 = mem64[p]
+            let r0 @ abi.ret0, r1 @ abi.ret1
+            addr @r1, last_fault_addr
+            r1 = mem64[r1]
+            addr @r0, fixup_hit_count
+            r0 = mem64[r0]
             ret
         end
 

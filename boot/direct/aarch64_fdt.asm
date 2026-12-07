@@ -242,15 +242,12 @@ fdt_scan:
     cmp w14, 'e'
     b.ne .tok
     bl fdt_u32_or_u64
-    cmp x0, x26
-    b.ls .tok
-    sub x1, x0, x26
-    str x26, [x15, bi.GroudonBootInfo.initrd_phys]
-    str x1, [x15, bi.GroudonBootInfo.initrd_size]
+    str x0, [x15, bi.GroudonBootInfo.initrd_size]
     b .tok
 .ird_s:
     bl fdt_u32_or_u64
     mov x26, x0
+    str x26, [x15, bi.GroudonBootInfo.initrd_phys]
     b .tok
 .p_psci:
     cmp w14, 'm'
@@ -263,6 +260,18 @@ fdt_scan:
     str x1, [x15, bi.GroudonBootInfo.flags]
     b .tok
 .done:
+    ldr x0, [x15, bi.GroudonBootInfo.initrd_phys]
+    ldr x1, [x15, bi.GroudonBootInfo.initrd_size]
+    cbz x0, .ird_clear
+    cmp x1, x0
+    b.ls .ird_clear
+    sub x1, x1, x0
+    str x1, [x15, bi.GroudonBootInfo.initrd_size]
+    b .ird_ok
+.ird_clear:
+    str xzr, [x15, bi.GroudonBootInfo.initrd_phys]
+    str xzr, [x15, bi.GroudonBootInfo.initrd_size]
+.ird_ok:
     mov x0, x21
     b .exit
 .fail:
