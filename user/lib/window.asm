@@ -334,6 +334,34 @@ region text, exec, align=16
             ret
         end
 
+    // win_draw_os_emblem(arg0=buf, arg1=pos, arg2=(x<<16)|y, arg3=diameter_pt, arg4=style) -> ret0=new_pos
+    // Renders a live circular Catalina Island OS medallion with crisp AA white bezel & soft drop shadow!
+    align 4
+    win_draw_os_emblem:
+        do
+            let bptr @ abi.arg0, pos @ abi.arg1, xy @ abi.arg2, diam @ abi.arg3, sty @ abi.arg4
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            t0 := bptr
+            t0 += pos
+            t1 = wmsg.DRAW_OP_OS_EMBLEM
+            mem8[t0 + 0] = t1
+            t1 = 0
+            mem8[t0 + 1] = t1
+            t1 = 16
+            mem16[t0 + 2] = t1
+            t1 := xy
+            t1 >>= 16
+            mem16[t0 + 4] = t1
+            mem16[t0 + 6] = xy
+            mem16[t0 + 8] = diam
+            t1 = 0
+            mem16[t0 + 10] = t1
+            mem32[t0 + 12] = sty:32
+            r0 := pos
+            r0 += 16
+            ret
+        end
+
     // win_show_drawing(arg0=win_h, arg1=msg_buf_with_16B_hdr_reserved, arg2=draw_bytes, arg3=serial) -> ret0=err
     // Caller writes draw ops starting at msg_buf + 16; this stamps the 16B WinMsgHeader and sends!
     align 4

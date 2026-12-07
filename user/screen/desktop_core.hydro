@@ -69,6 +69,7 @@ const WIN_F_ZOOMED: u32 = 4
 const WIN_F_RESIZABLE: u32 = 8
 const WIN_F_BUILTIN_TERM: u32 = 16
 const WIN_F_CLOSABLE: u32 = 32
+const WIN_F_UNIFIED_TITLE: u32 = 64
 
 const APP_TERMINAL: u32 = 0
 const APP_FILES: u32 = 1
@@ -93,6 +94,7 @@ const DRAW_OP_GRAD_V: u8 = 5
 const DRAW_OP_CIRCLE: u8 = 6
 const DRAW_OP_ICON: u8 = 7
 const DRAW_OP_TEXT_STYLED: u8 = 8
+const DRAW_OP_OS_EMBLEM: u8 = 9
 
 const DRAW_COL_RAW: u32 = 0x80000000
 const THEME_COL_WINDOW_BG: u32 = 1
@@ -102,6 +104,8 @@ const THEME_COL_SECONDARY: u32 = 4
 const THEME_COL_ACCENT: u32 = 5
 const THEME_COL_HAIRLINE: u32 = 6
 const THEME_COL_CARD_BG: u32 = 7
+const THEME_COL_TAB_ACTIVE: u32 = 8
+const THEME_COL_BTN_BORDER: u32 = 9
 
 // Exact mirror of std/gfx/blit.asm BlitSurface (40 bytes)
 struct BlitSurface
@@ -536,36 +540,44 @@ region text
         local id: u32 = col & 0xFF
         if theme == THEME_DARK then
             if id == THEME_COL_WINDOW_BG then
-                return 0xFF282A2E
+                return 0xFF303032
             elseif id == THEME_COL_CONTROL_BG then
-                return 0xFF383A40
+                return 0xFF4A4B4E
             elseif id == THEME_COL_LABEL then
                 return 0xFFF2F2F7
             elseif id == THEME_COL_SECONDARY then
-                return 0xFFA1A6B3
+                return 0xFFA5A8B2
             elseif id == THEME_COL_ACCENT then
-                return 0xFF0A84FF
+                return 0xFF4DA8FF
             elseif id == THEME_COL_HAIRLINE then
-                return 0xFF42454D
+                return 0xFF444448
             elseif id == THEME_COL_CARD_BG then
-                return 0xFF32353B
+                return 0xFF56565A
+            elseif id == THEME_COL_TAB_ACTIVE then
+                return 0xFF6B6C6D
+            elseif id == THEME_COL_BTN_BORDER then
+                return 0xFF323336
             end
-            return 0xFF282A2E
+            return 0xFF303032
         end
         if id == THEME_COL_WINDOW_BG then
             return 0xFFECECEC
         elseif id == THEME_COL_CONTROL_BG then
-            return 0xFFE2E4E8
+            return 0xFFE3E3E5
         elseif id == THEME_COL_LABEL then
             return 0xFF1D1D1F
         elseif id == THEME_COL_SECONDARY then
-            return 0xFF63666D
+            return 0xFF62656C
         elseif id == THEME_COL_ACCENT then
-            return 0xFF007AFF
+            return 0xFF0063E1
         elseif id == THEME_COL_HAIRLINE then
-            return 0xFFC8CCD2
+            return 0xFFD0D2D6
         elseif id == THEME_COL_CARD_BG then
             return 0xFFFFFFFF
+        elseif id == THEME_COL_TAB_ACTIVE then
+            return 0xFFFAFAFA
+        elseif id == THEME_COL_BTN_BORDER then
+            return 0xFFC2C2C6
         end
         return 0xFFECECEC
     end
@@ -5506,10 +5518,12 @@ region text
                                 if sd < 8 then
                                     cov = ((((sd + 8) * 255) + 8) >> 4) as u32
                                     is_out = 1
-                                elseif sd < 24 then
+                                elseif sd < 16 then
+                                    is_out = 1
+                                elseif sd < 32 then
                                     ra = rim_a
-                                elseif sd < 40 then
-                                    ra = hi_a + ((((rim_a - hi_a) * ((40 - sd) as u32)) + 8) >> 4)
+                                elseif sd < 48 then
+                                    ra = hi_a + ((((rim_a - hi_a) * ((48 - sd) as u32)) + 8) >> 4)
                                 end
                             end
                         elseif lx >= dw - rad then
@@ -5523,10 +5537,12 @@ region text
                                 if sd < 8 then
                                     cov = ((((sd + 8) * 255) + 8) >> 4) as u32
                                     is_out = 1
-                                elseif sd < 24 then
+                                elseif sd < 16 then
+                                    is_out = 1
+                                elseif sd < 32 then
                                     ra = rim_a
-                                elseif sd < 40 then
-                                    ra = hi_a + ((((rim_a - hi_a) * ((40 - sd) as u32)) + 8) >> 4)
+                                elseif sd < 48 then
+                                    ra = hi_a + ((((rim_a - hi_a) * ((48 - sd) as u32)) + 8) >> 4)
                                 end
                             end
                         elseif ly == 0 then
@@ -7670,6 +7686,151 @@ region text
         return 0
     end
 
+    // ---- Authentic macOS Catalina Circular Island OS Medallion (DRAW_OP_OS_EMBLEM) ----
+    // Live circular crop of the scenic Catalina coastal headland from ctx.wall_va (Day in Light, Night in Dark!)
+    // ringed by a crisp 4px AA white bezel + soft feathered drop shadow!
+    function _paint_os_emblem(ctx: *DeskCtx, cx_m: i32, cy_m: i32, rad: i32)
+        if rad < 12 then
+            return
+        end
+        local rim_w: i32 = _S(ctx, 4)
+        if rim_w < 3 then
+            rim_w = 3
+        end
+        local r_in: i32 = rad - rim_w
+        local r_out16: i32 = rad * 16
+        local r_in16: i32 = r_in * 16
+
+        // Soft 3-layer feathered circular drop shadow directly onto window background
+        local sh_a0: u32 = 0x10
+        local sh_a1: u32 = 0x1B
+        local sh_a2: u32 = 0x26
+        if ctx.theme == THEME_DARK then
+            sh_a0 = 0x22
+            sh_a1 = 0x36
+            sh_a2 = 0x4A
+        end
+        blit.fill_disc_aa(&ctx.surf, cx_m, cy_m + _S(ctx, 5), (rad + _S(ctx, 4)) as u32, blit.premul_rgb(0x000000, sh_a0))
+        blit.fill_disc_aa(&ctx.surf, cx_m, cy_m + _S(ctx, 3), (rad + _S(ctx, 2)) as u32, blit.premul_rgb(0x000000, sh_a1))
+        blit.fill_disc_aa(&ctx.surf, cx_m, cy_m + _S(ctx, 1), (rad + 1) as u32, blit.premul_rgb(0x000000, sh_a2))
+
+        local ring_col: u32 = 0xFFFFFFFF
+        if ctx.theme == THEME_DARK then
+            ring_col = 0xFFEAECEF
+        end
+        local ring_r: u32 = (ring_col >> 16) & 0xFF
+        local ring_g: u32 = (ring_col >> 8) & 0xFF
+        local ring_b: u32 = ring_col & 0xFF
+
+        local sw: i32 = ctx.scr_w
+        local sh: i32 = ctx.scr_h
+        local stride: i32 = ctx.surf.stride_px as i32
+        local x0: i32 = cx_m - rad - 1
+        local y0: i32 = cy_m - rad - 1
+        local x1: i32 = cx_m + rad + 2
+        local y1: i32 = cy_m + rad + 2
+        if x0 < ctx.surf.clip_x0 then
+            x0 = ctx.surf.clip_x0
+        end
+        if y0 < ctx.surf.clip_y0 then
+            y0 = ctx.surf.clip_y0
+        end
+        if x1 > ctx.surf.clip_x1 then
+            x1 = ctx.surf.clip_x1
+        end
+        if y1 > ctx.surf.clip_y1 then
+            y1 = ctx.surf.clip_y1
+        end
+
+        // Scenic square crop window over the Catalina headland (center 58% of wallpaper)
+        local crop_sz: i32 = _sdiv32(sh * 58, 100)
+        if crop_sz > sw then
+            crop_sz = sw
+        end
+        local wx0: i32 = (sw - crop_sz) >> 1
+        local wy0: i32 = _sdiv32(sh * 22, 100)
+        local d_in: i32 = r_in * 2
+        if d_in < 1 then
+            d_in = 1
+        end
+
+        local py: i32 = y0
+        while py < y1 do
+            local dy_p: i32 = py - cy_m
+            local dy16: i32 = dy_p * 16
+            local drow: i32 = py * stride
+            local wy: i32 = wy0 + _sdiv32((dy_p + r_in) * crop_sz, d_in)
+            if wy < 0 then
+                wy = 0
+            elseif wy >= sh then
+                wy = sh - 1
+            end
+            local wrow: i32 = wy * sw
+            local px: i32 = x0
+            while px < x1 do
+                local dx_p: i32 = px - cx_m
+                local dx16: i32 = dx_p * 16
+                local dist16: i32 = _isqrt32(((dx16 * dx16) + (dy16 * dy16)) as u32) as i32
+                local sd_out: i32 = r_out16 - dist16
+                if sd_out > -8 then
+                    local cov_o: u32 = 255
+                    if sd_out < 8 then
+                        cov_o = ((((sd_out + 8) * 255) + 8) >> 4) as u32
+                    end
+                    local fr: u32 = ring_r
+                    local fg: u32 = ring_g
+                    local fb: u32 = ring_b
+                    local sd_in: i32 = r_in16 - dist16
+                    if sd_in > -8 then
+                        local spx: u32 = 0xFF3E7BC4
+                        if ctx.has_wall ~= 0 then
+                            local wx: i32 = wx0 + _sdiv32((dx_p + r_in) * crop_sz, d_in)
+                            if wx < 0 then
+                                wx = 0
+                            elseif wx >= sw then
+                                wx = sw - 1
+                            end
+                            spx = ctx.wall_va[wrow + wx]
+                        end
+                        local wr_c: u32 = (spx >> 16) & 0xFF
+                        local wg_c: u32 = (spx >> 8) & 0xFF
+                        local wb_c: u32 = spx & 0xFF
+                        if sd_in >= 8 then
+                            if sd_in < 28 then
+                                local sa: u32 = _udiv32(((28 - sd_in) as u32) * 52, 20)
+                                local isa: u32 = 255 - sa
+                                wr_c = (wr_c * isa) >> 8
+                                wg_c = (wg_c * isa) >> 8
+                                wb_c = (wb_c * isa) >> 8
+                            end
+                            fr = wr_c
+                            fg = wg_c
+                            fb = wb_c
+                        else
+                            local cov_i: u32 = ((((sd_in + 8) * 255) + 8) >> 4) as u32
+                            local ici: u32 = 255 - cov_i
+                            fr = ((wr_c * cov_i) + (ring_r * ici) + 128) >> 8
+                            fg = ((wg_c * cov_i) + (ring_g * ici) + 128) >> 8
+                            fb = ((wb_c * cov_i) + (ring_b * ici) + 128) >> 8
+                        end
+                    end
+                    if cov_o >= 255 then
+                        ctx.fb_va[drow + px] = 0xFF000000 | (fr << 16) | (fg << 8) | fb
+                    else
+                        local bgp: u32 = ctx.fb_va[drow + px]
+                        local ico: u32 = 255 - cov_o
+                        local cr: u32 = ((fr * cov_o) + (((bgp >> 16) & 0xFF) * ico) + 128) >> 8
+                        local cg: u32 = ((fg * cov_o) + (((bgp >> 8) & 0xFF) * ico) + 128) >> 8
+                        local cb: u32 = ((fb * cov_o) + ((bgp & 0xFF) * ico) + 128) >> 8
+                        ctx.fb_va[drow + px] = 0xFF000000 | (cr << 16) | (cg << 8) | cb
+                    end
+                end
+                px = px + 1
+            end
+            py = py + 1
+        end
+    end
+
     // ---- Retained Draw-List & Shared-VMO Pixel Client Renderer (Scaled!) ----
     function _eval_draw_list(ctx: *DeskCtx, w: *DeskWin, win_idx: u32)
         local cx: i32 = w.x + 1
@@ -7798,6 +7959,14 @@ region text
                             _draw_str_styled(ctx, cx + rx, cy + ry, (p + 20) as *const u8, tlen | (STYLE_SANS_UI << 16), col)
                         end
                     end
+                end
+            elseif op == DRAW_OP_OS_EMBLEM then
+                if rec_len >= 16 then
+                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
+                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
+                    local diam: i32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
+                    local rad_e: i32 = diam >> 1
+                    _paint_os_emblem(ctx, cx + rx + rad_e, cy + ry + rad_e, rad_e)
                 end
             end
             pos = pos + rec_len
@@ -7967,7 +8136,8 @@ region text
         blit.fill_rect(&ctx.surf, w.x + w.w - 1, w.y + th, 1, w.h - th, border_col)
         blit.fill_rect(&ctx.surf, w.x, w.y + w.h - 1, w.w, 1, border_col)
 
-        // 3-5. Titlebar gradient, Traffic Lights & Title (SKIP completely if damage is strictly below titlebar!)
+        // 3-5. Titlebar gradient (or seamless unified Catalina utility bar!), Traffic Lights & Title
+        local is_unified: u32 = w.flags & WIN_F_UNIFIED_TITLE
         if ry0 < w.y + th then
             local tb_clip_y1: i32 = w.y + th
             if ry1 < tb_clip_y1 then
@@ -7975,10 +8145,25 @@ region text
             end
             blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, tb_clip_y1)
             blit.fill_round_rect_aa(&ctx.surf, w.x, w.y, _pack_wh(w.w, th + (wr as i32)), wr, border_col)
-            blit.fill_round_rect_aa(&ctx.surf, w.x + 1, w.y + 1, _pack_wh(w.w - 2, th + (wr as i32) - 1), wr - 1, tb_top)
-            blit.vgrad_rect(&ctx.surf, w.x + 2, w.y + 2, _pack_wh(w.w - 4, th - 3), tb_top, tb_bot)
-            blit.blend_straight_rect(&ctx.surf, w.x + (wr as i32), w.y + 1, w.w - ((wr as i32) * 2), 1, top_hi)
-            blit.fill_rect(&ctx.surf, w.x + 1, w.y + th - 1, w.w - 2, 1, tb_line)
+            if is_unified ~= 0 then
+                local u_top: u32 = 0xFFE5E5E5
+                local u_bot: u32 = 0xFFCFCFCF
+                local u_line: u32 = 0xFFBEBEBE
+                if ctx.theme == THEME_DARK then
+                    u_top = 0xFF414243
+                    u_bot = 0xFF373838
+                    u_line = 0xFF2B2C2D
+                end
+                blit.fill_round_rect_aa(&ctx.surf, w.x + 1, w.y + 1, _pack_wh(w.w - 2, th + (wr as i32) - 1), wr - 1, u_top)
+                blit.vgrad_rect(&ctx.surf, w.x + 2, w.y + 2, _pack_wh(w.w - 4, th - 3), u_top, u_bot)
+                blit.blend_straight_rect(&ctx.surf, w.x + (wr as i32), w.y + 1, w.w - ((wr as i32) * 2), 1, top_hi)
+                blit.fill_rect(&ctx.surf, w.x + 1, w.y + th - 1, w.w - 2, 1, u_line)
+            else
+                blit.fill_round_rect_aa(&ctx.surf, w.x + 1, w.y + 1, _pack_wh(w.w - 2, th + (wr as i32) - 1), wr - 1, tb_top)
+                blit.vgrad_rect(&ctx.surf, w.x + 2, w.y + 2, _pack_wh(w.w - 4, th - 3), tb_top, tb_bot)
+                blit.blend_straight_rect(&ctx.surf, w.x + (wr as i32), w.y + 1, w.w - ((wr as i32) * 2), 1, top_hi)
+                blit.fill_rect(&ctx.surf, w.x + 1, w.y + th - 1, w.w - 2, 1, tb_line)
+            end
 
             local ty: i32 = w.y + (th >> 1)
             local r_out: u32 = ctx.tl_rad as u32
@@ -7990,33 +8175,33 @@ region text
             if ctx.hover_tl_win == (win_idx as i32) then
                 show_glyphs = 1
             end
-            if is_focus ~= 0 then
+            local dis_ring: u32 = 0xFFB8B8BC
+            local dis_fill: u32 = 0xFFD2D2D4
+            if ctx.theme == THEME_DARK then
+                dis_ring = 0xFF3E3F44
+                dis_fill = 0xFF525358
+            end
+            if (is_focus ~= 0) or (show_glyphs ~= 0) then
                 blit.fill_disc_aa(&ctx.surf, x0, ty, r_out, 0xFFE0443E)
                 blit.fill_disc_aa(&ctx.surf, x0, ty, r_in, 0xFFFF5F57)
-                blit.fill_disc_aa(&ctx.surf, x1, ty, r_out, 0xFFDEA123)
-                blit.fill_disc_aa(&ctx.surf, x1, ty, r_in, 0xFFFEBC2E)
-                blit.fill_disc_aa(&ctx.surf, x2, ty, r_out, 0xFF1AAB29)
-                blit.fill_disc_aa(&ctx.surf, x2, ty, r_in, 0xFF28C840)
-            elseif show_glyphs ~= 0 then
-                blit.fill_disc_aa(&ctx.surf, x0, ty, r_out, 0xFFE0443E)
-                blit.fill_disc_aa(&ctx.surf, x0, ty, r_in, 0xFFFF5F57)
-                blit.fill_disc_aa(&ctx.surf, x1, ty, r_out, 0xFFDEA123)
-                blit.fill_disc_aa(&ctx.surf, x1, ty, r_in, 0xFFFEBC2E)
-                blit.fill_disc_aa(&ctx.surf, x2, ty, r_out, 0xFF1AAB29)
-                blit.fill_disc_aa(&ctx.surf, x2, ty, r_in, 0xFF28C840)
-            else
-                local un_ring: u32 = 0xFFB8B8BC
-                local un_fill: u32 = 0xFFD2D2D4
-                if ctx.theme == THEME_DARK then
-                    un_ring = 0xFF3E3F44
-                    un_fill = 0xFF525358
+                if (w.flags & WIN_F_RESIZABLE) ~= 0 then
+                    blit.fill_disc_aa(&ctx.surf, x1, ty, r_out, 0xFFDEA123)
+                    blit.fill_disc_aa(&ctx.surf, x1, ty, r_in, 0xFFFEBC2E)
+                    blit.fill_disc_aa(&ctx.surf, x2, ty, r_out, 0xFF1AAB29)
+                    blit.fill_disc_aa(&ctx.surf, x2, ty, r_in, 0xFF28C840)
+                else
+                    blit.fill_disc_aa(&ctx.surf, x1, ty, r_out, dis_ring)
+                    blit.fill_disc_aa(&ctx.surf, x1, ty, r_in, dis_fill)
+                    blit.fill_disc_aa(&ctx.surf, x2, ty, r_out, dis_ring)
+                    blit.fill_disc_aa(&ctx.surf, x2, ty, r_in, dis_fill)
                 end
-                blit.fill_disc_aa(&ctx.surf, x0, ty, r_out, un_ring)
-                blit.fill_disc_aa(&ctx.surf, x0, ty, r_in, un_fill)
-                blit.fill_disc_aa(&ctx.surf, x1, ty, r_out, un_ring)
-                blit.fill_disc_aa(&ctx.surf, x1, ty, r_in, un_fill)
-                blit.fill_disc_aa(&ctx.surf, x2, ty, r_out, un_ring)
-                blit.fill_disc_aa(&ctx.surf, x2, ty, r_in, un_fill)
+            else
+                blit.fill_disc_aa(&ctx.surf, x0, ty, r_out, dis_ring)
+                blit.fill_disc_aa(&ctx.surf, x0, ty, r_in, dis_fill)
+                blit.fill_disc_aa(&ctx.surf, x1, ty, r_out, dis_ring)
+                blit.fill_disc_aa(&ctx.surf, x1, ty, r_in, dis_fill)
+                blit.fill_disc_aa(&ctx.surf, x2, ty, r_out, dis_ring)
+                blit.fill_disc_aa(&ctx.surf, x2, ty, r_in, dis_fill)
             end
 
             if show_glyphs ~= 0 then
@@ -8030,31 +8215,38 @@ region text
                     blit.fill_rect(&ctx.surf, x0 + d, ty - d, 1, 1, 0xFF5A0A06)
                     d = d + 1
                 end
-                blit.fill_rect(&ctx.surf, x1 - hlen, ty, (hlen * 2) + 1, 1, 0xFF6B4200)
-                blit.fill_rect(&ctx.surf, x2 - hlen, ty, (hlen * 2) + 1, 1, 0xFF06480E)
-                blit.fill_rect(&ctx.surf, x2, ty - hlen, 1, (hlen * 2) + 1, 0xFF06480E)
+                if (w.flags & WIN_F_RESIZABLE) ~= 0 then
+                    blit.fill_rect(&ctx.surf, x1 - hlen, ty, (hlen * 2) + 1, 1, 0xFF6B4200)
+                    blit.fill_rect(&ctx.surf, x2 - hlen, ty, (hlen * 2) + 1, 1, 0xFF06480E)
+                    blit.fill_rect(&ctx.surf, x2, ty - hlen, 1, (hlen * 2) + 1, 0xFF06480E)
+                end
             end
 
-            local st_t: u32 = STYLE_SANS_UI
-            if is_focus ~= 0 then
-                st_t = STYLE_SANS_BOLD
+            if is_unified == 0 then
+                local st_t: u32 = STYLE_SANS_UI
+                if is_focus ~= 0 then
+                    st_t = STYLE_SANS_BOLD
+                end
+                local tw: i32 = _measure_str_styled(ctx, &w.title[0], w.title_len, st_t)
+                local tx: i32 = w.x + ((w.w - tw) >> 1)
+                local min_tx: i32 = x2 + ctx.tl_rad + _S(ctx, 10)
+                if tx < min_tx then
+                    tx = min_tx
+                end
+                local t_gh: i32 = ctx.style_gh[st_t] as i32
+                if ctx.has_assets == 0 then
+                    t_gh = 16
+                end
+                _draw_str_styled(ctx, tx, w.y + ((th - t_gh) >> 1), &w.title[0], w.title_len | (st_t << 16), title_col)
             end
-            local tw: i32 = _measure_str_styled(ctx, &w.title[0], w.title_len, st_t)
-            local tx: i32 = w.x + ((w.w - tw) >> 1)
-            local min_tx: i32 = x2 + ctx.tl_rad + _S(ctx, 10)
-            if tx < min_tx then
-                tx = min_tx
-            end
-            local t_gh: i32 = ctx.style_gh[st_t] as i32
-            if ctx.has_assets == 0 then
-                t_gh = 16
-            end
-            _draw_str_styled(ctx, tx, w.y + ((th - t_gh) >> 1), &w.title[0], w.title_len | (st_t << 16), title_col)
         end
 
         // 6. Content area (strictly clipped to intersection of window body and damage rect!)
         local bx0: i32 = w.x + 1
         local by0: i32 = w.y + th
+        if is_unified ~= 0 then
+            by0 = w.y + 1
+        end
         local bx1: i32 = w.x + w.w - 1
         local by1: i32 = w.y + w.h - 1
         if bx0 < rx0 then
@@ -10536,7 +10728,11 @@ region text
         end
         w.draw_len = n
         w.pix_va = 0
-        desk_add_damage(ctx, w.x + 1, w.y + ctx.title_h, w.w - 2, w.h - ctx.title_h - 1)
+        if (w.flags & WIN_F_UNIFIED_TITLE) ~= 0 then
+            desk_add_damage(ctx, w.x + 1, w.y + 1, w.w - 2, w.h - 2)
+        else
+            desk_add_damage(ctx, w.x + 1, w.y + ctx.title_h, w.w - 2, w.h - ctx.title_h - 1)
+        end
     end
 
     // External IPC helper: attach shared-memory VMO pixel surface to a window (wh = (pw<<32)|ph)

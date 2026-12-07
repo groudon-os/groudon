@@ -20,6 +20,7 @@ WIN_F_ZOOMED           = 1 << 2
 WIN_F_RESIZABLE        = 1 << 3
 WIN_F_BUILTIN_TERM     = 1 << 4
 WIN_F_CLOSABLE         = 1 << 5
+WIN_F_UNIFIED_TITLE    = 1 << 6              // seamless Catalina utility titlebar (About This Mac style)
 
 // ---- Client -> Desktop Message Kinds ----
 WIN_MSG_OPEN           = 1                   // WinOpenReq: request a window
@@ -56,6 +57,7 @@ DRAW_OP_GRAD_V         = 5                   // {x:i16, y:i16, w:u16, h:u16, top
 DRAW_OP_CIRCLE         = 6                   // {cx:i16, cy:i16, r:u16, pad:u16, color:u32} (16 B)
 DRAW_OP_ICON           = 7                   // {x:i16, y:i16, size:u16, flags:u16, icon_id:u32} (16 B)
 DRAW_OP_TEXT_STYLED    = 8                   // {x:i16, y:i16, color:u32, ppem_pt:u16, text_len:u16, fs_flags:u32, utf8[...]} (20+align4)
+DRAW_OP_OS_EMBLEM      = 9                   // {x:i16, y:i16, diameter:u16, flags:u16, style:u32} (16 B — circular Catalina medallion)
 
 // ---- General Desktop FontService Face IDs (for DRAW_OP_TEXT_STYLED) ----
 FONT_FACE_SANS         = 0                   // IBM Plex Sans Regular
@@ -109,6 +111,8 @@ THEME_COL_SECONDARY    = 4
 THEME_COL_ACCENT       = 5
 THEME_COL_HAIRLINE     = 6
 THEME_COL_CARD_BG      = 7
+THEME_COL_TAB_ACTIVE   = 8
+THEME_COL_BTN_BORDER   = 9
 
 // ---- Frozen Wire Structs ----
 struct WinMsgHeader, layout=c
