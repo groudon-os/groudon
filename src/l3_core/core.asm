@@ -9283,10 +9283,10 @@ end
     end
     core_get_job_cpu_ns:
         do
-            let jidx @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            r0 = jidx
-            movi @t1, st.JobObj.SIZE
-            r0 *= t1
+            let jidx @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0
+            r0 := jidx
+            movi @t0, st.JobObj.SIZE
+            r0 *= t0
             addr @t0, jobs_pool
             r0 += t0
             r0 = mem64[r0 + st.JobObj.cpu_ns_total]
@@ -10655,7 +10655,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 256
+        stack_max 304
         stack_net 0
     end
     core_port_notify_dev:
