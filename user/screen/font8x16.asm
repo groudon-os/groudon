@@ -1,4 +1,4 @@
-// user/fbterm/font8x16.asm — Crisp 8x16 Printable ASCII Bitmap Font (0x20..0x7E)
+// user/screen/font8x16.asm — Crisp 8x16 Printable ASCII Bitmap Font (0x20..0x7E)
 // Zero-byte-on-import (`region rodata, alloc, align=8` only; emit from binary spine).
 // Layout: 95 glyphs (ASCII 0x20..0x7E) x 16 bytes = 1520 bytes.
 // Bit order: MSB (bit 7 = 0x80) is leftmost pixel x=0; LSB (bit 0 = 0x01) is x=7.

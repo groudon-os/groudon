@@ -1,4 +1,4 @@
-// user/apps/kahlua_repl.asm — Groudon Standalone Isolated Kahlua Lua 5.5 REPL (GEX_KIND_USER, 100% PIC, Dual-Arch)
+// user/apps/lua.asm — Groudon Standalone Isolated Kahlua Lua 5.5 REPL (GEX_KIND_USER, 100% PIC, Dual-Arch)
 // Strictly confined child pane application:
 //   - Uses ONLY Slots 0..2 (Self Proc/VmSpace/Job), Slot 4 (H_PANE_CONSOLE), Slot 5 (H_PANE_CTL).
 //   - Allocates private 256 KiB VmObj RW heap for Kahlua Lua 5.5 VM.
@@ -9,8 +9,8 @@ import "l0/mm_types.asm" as mm
 import "l0/ipc_types.asm" as ipc
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
-import "user/lib/groudon_sys.asm" as usys
-import "user/lib/proto_con.asm" as pcon
+import "user/lib/system_calls.asm" as usys
+import "user/lib/console_messages.asm" as pcon
 import "kahlua/kahlua_lib.asm" as klua
 
 if_arch x86

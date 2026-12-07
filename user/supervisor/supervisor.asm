@@ -1,4 +1,4 @@
-// user/overseer/overseer.asm — Groudon Bare-Metal PID 1 (overseer) & M4/B3 Userspace Verification Suite
+// user/supervisor/supervisor.asm — Groudon Bare-Metal PID 1 (overseer) & M4/B3 Userspace Verification Suite
 // Spec: docs/spec/12-overseer-bare-metal-init.md, 09-bringup-milestones-and-verification.md §3
 // Compiled with NO `org` -> emits GEX_KIND_USER + GEX_F_PIC strict W^X userspace image!
 // Pre-wired boot handles:
@@ -15,7 +15,7 @@ import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "std/abi/gex.asm" as gex_abi
-import "user/lib/groudon_sys.asm" as usys
+import "user/lib/system_calls.asm" as usys
 
 if_arch x86
     bits 64
@@ -90,11 +90,11 @@ str_verb_spawn_clock: byte "spawn clock", 0
 str_verb_spawn_kahlua: byte "spawn kahlua", 0
 str_verb_spawn_bin: byte "spawn /bin/", 0
 str_agent_gex:  byte "agent.gex", 0
-str_netd_gex:   byte "netd.gex", 0
-str_init_lua:   byte "init.lua", 0
+str_netd_gex:   byte "network.gex", 0
+str_init_lua:   byte "startup.lua", 0
 str_clock_gex:  byte "clock.gex", 0
-str_kahlua_gex: byte "kahlua.gex", 0
-str_fbterm_gex: byte "fbterm.gex", 0
+str_kahlua_gex: byte "lua.gex", 0
+str_fbterm_gex: byte "screen.gex", 0
 msg_k_agent:    byte "[overseer] isolated agent.gex online (0 console/fs handles)\n", 0
 msg_k_netd:     byte "[overseer] client netd.gex online (10.0.2.15)\n", 0
 msg_k_fbterm:   byte "[overseer] graphical fbterm.gex online (640x480 display + serial mirror)\n", 0
@@ -5320,7 +5320,7 @@ _start:
         end
 
     // overseer_load_initrd_data_vmo(arg0=name_cstr) -> ret0=data_vmo_h (0 if not found)
-    // Carves a named data file (e.g. "init.lua") from Slot 5 RO initrd (GRD1) into a
+    // Carves a named data file (e.g. "startup.lua") from Slot 5 RO initrd (GRD1) into a
     // page-aligned NX data VmObj (does NOT call SEAL_EXEC).
     // Data VMO layout (zero-ambiguity exact length header):
     //   [0x00..0x08)            = u64 byte_len (exact payload length in bytes)

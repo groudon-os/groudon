@@ -96,11 +96,11 @@ name_m6_b5_pmm:
 name_m7_ring:
     byte "m7_spsc_port_ring_hydro_toctou_and_2x_bench", 0
 str_overseer_gex:
-    byte "overseer.gex", 0
+    byte "supervisor.gex", 0
 str_m4check_gex:
     byte "m4_check.gex", 0
 str_netd_gex:
-    byte "netd.gex", 0
+    byte "network.gex", 0
 str_shell_gex:
     byte "shell.gex", 0
 end

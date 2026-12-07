@@ -1,4 +1,4 @@
-// user/lib/proto_netd.asm — Frozen netd v2 Client Service Control Protocol (0 bytes emitted)
+// user/lib/network_messages.asm — Frozen netd v2 Client Service Control Protocol (0 bytes emitted)
 // Spoken over per-client ChannelEnds granted by overseer (netd Slot 4 = agent, Slot 5 = shell).
 // Every request echoes (version, op, req_id) in NetRespHdr; CONNECT moves 1 ByteStream handle on OK.
 

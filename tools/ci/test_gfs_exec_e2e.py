@@ -96,8 +96,8 @@ def main() -> int:
     t_start = time.monotonic()
     hello_x64 = (ROOT / "build/x64/hello.gex").read_bytes()
     hello_arm64 = (ROOT / "build/arm64/hello.gex").read_bytes()
-    kahlua_x64 = (ROOT / "build/x64/kahlua.gex").read_bytes()
-    init_lua = (ROOT / "user/init.lua").read_bytes()
+    kahlua_x64 = (ROOT / "build/x64/lua.gex").read_bytes()
+    init_lua = (ROOT / "user/startup.lua").read_bytes()
 
     # Double-check hello.gex is NOT in initrd-x64.img!
     initrd_bytes = (ROOT / "build/initrd-x64.img").read_bytes()
@@ -112,7 +112,7 @@ def main() -> int:
     img = mkgfs.build_gfs_image(
         1024,
         [
-            ("init.lua", init_lua),
+            ("startup.lua", init_lua),
             ("bin/hello.gex", hello_x64),
             ("bin/kahlua.gex", kahlua_x64),
             ("bin/badcrc.gex", bytes(badcrc)),

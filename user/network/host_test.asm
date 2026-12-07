@@ -1,11 +1,11 @@
-// user/netd/host_test.asm — Native Linux x86_64 Host Unit Test for user/netd/tcp_core.asm
-// Build: /home/skylearj/projects/kyogre/kyogre build --target sysv_x64 --emit obj -o /tmp/opencode/netd_test.o user/netd/host_test.asm
+// user/network/host_test.asm — Native Linux x86_64 Host Unit Test for user/network/tcp_core.asm
+// Build: /home/skylearj/projects/kyogre/kyogre build --target sysv_x64 --emit obj -o /tmp/opencode/netd_test.o user/network/host_test.asm
 //        ld -o /tmp/opencode/netd_test /tmp/opencode/netd_test.o
 // Run:   /tmp/opencode/netd_test
 
-import "user/lib/proto_con.asm" as pcon
-import "user/lib/proto_netd.asm" as pnet
-import "user/netd/tcp_core.asm" as tcp
+import "user/lib/console_messages.asm" as pcon
+import "user/lib/network_messages.asm" as pnet
+import "user/network/tcp_core.asm" as tcp
 
 bits 64
 export _start

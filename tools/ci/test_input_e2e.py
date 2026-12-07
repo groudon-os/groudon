@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 
-from test_fbterm_e2e import read_since, read_until, verify_screen
+from test_screen_e2e import read_since, read_until, verify_screen
 
 
 QCODE_MAP = {

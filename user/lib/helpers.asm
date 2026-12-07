@@ -1,4 +1,4 @@
-// user/lib/groudon_user.asm — Frozen Dual-Arch Userspace Runtime Spine for Hydro & Kyogre (.asm)
+// user/lib/helpers.asm — Frozen Dual-Arch Userspace Runtime Spine for Hydro & Kyogre (.asm)
 // Provides Hydro-callable (`extern "asm"`) Groudon syscalls, Lua 5.5 safe floor div/mod,
 // scalar IEEE-754 f64 arithmetic (SSE2 x86_64 / FP aarch64), and memory primitives.
 // Zero-byte-on-import (`region text, exec, align=16 ... end`; emit from binary spine).
@@ -6,7 +6,7 @@
 import "l0/types.asm" as typ
 import "l0/syspage.asm" as spg
 import "l0/syscalls.asm" as sc
-import "user/lib/groudon_sys.asm" as usys
+import "user/lib/system_calls.asm" as usys
 
 if_arch x86
     bits 64

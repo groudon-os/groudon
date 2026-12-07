@@ -1,4 +1,4 @@
-// user/lib/proto_con.asm — Frozen Pane Console Control Protocol & Handle Slot Layout (0 bytes emitted)
+// user/lib/console_messages.asm — Frozen Pane Console Control Protocol & Handle Slot Layout (0 bytes emitted)
 // Spec: docs/spec/05-syscall-abi-ports-and-ipc.md §6, 12-overseer-bare-metal-init.md
 
 // ---- Pre-Wired Handle Slot Conventions ----

@@ -17,32 +17,32 @@ UEFI_X64     := $(BUILD_DIR)/BOOTX64.EFI
 UEFI_ARM64   := $(BUILD_DIR)/BOOTAA64.EFI
 ESP_X64      := $(BUILD_DIR)/esp-x64
 ESP_ARM64    := $(BUILD_DIR)/esp-arm64
-OVERSEER_X64   := $(BUILD_DIR)/x64/overseer.gex
-OVERSEER_ARM64 := $(BUILD_DIR)/arm64/overseer.gex
-M4CHK_X64    := $(BUILD_DIR)/x64/m4_check.gex
-M4CHK_ARM64  := $(BUILD_DIR)/arm64/m4_check.gex
-NETD_X64     := $(BUILD_DIR)/x64/netd.gex
-NETD_ARM64   := $(BUILD_DIR)/arm64/netd.gex
-SHELL_X64    := $(BUILD_DIR)/x64/shell.gex
-SHELL_ARM64  := $(BUILD_DIR)/arm64/shell.gex
-AGENT_X64    := $(BUILD_DIR)/x64/agent.gex
-AGENT_ARM64  := $(BUILD_DIR)/arm64/agent.gex
-CLOCK_X64    := $(BUILD_DIR)/x64/clock.gex
-CLOCK_ARM64  := $(BUILD_DIR)/arm64/clock.gex
-KAHLUA_X64   := $(BUILD_DIR)/x64/kahlua.gex
-KAHLUA_ARM64 := $(BUILD_DIR)/arm64/kahlua.gex
-FBTERM_X64   := $(BUILD_DIR)/x64/fbterm.gex
-FBTERM_ARM64 := $(BUILD_DIR)/arm64/fbterm.gex
-HELLO_X64    := $(BUILD_DIR)/x64/hello.gex
-HELLO_ARM64  := $(BUILD_DIR)/arm64/hello.gex
-INITRD_X64   := $(BUILD_DIR)/initrd-x64.img
-INITRD_ARM64 := $(BUILD_DIR)/initrd-arm64.img
-OVMF_CODE    ?= /usr/share/OVMF/OVMF_CODE_4M.fd
-OVMF_VARS    ?= /usr/share/OVMF/OVMF_VARS_4M.fd
-AAVMF_CODE   ?= /usr/share/AAVMF/AAVMF_CODE.fd
-AAVMF_VARS   ?= /usr/share/AAVMF/AAVMF_VARS.fd
+SUPERVISOR_X64   := $(BUILD_DIR)/x64/supervisor.gex
+SUPERVISOR_ARM64 := $(BUILD_DIR)/arm64/supervisor.gex
+M4CHK_X64        := $(BUILD_DIR)/x64/m4_check.gex
+M4CHK_ARM64      := $(BUILD_DIR)/arm64/m4_check.gex
+NETWORK_X64      := $(BUILD_DIR)/x64/network.gex
+NETWORK_ARM64    := $(BUILD_DIR)/arm64/network.gex
+SHELL_X64        := $(BUILD_DIR)/x64/shell.gex
+SHELL_ARM64      := $(BUILD_DIR)/arm64/shell.gex
+AGENT_X64        := $(BUILD_DIR)/x64/agent.gex
+AGENT_ARM64      := $(BUILD_DIR)/arm64/agent.gex
+CLOCK_X64        := $(BUILD_DIR)/x64/clock.gex
+CLOCK_ARM64      := $(BUILD_DIR)/arm64/clock.gex
+LUA_X64          := $(BUILD_DIR)/x64/lua.gex
+LUA_ARM64        := $(BUILD_DIR)/arm64/lua.gex
+SCREEN_X64       := $(BUILD_DIR)/x64/screen.gex
+SCREEN_ARM64     := $(BUILD_DIR)/arm64/screen.gex
+HELLO_X64        := $(BUILD_DIR)/x64/hello.gex
+HELLO_ARM64      := $(BUILD_DIR)/arm64/hello.gex
+INITRD_X64       := $(BUILD_DIR)/initrd-x64.img
+INITRD_ARM64     := $(BUILD_DIR)/initrd-arm64.img
+OVMF_CODE        ?= /usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_VARS        ?= /usr/share/OVMF/OVMF_VARS_4M.fd
+AAVMF_CODE       ?= /usr/share/AAVMF/AAVMF_CODE.fd
+AAVMF_VARS       ?= /usr/share/AAVMF/AAVMF_VARS.fd
 
-.PHONY: all kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-net-client test-live-llm test-gfs test-gfs-exec test-tls test-panes test-fbterm test-input test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-screen test-input test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64)
 
@@ -92,37 +92,37 @@ $(UEFI_ARM64): boot/uefi/aarch64.asm boot/uefi/uefi_common.asm boot/common/gex_l
 		-o $@ -m $(BUILD_DIR)/BOOTAA64.map -d $(BUILD_DIR)/BOOTAA64.d $<
 
 # ---- Ring-3/EL0 PIC GEX1 Userspace Binaries & GRD1 Initrd Archives ----
-user: $(OVERSEER_X64) $(OVERSEER_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETD_X64) $(NETD_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64)
+user: $(SUPERVISOR_X64) $(SUPERVISOR_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(SCREEN_X64) $(SCREEN_ARM64) $(HELLO_X64) $(HELLO_ARM64)
 
-$(OVERSEER_X64): user/overseer/overseer.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SUPERVISOR_X64): user/supervisor/supervisor.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(OVERSEER_ARM64): user/overseer/overseer.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SUPERVISOR_ARM64): user/supervisor/supervisor.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
-$(M4CHK_X64): user/tests/m4_check.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(M4CHK_X64): user/tests/m4_check.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(M4CHK_ARM64): user/tests/m4_check.asm user/lib/groudon_sys.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(M4CHK_ARM64): user/tests/m4_check.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
-$(NETD_X64): user/netd/netd.asm user/netd/tcp_core.asm user/lib/groudon_sys.asm user/lib/proto_netd.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(NETWORK_X64): user/network/network.asm user/network/tcp_core.asm user/lib/system_calls.asm user/lib/network_messages.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(NETD_ARM64): user/netd/netd.asm user/netd/tcp_core.asm user/lib/groudon_sys.asm user/lib/proto_netd.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(NETWORK_ARM64): user/network/network.asm user/network/tcp_core.asm user/lib/system_calls.asm user/lib/network_messages.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
-$(SHELL_X64): user/shell/shell.asm user/shell/mux_core.asm user/shell/fs.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SHELL_X64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(SHELL_ARM64): user/shell/shell.asm user/shell/mux_core.asm user/shell/fs.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SHELL_ARM64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
@@ -142,19 +142,19 @@ $(CLOCK_ARM64): user/apps/clock.asm $(wildcard user/lib/*.asm) $(wildcard src/l0
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
-$(KAHLUA_X64): user/apps/kahlua_repl.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(LUA_X64): user/apps/lua.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(KAHLUA_ARM64): user/apps/kahlua_repl.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(LUA_ARM64): user/apps/lua.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
-$(FBTERM_X64): user/fbterm/fbterm.asm user/fbterm/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SCREEN_X64): user/screen/screen.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(FBTERM_ARM64): user/fbterm/fbterm.asm user/fbterm/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SCREEN_ARM64): user/screen/screen.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
@@ -170,27 +170,27 @@ $(HELLO_ARM64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0
 
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETD_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(KAHLUA_X64) $(FBTERM_X64) user/boot.plan user/init.lua tools/mkinitrd.py
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(OVERSEER_X64)
+$(INITRD_X64): $(SUPERVISOR_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(SCREEN_X64) user/boot.plan user/startup.lua tools/mkinitrd.py
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SUPERVISOR_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETD_X64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETWORK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SHELL_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(AGENT_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(CLOCK_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(KAHLUA_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(FBTERM_X64)
-	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) netd.gex=$(NETD_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) kahlua.gex=$(KAHLUA_X64) fbterm.gex=$(FBTERM_X64) boot.plan=user/boot.plan init.lua=user/init.lua
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(LUA_X64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SCREEN_X64)
+	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) screen.gex=$(SCREEN_X64) boot.plan=user/boot.plan startup.lua=user/startup.lua
 
-$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETD_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(KAHLUA_ARM64) $(FBTERM_ARM64) user/boot.plan user/init.lua tools/mkinitrd.py
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(OVERSEER_ARM64)
+$(INITRD_ARM64): $(SUPERVISOR_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(SCREEN_ARM64) user/boot.plan user/startup.lua tools/mkinitrd.py
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SUPERVISOR_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETD_ARM64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETWORK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SHELL_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(AGENT_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(CLOCK_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(KAHLUA_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(FBTERM_ARM64)
-	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) netd.gex=$(NETD_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) kahlua.gex=$(KAHLUA_ARM64) fbterm.gex=$(FBTERM_ARM64) boot.plan=user/boot.plan init.lua=user/init.lua
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(LUA_ARM64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SCREEN_ARM64)
+	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) screen.gex=$(SCREEN_ARM64) boot.plan=user/boot.plan startup.lua=user/startup.lua
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -350,10 +350,10 @@ test-ai: check direct initrd
 	./$(BUILD_DIR)/agent_host_test
 	$(PYTHON) tools/ci/test_ai_e2e.py
 
-test-net-client: check direct initrd
-	$(KYOGRE) build --target sysv_x64 --emit obj -o $(BUILD_DIR)/netd_host_test.o user/netd/host_test.asm
-	ld -o $(BUILD_DIR)/netd_host_test $(BUILD_DIR)/netd_host_test.o
-	./$(BUILD_DIR)/netd_host_test
+test-network: check direct initrd
+	$(KYOGRE) build --target sysv_x64 --emit obj -o $(BUILD_DIR)/network_host_test.o user/network/host_test.asm
+	ld -o $(BUILD_DIR)/network_host_test $(BUILD_DIR)/network_host_test.o
+	./$(BUILD_DIR)/network_host_test
 	$(PYTHON) tools/ci/test_m6_net.py
 
 test-live-llm: check direct initrd
@@ -372,8 +372,8 @@ test-tls: check direct initrd
 test-panes: check direct initrd
 	$(PYTHON) tools/ci/test_panes_e2e.py
 
-test-fbterm: check direct uefi initrd
-	$(PYTHON) tools/ci/test_fbterm_e2e.py
+test-screen: check direct uefi initrd
+	$(PYTHON) tools/ci/test_screen_e2e.py
 
 test-input: check direct uefi initrd
 	$(PYTHON) tools/ci/test_input_e2e.py
@@ -382,7 +382,7 @@ test-reclaim: check direct initrd
 	$(PYTHON) tools/ci/test_reclaim_e2e.py
 
 run: direct initrd $(HELLO_X64)
-	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4 --seed-ro bin/hello.gex=$(HELLO_X64) bin/kahlua.gex=$(KAHLUA_X64); fi
+	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4 --seed-ro bin/hello.gex=$(HELLO_X64) bin/lua.gex=$(LUA_X64); fi
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M \
 		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
 		-drive if=none,id=gfs0,format=raw,file=$(BUILD_DIR)/groudon_disk.img,cache=writeback \
@@ -395,7 +395,7 @@ run: direct initrd $(HELLO_X64)
 		-echr 0x1e -serial mon:stdio -display none -no-reboot
 
 run-gui: direct initrd $(HELLO_X64)
-	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4 --seed-ro bin/hello.gex=$(HELLO_X64) bin/kahlua.gex=$(KAHLUA_X64); fi
+	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4 --seed-ro bin/hello.gex=$(HELLO_X64) bin/lua.gex=$(LUA_X64); fi
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M -vga none \
 		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
 		-drive if=none,id=gfs0,format=raw,file=$(BUILD_DIR)/groudon_disk.img,cache=writeback \

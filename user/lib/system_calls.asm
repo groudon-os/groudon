@@ -1,4 +1,4 @@
-// user/lib/groudon_sys.asm — Dual-Arch Userspace Syscall Stubs & GroudonSysPage SeqLock Reader
+// user/lib/system_calls.asm — Dual-Arch Userspace Syscall Stubs & GroudonSysPage SeqLock Reader
 // Spec: docs/spec/05-syscall-abi-ports-and-ipc.md §1–§4 (zero-byte-on-import, 100% PIC)
 
 import "l0/types.asm" as typ

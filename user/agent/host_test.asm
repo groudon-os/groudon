@@ -6,7 +6,7 @@
 //   4. Context ring compaction past 75% capacity with disclosure marker retention
 //   5. AGENT_MSG_SET_CONFIG + HTTP/1.1 POST request builder verification
 
-import "user/lib/proto_agent.asm" as pag
+import "user/lib/agent_messages.asm" as pag
 import "user/agent/sse.asm" as sse
 import "user/agent/agent_core.asm" as core
 

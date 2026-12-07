@@ -15,7 +15,7 @@ import "l0/ipc_types.asm" as ipc
 import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
-import "user/lib/groudon_sys.asm" as usys
+import "user/lib/system_calls.asm" as usys
 
 if_arch x86
     bits 64

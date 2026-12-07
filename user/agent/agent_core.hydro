@@ -2,7 +2,7 @@
 // Pure freestanding portable Hydro v0 (zero syscalls, zero heap, dual-arch sysv_x64 & aapcs64).
 // Implements:
 //   - Bounded 32-turn / 64 KiB Conversation Context Ring with automatic 75% compaction + disclosure marker
-//   - Framed AgentFrameHdr (user/lib/proto_agent.asm v2) encoder/decoder with strict monotonic seq
+//   - Framed AgentFrameHdr (user/lib/agent_messages.asm v2) encoder/decoder with strict monotonic seq
 //   - Backpressure-safe peek-before-pop TX ring with reserved last slot for terminal frames (TURN_DONE/ERROR)
 //   - Deterministic Mock Provider (pane.snapshot, fs.read, fs.apply tool-call loops + 3-chunk streaming)
 //   - Validated SET_CONFIG (mode/url/model/key) + secret-free CONFIG_ACK
@@ -1326,7 +1326,7 @@ region text
             buf[48] = 58  buf[49] = 48  buf[50] = 125 buf[51] = 125
             n = 52
         elseif mode == MOCK_READ then
-            // {"id":"t2","name":"fs.read","args":{"path":"init.lua"}} (55 B)
+            // {"id":"t2","name":"fs.read","args":{"path":"startup.lua"}} (55 B)
             buf[0] = 123  buf[1] = 34   buf[2] = 105  buf[3] = 100  buf[4] = 34   buf[5] = 58
             buf[6] = 34   buf[7] = 116  buf[8] = 50   buf[9] = 34   buf[10] = 44  buf[11] = 34
             buf[12] = 110 buf[13] = 97  buf[14] = 109 buf[15] = 101 buf[16] = 34  buf[17] = 58

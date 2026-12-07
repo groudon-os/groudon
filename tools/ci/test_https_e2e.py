@@ -213,13 +213,13 @@ def main() -> int:
         test_initrd = tmp / "initrd_https_e2e.img"
         subprocess.run([
             "python3", "tools/mkinitrd.py", "-o", str(test_initrd),
-            "overseer.gex=build/x64/overseer.gex",
+            "supervisor.gex=build/x64/supervisor.gex",
             "m4_check.gex=build/x64/m4_check.gex",
-            "netd.gex=build/x64/netd.gex",
+            "network.gex=build/x64/network.gex",
             "shell.gex=build/x64/shell.gex",
             f"agent.gex={agent_gex}",
             "boot.plan=user/boot.plan",
-            "init.lua=user/init.lua",
+            "startup.lua=user/startup.lua",
         ], check=True)
 
         srv = MockHttpsSseServer(srv_crt, srv_key)

@@ -1,6 +1,6 @@
 // user/shell/shell.asm — Groudon Multi-Pane Serial Multiplexer & Interactive Shell (GEX_KIND_USER, 100% PIC)
 // Single non-blocking Port event loop (capacity 32, ZERO nested PORT_WAIT calls).
-// Pre-wired handles granted by PID 1 overseer (user/lib/proto_con.asm):
+// Pre-wired handles granted by PID 1 overseer (user/lib/console_messages.asm):
 //   Slot 0 = Self Proc, Slot 1 = Self VmSpace, Slot 2 = Bounded Session Job (16 MiB),
 //   Slot 3 = overseer Control ChannelEnd (H_SHELL_OVERSEER),
 //   Slot 4 = Full-Duplex Console ByteStream (H_SHELL_CONSOLE),
@@ -16,15 +16,15 @@ import "l0/sys_types.asm" as st
 import "l0/trap_types.asm" as tt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
-import "user/lib/groudon_sys.asm" as usys
-import "user/lib/groudon_user.asm" as uuser
-import "user/lib/proto_con.asm" as pcon
-import "user/lib/proto_agent.asm" as pagent
-import "user/lib/proto_netd.asm" as pnet
+import "user/lib/system_calls.asm" as usys
+import "user/lib/helpers.asm" as uuser
+import "user/lib/console_messages.asm" as pcon
+import "user/lib/agent_messages.asm" as pagent
+import "user/lib/network_messages.asm" as pnet
 import "std/tui/vt.asm" as vt
 import "std/tui/ansi.asm" as ansi
-import "user/shell/mux_core.asm" as mux
-import "user/shell/fs.asm" as gfs
+import "user/shell/panes_core.asm" as mux
+import "user/shell/files.asm" as gfs
 import "kahlua/kahlua_lib.asm" as klua
 import "kahlua/kahlua_core.asm" as kcore
 
@@ -58,11 +58,11 @@ region rodata, alloc, align=8
     str_nat_fswr:   byte "fs_write", 0
     str_nat_fsrm:   byte "fs_rm", 0
     str_nat_mfoc:   byte "mux_focus", 0
-    str_init_lua:   byte "init.lua", 0
-    msg_safe_mode:  byte "[shell] safe mode (restarts >= 2): skipping init.lua\n", 0
-    msg_init_err:   byte "[init.lua error] ", 0
-    msg_init_fuel:  byte "[init.lua error] fuel limit exceeded\n", 0
-    msg_init_rderr: byte "[init.lua error] read failed\n", 0
+    str_init_lua:   byte "startup.lua", 0
+    msg_safe_mode:  byte "[shell] safe mode (restarts >= 2): skipping startup.lua\n", 0
+    msg_init_err:   byte "[startup.lua error] ", 0
+    msg_init_fuel:  byte "[startup.lua error] script ran too long\n", 0
+    msg_init_rderr: byte "[startup.lua error] could not read file\n", 0
     msg_lua_err:    byte "[kahlua error] ", 0
     msg_lua_fuel:   byte "[kahlua] fuel limit exceeded\n", 0
     msg_brk_tc:     byte "[broker] tool_call: ", 0
@@ -1146,7 +1146,7 @@ region text, exec, align=16
             ret
         end
 
-    // is_protected_path(arg0=ptr, arg1=len) -> ret0 = 1 if invalid or protected ("init.lua", "bin/*", "*.gex"), else 0
+    // is_protected_path(arg0=ptr, arg1=len) -> ret0 = 1 if invalid or protected ("startup.lua", "bin/*", "*.gex"), else 0
     align 4
     is_protected_path:
         do
@@ -2214,7 +2214,7 @@ region text, exec, align=16
                         if r1 == 0 then
                             goto .tc_deny_path
                         end
-                        // Hard security deny (WITHOUT prompting!) for invalid paths or "init.lua"
+                        // Hard security deny (WITHOUT prompting!) for invalid paths or "startup.lua"
                         addr @a0, tool_path_buf
                         a1 = mem64[stack + frame.plen_s]
                         invoke is_protected_path
@@ -3351,8 +3351,8 @@ region text, exec, align=16
     // shell_run_init_lua() — Boot-time /init.lua loader with Safe Mode (restarts >= 2)!
     // Priority:
     //   1. If restart_count >= 2: skip init.lua (safe mode).
-    //   2. If GFS mounted: read "init.lua". If found -> eval & return (NEVER run fallback on error!).
-    //   3. ONLY if GFS not mounted OR "init.lua" is ERR_NOT_FOUND: if Slot 8 RO VMO present, map & eval.
+    //   2. If GFS mounted: read "startup.lua". If found -> eval & return (NEVER run fallback on error!).
+    //   3. ONLY if GFS not mounted OR "startup.lua" is ERR_NOT_FOUND: if Slot 8 RO VMO present, map & eval.
     align 4
     shell_run_init_lua:
         do
@@ -3376,12 +3376,12 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 1. Primary: persistent GFS /init.lua
+                // 1. Primary: persistent disk startup.lua
                 addr @t0, has_gfs
                 t0 = mem64[t0]
                 if t0 ~= 0 then
                     addr @a0, str_init_lua
-                    a1 = 8
+                    a1 = 11
                     addr @a2, fs_io_buf
                     movi @a3, 16384
                     invoke gfs.fs_read

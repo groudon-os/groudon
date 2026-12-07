@@ -2,20 +2,20 @@
 // Pure Single-Port Non-Blocking Network State Machine (ZERO busy yield-polling!)
 // Strict Capability Isolation:
 //   - Holds ZERO physical console handles and ZERO writable workspace handles!
-//   - Pre-wired handle slots (user/lib/proto_con.asm):
+//   - Pre-wired handle slots (user/lib/console_messages.asm):
 //       Slot 0 = Self Proc, Slot 1 = Self VmSpace, Slot 2 = Bounded Agent Job,
-//       Slot 3 = H_AGENT_SHELL (ChannelEnd speaking user/lib/proto_agent.asm v2),
-//       Slot 4 = optional H_AGENT_NETD (ChannelEnd speaking user/lib/proto_netd.asm v2)
+//       Slot 3 = H_AGENT_SHELL (ChannelEnd speaking user/lib/agent_messages.asm v2),
+//       Slot 4 = optional H_AGENT_NETD (ChannelEnd speaking user/lib/network_messages.asm v2)
 
 import "l0/types.asm" as typ
 import "l0/mm_types.asm" as mm
 import "l0/ipc_types.asm" as ipc
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
-import "user/lib/groudon_sys.asm" as usys
-import "user/lib/proto_con.asm" as pcon
-import "user/lib/proto_agent.asm" as pag
-import "user/lib/proto_netd.asm" as pnet
+import "user/lib/system_calls.asm" as usys
+import "user/lib/console_messages.asm" as pcon
+import "user/lib/agent_messages.asm" as pag
+import "user/lib/network_messages.asm" as pnet
 import "user/lib/tls_stream.asm" as tlss
 import "user/lib/tls_roots.asm" as tlsr
 import "user/agent/sse.asm" as sse

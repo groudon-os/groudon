@@ -1,4 +1,4 @@
-// user/shell/mux_core.hydro — Groudon 4-Pane Serial Multiplexer Core (Hydro -> Portable Dual-Arch Kyogre .asm)
+// user/shell/panes_core.hydro — Groudon 4-Pane Serial Multiplexer Core (Hydro -> Portable Dual-Arch Kyogre .asm)
 // Implements:
 //   - 4-pane virtual screens (up to 120x40) with VT500 subset via std/tui/vt.asm
 //   - Bounded 64-line scrollback ring & 16-entry command history ring per pane

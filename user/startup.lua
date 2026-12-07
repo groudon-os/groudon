@@ -1,7 +1,7 @@
--- user/init.lua — Default Groudon Kahlua Lua 5.5 workspace startup script
--- Loaded at shell boot from GFS init.lua (if present) or initrd Slot 8 fallback.
+-- user/startup.lua — Default Groudon workspace startup script
+-- Loaded at shell boot from disk startup.lua (if present) or built-in fallback.
 
-print("[init.lua] Kahlua Lua 5.5 workspace ready")
+print("[startup.lua] Lua workspace ready")
 
 -- Helper: display active multiplexer panes and monotonic uptime (sys_uptime() returns ms).
 global function info()

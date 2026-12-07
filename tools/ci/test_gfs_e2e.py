@@ -97,9 +97,9 @@ def main() -> int:
         ok, out = read_until(fd, "GFS not mounted", out, timeout=8.0)
         if not ok:
             raise RuntimeError("blank disk did not report 'GFS not mounted'")
-        ok, out = read_until(fd, "[init.lua]", out, timeout=5.0)
+        ok, out = read_until(fd, "[startup.lua]", out, timeout=5.0)
         if not ok:
-            raise RuntimeError("initrd fallback init.lua did not run on blank disk")
+            raise RuntimeError("initrd fallback startup.lua did not run on blank disk")
         ok, out = read_until(fd, "groudon> ", out, timeout=5.0)
         if not ok:
             raise RuntimeError("did not reach prompt on blank disk")
@@ -134,9 +134,9 @@ def main() -> int:
         ok, out = read_until(fd, "[overseer] GFS root mounted", out, timeout=8.0)
         if not ok:
             raise RuntimeError("overseer did not mount formatted GFS disk")
-        ok, out = read_until(fd, "[init.lua]", out, timeout=5.0)
+        ok, out = read_until(fd, "[startup.lua]", out, timeout=5.0)
         if not ok:
-            raise RuntimeError("initrd fallback init.lua did not run when GFS has no init.lua")
+            raise RuntimeError("initrd fallback startup.lua did not run when GFS has no startup.lua")
         ok, out = read_until(fd, "groudon> ", out, timeout=5.0)
         if not ok:
             raise RuntimeError("did not reach prompt on boot 1")
@@ -165,7 +165,7 @@ def main() -> int:
         ok, out = read_since(fd, pos, "groudon> ", out, timeout=5.0)
 
         pos = len(out)
-        p.stdin.write(b"lua print('READ:' .. tostring(fs_read('note.txt'))); fs_write('init.lua', 'print(\"[gfs-init] custom persisted init.lua!\")')\n")
+        p.stdin.write(b"lua print('READ:' .. tostring(fs_read('note.txt'))); fs_write('startup.lua', 'print(\"[gfs-init] custom persisted startup.lua!\")')\n")
         p.stdin.flush()
         ok, out = read_since(fd, pos, "READ:hello persistent gfs", out, timeout=5.0)
         if not ok:
@@ -173,11 +173,11 @@ def main() -> int:
         ok, out = read_since(fd, out.rfind("READ:hello persistent gfs"), "groudon> ", out, timeout=5.0)
 
         pos = len(out)
-        p.stdin.write(b"luafile init.lua\n")
+        p.stdin.write(b"luafile startup.lua\n")
         p.stdin.flush()
-        ok, out = read_since(fd, pos, "[gfs-init] custom persisted init.lua!", out, timeout=5.0)
+        ok, out = read_since(fd, pos, "[gfs-init] custom persisted startup.lua!", out, timeout=5.0)
         if not ok:
-            raise RuntimeError("luafile init.lua did not execute custom GFS script")
+            raise RuntimeError("luafile startup.lua did not execute custom GFS script")
         ok, out = read_since(fd, out.rfind("[gfs-init]"), "groudon> ", out, timeout=5.0)
 
         pos = len(out)
@@ -204,9 +204,9 @@ def main() -> int:
     out = ""
     try:
         fd = p.stdout.fileno()
-        ok, out = read_until(fd, "[gfs-init] custom persisted init.lua!", out, timeout=8.0)
+        ok, out = read_until(fd, "[gfs-init] custom persisted startup.lua!", out, timeout=8.0)
         if not ok:
-            raise RuntimeError("Boot 2 did not auto-run persisted GFS init.lua!")
+            raise RuntimeError("Boot 2 did not auto-run persisted GFS startup.lua!")
         ok, out = read_until(fd, "groudon> ", out, timeout=5.0)
         if not ok:
             raise RuntimeError("Boot 2 did not reach prompt")

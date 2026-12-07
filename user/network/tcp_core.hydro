@@ -1,5 +1,5 @@
 // user/netd/tcp_core.hydro — RFC-Compliant IPv4 + ARP + TCP + UDP (DNS/SNTP) Packet Engine
-// Compiled by `hydro compile -t portable user/netd/tcp_core.hydro -o user/netd/tcp_core.asm`
+// Compiled by `hydro compile -t portable user/netd/tcp_core.hydro -o user/network/tcp_core.asm`
 // 100% freestanding, endian-safe, alignment-safe on both sysv_x64 and aapcs64!
 
 // ---- Static QEMU SLIRP Network Defaults (Network Byte Order as LE u32) ----

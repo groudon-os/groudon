@@ -1,4 +1,4 @@
-// user/netd/netd.asm — Groudon Restartable Userspace Network Service (GEX_KIND_USER, 100% PIC)
+// user/network/network.asm — Groudon Restartable Userspace Network Service (GEX_KIND_USER, 100% PIC)
 // Spec: docs/spec/07-storage-fs-and-networking.md §3
 // Pre-wired handles from overseer:
 //   Slot 0 = Self Proc, Slot 1 = Self VmSpace, Slot 2 = Owning Job,
@@ -16,10 +16,10 @@ import "l0/ipc_types.asm" as ipc
 import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
-import "user/lib/groudon_sys.asm" as usys
-import "user/lib/proto_con.asm" as pcon
-import "user/lib/proto_netd.asm" as pnet
-import "user/netd/tcp_core.asm" as tcp
+import "user/lib/system_calls.asm" as usys
+import "user/lib/console_messages.asm" as pcon
+import "user/lib/network_messages.asm" as pnet
+import "user/network/tcp_core.asm" as tcp
 
 if_arch x86
     bits 64

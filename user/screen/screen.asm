@@ -1,4 +1,4 @@
-// user/fbterm/fbterm.asm — Groudon Graphical Framebuffer Terminal & Console Bridge
+// user/screen/screen.asm — Groudon Graphical Framebuffer Terminal & Console Bridge
 // Dual-Arch (`sysv_x64` + `aapcs64`), 100% PIC, Strict W^X `GEX_KIND_USER`
 //
 // Pre-wired handle slots (granted by PID 1 overseer):
@@ -21,8 +21,8 @@ import "l0/ipc_types.asm" as ipc
 import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
-import "user/lib/groudon_sys.asm" as usys
-import "user/fbterm/font8x16.asm" as font
+import "user/lib/system_calls.asm" as usys
+import "user/screen/font8x16.asm" as font
 
 if_arch x86
     bits 64

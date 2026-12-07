@@ -6,8 +6,8 @@
 import "l0/types.asm" as typ
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
-import "user/lib/groudon_sys.asm" as usys
-import "user/lib/proto_con.asm" as pcon
+import "user/lib/system_calls.asm" as usys
+import "user/lib/console_messages.asm" as pcon
 
 if_arch x86
     bits 64
