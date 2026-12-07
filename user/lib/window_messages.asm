@@ -45,6 +45,7 @@ SUP_MSG_APP_STARTED    = 202                 // Supervisor -> Desktop: app launc
 SUP_MSG_APP_FAILED     = 203                 // Supervisor -> Desktop: launch failed (err in pad/flags)
 SUP_MSG_LEDGER_DATA    = 204                 // Supervisor -> Desktop: initial/reloaded /icons.toml bytes
 SUP_MSG_SAVE_LEDGER    = 205                 // Desktop -> Supervisor: persist edited /icons.toml atomically to GFS
+SUP_MSG_SHUTDOWN       = 206                 // Desktop -> Supervisor: clean system shutdown (Groudon menu -> Shut Down)
 
 // ---- Retained Draw-List Opcodes (4-byte aligned records: op:u8, flags:u8, len:u16) ----
 DRAW_OP_FILL           = 1                   // {x:i16, y:i16, w:u16, h:u16, color:u32} (16 B)

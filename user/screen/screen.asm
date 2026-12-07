@@ -892,11 +892,21 @@ region text, exec, align=16
                             a5 = 0
                             invoke usys.u_syscall5
                         elseif t0 == devt.IN_KEY then
-                            // Route physical keyboard keys to focused Terminal OR built-in TOML Editor!
+                            // Route physical keyboard keys: Escape closes open menu, else Editor or Terminal!
                             t1 = mem16[evp + devt.InputEvent.flags]
                             t0 = devt.KEY_DOWN | devt.KEY_REPEAT
                             t1 &= t0
                             if t1 ~= 0 then
+                                a1:32 = mem32[evp + devt.InputEvent.code]
+                                a1 &= 0xffff
+                                if a1 == 41 then
+                                    addr @a0, desk_ctx
+                                    invoke desk.desk_close_menu_if_open
+                                    if r0 ~= 0 then
+                                        need_draw |= r0
+                                        goto .next_ev
+                                    end
+                                end
                                 addr @a0, desk_ctx
                                 invoke desk.desk_editor_is_focused
                                 if r0 ~= 0 then
@@ -983,6 +993,7 @@ region text, exec, align=16
                                 invoke notify_client_close
                             end
                         end
+                    .next_ev:
                         idx += 1
                     end
                     tries += 1
@@ -2172,6 +2183,48 @@ region text, exec, align=16
                 a5 = 0
                 invoke usys.u_syscall5
             .done:
+                // Also flush any supervisor action request from Global Menu Bar (1=About app, 2=Shut Down)!
+                addr @t0, desk_ctx
+                dlen:32 = mem32[t0 + desk.DeskCtx.sup_action_req]
+                if dlen:32 ~= 0 then
+                    t1 = 0
+                    mem32[t0 + desk.DeskCtx.sup_action_req] = t1:32
+                    addr @t1, has_sup
+                    t1 = mem64[t1]
+                    if t1 ~= 0 then
+                        addr @t0, ledger_tx
+                        if dlen:32 == 1 then
+                            t1 = wmsg.SUP_MSG_LAUNCH_APP
+                        else
+                            t1 = wmsg.SUP_MSG_SHUTDOWN
+                        end
+                        mem16[t0 + wmsg.WinMsgHeader.kind] = t1
+                        t1 = 0
+                        mem16[t0 + wmsg.WinMsgHeader.flags] = t1
+                        t1 = wmsg.WinMsgHeader.SIZE
+                        mem32[t0 + wmsg.WinMsgHeader.size] = t1:32
+                        t1 = 0
+                        mem32[t0 + wmsg.WinMsgHeader.serial] = t1:32
+                        mem32[t0 + wmsg.WinMsgHeader.aux] = dlen:32
+                        addr @t0, cli_desc
+                        addr @t1, ledger_tx
+                        mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
+                        t1 = wmsg.WinMsgHeader.SIZE
+                        mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                        t1 = 0
+                        mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                        mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                        mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
+                        mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
+                        a0 = sc.SYS_CHAN_SEND
+                        movi @a1, H_FB_SUP
+                        a2 := t0
+                        a3 = 0
+                        a4 = 0
+                        a5 = 0
+                        invoke usys.u_syscall5
+                    end
+                end
             end
             ret
         end

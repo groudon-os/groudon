@@ -328,6 +328,14 @@ struct DeskCtx
     ed_cur:          u32
     ed_scroll:       u32
     role_map:        [33]u32
+    // Wave 7B: Authentic macOS Catalina Global Menu Bar & Dropdown State
+    open_menu:       i32
+    menu_hover_row:  i32
+    menu_x:          [8]i32
+    menu_panel_x:    i32
+    menu_panel_w:    i32
+    menu_panel_h:    i32
+    sup_action_req:  u32
 end
 
 region text
@@ -584,9 +592,9 @@ region text
             ctx.tl_step = (ctx.tl_rad * 2) + 4
         end
 
-        local wr: i32 = _S(ctx, 8)
-        if wr < 6 then
-            wr = 6
+        local wr: i32 = _S(ctx, 5)
+        if wr < 4 then
+            wr = 4
         end
         ctx.win_rad = wr as u32
         ctx.shadow_pad = _S(ctx, 16)
@@ -2704,11 +2712,11 @@ region text
             blur_r = 14
         end
         if ctx.theme == THEME_DARK then
-            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, blur_r, (178 << 24) | 0x161B26, ctx.bar_va)
-            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, blur_r, (168 << 24) | 0x1A202E, ctx.dock_va)
+            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, blur_r, (196 << 24) | 0x1E1F24, ctx.bar_va)
+            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, blur_r, (184 << 24) | 0x1E2028, ctx.dock_va)
         else
-            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, blur_r, (184 << 24) | 0xF4F7FC, ctx.bar_va)
-            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, blur_r, (154 << 24) | 0xF2F6FC, ctx.dock_va)
+            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, blur_r, (206 << 24) | 0xF6F6F7, ctx.bar_va)
+            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, blur_r, (186 << 24) | 0xF5F6F8, ctx.dock_va)
         end
         ctx.vec_chunk_cid = 0xFFFFFFFF
         ctx.has_wall = 1
@@ -3267,13 +3275,315 @@ region text
         end
     end
 
-    // ---- Top Catalina Frosted Glass Menu Bar (Scaled) ----
+    // ---- Authentic macOS Catalina Global Menu Bar & Working Dropdown Menus ----
+    function _menu_top_label(ctx: *DeskCtx, idx: i32): *const u8
+        if idx == 2 then
+            return "File"
+        elseif idx == 3 then
+            return "Edit"
+        elseif idx == 4 then
+            return "View"
+        elseif idx == 5 then
+            return "Window"
+        elseif idx == 6 then
+            return "Help"
+        end
+        return ""
+    end
+
+    function _compute_menu_bar_layout(ctx: *DeskCtx)
+        local pad_x: i32 = _S(ctx, 10)
+        local x: i32 = _S(ctx, 6)
+        // Menu 0: Groudon emblem slot
+        ctx.menu_x[0] = x
+        x = x + _S(ctx, 32)
+        // Menu 1: Active App name (IBM Plex SemiBold!)
+        ctx.menu_x[1] = x
+        local aw: i32 = 0
+        if ctx.focused_win >= 0 then
+            local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+            aw = _measure_str_styled(ctx, &fw.title[0], fw.title_len, STYLE_SANS_BOLD)
+        else
+            aw = _measure_cstr_styled(ctx, "Groudon", STYLE_SANS_BOLD)
+        end
+        x = x + aw + (pad_x * 2)
+        // Menus 2..6: File, Edit, View, Window, Help
+        local i: i32 = 2
+        while i < 7 do
+            ctx.menu_x[i as u32] = x
+            local mw: i32 = _measure_cstr_styled(ctx, _menu_top_label(ctx, i), STYLE_SANS_UI)
+            x = x + mw + (pad_x * 2)
+            i = i + 1
+        end
+        ctx.menu_x[7] = x
+    end
+
+    function _menu_row_count(menu_id: i32): i32
+        if menu_id == 0 then
+            return 6
+        elseif menu_id == 1 then
+            return 6
+        elseif menu_id == 2 then
+            return 6
+        elseif menu_id == 3 then
+            return 4
+        elseif menu_id == 4 then
+            return 5
+        elseif menu_id == 5 then
+            return 7
+        elseif menu_id == 6 then
+            return 2
+        end
+        return 0
+    end
+
+    // Returns 1 if row is a thin separator line, 0 if normal clickable item
+    function _menu_row_is_sep(menu_id: i32, row: i32): u32
+        if menu_id == 0 then
+            if row == 1 then
+                return 1
+            elseif row == 4 then
+                return 1
+            end
+        elseif menu_id == 1 then
+            if row == 1 then
+                return 1
+            elseif row == 3 then
+                return 1
+            end
+        elseif menu_id == 2 then
+            if row == 3 then
+                return 1
+            end
+        elseif menu_id == 3 then
+            if row == 2 then
+                return 1
+            end
+        elseif menu_id == 4 then
+            if row == 2 then
+                return 1
+            end
+        elseif menu_id == 5 then
+            if row == 2 then
+                return 1
+            end
+        end
+        return 0
+    end
+
+    function _menu_row_label(ctx: *DeskCtx, menu_id: i32, row: i32): *const u8
+        if menu_id == 0 then
+            if row == 0 then
+                return "About This System"
+            elseif row == 2 then
+                return "System Preferences..."
+            elseif row == 3 then
+                return "Icon Gallery..."
+            elseif row == 5 then
+                return "Shut Down..."
+            end
+        elseif menu_id == 1 then
+            if row == 0 then
+                return "About This App"
+            elseif row == 2 then
+                return "Preferences..."
+            elseif row == 4 then
+                return "Hide Window"
+            elseif row == 5 then
+                return "Quit App"
+            end
+        elseif menu_id == 2 then
+            if row == 0 then
+                return "New Terminal"
+            elseif row == 1 then
+                return "New Finder Window"
+            elseif row == 2 then
+                return "Edit icons.toml"
+            elseif row == 4 then
+                return "Save Ledger"
+            elseif row == 5 then
+                return "Close Window"
+            end
+        elseif menu_id == 3 then
+            if row == 0 then
+                return "Reload icons.toml"
+            elseif row == 1 then
+                return "Reset Icon Defaults"
+            elseif row == 3 then
+                return "Clear Terminal"
+            end
+        elseif menu_id == 4 then
+            if row == 0 then
+                if ctx.theme == THEME_DARK then
+                    return "Light Appearance"
+                end
+                return "Dark Appearance"
+            elseif row == 1 then
+                if ctx.icon_theme == ICON_THEME_MCMOJAVE then
+                    return "Use WhiteSur Icons"
+                end
+                return "Use McMojave Icons"
+            elseif row == 3 then
+                return "Zoom Window"
+            elseif row == 4 then
+                return "Refresh Desktop"
+            end
+        elseif menu_id == 5 then
+            if row == 0 then
+                return "Minimize"
+            elseif row == 1 then
+                return "Zoom"
+            elseif row == 3 then
+                return "Terminal"
+            elseif row == 4 then
+                return "Finder"
+            elseif row == 5 then
+                return "System Preferences"
+            elseif row == 6 then
+                return "icons.toml"
+            end
+        elseif menu_id == 6 then
+            if row == 0 then
+                return "Groudon Quick Guide"
+            elseif row == 1 then
+                return "About This System"
+            end
+        end
+        return ""
+    end
+
+    function _menu_row_shortcut(menu_id: i32, row: i32): *const u8
+        if menu_id == 0 then
+            if row == 2 then
+                return "Ctrl+,"
+            end
+        elseif menu_id == 1 then
+            if row == 4 then
+                return "Ctrl+H"
+            elseif row == 5 then
+                return "Ctrl+Q"
+            end
+        elseif menu_id == 2 then
+            if row == 0 then
+                return "Ctrl+N"
+            elseif row == 4 then
+                return "Ctrl+S"
+            elseif row == 5 then
+                return "Ctrl+W"
+            end
+        elseif menu_id == 5 then
+            if row == 0 then
+                return "Ctrl+M"
+            end
+        end
+        return ""
+    end
+
+    function _compute_menu_panel_geom(ctx: *DeskCtx, menu_id: i32)
+        local n: i32 = _menu_row_count(menu_id)
+        local row_h: i32 = _S(ctx, 22)
+        local sep_h: i32 = _S(ctx, 9)
+        local ph: i32 = _S(ctx, 10)
+        local r: i32 = 0
+        while r < n do
+            if _menu_row_is_sep(menu_id, r) ~= 0 then
+                ph = ph + sep_h
+            else
+                ph = ph + row_h
+            end
+            r = r + 1
+        end
+        local pw: i32 = _S(ctx, 218)
+        local px: i32 = ctx.menu_x[menu_id as u32]
+        if px + pw > ctx.scr_w - _S(ctx, 6) then
+            px = ctx.scr_w - pw - _S(ctx, 6)
+        end
+        if px < 2 then
+            px = 2
+        end
+        ctx.menu_panel_x = px
+        ctx.menu_panel_w = pw
+        ctx.menu_panel_h = ph
+    end
+
+    function _damage_open_menu(ctx: *DeskCtx)
+        if ctx.open_menu < 0 then
+            return
+        end
+        local pad: i32 = _S(ctx, 14)
+        desk_add_damage(ctx, 0, 0, ctx.scr_w, ctx.menubar_h)
+        desk_add_damage(ctx, ctx.menu_panel_x - pad, ctx.menubar_h, ctx.menu_panel_w + (pad * 2), ctx.menu_panel_h + _S(ctx, 20))
+    end
+
+    function _close_open_menu(ctx: *DeskCtx)
+        if ctx.open_menu < 0 then
+            return
+        end
+        _damage_open_menu(ctx)
+        ctx.open_menu = -1
+        ctx.menu_hover_row = -1
+    end
+
+    function desk_close_menu_if_open(ctx: *DeskCtx): u32
+        if ctx.open_menu < 0 then
+            return 0
+        end
+        _close_open_menu(ctx)
+        return 1
+    end
+
+    function _menu_hit_top(ctx: *DeskCtx, px: i32): i32
+        _compute_menu_bar_layout(ctx)
+        local i: i32 = 0
+        while i < 7 do
+            if px >= ctx.menu_x[i as u32] then
+                if px < ctx.menu_x[(i + 1) as u32] then
+                    return i
+                end
+            end
+            i = i + 1
+        end
+        return -1
+    end
+
+    function _menu_hit_row(ctx: *DeskCtx, px: i32, py: i32): i32
+        if ctx.open_menu < 0 then
+            return -1
+        end
+        if px < ctx.menu_panel_x then
+            return -1
+        end
+        if px >= ctx.menu_panel_x + ctx.menu_panel_w then
+            return -1
+        end
+        local y: i32 = ctx.menubar_h + _S(ctx, 5)
+        local n: i32 = _menu_row_count(ctx.open_menu)
+        local row_h: i32 = _S(ctx, 22)
+        local sep_h: i32 = _S(ctx, 9)
+        local r: i32 = 0
+        while r < n do
+            if _menu_row_is_sep(ctx.open_menu, r) ~= 0 then
+                y = y + sep_h
+            else
+                if py >= y then
+                    if py < y + row_h then
+                        return r
+                    end
+                end
+                y = y + row_h
+            end
+            r = r + 1
+        end
+        return -1
+    end
+
+    // ---- Top Catalina Frosted Glass Menu Bar (Authentic: Global Menus Left, Monochrome Status + Clock Right) ----
     function _paint_menubar(ctx: *DeskCtx)
+        _compute_menu_bar_layout(ctx)
         local sw: i32 = ctx.scr_w
         local mb: i32 = ctx.menubar_h
         local stride: i32 = ctx.surf.stride_px as i32
         if ctx.has_wall ~= 0 then
-            // Zero-cost pre-blurred frosted wallpaper vibrancy strip!
             local x0: i32 = ctx.surf.clip_x0
             local x1: i32 = ctx.surf.clip_x1
             local y0: i32 = ctx.surf.clip_y0
@@ -3292,27 +3602,25 @@ region text
                 py = py + 1
             end
             if ctx.theme == THEME_DARK then
-                blit.fill_rect(&ctx.surf, 0, mb - 1, sw, 1, 0xFF0C1018)
+                blit.fill_rect(&ctx.surf, 0, mb - 1, sw, 1, 0xFF0A0C10)
             else
-                blit.fill_rect(&ctx.surf, 0, mb - 1, sw, 1, 0xFFB8C4D0)
+                blit.fill_rect(&ctx.surf, 0, mb - 1, sw, 1, 0xFFC0C4CC)
             end
         else
             if ctx.theme == THEME_DARK then
-                blit.blend_straight_rect(&ctx.surf, 0, 0, sw, mb - 1, 0xE21E2533)
-                blit.fill_rect(&ctx.surf, 0, mb - 1, sw, 1, 0xFF0E131D)
+                blit.blend_straight_rect(&ctx.surf, 0, 0, sw, mb - 1, 0xE61E1F24)
+                blit.fill_rect(&ctx.surf, 0, mb - 1, sw, 1, 0xFF0A0C10)
             else
-                blit.blend_straight_rect(&ctx.surf, 0, 0, sw, mb - 1, 0xE0ECF3FA)
-                blit.fill_rect(&ctx.surf, 0, mb - 1, sw, 1, 0xFFC2CCD6)
+                blit.blend_straight_rect(&ctx.surf, 0, 0, sw, mb - 1, 0xE8F6F6F7)
+                blit.fill_rect(&ctx.surf, 0, mb - 1, sw, 1, 0xFFC0C4CC)
             end
         end
 
         local fg: u32 = 0xFF14161A
-        local sub_fg: u32 = 0xFF2B2F36
-        local pill_bg: u32 = 0x22000000
+        local sub_fg: u32 = 0xFF1D1F24
         if ctx.theme == THEME_DARK then
             fg = 0xFFF5F7FA
-            sub_fg = 0xFFD8DEE9
-            pill_bg = 0x30FFFFFF
+            sub_fg = 0xFFE6E9F0
         end
 
         local text_h: i32 = ctx.style_gh[STYLE_SANS_UI] as i32
@@ -3320,93 +3628,202 @@ region text
             text_h = 16
         end
         local ty: i32 = (mb - text_h) >> 1
+        local pad_x: i32 = _S(ctx, 10)
 
-        // Groudon ruby gem emblem (left, scaled!)
-        local gem_sz: i32 = _S(ctx, 14)
-        if gem_sz < 10 then
-            gem_sz = 10
-        end
-        local gem_x: i32 = _S(ctx, 12)
-        local gem_y: i32 = (mb - gem_sz) >> 1
-        local gem_r: u32 = (_S(ctx, 4) as u32)
-        if gem_r < 3 then
-            gem_r = 3
-        end
-        blit.fill_round_rect_aa(&ctx.surf, gem_x, gem_y, _pack_wh(gem_sz, gem_sz), gem_r, 0xFFE11D48)
-        blit.fill_disc_aa(&ctx.surf, gem_x + (gem_sz >> 1), gem_y + (gem_sz >> 1), (_S(ctx, 3) as u32), 0xFFFFB3C1)
-
-        // Active App Title (IBM Plex SemiBold!)
-        local app_x: i32 = gem_x + gem_sz + _S(ctx, 12)
-        if ctx.focused_win >= 0 then
-            local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
-            app_x = _draw_str_styled(ctx, app_x, ty, &fw.title[0], fw.title_len | (STYLE_SANS_BOLD << 16), fg) + _S(ctx, 20)
-        else
-            app_x = _draw_cstr_styled(ctx, app_x, ty, "Groudon", STYLE_SANS_BOLD, fg) + _S(ctx, 20)
-        end
-
-        // Classic Catalina Menu Items (IBM Plex Sans!)
-        if sw >= 720 then
-            _draw_cstr_styled(ctx, app_x, ty, "File    Edit    View    Window    Help", STYLE_SANS_UI, sub_fg)
-        else
-            _draw_cstr_styled(ctx, app_x, ty, "File   View   Window", STYLE_SANS_UI, sub_fg)
-        end
-
-        // Right-side clickable Icon Theme Pill (WhiteSur <-> McMojave live vector switch!)
-        local pill_h: i32 = mb - 6
-        if pill_h < 14 then
-            pill_h = 14
-        end
-        local pill_r: u32 = (pill_h >> 1) as u32
-        local pill_pm: u32 = blit.premul_rgb(0x000000, 0x20)
-        if ctx.theme == THEME_DARK then
-            pill_pm = blit.premul_rgb(0xFFFFFF, 0x2C)
-        end
-        local sm_h: i32 = ctx.style_gh[STYLE_SANS_SMALL] as i32
-        if ctx.has_assets == 0 then
-            sm_h = 16
-        end
-        if sw >= 720 then
-            blit.fill_round_rect_aa(&ctx.surf, ctx.ic_pill_x, 3, _pack_wh(ctx.ic_pill_w, pill_h), pill_r, pill_pm)
-            if ctx.icon_theme == ICON_THEME_MCMOJAVE then
-                local mw: i32 = _measure_cstr_styled(ctx, "McMojave", STYLE_SANS_SMALL)
-                _draw_cstr_styled(ctx, ctx.ic_pill_x + ((ctx.ic_pill_w - mw) >> 1), (mb - sm_h) >> 1, "McMojave", STYLE_SANS_SMALL, fg)
-            else
-                local ww: i32 = _measure_cstr_styled(ctx, "WhiteSur", STYLE_SANS_SMALL)
-                _draw_cstr_styled(ctx, ctx.ic_pill_x + ((ctx.ic_pill_w - ww) >> 1), (mb - sm_h) >> 1, "WhiteSur", STYLE_SANS_SMALL, fg)
+        // Highlight active open top-level menu in authentic Catalina accent blue (#0063E1)!
+        if ctx.open_menu >= 0 then
+            if ctx.open_menu < 7 then
+                local hx: i32 = ctx.menu_x[ctx.open_menu as u32]
+                local hw: i32 = ctx.menu_x[(ctx.open_menu + 1) as u32] - hx
+                blit.fill_rect(&ctx.surf, hx, 0, hw, mb - 1, 0xFF0063E1)
             end
         end
 
-        // Right-side clickable Light/Dark Appearance Pill
-        local pill_x: i32 = ctx.pill_x
-        local pill_w: i32 = ctx.pill_w
-        blit.fill_round_rect_aa(&ctx.surf, pill_x, 3, _pack_wh(pill_w, pill_h), pill_r, pill_pm)
-        if ctx.theme == THEME_DARK then
-            local lw: i32 = _measure_cstr_styled(ctx, "Light", STYLE_SANS_SMALL)
-            _draw_cstr_styled(ctx, pill_x + ((pill_w - lw) >> 1), (mb - sm_h) >> 1, "Light", STYLE_SANS_SMALL, fg)
+        // Menu 0: Groudon ruby gem emblem (turns crisp white when open!)
+        local gem_sz: i32 = _S(ctx, 13)
+        if gem_sz < 10 then
+            gem_sz = 10
+        end
+        local gem_x: i32 = ctx.menu_x[0] + (((ctx.menu_x[1] - ctx.menu_x[0]) - gem_sz) >> 1)
+        local gem_y: i32 = (mb - gem_sz) >> 1
+        local gem_r: u32 = _S(ctx, 3) as u32
+        if gem_r < 2 then
+            gem_r = 2
+        end
+        if ctx.open_menu == 0 then
+            blit.fill_round_rect_aa(&ctx.surf, gem_x, gem_y, _pack_wh(gem_sz, gem_sz), gem_r, 0xFFFFFFFF)
+            blit.fill_disc_aa(&ctx.surf, gem_x + (gem_sz >> 1), gem_y + (gem_sz >> 1), (_S(ctx, 3) as u32), 0xFF0063E1)
         else
-            local dw2: i32 = _measure_cstr_styled(ctx, "Dark", STYLE_SANS_SMALL)
-            _draw_cstr_styled(ctx, pill_x + ((pill_w - dw2) >> 1), (mb - sm_h) >> 1, "Dark", STYLE_SANS_SMALL, fg)
+            blit.fill_round_rect_aa(&ctx.surf, gem_x, gem_y, _pack_wh(gem_sz, gem_sz), gem_r, 0xFFE11D48)
+            blit.fill_disc_aa(&ctx.surf, gem_x + (gem_sz >> 1), gem_y + (gem_sz >> 1), (_S(ctx, 3) as u32), 0xFFFFB3C1)
         end
 
-        // Right-side Uptime / Clock (MM:SS in IBM Plex SemiBold)
+        // Menu 1: Active App Title (IBM Plex SemiBold!)
+        local app_fg: u32 = fg
+        if ctx.open_menu == 1 then
+            app_fg = 0xFFFFFFFF
+        end
+        if ctx.focused_win >= 0 then
+            local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+            _draw_str_styled(ctx, ctx.menu_x[1] + pad_x, ty, &fw.title[0], fw.title_len | (STYLE_SANS_BOLD << 16), app_fg)
+        else
+            _draw_cstr_styled(ctx, ctx.menu_x[1] + pad_x, ty, "Groudon", STYLE_SANS_BOLD, app_fg)
+        end
+
+        // Menus 2..6: File, Edit, View, Window, Help
+        local max_m: i32 = 7
+        if sw < 720 then
+            max_m = 6
+        end
+        local mi: i32 = 2
+        while mi < max_m do
+            local mfg: u32 = sub_fg
+            if ctx.open_menu == mi then
+                mfg = 0xFFFFFFFF
+            end
+            _draw_cstr_styled(ctx, ctx.menu_x[mi as u32] + pad_x, ty, _menu_top_label(ctx, mi), STYLE_SANS_UI, mfg)
+            mi = mi + 1
+        end
+
+        // Right-side authentic Catalina status tray (NO theme/mode pills!):
+        // Far right: Notification Center glyph (3 crisp bars)
+        local n_x: i32 = sw - _S(ctx, 22)
+        local n_y: i32 = (mb - _S(ctx, 9)) >> 1
+        local lw_s: i32 = _S(ctx, 11)
+        local bh_s: i32 = _S_min1(ctx, 2)
+        blit.fill_rect(&ctx.surf, n_x, n_y, lw_s, bh_s, fg)
+        blit.fill_rect(&ctx.surf, n_x, n_y + _S(ctx, 4), lw_s, bh_s, fg)
+        blit.fill_rect(&ctx.surf, n_x, n_y + _S(ctx, 8), _S(ctx, 8), bh_s, fg)
+
+        // Clock: "Mon 00:00" in crisp Catalina SemiBold!
         local tot_m: u32 = _udiv32(ctx.uptime_sec, 60)
         local mins: u32 = tot_m - (_udiv32(tot_m, 60) * 60)
         local secs: u32 = ctx.uptime_sec - (tot_m * 60)
         local m10: u32 = _udiv32(mins, 10)
         local s10: u32 = _udiv32(secs, 10)
-        local clk_buf: [6]u8
-        clk_buf[0] = (48 + m10) as u8
-        clk_buf[1] = (48 + (mins - (m10 * 10))) as u8
-        clk_buf[2] = 58
-        clk_buf[3] = (48 + s10) as u8
-        clk_buf[4] = (48 + (secs - (s10 * 10))) as u8
-        clk_buf[5] = 0
-        local cw_px: i32 = _measure_str_styled(ctx, &clk_buf[0], 5, STYLE_SANS_BOLD)
-        local clk_x: i32 = sw - cw_px - _S(ctx, 14)
-        _draw_str_styled(ctx, clk_x, ty, &clk_buf[0], 5 | (STYLE_SANS_BOLD << 16), fg)
+        local clk_buf: [10]u8
+        clk_buf[0] = 77
+        clk_buf[1] = 111
+        clk_buf[2] = 110
+        clk_buf[3] = 32
+        clk_buf[4] = (48 + m10) as u8
+        clk_buf[5] = (48 + (mins - (m10 * 10))) as u8
+        clk_buf[6] = 58
+        clk_buf[7] = (48 + s10) as u8
+        clk_buf[8] = (48 + (secs - (s10 * 10))) as u8
+        clk_buf[9] = 0
+        local cw_px: i32 = _measure_str_styled(ctx, &clk_buf[0], 9, STYLE_SANS_UI)
+        local clk_x: i32 = n_x - cw_px - _S(ctx, 14)
+        _draw_str_styled(ctx, clk_x, ty, &clk_buf[0], 9 | (STYLE_SANS_UI << 16), fg)
+
+        // Spotlight magnifying glass icon (left of clock)
+        if sw >= 720 then
+            local sp_cx: i32 = clk_x - _S(ctx, 20)
+            local sp_cy: i32 = (mb >> 1) - _S(ctx, 1)
+            local sp_r: u32 = _S(ctx, 5) as u32
+            if sp_r < 3 then
+                sp_r = 3
+            end
+            blit.fill_disc_aa(&ctx.surf, sp_cx, sp_cy, sp_r, fg)
+            local cut_col: u32 = 0xFFEFEFF2
+            if ctx.theme == THEME_DARK then
+                cut_col = 0xFF202228
+            end
+            blit.fill_disc_aa(&ctx.surf, sp_cx, sp_cy, sp_r - _S_min1(ctx, 1) as u32, cut_col)
+            local hd: i32 = 0
+            local hmax: i32 = _S(ctx, 4)
+            while hd < hmax do
+                blit.fill_rect(&ctx.surf, sp_cx + _S(ctx, 3) + hd, sp_cy + _S(ctx, 3) + hd, _S_min1(ctx, 2), _S_min1(ctx, 2), fg)
+                hd = hd + 1
+            end
+
+            // Wi-Fi status arcs (left of Spotlight)
+            local wf_cx: i32 = sp_cx - _S(ctx, 22)
+            local wf_by: i32 = (mb >> 1) + _S(ctx, 4)
+            blit.fill_disc_aa(&ctx.surf, wf_cx, wf_by, _S_min1(ctx, 2) as u32, fg)
+            blit.fill_rect(&ctx.surf, wf_cx - _S(ctx, 3), wf_by - _S(ctx, 4), _S(ctx, 6), _S_min1(ctx, 2), fg)
+            blit.fill_rect(&ctx.surf, wf_cx - _S(ctx, 5), wf_by - _S(ctx, 7), _S(ctx, 10), _S_min1(ctx, 2), fg)
+            blit.fill_rect(&ctx.surf, wf_cx - _S(ctx, 7), wf_by - _S(ctx, 10), _S(ctx, 14), _S_min1(ctx, 2), fg)
+        end
     end
 
-    // ---- Catalina Flush-Bottom Frosted Glass Dock (Scaled + Frost MIT Icons) ----
+    // ---- Catalina Frosted Dropdown Menu Panel (Drawn Top-Most under Cursor!) ----
+    function _paint_open_menu(ctx: *DeskCtx)
+        if ctx.open_menu < 0 then
+            return
+        end
+        _compute_menu_panel_geom(ctx, ctx.open_menu)
+        local px: i32 = ctx.menu_panel_x
+        local py: i32 = ctx.menubar_h
+        local pw: i32 = ctx.menu_panel_w
+        local ph: i32 = ctx.menu_panel_h
+        local mr: u32 = _S(ctx, 5) as u32
+        if mr < 4 then
+            mr = 4
+        end
+
+        // Soft 3-layer Catalina dropdown shadow
+        blit.fill_round_rect_aa(&ctx.surf, px - _S(ctx, 6), py + _S(ctx, 4), _pack_wh(pw + _S(ctx, 12), ph + _S(ctx, 8)), mr + 3, blit.premul_rgb(0x000000, 0x10))
+        blit.fill_round_rect_aa(&ctx.surf, px - _S(ctx, 3), py + _S(ctx, 2), _pack_wh(pw + _S(ctx, 6), ph + _S(ctx, 4)), mr + 2, blit.premul_rgb(0x000000, 0x18))
+        blit.fill_round_rect_aa(&ctx.surf, px - 1, py, _pack_wh(pw + 2, ph + 1), mr + 1, blit.premul_rgb(0x000000, 0x24))
+
+        local bg: u32 = 0xFFF5F5F7
+        local bdr: u32 = 0xFFB8BCC4
+        local fg: u32 = 0xFF1A1C20
+        local sh_fg: u32 = 0xFF7A7E88
+        local sep_col: u32 = 0xFFD8DCE2
+        if ctx.theme == THEME_DARK then
+            bg = 0xFF282A2F
+            bdr = 0xFF42454E
+            fg = 0xFFF2F4F8
+            sh_fg = 0xFF8E929E
+            sep_col = 0xFF3E414A
+        end
+
+        // Square top corners, rounded bottom corners (authentic macOS Catalina menu!)
+        blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), mr, bdr)
+        blit.fill_rect(&ctx.surf, px, py, pw, mr as i32, bdr)
+        blit.fill_round_rect_aa(&ctx.surf, px + 1, py, _pack_wh(pw - 2, ph - 1), mr - 1, bg)
+        blit.fill_rect(&ctx.surf, px + 1, py, pw - 2, mr as i32, bg)
+
+        local n: i32 = _menu_row_count(ctx.open_menu)
+        local row_h: i32 = _S(ctx, 22)
+        local sep_h: i32 = _S(ctx, 9)
+        local text_h: i32 = ctx.style_gh[STYLE_SANS_UI] as i32
+        if ctx.has_assets == 0 then
+            text_h = 16
+        end
+        local ry: i32 = py + _S(ctx, 5)
+        local r: i32 = 0
+        while r < n do
+            if _menu_row_is_sep(ctx.open_menu, r) ~= 0 then
+                blit.fill_rect(&ctx.surf, px + 1, ry + (sep_h >> 1), pw - 2, 1, sep_col)
+                ry = ry + sep_h
+            else
+                local rfg: u32 = fg
+                local sfg: u32 = sh_fg
+                if ctx.menu_hover_row == r then
+                    // Authentic Catalina full-width square-cornered #0063E1 highlight!
+                    blit.fill_rect(&ctx.surf, px + 1, ry, pw - 2, row_h, 0xFF0063E1)
+                    rfg = 0xFFFFFFFF
+                    sfg = 0xFFDCEBFF
+                end
+                local ty: i32 = ry + ((row_h - text_h) >> 1)
+                local lbl: *const u8 = _menu_row_label(ctx, ctx.open_menu, r)
+                _draw_cstr_styled(ctx, px + _S(ctx, 18), ty, lbl, STYLE_SANS_UI, rfg)
+
+                local sc: *const u8 = _menu_row_shortcut(ctx.open_menu, r)
+                if sc[0] ~= 0 then
+                    local scw: i32 = _measure_cstr_styled(ctx, sc, STYLE_SANS_SMALL)
+                    _draw_cstr_styled(ctx, px + pw - scw - _S(ctx, 12), ty + _S(ctx, 1), sc, STYLE_SANS_SMALL, sfg)
+                end
+                ry = ry + row_h
+            end
+            r = r + 1
+        end
+    end
+
+    // ---- Catalina Flush-Bottom Frosted Glass Dock (Scaled + Neutral Glass + Hover Labels) ----
     function _has_app_open(ctx: *DeskCtx, kind: u32): u32
         local i: u32 = 0
         while i < MAX_WINS do
@@ -3537,16 +3954,19 @@ region text
             end
         end
 
-        local dot_col: u32 = 0xFF1D1D1F
+        local dot_col: u32 = 0xFF282A2E
         if ctx.theme == THEME_DARK then
-            dot_col = 0xFFF5F7FA
+            dot_col = 0xFFF2F4F8
         end
         local dot_r: u32 = _S(ctx, 2) as u32
         if dot_r < 2 then
             dot_r = 2
         end
-        local dot_y: i32 = ctx.scr_h - _S(ctx, 5)
-        local base_iy: i32 = dy + _S(ctx, 5)
+        local base_iy: i32 = dy + _S(ctx, 4)
+        local dot_y: i32 = base_iy + ctx.dock_icon + _S(ctx, 5)
+        if dot_y > ctx.scr_h - (dot_r as i32) - 2 then
+            dot_y = ctx.scr_h - (dot_r as i32) - 2
+        end
         local lift_px: i32 = _S(ctx, 4)
 
         // Draw 8 native GVEC vector icons by canonical Icon ID (with hover lift + active running dots!)
@@ -3603,12 +4023,60 @@ region text
             idx = idx + 1
         end
 
-        // Catalina Vertical Glass Separator between apps (0..4) and Settings/Trash (5..6)
+        // Catalina Vertical Glass Separator between apps (0..4) and Gallery/Preferences/Trash (5..7)
         local sep_x: i32 = ctx.dock_x + ctx.dock_pad + (5 * ctx.dock_icon) + (4 * ctx.dock_gap) + (ctx.dock_sep_w >> 1)
         if ctx.theme == THEME_DARK then
             blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x55FFFFFF)
         else
             blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x44000000)
+        end
+
+        // Authentic Catalina Dock Hover Tooltip Bubble above hovered icon!
+        if ctx.hover_dock_idx >= 0 then
+            if ctx.hover_dock_idx < 8 then
+                local tip: *const u8 = "Terminal"
+                if ctx.hover_dock_idx == 1 then
+                    tip = "Finder"
+                elseif ctx.hover_dock_idx == 2 then
+                    tip = "Activity Monitor"
+                elseif ctx.hover_dock_idx == 3 then
+                    tip = "Clock"
+                elseif ctx.hover_dock_idx == 4 then
+                    tip = "Notes"
+                elseif ctx.hover_dock_idx == 5 then
+                    tip = "Icon Gallery"
+                elseif ctx.hover_dock_idx == 6 then
+                    tip = "System Preferences"
+                elseif ctx.hover_dock_idx == 7 then
+                    tip = "Trash"
+                end
+                local tw_t: i32 = _measure_cstr_styled(ctx, tip, STYLE_SANS_SMALL)
+                local bw_t: i32 = tw_t + _S(ctx, 18)
+                local bh_t: i32 = _S(ctx, 22)
+                local hcx: i32 = _dock_icon_x(ctx, ctx.hover_dock_idx) + (ctx.dock_icon >> 1)
+                local bx_t: i32 = hcx - (bw_t >> 1)
+                if bx_t < 4 then
+                    bx_t = 4
+                end
+                if bx_t + bw_t > ctx.scr_w - 4 then
+                    bx_t = ctx.scr_w - bw_t - 4
+                end
+                local by_t: i32 = dy - bh_t - _S(ctx, 8)
+                blit.fill_round_rect_aa(&ctx.surf, bx_t, by_t, _pack_wh(bw_t, bh_t), (_S(ctx, 5) as u32), blit.premul_rgb(0x282A30, 0xD8))
+                // Small downward triangle pointer under bubble
+                local tr: i32 = 0
+                local tlim: i32 = _S(ctx, 4)
+                while tr < tlim do
+                    local rw_t: i32 = ((tlim - tr) * 2) - 1
+                    blit.blend_straight_rect(&ctx.surf, hcx - (rw_t >> 1), by_t + bh_t + tr, rw_t, 1, 0xD8282A30)
+                    tr = tr + 1
+                end
+                local sm_h2: i32 = ctx.style_gh[STYLE_SANS_SMALL] as i32
+                if ctx.has_assets == 0 then
+                    sm_h2 = 14
+                end
+                _draw_cstr_styled(ctx, bx_t + _S(ctx, 9), by_t + ((bh_t - sm_h2) >> 1), tip, STYLE_SANS_SMALL, 0xFFFFFFFF)
+            end
         end
     end
 
@@ -5368,6 +5836,9 @@ region text
         ctx.last_ev_kind = 0
         ctx.hover_tl_win = -1
         ctx.hover_dock_idx = -1
+        ctx.open_menu = -1
+        ctx.menu_hover_row = -1
+        ctx.sup_action_req = 0
         ctx.icon_theme = ICON_THEME_WHITESUR
         ctx.gallery_page = 0
 
@@ -5601,10 +6072,183 @@ region text
             end
             if new_dock ~= ctx.hover_dock_idx then
                 ctx.hover_dock_idx = new_dock
-                desk_add_damage(ctx, ctx.dock_x, ctx.scr_h - ctx.dock_h - _S(ctx, 6), ctx.dock_w, ctx.dock_h + _S(ctx, 6))
+                desk_add_damage(ctx, ctx.dock_x - _S(ctx, 40), ctx.scr_h - ctx.dock_h - _S(ctx, 36), ctx.dock_w + _S(ctx, 80), ctx.dock_h + _S(ctx, 36))
+            end
+
+            // Global Menu Bar hover-scrubbing & dropdown row highlight when a menu is open!
+            if ctx.open_menu >= 0 then
+                if py < ctx.menubar_h then
+                    local hm: i32 = _menu_hit_top(ctx, px)
+                    if hm >= 0 then
+                        if hm ~= ctx.open_menu then
+                            _damage_open_menu(ctx)
+                            ctx.open_menu = hm
+                            ctx.menu_hover_row = -1
+                            _compute_menu_panel_geom(ctx, hm)
+                            _damage_open_menu(ctx)
+                        end
+                    end
+                else
+                    local hr: i32 = _menu_hit_row(ctx, px, py)
+                    if hr ~= ctx.menu_hover_row then
+                        ctx.menu_hover_row = hr
+                        _damage_open_menu(ctx)
+                    end
+                end
             end
         end
         return 1
+    end
+
+    function _toggle_zoom_focused(ctx: *DeskCtx)
+        if ctx.focused_win < 0 then
+            return
+        end
+        local w: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+        if w.in_use == 0 then
+            return
+        end
+        _damage_win(ctx, w)
+        if (w.flags & WIN_F_ZOOMED) ~= 0 then
+            w.x = w.saved_x
+            w.y = w.saved_y
+            w.w = w.saved_w
+            w.h = w.saved_h
+            w.flags = w.flags & (~WIN_F_ZOOMED)
+        else
+            w.saved_x = w.x
+            w.saved_y = w.y
+            w.saved_w = w.w
+            w.saved_h = w.h
+            w.x = _S(ctx, 8)
+            w.y = ctx.menubar_h + _S(ctx, 4)
+            w.w = ctx.scr_w - _S(ctx, 16)
+            w.h = ctx.scr_h - ctx.menubar_h - ctx.dock_h - _S(ctx, 12)
+            w.flags = w.flags | WIN_F_ZOOMED
+        end
+        _damage_win(ctx, w)
+    end
+
+    function _menu_exec_action(ctx: *DeskCtx, menu_id: i32, row: i32)
+        if menu_id == 0 then
+            // Groudon Menu
+            if row == 0 then
+                ctx.sup_action_req = 1
+                _log_cstr(ctx, "[screen] menu: about\n")
+            elseif row == 2 then
+                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 396)), "System Preferences")
+            elseif row == 3 then
+                _open_or_focus_builtin(ctx, APP_ICONS, _pack_xy(_S(ctx, 120), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 540), _S(ctx, 380)), "Icon Gallery")
+            elseif row == 5 then
+                ctx.sup_action_req = 2
+                _log_cstr(ctx, "[screen] menu: shutdown\n")
+            end
+        elseif menu_id == 1 then
+            // Active App Menu
+            if row == 0 then
+                ctx.sup_action_req = 1
+                _log_cstr(ctx, "[screen] menu: about\n")
+            elseif row == 2 then
+                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 396)), "System Preferences")
+            elseif row == 4 then
+                if ctx.focused_win >= 0 then
+                    local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+                    _damage_win(ctx, fw)
+                    fw.flags = fw.flags | WIN_F_MINIMIZED
+                    _focus_top_visible(ctx)
+                end
+            elseif row == 5 then
+                if ctx.focused_win >= 0 then
+                    local fw2: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+                    if fw2.app_kind == APP_EXTERNAL then
+                        ctx.last_ev_win = ctx.focused_win
+                        ctx.last_ev_kind = 105
+                    end
+                    desk_close_window(ctx, ctx.focused_win as u32)
+                end
+            end
+        elseif menu_id == 2 then
+            // File Menu
+            if row == 0 then
+                _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 640), _S(ctx, 440)), "Terminal")
+            elseif row == 1 then
+                _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 520), _S(ctx, 340)), "Finder")
+            elseif row == 2 then
+                _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 200), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 520), _S(ctx, 370)), "icons.toml")
+            elseif row == 4 then
+                _ledger_commit_live(ctx)
+            elseif row == 5 then
+                if ctx.focused_win >= 0 then
+                    local fw3: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+                    if fw3.app_kind == APP_EXTERNAL then
+                        ctx.last_ev_win = ctx.focused_win
+                        ctx.last_ev_kind = 105
+                    end
+                    desk_close_window(ctx, ctx.focused_win as u32)
+                end
+            end
+        elseif menu_id == 3 then
+            // Edit Menu
+            if row == 0 then
+                _ledger_serialize_toml(ctx)
+                ctx.ledger_dirty = 0
+                ctx.ledger_status = 0
+                _editor_damage(ctx)
+            elseif row == 1 then
+                _ledger_reset_defaults(ctx)
+                _ledger_serialize_toml(ctx)
+                ctx.ledger_dirty = 0
+                ctx.ledger_status = 1
+                ctx.ledger_save_req = 1
+                _damage_icons_no_flash(ctx)
+            elseif row == 3 then
+                desk_term_clear(ctx)
+                local tw0: *DeskWin = _win_ptr(ctx, 0)
+                if tw0.in_use ~= 0 then
+                    _damage_win(ctx, tw0)
+                end
+            end
+        elseif menu_id == 4 then
+            // View Menu
+            if row == 0 then
+                desk_toggle_theme(ctx)
+            elseif row == 1 then
+                desk_toggle_icon_theme(ctx)
+            elseif row == 3 then
+                _toggle_zoom_focused(ctx)
+            elseif row == 4 then
+                ctx.full_dirty = 1
+                ctx.scene_dirty = 1
+            end
+        elseif menu_id == 5 then
+            // Window Menu
+            if row == 0 then
+                if ctx.focused_win >= 0 then
+                    local fw4: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+                    _damage_win(ctx, fw4)
+                    fw4.flags = fw4.flags | WIN_F_MINIMIZED
+                    _focus_top_visible(ctx)
+                end
+            elseif row == 1 then
+                _toggle_zoom_focused(ctx)
+            elseif row == 3 then
+                _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 640), _S(ctx, 440)), "Terminal")
+            elseif row == 4 then
+                _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 520), _S(ctx, 340)), "Finder")
+            elseif row == 5 then
+                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 396)), "System Preferences")
+            elseif row == 6 then
+                _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 200), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 520), _S(ctx, 370)), "icons.toml")
+            end
+        elseif menu_id == 6 then
+            // Help Menu
+            if row == 0 then
+                _open_or_focus_builtin(ctx, APP_NOTES, _pack_xy(_S(ctx, 160), ctx.menubar_h + _S(ctx, 120)), _pack_xy(_S(ctx, 520), _S(ctx, 300)), "Notes")
+            elseif row == 1 then
+                ctx.sup_action_req = 1
+                _log_cstr(ctx, "[screen] menu: about\n")
+            end
+        end
     end
 
     // Returns 1 if scene needs present; fills ctx.log_buf with plain-English event telemetry!
@@ -5650,23 +6294,38 @@ region text
             return 1
         end
 
-        // 1. Menu bar click (top menubar_h): Icon Theme pill (WhiteSur/McMojave) + Appearance Light/Dark pill
+        // 1. Global Menu Bar & Open Dropdown Interaction (authentic macOS Catalina!)
         if py < ctx.menubar_h then
-            if px >= ctx.pill_x then
-                if px < ctx.pill_x + ctx.pill_w then
-                    desk_toggle_theme(ctx)
-                    return 1
-                end
-            end
-            if ctx.scr_w >= 720 then
-                if px >= ctx.ic_pill_x then
-                    if px < ctx.ic_pill_x + ctx.ic_pill_w then
-                        desk_toggle_icon_theme(ctx)
-                        return 1
+            local hm: i32 = _menu_hit_top(ctx, px)
+            if hm >= 0 then
+                if ctx.open_menu == hm then
+                    _close_open_menu(ctx)
+                else
+                    if ctx.open_menu >= 0 then
+                        _damage_open_menu(ctx)
                     end
+                    ctx.open_menu = hm
+                    ctx.menu_hover_row = -1
+                    _compute_menu_panel_geom(ctx, hm)
+                    _damage_open_menu(ctx)
                 end
+                return 1
+            end
+            if ctx.open_menu >= 0 then
+                _close_open_menu(ctx)
+                return 1
             end
             return 0
+        end
+
+        if ctx.open_menu >= 0 then
+            local hr: i32 = _menu_hit_row(ctx, px, py)
+            local om: i32 = ctx.open_menu
+            _close_open_menu(ctx)
+            if hr >= 0 then
+                _menu_exec_action(ctx, om, hr)
+            end
+            return 1
         end
 
         // 2. Bottom Dock click (scaled 8-icon Native Vector Dock!)
@@ -6180,8 +6839,8 @@ region text
                 zi = zi + 1
             end
 
-            // Bottom Dock (only if damage intersects bottom dock_h + hover lift!)
-            if ry1 > ctx.scr_h - ctx.dock_h - _S(ctx, 8) then
+            // Bottom Dock (only if damage intersects bottom dock_h + hover tooltip!)
+            if ry1 > ctx.scr_h - ctx.dock_h - _S(ctx, 36) then
                 blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
                 _paint_dock(ctx)
             end
@@ -6190,6 +6849,12 @@ region text
             if ry0 < ctx.menubar_h then
                 blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
                 _paint_menubar(ctx)
+            end
+
+            // Open Catalina Global Menu Dropdown (top-most, right below cursor!)
+            if ctx.open_menu >= 0 then
+                blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
+                _paint_open_menu(ctx)
             end
 
             ri = ri + 1

@@ -5911,14 +5911,16 @@ _start:
             ret
         end
 
-    // overseer_handle_screen_ctl() — drains k_screen_ctl_h; persists SUP_MSG_SAVE_LEDGER (205) to /icons.toml!
+    // overseer_handle_screen_ctl() — drains k_screen_ctl_h; handles SAVE_LEDGER (205), LAUNCH_APP (201), SHUTDOWN (206)!
+    // Returns ret0 = 1 if clean system shutdown was requested, else 0.
     align 4
     overseer_handle_screen_ctl:
         do
-            let blen @ abi.s0, tx_id @ abi.s1, wpt @ abi.s2, dlen @ abi.s3
+            let blen @ abi.s0, tx_id @ abi.s1, wpt @ abi.s2, dlen @ abi.s3, shut @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                shut = 0
             .drain:
                 addr @t0, k_screen_ctl_h
                 a1 = mem64[t0]
@@ -5954,6 +5956,26 @@ _start:
 
                 addr @t0, k_ledger_buf
                 a0 = mem16[t0 + 0]
+                if a0 == 206 then                                   // SUP_MSG_SHUTDOWN
+                    shut = 1
+                    goto .done
+                end
+                if a0 == 201 then                                   // SUP_MSG_LAUNCH_APP (aux=1 -> "open about")
+                    addr @t1, k_msg_buf
+                    addr @a2, str_verb_open_about
+                    a3 = 0
+                    while a3 <u 10 do
+                        a4 = mem8[a2 + a3]
+                        mem8[t1 + a3] = a4
+                        a3 += 1
+                    end
+                    a4 = 0
+                    mem8[t1 + 10] = a4
+                    a0 = 10
+                    a1 = 1                                          // quiet=1 (no shell reply)
+                    invoke overseer_handle_open_gui
+                    goto .drain
+                end
                 if a0 ~= 205 then                                   // SUP_MSG_SAVE_LEDGER
                     goto .drain
                 end
@@ -6083,6 +6105,7 @@ _start:
                 invoke usys.u_syscall5
                 goto .drain
             .done:
+                r0 := shut
             end
             ret
         end
@@ -6684,12 +6707,13 @@ _start:
     align 4
     overseer_handle_open_gui:
         do
-            let in_mlen @ abi.arg0
+            let in_mlen @ abi.arg0, in_quiet @ abi.arg1
             let mlen @ abi.s0, cjob_h @ abi.s1, comp_h @ abi.s2, app_h @ abi.s3, cproc_h @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(img_h: u64, img_owned: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(img_h: u64, img_owned: u64, quiet: u64), align 16
                 mlen = in_mlen
+                mem64[stack + frame.quiet] = in_quiet
                 cjob_h = 0
                 comp_h = 0
                 app_h = 0
@@ -6874,10 +6898,13 @@ _start:
                     a1 = mem64[stack + frame.img_h]
                     invoke usys.u_syscall5
                 end
-                addr @a0, msg_k_ok
-                a1 = 0
-                a2 = 0
-                invoke overseer_send_reply
+                t0 = mem64[stack + frame.quiet]
+                if t0 == 0 then
+                    addr @a0, msg_k_ok
+                    a1 = 0
+                    a2 = 0
+                    invoke overseer_send_reply
+                end
                 goto .done
 
             .fail:
@@ -6912,10 +6939,13 @@ _start:
                     a1 := cproc_h
                     invoke usys.u_syscall5
                 end
-                addr @a0, msg_k_err
-                a1 = 0
-                a2 = 0
-                invoke overseer_send_reply
+                t0 = mem64[stack + frame.quiet]
+                if t0 == 0 then
+                    addr @a0, msg_k_err
+                    a1 = 0
+                    a2 = 0
+                    invoke overseer_send_reply
+                end
             .done:
             end
             ret
@@ -7913,6 +7943,12 @@ _start:
 
                 if r_d == 3 then
                     invoke overseer_handle_screen_ctl
+                    if r0 ~= 0 then
+                        invoke overseer_kill_all_jobs
+                        addr @a0, msg_k_poff
+                        invoke log_cstr
+                        goto .sup_exit
+                    end
                     goto .sup_loop
                 end
 
@@ -7986,6 +8022,7 @@ _start:
                     end
                     if r_c ~= 0 then
                         a0 := r_e
+                        a1 = 0
                         invoke overseer_handle_open_gui
                         goto .drain_ctl
                     end

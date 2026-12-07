@@ -63,8 +63,11 @@ def parse_beacon(out: str) -> dict:
         "w": sw, "h": sh, "scale": scale, "mb": mb,
         "dx": dx, "dy": dy, "dw": dw, "dh": dh,
         "title_h": title_h, "tl_x0": tl_x0, "tl_step": tl_step,
-        "pill_cx": sw - S(146) + S(32),
-        "ic_pill_cx": sw - S(146) - S(8) - S(42),
+        "menu_groudon_cx": S(22),
+        "menu_view_cx": S(202),
+        "menu_view_notes_cx": S(184),
+        "menu_row0_cy": mb + S(16),
+        "menu_row1_cy": mb + S(38),
         "dock_cy": dy + dh // 2,
         "dock_cx": dock_cx,
         "S": S,
@@ -212,20 +215,22 @@ def test_full_1024(td: str) -> str:
             raise RuntimeError("`open about` did not open isolated graphical About Groudon window")
         time.sleep(0.2)
 
-        # Toggle Icon Theme WhiteSur -> McMojave live via menu bar pill & verify Dock + About re-skin!
+        # Refocus Terminal via Dock, then test Global Menu Bar (`View` -> McMojave & Dark Appearance)!
+        click(b["dock_cx"](0), b["dock_cy"])
         pos = len(out)
-        click(b["ic_pill_cx"], b["mb"] // 2)
+        click(b["menu_view_cx"], b["mb"] // 2)
+        click(b["menu_view_cx"] + S(20), b["menu_row1_cy"])
         ok, out = read_since(fd, pos, "[screen] icon theme: mcmojave", out, timeout=6.0)
         if not ok:
-            raise RuntimeError("Menu bar WhiteSur -> McMojave live icon theme toggle failed")
+            raise RuntimeError("Global Menu View -> Use McMojave Icons failed")
         time.sleep(0.25)
 
-        # Toggle Dark mode via top-right pill -> WhiteSur Dark + dark frosted menu bar & Dock!
         pos = len(out)
-        click(b["pill_cx"], b["mb"] // 2)
+        click(b["menu_view_cx"], b["mb"] // 2)
+        click(b["menu_view_cx"] + S(20), b["menu_row0_cy"])
         ok, out = read_since(fd, pos, "[screen] appearance: dark", out, timeout=6.0)
         if not ok:
-            raise RuntimeError("Menu bar Dark mode toggle failed")
+            raise RuntimeError("Global Menu View -> Dark Appearance failed")
         time.sleep(0.25)
         qmp.screendump(ppm_dark)
         w2, h2, pix2 = parse_ppm(ppm_dark)
@@ -239,6 +244,17 @@ def test_full_1024(td: str) -> str:
         ok, out = read_since(fd, pos, "[screen] closed app", out, timeout=5.0)
         if not ok:
             raise RuntimeError("Red close on About Groudon did not cleanly exit app")
+
+        # Also test Groudon Global Menu -> About This System (Slot 7 launch) + clean power off!
+        pos = len(out)
+        click(b["menu_groudon_cx"], b["mb"] // 2)
+        click(b["menu_groudon_cx"] + S(40), b["menu_row0_cy"])
+        ok, out = read_since(fd, pos, "[screen] opened app: About Groudon", out, timeout=6.0)
+        if not ok:
+            raise RuntimeError("Groudon Menu -> About This System did not open About Groudon")
+        time.sleep(0.15)
+        click(136 + b["tl_x0"], 76 + b["title_h"] // 2)
+        time.sleep(0.15)
 
         # Refocus Terminal via Dock and power off cleanly!
         pos = len(out)
@@ -282,7 +298,8 @@ def test_scaled_mode(td: str, xres: int, yres: int, expect_scale: int) -> str:
         qmp.screendump(ppm_l)
         summary = verify_screen(f"Scale-{xres}x{yres}", ppm_l)
 
-        # Open Notes (IBM Plex Serif/Sans/Mono) & toggle Dark mode via scaled pill!
+        # Open Notes (IBM Plex Serif/Sans/Mono) & toggle Dark mode via Global Menu `View -> Dark Appearance`!
+        S = b["S"]
         pos = len(out)
         click(b["dock_cx"](4), b["dock_cy"])
         ok, out = read_since(fd, pos, "[screen] opened Notes", out, timeout=6.0)
@@ -290,11 +307,12 @@ def test_scaled_mode(td: str, xres: int, yres: int, expect_scale: int) -> str:
             raise RuntimeError(f"{xres}x{yres} Dock click did not open Notes")
 
         pos = len(out)
-        click(b["pill_cx"], b["mb"] // 2)
+        click(b["menu_view_notes_cx"], b["mb"] // 2)
+        click(b["menu_view_notes_cx"] + S(20), b["menu_row0_cy"])
         ok, out = read_since(fd, pos, "[screen] appearance: dark", out, timeout=8.0)
         if not ok:
-            raise RuntimeError(f"{xres}x{yres} Dark mode toggle failed")
-        time.sleep(0.25)
+            raise RuntimeError(f"{xres}x{yres} Global Menu Dark mode toggle failed")
+        time.sleep(0.6 if xres >= 1920 else 0.25)
         qmp.screendump(ppm_d)
         wd, hd, pixd = parse_ppm(ppm_d)
         if wd != xres or hd != yres:
@@ -437,9 +455,11 @@ def test_ledger_prefs_editor_persistence(td: str) -> str:
         b2 = parse_beacon(out2)
         qmp2 = QmpClient(qmp_sock)
         _, click2 = make_clicker(qmp2, b2["w"], b2["h"])
-        # Toggling icon theme pill once must switch McMojave -> WhiteSur (proving Boot 2 loaded theme="mcmojave"!)
+        # Toggling icon theme via Global Menu `View -> Use WhiteSur Icons` must switch McMojave -> WhiteSur (proving Boot 2 loaded theme="mcmojave"!)
+        S2 = b2["S"]
         pos = len(out2)
-        click2(b2["ic_pill_cx"], b2["mb"] // 2)
+        click2(b2["menu_view_cx"], b2["mb"] // 2)
+        click2(b2["menu_view_cx"] + S2(20), b2["menu_row1_cy"])
         ok, out2 = read_since(fd2, pos, "[screen] icon theme: whitesur", out2, timeout=6.0)
         if not ok:
             raise RuntimeError("Boot 2 did not auto-load persisted theme=\"mcmojave\" from /icons.toml")
