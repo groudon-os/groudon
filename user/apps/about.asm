@@ -355,8 +355,8 @@ region text, exec, align=16
             addr @t0, port_h
             mem64[t0] = r0
 
-            a0 = sc.SYS_PORT_BIND
             a1 := r0
+            a0 = sc.SYS_PORT_BIND
             movi @a2, win.H_APP_WINDOW
             a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
             a4 = 1

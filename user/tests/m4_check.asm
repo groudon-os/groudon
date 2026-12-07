@@ -281,12 +281,8 @@ _start:
             while i <u 1024 do
                 t1 = i
                 t1 &= 0xff
-                if_arch x86
-                    xor @t1, 0x5a
-                elseif_arch aarch64
-                    mov x9, 0x5a
-                    eor @t1, @t1, x9
-                end
+                a3 = 0x5a
+                t1 ^= a3
                 mem8[t0 + i] = t1
                 i += 1
             end

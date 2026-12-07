@@ -1280,12 +1280,8 @@ _start:
             while i <u 1024 do
                 t1 = i
                 t1 &= 0xff
-                if_arch x86
-                    xor @t1, 0xa5
-                elseif_arch aarch64
-                    mov x9, 0xa5
-                    eor @t1, @t1, x9
-                end
+                a3 = 0xa5
+                t1 ^= a3
                 mem8[t0 + i] = t1
                 i += 1
             end
@@ -1955,12 +1951,8 @@ _start:
                         t0 = mem8[a2 + r_d]
                         t1 = r_c
                         t1 &= 0xff
-                        if_arch x86
-                            xor @t1, 0xa5
-                        elseif_arch aarch64
-                            mov x9, 0xa5
-                            eor @t1, @t1, x9
-                        end
+                        a3 = 0xa5
+                        t1 ^= a3
                         if t0 ~= t1 then
                             a0 = 'E'
                             invoke fail_step
@@ -2416,12 +2408,8 @@ _start:
                 while t0 <u a1 do
                     t1 = t0
                     t1 &= 0xff
-                    if_arch x86
-                        xor @t1, 0x5c
-                    elseif_arch aarch64
-                        mov x9, 0x5c
-                        eor @t1, @t1, x9
-                    end
+                    a3 = 0x5c
+                    t1 ^= a3
                     mem8[r_d + t0] = t1
                     t0 += 1
                     movi @a1, 8192
@@ -2583,12 +2571,8 @@ _start:
                     a2 = mem8[r_d + t0]
                     t1 = t0
                     t1 &= 0xff
-                    if_arch x86
-                        xor @t1, 0x5c
-                    elseif_arch aarch64
-                        mov x9, 0x5c
-                        eor @t1, @t1, x9
-                    end
+                    a3 = 0x5c
+                    t1 ^= a3
                     if a2 ~= t1 then
                         a0 = '2'
                         invoke fail_step
@@ -3107,9 +3091,9 @@ _start:
                 a1 := r_d
                 a2 = 0
                 invoke usys.u_syscall5
+                a2 := r0
                 movi @a0, H_SELF_SPACE
                 a1 = 0
-                a2 := r0
                 a3 = 0
                 movi @a4, 4096
                 a5 = mm.VM_PROT_READ
@@ -3514,8 +3498,8 @@ _start:
                         a0 = 'W'
                         invoke fail_step
                     end
-                    addr @a0, m6_comp_pr
-                    mem64[a0 + r_e * 8] = r0
+                    addr @t0, m6_comp_pr
+                    mem64[t0 + r_e * 8] = r0
                     r_e += 1
                 end
 
@@ -5591,8 +5575,8 @@ _start:
                     end
                     mem64[stack + frame.fh] = r0
 
-                    a0 = sc.SYS_FILE_STAT
                     a1 := r0
+                    a0 = sc.SYS_FILE_STAT
                     addr @a2, k_gfs_stat_buf
                     invoke usys.u_syscall5
                     t0 := r1
@@ -5677,8 +5661,8 @@ _start:
                     end
                     mem64[stack + frame.fh] = r0
 
-                    a0 = sc.SYS_FILE_AS_VMO
                     a1 := r0
+                    a0 = sc.SYS_FILE_AS_VMO
                     a2 = 0
                     invoke usys.u_syscall5
                     t0 := r1
@@ -5714,11 +5698,11 @@ _start:
                     mem64[stack + frame.sva] = r0
 
                     // Fast 8-byte copy
+                    a1 := r0
                     a0 = dst_va
                     a0 += 8
                     t0 = mem64[stack + frame.cur_off]
                     a0 += t0
-                    a1 := r0
                     a3 = mem64[stack + frame.slen]
                     a2 = 0
                     a4 := a3
@@ -7065,8 +7049,8 @@ _start:
                 if r1 == err.OK then
                     addr @t0, k_blk_dev_h
                     mem64[t0] = r0
-                    a0 = sc.SYS_DEV_CONTROL
                     a1 := r0
+                    a0 = sc.SYS_DEV_CONTROL
                     a2 = devt.DEV_OP_GFS_MOUNT
                     a3 = 0
                     a4 = 0
