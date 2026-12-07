@@ -16,7 +16,8 @@ if_arch x86
     bits 64
 end
 
-FS_MAX_FILE_BYTES = 4096
+FS_MAX_FILE_BYTES = devt.GFS_FILE_VMO_MAX_PAGES * devt.GFS_BLOCK_SIZE // 256 KiB
+FS_CHUNK_BYTES    = devt.GFS_BLOCK_SIZE                               // 4 KiB per WRITE_EXTENT op
 FS_MAX_PATH_LEN   = 127
 FS_MAX_COMP_LEN   = 27
 FS_DIR_ENT_SIZE   = 32
@@ -432,14 +433,14 @@ region text, exec, align=16
         end
 
     // fs_read(arg0=path, arg1=plen, arg2=out_buf, arg3=out_cap) -> (ret0=bytes_read, ret1=err)
-    // Opens file, stats size <= 4096, maps RO VMO, copies min(size, out_cap), unmaps & closes BOTH vmo & fh!
+    // Opens file, stats size <= 256 KiB, maps RO VMO (page-aligned), copies min(size, out_cap), unmaps & closes BOTH vmo & fh!
     align 4
     fs_read:
         do
             let p_ptr @ abi.s0, p_len @ abi.s1, obuf @ abi.s2, ocap @ abi.s3, fh @ abi.s4, vmo_h @ abi.s5
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(fsize: u64, map_va: u64, res_e: u64, copied: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(fsize: u64, map_va: u64, map_len: u64, res_e: u64, copied: u64), align 16
                 p_ptr = a0
                 p_len = a1
                 obuf = a2
@@ -448,6 +449,7 @@ region text, exec, align=16
                 vmo_h = 0
                 t1 = 0
                 mem64[stack + frame.map_va] = t1
+                mem64[stack + frame.map_len] = t1
                 mem64[stack + frame.copied] = t1
 
                 addr @t0, fs_ready
@@ -503,6 +505,11 @@ region text, exec, align=16
                     mem64[stack + frame.res_e] = t1
                     goto .cleanup
                 end
+                if ocap == 0 then
+                    t1 = err.OK
+                    mem64[stack + frame.res_e] = t1
+                    goto .cleanup
+                end
 
                 a0 = sc.SYS_FILE_AS_VMO
                 a1 := fh
@@ -514,24 +521,34 @@ region text, exec, align=16
                 end
                 vmo_h = r0
 
-                movi @a0, pcon.H_SLOT_SELF_SPACE
-                a1 = 0
-                a2 := vmo_h
-                a3 = 0
-                movi @a4, FS_MAX_FILE_BYTES
-                a5 = mm.VM_PROT_READ
-                invoke usys.u_sys_vm_map
-                if r1 ~= err.OK then
-                    mem64[stack + frame.res_e] = r1
-                    goto .cleanup
-                end
-                mem64[stack + frame.map_va] = r0
-
+                // Compute page-aligned mapping length for min(fsize, ocap)
                 t1 = mem64[stack + frame.fsize]
                 if t1 >u ocap then
                     t1 := ocap
                 end
                 mem64[stack + frame.copied] = t1
+                a4 = t1
+                movi @t0, 4095
+                a4 += t0
+                movi @t0, ~4095
+                a4 &= t0
+                mem64[stack + frame.map_len] = a4
+
+                movi @a0, pcon.H_SLOT_SELF_SPACE
+                a1 = 0
+                a2 := vmo_h
+                a3 = 0
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    t0 = 0
+                    mem64[stack + frame.copied] = t0
+                    mem64[stack + frame.res_e] = r1
+                    goto .cleanup
+                end
+                mem64[stack + frame.map_va] = r0
+
+                t1 = mem64[stack + frame.copied]
                 if t1 ~= 0 then
                     a0 := obuf
                     a1 = mem64[stack + frame.map_va]
@@ -547,7 +564,7 @@ region text, exec, align=16
                     a0 = sc.SYS_VM_UNMAP
                     movi @a1, pcon.H_SLOT_SELF_SPACE
                     a2 := t0
-                    movi @a3, FS_MAX_FILE_BYTES
+                    a3 = mem64[stack + frame.map_len]
                     invoke usys.u_syscall5
                 end
                 if vmo_h ~= 0 then
@@ -567,14 +584,14 @@ region text, exec, align=16
         end
 
     // fs_write(arg0=path, arg1=plen, arg2=data, arg3=dlen) -> ret0 = err.OK (0) or negative err
-    // Transactional CoW GFS write; ALWAYS aborts tx on any error path so the 2-slot tx pool never leaks!
+    // Transactional multi-block CoW GFS write (chunks <= 4096 B, up to 256 KiB); ALWAYS aborts tx on error!
     align 4
     fs_write:
         do
             let p_ptr @ abi.s0, p_len @ abi.s1, d_ptr @ abi.s2, d_len @ abi.s3, tx_id @ abi.s4, res_e @ abi.s5
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(off: u64, ch: u64), align 16
                 p_ptr = a0
                 p_len = a1
                 d_ptr = a2
@@ -639,7 +656,19 @@ region text, exec, align=16
                     end
                 end
 
-                // 3. Stage WRITE_EXTENT (offset 0, d_ptr, d_len)
+                // 3. Stage chunked WRITE_EXTENT (<= 4096 B per op; handles 0-byte truncate and >4 KiB indirect!)
+                t0 = 0
+                mem64[stack + frame.off] = t0
+            .wr_chunk:
+                t0 = mem64[stack + frame.off]
+                t1 = d_len
+                t1 -= t0
+                movi @a0, FS_CHUNK_BYTES
+                if t1 >u a0 then
+                    t1 := a0
+                end
+                mem64[stack + frame.ch] = t1
+
                 addr @a0, fs_txop_buf
                 a1 = 0
                 a2 = devt.FsTxOp.SIZE
@@ -649,9 +678,12 @@ region text, exec, align=16
                 mem32[t0 + devt.FsTxOp.opcode]   = t1:32
                 mem64[t0 + devt.FsTxOp.path_ptr] = p_ptr
                 mem32[t0 + devt.FsTxOp.path_len] = p_len:32
-                mem64[t0 + devt.FsTxOp.data_ptr] = d_ptr
-                mem32[t0 + devt.FsTxOp.data_len] = d_len:32
-                t1 = 0
+                t1 = mem64[stack + frame.off]
+                a0 = d_ptr
+                a0 += t1
+                mem64[t0 + devt.FsTxOp.data_ptr] = a0
+                a1 = mem64[stack + frame.ch]
+                mem32[t0 + devt.FsTxOp.data_len] = a1:32
                 mem32[t0 + devt.FsTxOp.file_off] = t1:32
 
                 a0 = sc.SYS_FS_TX_STAGE
@@ -663,6 +695,14 @@ region text, exec, align=16
                 if r1 ~= err.OK then
                     res_e = r1
                     goto .abort_tx
+                end
+
+                t0 = mem64[stack + frame.off]
+                t1 = mem64[stack + frame.ch]
+                t0 += t1
+                mem64[stack + frame.off] = t0
+                if t0 <u d_len then
+                    goto .wr_chunk
                 end
 
                 // 4. Commit on private fs_port_h & wait for terminal completion event!

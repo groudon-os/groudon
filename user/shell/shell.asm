@@ -280,7 +280,7 @@ region bss, write, nobits, align=16
     pending_tool_id:          reserve u8[64]
     pending_tool_path:        reserve u8[136]
     pending_tool_content:     reserve u8[4096]
-    fs_io_buf:                reserve u8[4096]
+    fs_io_buf:                reserve u8[16384]
     net_tx_buf:       reserve u8[304]
     net_rx_buf:       reserve u8[256]
     tmp_buf:          reserve u8[512]
@@ -3128,7 +3128,7 @@ region text, exec, align=16
                     a0 = mem64[t1 + 24]                 // KStr.ptr
                     a1:32 = mem32[t1 + 16]              // KStr.len
                     addr @a2, fs_io_buf
-                    movi @a3, 4096
+                    movi @a3, 16384
                     invoke gfs.fs_read
                     if r1 ~= err.OK then
                         goto .ret_nil
@@ -3336,7 +3336,7 @@ region text, exec, align=16
                     addr @a0, str_init_lua
                     a1 = 8
                     addr @a2, fs_io_buf
-                    movi @a3, 4096
+                    movi @a3, 16384
                     invoke gfs.fs_read
                     if r1 == err.OK then
                         t0 := r0
@@ -4868,7 +4868,7 @@ region text, exec, align=16
                 a0 := ap
                 a1 := alen
                 addr @a2, fs_io_buf
-                movi @a3, 4096
+                movi @a3, 16384
                 invoke gfs.fs_read
                 if r1 ~= err.OK then
                     t0 := r1
@@ -5083,7 +5083,7 @@ region text, exec, align=16
                 a0 := p_ptr
                 a1 := p_len
                 addr @a2, fs_io_buf
-                movi @a3, 4096
+                movi @a3, 16384
                 invoke gfs.fs_read
                 if r1 ~= err.OK then
                     t0 := r1
