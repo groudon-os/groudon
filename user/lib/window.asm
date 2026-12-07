@@ -362,6 +362,36 @@ region text, exec, align=16
             ret
         end
 
+    // win_draw_widget(arg0=buf, arg1=pos, arg2=(x<<16)|y, arg3=(w<<16)|h, arg4=kind, arg5=extra) -> ret0=new_pos
+    // Renders a pixel-perfect macOS Catalina AppKit widget (push button, segmented control, checkbox, radio, search, popup)!
+    align 4
+    win_draw_widget:
+        do
+            let bptr @ abi.arg0, pos @ abi.arg1, xy @ abi.arg2, wh @ abi.arg3, kind @ abi.arg4, extra @ abi.arg5
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            t0 := bptr
+            t0 += pos
+            t1 = wmsg.DRAW_OP_WIDGET
+            mem8[t0 + 0] = t1
+            t1 = 0
+            mem8[t0 + 1] = t1
+            t1 = 20
+            mem16[t0 + 2] = t1
+            t1 := xy
+            t1 >>= 16
+            mem16[t0 + 4] = t1
+            mem16[t0 + 6] = xy
+            t1 := wh
+            t1 >>= 16
+            mem16[t0 + 8] = t1
+            mem16[t0 + 10] = wh
+            mem32[t0 + 12] = kind:32
+            mem32[t0 + 16] = extra:32
+            r0 := pos
+            r0 += 20
+            ret
+        end
+
     // win_show_drawing(arg0=win_h, arg1=msg_buf_with_16B_hdr_reserved, arg2=draw_bytes, arg3=serial) -> ret0=err
     // Caller writes draw ops starting at msg_buf + 16; this stamps the 16B WinMsgHeader and sends!
     align 4

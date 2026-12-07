@@ -58,6 +58,18 @@ DRAW_OP_CIRCLE         = 6                   // {cx:i16, cy:i16, r:u16, pad:u16,
 DRAW_OP_ICON           = 7                   // {x:i16, y:i16, size:u16, flags:u16, icon_id:u32} (16 B)
 DRAW_OP_TEXT_STYLED    = 8                   // {x:i16, y:i16, color:u32, ppem_pt:u16, text_len:u16, fs_flags:u32, utf8[...]} (20+align4)
 DRAW_OP_OS_EMBLEM      = 9                   // {x:i16, y:i16, diameter:u16, flags:u16, style:u32} (16 B — circular Catalina medallion)
+DRAW_OP_WIDGET         = 10                  // {x:i16, y:i16, w:u16, h:u16, kind:u32, extra:u32} (20 B — native Catalina AppKit widget)
+
+// Native macOS Catalina AppKit widget kinds for DRAW_OP_WIDGET
+WIDGET_PUSH_BTN        = 1                   // Standard raised Catalina push button (3D micro-bevel + specular + shadow)
+WIDGET_PRIMARY_BTN     = 2                   // Default accent-blue Catalina gradient push button
+WIDGET_TOOLBAR_BTN     = 3                   // Subtle raised Catalina toolbar button
+WIDGET_SEG_TRACK       = 4                   // Catalina segmented control track (extra = segment count)
+WIDGET_SEG_ACTIVE      = 5                   // Catalina active segmented tab pill (extra: 0=neutral toolbar, 1=accent blue)
+WIDGET_CHECKBOX        = 6                   // Catalina 14pt checkbox (extra: 0=unchecked, 1=checked)
+WIDGET_RADIO           = 7                   // Catalina 14pt radio button (extra: 0=unselected, 1=selected)
+WIDGET_SEARCH          = 8                   // Catalina recessed search field with AA magnifying glass
+WIDGET_POPUP_BTN       = 9                   // Catalina pop-up menu button with blue double-chevron cap
 
 // ---- General Desktop FontService Face IDs (for DRAW_OP_TEXT_STYLED) ----
 FONT_FACE_SANS         = 0                   // IBM Plex Sans Regular

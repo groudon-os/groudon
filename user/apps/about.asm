@@ -76,57 +76,26 @@ region text, exec, align=16
             // 2. Build retained theme-aware Catalina draw list at msg_buf + 16 (zero pixel VMO!)
             pos = 0
 
-            // ---- Top Unified Toolbar Neutral Catalina Segmented Control (y = -22..0, centered in 520pt!) ----
-            // Outer border pill (x=148, y=-22, w=224, h=18, r=4)
+            // ---- Top Unified Toolbar Neutral Catalina Segmented Control (native AppKit widget!) ----
             addr @a0, msg_buf
             a0 += wmsg.WinMsgHeader.SIZE
             a1 := pos
             movi @a2, (148 << 16) | 0xFFEA
             movi @a3, (224 << 16) | 18
-            a4 = 4
-            a5 = wmsg.THEME_COL_BTN_BORDER
-            invoke win.win_draw_round_rect
+            a4 = wmsg.WIDGET_SEG_TRACK
+            a5 = 3
+            invoke win.win_draw_widget
             pos := r0
 
-            // Inner recessed track (x=149, y=-21, w=222, h=16, r=3)
+            // Active neutral Catalina toolbar pill for "Overview"
             addr @a0, msg_buf
             a0 += wmsg.WinMsgHeader.SIZE
             a1 := pos
-            movi @a2, (149 << 16) | 0xFFEB
-            movi @a3, (222 << 16) | 16
-            a4 = 3
-            a5 = wmsg.THEME_COL_CONTROL_BG
-            invoke win.win_draw_round_rect
-            pos := r0
-
-            // Vertical 1pt segment dividers at x=223 and x=297
-            addr @a0, msg_buf
-            a0 += wmsg.WinMsgHeader.SIZE
-            a1 := pos
-            movi @a2, (223 << 16) | 0xFFEC
-            movi @a3, (1 << 16) | 14
-            a4 = wmsg.THEME_COL_BTN_BORDER
-            invoke win.win_draw_fill
-            pos := r0
-
-            addr @a0, msg_buf
-            a0 += wmsg.WinMsgHeader.SIZE
-            a1 := pos
-            movi @a2, (297 << 16) | 0xFFEC
-            movi @a3, (1 << 16) | 14
-            a4 = wmsg.THEME_COL_BTN_BORDER
-            invoke win.win_draw_fill
-            pos := r0
-
-            // Active neutral Catalina pill for "Overview" (x=149, y=-21, w=74, h=16, r=3)
-            addr @a0, msg_buf
-            a0 += wmsg.WinMsgHeader.SIZE
-            a1 := pos
-            movi @a2, (149 << 16) | 0xFFEB
-            movi @a3, (74 << 16) | 16
-            a4 = 3
-            a5 = wmsg.THEME_COL_TAB_ACTIVE
-            invoke win.win_draw_round_rect
+            movi @a2, (148 << 16) | 0xFFEA
+            movi @a3, (75 << 16) | 18
+            a4 = wmsg.WIDGET_SEG_ACTIVE
+            a5 = 0
+            invoke win.win_draw_widget
             pos := r0
 
             // Segmented tab labels (11pt crisp FontService, centered horizontally & vertically!)
@@ -315,25 +284,15 @@ region text, exec, align=16
             invoke win.win_draw_text_styled
             pos := r0
 
-            // ---- Raised Catalina Push Buttons: [ System Report... ]  [ Software Update... ] ----
-            // Button 1 border + white/graphite fill (x=190, y=196, w=114, h=22)
+            // ---- Raised Catalina Push Buttons (native AppKit 3D micro-bevel + specular + shadow!) ----
             addr @a0, msg_buf
             a0 += wmsg.WinMsgHeader.SIZE
             a1 := pos
             movi @a2, (190 << 16) | 196
             movi @a3, (114 << 16) | 22
-            a4 = 5
-            a5 = wmsg.THEME_COL_BTN_BORDER
-            invoke win.win_draw_round_rect
-            pos := r0
-            addr @a0, msg_buf
-            a0 += wmsg.WinMsgHeader.SIZE
-            a1 := pos
-            movi @a2, (191 << 16) | 197
-            movi @a3, (112 << 16) | 20
-            a4 = 4
-            a5 = wmsg.THEME_COL_CARD_BG
-            invoke win.win_draw_round_rect
+            a4 = wmsg.WIDGET_PUSH_BTN
+            a5 = 0
+            invoke win.win_draw_widget
             pos := r0
             addr @a0, msg_buf
             a0 += wmsg.WinMsgHeader.SIZE
@@ -345,24 +304,14 @@ region text, exec, align=16
             invoke win.win_draw_text_styled
             pos := r0
 
-            // Button 2 border + white/graphite fill (x=314, y=196, w=126, h=22)
             addr @a0, msg_buf
             a0 += wmsg.WinMsgHeader.SIZE
             a1 := pos
             movi @a2, (314 << 16) | 196
             movi @a3, (126 << 16) | 22
-            a4 = 5
-            a5 = wmsg.THEME_COL_BTN_BORDER
-            invoke win.win_draw_round_rect
-            pos := r0
-            addr @a0, msg_buf
-            a0 += wmsg.WinMsgHeader.SIZE
-            a1 := pos
-            movi @a2, (315 << 16) | 197
-            movi @a3, (124 << 16) | 20
-            a4 = 4
-            a5 = wmsg.THEME_COL_CARD_BG
-            invoke win.win_draw_round_rect
+            a4 = wmsg.WIDGET_PUSH_BTN
+            a5 = 0
+            invoke win.win_draw_widget
             pos := r0
             addr @a0, msg_buf
             a0 += wmsg.WinMsgHeader.SIZE
