@@ -252,9 +252,29 @@ $(ABOUT_ARM64): user/apps/about.asm $(wildcard user/lib/*.asm) $(wildcard src/l0
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
 
+DESKTOP_GRD := $(BUILD_DIR)/desktop.grd
+DESKTOP_ASSETS := $(wildcard assets/desktop/*.ttf assets/desktop/*.png)
+
+$(DESKTOP_GRD): $(DESKTOP_ASSETS) tools/mkinitrd.py | $(BUILD_DIR)
+	$(PYTHON) tools/mkinitrd.py -o $@ \
+		sans.ttf=assets/desktop/sans.ttf \
+		sans_bold.ttf=assets/desktop/sans_bold.ttf \
+		serif.ttf=assets/desktop/serif.ttf \
+		mono.ttf=assets/desktop/mono.ttf \
+		wall_light.png=assets/desktop/wall_light.png \
+		wall_dark.png=assets/desktop/wall_dark.png \
+		icon_finder.png=assets/desktop/icon_finder.png \
+		icon_terminal.png=assets/desktop/icon_terminal.png \
+		icon_info.png=assets/desktop/icon_info.png \
+		icon_clock.png=assets/desktop/icon_clock.png \
+		icon_notes.png=assets/desktop/icon_notes.png \
+		icon_settings.png=assets/desktop/icon_settings.png \
+		icon_folder.png=assets/desktop/icon_folder.png \
+		icon_trash.png=assets/desktop/icon_trash.png
+
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(SUPERVISOR_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(SCREEN_X64) $(ABOUT_X64) user/boot.plan user/startup.lua tools/mkinitrd.py
+$(INITRD_X64): $(SUPERVISOR_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(SCREEN_X64) $(ABOUT_X64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SUPERVISOR_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETWORK_X64)
@@ -264,9 +284,9 @@ $(INITRD_X64): $(SUPERVISOR_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGEN
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(LUA_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SCREEN_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(ABOUT_X64)
-	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) screen.gex=$(SCREEN_X64) about.gex=$(ABOUT_X64) boot.plan=user/boot.plan startup.lua=user/startup.lua
+	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) screen.gex=$(SCREEN_X64) about.gex=$(ABOUT_X64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
 
-$(INITRD_ARM64): $(SUPERVISOR_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(SCREEN_ARM64) $(ABOUT_ARM64) user/boot.plan user/startup.lua tools/mkinitrd.py
+$(INITRD_ARM64): $(SUPERVISOR_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(SCREEN_ARM64) $(ABOUT_ARM64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SUPERVISOR_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETWORK_ARM64)
@@ -276,7 +296,7 @@ $(INITRD_ARM64): $(SUPERVISOR_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(LUA_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SCREEN_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(ABOUT_ARM64)
-	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) screen.gex=$(SCREEN_ARM64) about.gex=$(ABOUT_ARM64) boot.plan=user/boot.plan startup.lua=user/startup.lua
+	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) screen.gex=$(SCREEN_ARM64) about.gex=$(ABOUT_ARM64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:

@@ -95,6 +95,7 @@ str_verb_open_bin:  byte "open /apps/", 0
 str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "network.gex", 0
 str_init_lua:   byte "startup.lua", 0
+str_desk_grd:   byte "desktop.grd", 0
 str_clock_gex:  byte "clock.gex", 0
 str_kahlua_gex: byte "lua.gex", 0
 str_about_gex:  byte "about.gex", 0
@@ -5510,6 +5511,13 @@ _start:
                 a1 = iva
                 a1 += doff
                 a2 = 0
+                a3 = dsz
+                a3 &= (~7)
+                while a2 <u a3 do
+                    t0 = mem64[a1 + a2]
+                    mem64[a0 + a2] = t0
+                    a2 += 8
+                end
                 while a2 <u dsz do
                     t0 = mem8[a1 + a2]
                     mem8[a0 + a2] = t0
@@ -7017,6 +7025,27 @@ _start:
                             t1 = 7
                             mem32[t0 + st.HandleGrant.dst_slot] = t1:32
                             movi @t1, typ.RIGHT_ALL
+                            mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                            t1 = st.GRANT_MOVE
+                            mem32[t0 + st.HandleGrant.flags] = t1:32
+                            t1 = 0
+                            mem32[t0 + st.HandleGrant.pad] = t1:32
+                            r_d += 1
+                        end
+
+                        // Optional Slot 8 (H_FB_ASSETS) = Read-Only desktop.grd VMO (IBM Plex TTFs + WhiteSur PNGs + Frost Icons)!
+                        addr @a0, str_desk_grd
+                        invoke overseer_load_initrd_data_vmo
+                        if r0 ~= 0 then
+                            t0 := r_d
+                            movi @t1, st.HandleGrant.SIZE
+                            t0 *= t1
+                            addr @t1, grants_buf
+                            t0 += t1
+                            mem64[t0 + st.HandleGrant.src_handle] = r0
+                            t1 = 8
+                            mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                            movi @t1, typ.RIGHT_READ | typ.RIGHT_MAP
                             mem32[t0 + st.HandleGrant.rights_mask] = t1:32
                             t1 = st.GRANT_MOVE
                             mem32[t0 + st.HandleGrant.flags] = t1:32
