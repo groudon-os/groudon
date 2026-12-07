@@ -510,8 +510,8 @@ run: direct initrd $(DISK_IMG_X64)
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
 		-echr 0x1e -serial mon:stdio -display none -no-reboot
 
-XRES ?= 1280
-YRES ?= 800
+XRES ?= 1920
+YRES ?= 1080
 
 run-gui: direct initrd $(DISK_IMG_X64)
 	@$(PYTHON) tools/ci/host_env.py --check-gui

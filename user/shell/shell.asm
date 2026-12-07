@@ -129,13 +129,14 @@ region rodata, alloc, align=8
     emit gfs.rodata
     emit errt.rodata
     msg_prompt:     byte "groudon> ", 0
-    msg_help:       byte "Files:   list [folder], read <file>, write <file> <text>, delete <path>,\n"
-                    byte "         newfolder <path>, rename <path> <new-name>\n"
-                    byte "Apps:    run [clock | lua | /apps/app.gex | file.lua], lua <code>\n"
-                    byte "Panes:   panes [split right|down | list | focus <n> | close | peek <n> | off]\n"
-                    byte "Network: network <status | lookup <host> | time [ip] [port]>\n"
+    msg_help:       byte "Files:   list/ls [dir], read/cat <file>, write <file> <text>, cp <src> <dst>,\n"
+                    byte "         delete/rm <path>, newfolder/mkdir <path>, rename/mv <old> <new>, touch <file>\n"
+                    byte "Apps:    run [clock | lua | /apps/app.gex | file.lua], open <app>, lua <code>\n"
+                    byte "Panes:   panes/tmux [split right|down | list | focus <n> | close | peek <n> | off]\n"
+                    byte "Network: network/ip/ifconfig <status | lookup <host> | time [ip] [port]>\n"
                     byte "AI:      ai <question | setup <url> <model> [key] | demo | stop>\n"
-                    byte "System:  help, status, uptime, history, resize <cols> <rows>, random, power off\n"
+                    byte "System:  help/man, status/ps, uptime, uname, pwd, echo, clear, history,\n"
+                    byte "         resize <cols> <rows>, random, power off/poweroff/shutdown/halt\n"
                     byte "Keys:    Ctrl-A then r/d (split), n/p (next/prev), a (AI), x (close), m (toggle)\n", 0
     msg_mux_keys:   byte "[panes] Keys: Ctrl-A r=right d=down n=next p=prev a=AI x=close m=toggle q=line\n", 0
     msg_unknown:    byte "Unknown command. Type 'help' to see commands.\n", 0
@@ -233,16 +234,40 @@ region rodata, alloc, align=8
     cmd_rename:     byte "rename", 0
     cmd_run:        byte "run", 0
     cmd_open:       byte "open", 0
-    // Old Unix/jargon words for friendly "Did you mean '...'?" hints
+    // GNU/POSIX utility aliases & built-ins
     hint_ls:        byte "ls", 0
+    alias_dir:      byte "dir", 0
     hint_cat:       byte "cat", 0
     hint_rm:        byte "rm", 0
+    alias_unlink:   byte "unlink", 0
     hint_mkdir:     byte "mkdir", 0
     hint_mv:        byte "mv", 0
+    alias_cp:       byte "cp", 0
+    alias_touch:    byte "touch", 0
+    alias_echo:     byte "echo", 0
+    alias_pwd:      byte "pwd", 0
+    alias_clear:    byte "clear", 0
+    alias_cls:      byte "cls", 0
+    alias_uname:    byte "uname", 0
+    alias_ps:       byte "ps", 0
+    alias_man:      byte "man", 0
+    alias_poweroff: byte "poweroff", 0
+    alias_shutdown: byte "shutdown", 0
+    alias_ifconfig: byte "ifconfig", 0
+    alias_ip:       byte "ip", 0
+    alias_tmux:     byte "tmux", 0
     hint_mux:       byte "mux", 0
     hint_net:       byte "net", 0
     hint_halt:      byte "halt", 0
     hint_size:      byte "size", 0
+    msg_pwd:        byte "/\n", 0
+    msg_clear_seq:  byte 27, "[2J", 27, "[H", 0
+    msg_uname:      byte "Groudon 1.0 (Catalina) bare-metal\n", 0
+    msg_cp_usage:   byte "Usage: cp <source> <dest>\n", 0
+    msg_cp_ok1:     byte "copied ", 0
+    msg_cp_ok2:     byte " to ", 0
+    msg_tch_usage:  byte "Usage: touch <file>\n", 0
+    msg_tch_ok:     byte "touched ", 0
     sub_split:      byte "split", 0
     sub_list:       byte "list", 0
     sub_focus:      byte "focus", 0
@@ -4928,6 +4953,38 @@ region text, exec, align=16
             ret
         end
 
+    // next_nonflag_token(arg0=ptr, arg1=len, arg2=off) -> (ret0=tok_off, ret1=tok_len)
+    // Skips leading '-' option tokens (e.g. -l, -la, -rf, -p) so GNU flags work smoothly.
+    align 4
+    next_nonflag_token:
+        do
+            let bufp @ abi.s0, blen @ abi.s1, pos @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                bufp = a0
+                blen = a1
+                pos = a2
+            .again:
+                a0 := bufp
+                a1 := blen
+                a2 := pos
+                invoke next_token
+                if r1 == 0 then
+                    goto .done
+                end
+                t0 = mem8[bufp + r0]
+                if t0 == 45 then
+                    // '-' flag token: advance past it and look for next token
+                    pos = r0
+                    pos += r1
+                    goto .again
+                end
+            .done:
+            end
+            ret
+        end
+
     // cmd_do_ls(arg0=pane_id, arg1=arg_ptr, arg2=arg_len)
     align 4
     cmd_do_ls:
@@ -4950,7 +5007,7 @@ region text, exec, align=16
                 a0 := ap
                 a1 := alen
                 a2 = 0
-                invoke next_token
+                invoke next_nonflag_token
                 if r1 == 0 then
                     a0 = 0
                     a1 = 0
@@ -4998,7 +5055,7 @@ region text, exec, align=16
                 a0 := p_ptr
                 a1 := p_len
                 a2 = 0
-                invoke next_token
+                invoke next_nonflag_token
                 if r1 == 0 then
                     a0 := pid
                     addr @a1, msg_mk_usage
@@ -5079,6 +5136,37 @@ region text, exec, align=16
                 n_ptr = ap
                 n_ptr += r0
                 mem64[stack + frame.n_len] = r1
+                // If both <src> and <dst> share the same parent prefix (e.g. `mv dir/a dir/b`), strip prefix from <dst>
+                a0 = 0
+                a1 = 0
+                while a0 <u p_len do
+                    t0 = mem8[p_ptr + a0]
+                    if t0 == 47 then
+                        a1 = a0
+                        a1 += 1
+                    end
+                    a0 += 1
+                end
+                if a1 >u 0 then
+                    a2 = mem64[stack + frame.n_len]
+                    if a2 >u a1 then
+                        a0 = 0
+                        a3 = 1
+                        while a0 <u a1 do
+                            t0 = mem8[p_ptr + a0]
+                            r0 = mem8[n_ptr + a0]
+                            if t0 ~= r0 then
+                                a3 = 0
+                            end
+                            a0 += 1
+                        end
+                        if a3 == 1 then
+                            n_ptr += a1
+                            a2 -= a1
+                            mem64[stack + frame.n_len] = a2
+                        end
+                    end
+                end
                 addr @t0, has_gfs
                 t0 = mem64[t0]
                 if t0 == 0 then
@@ -5294,7 +5382,7 @@ region text, exec, align=16
                 a0 := p_ptr
                 a1 := p_len
                 a2 = 0
-                invoke next_token
+                invoke next_nonflag_token
                 if r1 == 0 then
                     a0 := pid
                     addr @a1, msg_rm_usage
@@ -5331,6 +5419,171 @@ region text, exec, align=16
                 end
                 a0 := pid
                 addr @a1, msg_fs_rm_ok
+                invoke pane_out_cstr
+                a0 := pid
+                a1 := p_ptr
+                a2 := p_len
+                invoke pane_out_bytes
+                a0 := pid
+                addr @a1, msg_nl
+                invoke pane_out_cstr
+            .done:
+            end
+            ret
+        end
+
+    // cmd_do_cp(arg0=pane_id, arg1=arg_ptr, arg2=arg_len) — copy file <src> <dst>
+    align 4
+    cmd_do_cp:
+        do
+            let pid @ abi.s0, ap @ abi.s1, alen @ abi.s2, nbytes @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(s_ptr: u64, s_len: u64, d_ptr: u64, d_len: u64), align 16
+                pid = a0
+                ap = a1
+                alen = a2
+                a0 := ap
+                a1 := alen
+                a2 = 0
+                invoke next_nonflag_token
+                if r1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_cp_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                t0 = ap
+                t0 += r0
+                mem64[stack + frame.s_ptr] = t0
+                mem64[stack + frame.s_len] = r1
+                t0 = r0
+                t0 += r1
+                a2 := t0
+                a0 := ap
+                a1 := alen
+                invoke next_nonflag_token
+                if r1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_cp_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                t0 = ap
+                t0 += r0
+                mem64[stack + frame.d_ptr] = t0
+                mem64[stack + frame.d_len] = r1
+                addr @t0, has_gfs
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    a0 := pid
+                    addr @a1, msg_fs_unmnt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                a0 = mem64[stack + frame.s_ptr]
+                a1 = mem64[stack + frame.s_len]
+                addr @a2, fs_io_buf
+                movi @a3, 16384
+                invoke gfs.fs_read
+                if r1 ~= err.OK then
+                    t0 := r1
+                    a0 := pid
+                    addr @a1, msg_fs_cat_err
+                    a2 := t0
+                    invoke pane_out_fs_err
+                    goto .done
+                end
+                nbytes := r0
+                a0 = mem64[stack + frame.d_ptr]
+                a1 = mem64[stack + frame.d_len]
+                addr @a2, fs_io_buf
+                a3 := nbytes
+                invoke gfs.fs_write
+                if r0 ~= err.OK then
+                    t0 := r0
+                    a0 := pid
+                    addr @a1, msg_fs_wr_err
+                    a2 := t0
+                    invoke pane_out_fs_err
+                    goto .done
+                end
+                a0 := pid
+                addr @a1, msg_cp_ok1
+                invoke pane_out_cstr
+                a0 := pid
+                a1 = mem64[stack + frame.s_ptr]
+                a2 = mem64[stack + frame.s_len]
+                invoke pane_out_bytes
+                a0 := pid
+                addr @a1, msg_cp_ok2
+                invoke pane_out_cstr
+                a0 := pid
+                a1 = mem64[stack + frame.d_ptr]
+                a2 = mem64[stack + frame.d_len]
+                invoke pane_out_bytes
+                a0 := pid
+                addr @a1, msg_nl
+                invoke pane_out_cstr
+            .done:
+            end
+            ret
+        end
+
+    // cmd_do_touch(arg0=pane_id, arg1=arg_ptr, arg2=arg_len) — create empty file if absent
+    align 4
+    cmd_do_touch:
+        do
+            let pid @ abi.s0, p_ptr @ abi.s1, p_len @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                pid = a0
+                p_ptr = a1
+                p_len = a2
+                a0 := p_ptr
+                a1 := p_len
+                a2 = 0
+                invoke next_nonflag_token
+                if r1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_tch_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                p_ptr += r0
+                p_len = r1
+                addr @t0, has_gfs
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    a0 := pid
+                    addr @a1, msg_fs_unmnt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                // If file already exists, leave its contents intact
+                a0 := p_ptr
+                a1 := p_len
+                addr @a2, fs_io_buf
+                a3 = 1
+                invoke gfs.fs_read
+                if r1 ~= err.OK then
+                    a0 := p_ptr
+                    a1 := p_len
+                    addr @a2, fs_io_buf
+                    a3 = 0
+                    invoke gfs.fs_write
+                    if r0 ~= err.OK then
+                        t0 := r0
+                        a0 := pid
+                        addr @a1, msg_fs_wr_err
+                        a2 := t0
+                        invoke pane_out_fs_err
+                        goto .done
+                    end
+                end
+                a0 := pid
+                addr @a1, msg_tch_ok
                 invoke pane_out_cstr
                 a0 := pid
                 a1 := p_ptr
@@ -6110,78 +6363,450 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // Friendly "Did you mean '...'?" hints for traditional Unix names
+                // GNU/POSIX utility aliases & built-ins
+                // ls [flags] [dir] -> list
                 a0 := lbuf
                 a1 := llen
                 addr @a2, hint_ls
                 invoke match_word
                 if r0 ~= 0 then
-                    addr @a2, cmd_ls
-                    goto .show_hint
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 2
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_ls
+                    r0 = 0
+                    goto .done
                 end
+                // dir [dir] -> list
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_dir
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 3
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_ls
+                    r0 = 0
+                    goto .done
+                end
+                // cat <file> -> read
                 a0 := lbuf
                 a1 := llen
                 addr @a2, hint_cat
                 invoke match_word
                 if r0 ~= 0 then
-                    addr @a2, cmd_cat
-                    goto .show_hint
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 3
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_cat
+                    r0 = 0
+                    goto .done
                 end
+                // rm [flags] <path> -> delete
                 a0 := lbuf
                 a1 := llen
                 addr @a2, hint_rm
                 invoke match_word
                 if r0 ~= 0 then
-                    addr @a2, cmd_rm
-                    goto .show_hint
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 2
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_rm
+                    r0 = 0
+                    goto .done
                 end
+                // unlink <path> -> delete
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_unlink
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 6
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_rm
+                    r0 = 0
+                    goto .done
+                end
+                // mkdir [flags] <path> -> newfolder
                 a0 := lbuf
                 a1 := llen
                 addr @a2, hint_mkdir
                 invoke match_word
                 if r0 ~= 0 then
-                    addr @a2, cmd_mkdir
-                    goto .show_hint
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 5
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_mkdir
+                    r0 = 0
+                    goto .done
                 end
+                // mv <old> <new> -> rename
                 a0 := lbuf
                 a1 := llen
                 addr @a2, hint_mv
                 invoke match_word
                 if r0 ~= 0 then
-                    addr @a2, cmd_rename
-                    goto .show_hint
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 2
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_rename
+                    r0 = 0
+                    goto .done
+                end
+                // cp <src> <dst>
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_cp
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 2
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_cp
+                    r0 = 0
+                    goto .done
+                end
+                // touch <file>
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_touch
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 5
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_touch
+                    r0 = 0
+                    goto .done
+                end
+                // echo [text]
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_echo
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 4
+                    invoke skip_spaces
+                    off = r0
+                    if off <u llen then
+                        a0 := pid
+                        a1 := lbuf
+                        a1 += off
+                        a2 := llen
+                        a2 -= off
+                        invoke pane_out_bytes
+                    end
+                    a0 := pid
+                    addr @a1, msg_nl
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+                // pwd
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_pwd
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := pid
+                    addr @a1, msg_pwd
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+                // clear / cls
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_clear
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := pid
+                    addr @a1, msg_clear_seq
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
                 end
                 a0 := lbuf
                 a1 := llen
-                addr @a2, hint_mux
+                addr @a2, alias_cls
                 invoke match_word
                 if r0 ~= 0 then
-                    addr @a2, cmd_mux
-                    goto .show_hint
+                    a0 := pid
+                    addr @a1, msg_clear_seq
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+                // uname
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_uname
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := pid
+                    addr @a1, msg_uname
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+                // ps -> status
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_ps
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @a0, verb_status
+                    a1 = 6
+                    a2 := pid
+                    a3 = 0
+                    invoke send_overseer_verb
+                    r0 = 1
+                    goto .done
+                end
+                // man -> help
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_man
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := pid
+                    addr @a1, msg_help
+                    invoke pane_out_cstr
+                    r0 = 0
+                    goto .done
+                end
+                // poweroff / shutdown / halt -> power off
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_poweroff
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @a0, verb_poff
+                    a1 = 9
+                    a2 := pid
+                    a3 = 1
+                    invoke send_overseer_verb
+                    r0 = 1
+                    goto .done
                 end
                 a0 := lbuf
                 a1 := llen
-                addr @a2, hint_net
+                addr @a2, alias_shutdown
                 invoke match_word
                 if r0 ~= 0 then
-                    addr @a2, cmd_net
-                    goto .show_hint
+                    addr @a0, verb_poff
+                    a1 = 9
+                    a2 := pid
+                    a3 = 1
+                    invoke send_overseer_verb
+                    r0 = 1
+                    goto .done
                 end
                 a0 := lbuf
                 a1 := llen
                 addr @a2, hint_halt
                 invoke match_word
                 if r0 ~= 0 then
-                    addr @a2, cmd_poff
-                    goto .show_hint
+                    addr @a0, verb_poff
+                    a1 = 9
+                    a2 := pid
+                    a3 = 1
+                    invoke send_overseer_verb
+                    r0 = 1
+                    goto .done
                 end
+                // tmux / mux -> panes
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_tmux
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 4
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_mux
+                    goto .done
+                end
+                a0 := lbuf
+                a1 := llen
+                addr @a2, hint_mux
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 3
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_mux
+                    goto .done
+                end
+                // ifconfig / ip / net -> network (default to "status" when no subcommand given)
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_ifconfig
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 8
+                    invoke skip_spaces
+                    off = r0
+                    if off >=u llen then
+                        a0 := pid
+                        addr @a1, sub_status
+                        a2 = 6
+                        invoke cmd_do_net
+                        goto .done
+                    end
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_net
+                    goto .done
+                end
+                a0 := lbuf
+                a1 := llen
+                addr @a2, alias_ip
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 2
+                    invoke skip_spaces
+                    off = r0
+                    if off >=u llen then
+                        a0 := pid
+                        addr @a1, sub_status
+                        a2 = 6
+                        invoke cmd_do_net
+                        goto .done
+                    end
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_net
+                    goto .done
+                end
+                a0 := lbuf
+                a1 := llen
+                addr @a2, hint_net
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 3
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_net
+                    goto .done
+                end
+                // size -> resize
                 a0 := lbuf
                 a1 := llen
                 addr @a2, hint_size
                 invoke match_word
                 if r0 ~= 0 then
-                    addr @a2, cmd_size
-                    goto .show_hint
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 4
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_size
+                    r0 = 0
+                    goto .done
                 end
 
                 a0 := pid
@@ -6189,19 +6814,6 @@ region text, exec, align=16
                 invoke pane_out_cstr
                 r0 = 0
                 goto .done
-
-            .show_hint:
-                off := a2
-                a0 := pid
-                addr @a1, msg_hint_pre
-                invoke pane_out_cstr
-                a0 := pid
-                a1 := off
-                invoke pane_out_cstr
-                a0 := pid
-                addr @a1, msg_hint_suf
-                invoke pane_out_cstr
-                r0 = 0
             .done:
             end
             ret
