@@ -7444,8 +7444,8 @@ end
                         div r9d
                         mov @a1:32, edx
                     elseif_arch aarch64
-                        udiv w9, @a1:32, @a2:32
-                        msub @a1:32, w9, @a2:32, @a1:32
+                        udiv @t1:32, @a1:32, @a2:32
+                        msub @a1:32, @t1:32, @a2:32, @a1:32
                     end
                     mem64[stack + frame.slot_s] = a1
                     a1 <<= 6
@@ -8126,8 +8126,8 @@ end
                     div r9d
                     mov @a0:32, edx
                 elseif_arch aarch64
-                    udiv w9, @a0:32, @a2:32
-                    msub @a0:32, w9, @a2:32, @a0:32
+                    udiv @t1:32, @a0:32, @a2:32
+                    msub @a0:32, @t1:32, @a2:32, @a0:32
                 end
                 movi @t1, ipc.ChanMsgSlot.SIZE
                 a0 *= t1
@@ -8298,8 +8298,8 @@ end
                     div r9d
                     mov @a1:32, edx
                 elseif_arch aarch64
-                    udiv w9, @a1:32, @a2:32
-                    msub @a1:32, w9, @a2:32, @a1:32
+                    udiv @t1:32, @a1:32, @a2:32
+                    msub @a1:32, @t1:32, @a2:32, @a1:32
                 end
                 movi @t1, ipc.ChanMsgSlot.SIZE
                 a1 *= t1
