@@ -160,10 +160,10 @@ region bss, write, nobits, align=16
     desk_draws:   reserve u8[desk.MAX_WINS * desk.DRAW_BUF_SIZE]
     term_cells:   reserve u8[desk.TERM_CELLS]
     term_attr:    reserve u8[desk.TERM_CELLS]
-    sky_lut:      reserve u32[800]
-    isl_top:      reserve u16[1280]
-    isl_bot:      reserve u16[1280]
-    isl_ridge:    reserve u16[1280]
+    sky_lut:      reserve u32[1200]
+    isl_top:      reserve u16[1920]
+    isl_bot:      reserve u16[1920]
+    isl_ridge:    reserve u16[1920]
     dmg_rects:    reserve u32[16 * 4]
     ptr_save_px:  reserve u32[12 * 19]
     desk_log_buf: reserve u8[128]
@@ -1123,24 +1123,47 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 3. Negotiate best desktop resolution: 1024x768 -> 800x600 -> 640x480
-                movi @w, 1024
-                movi @h, 768
+                // 3. Adopt native display mode reported by DevInfo (any even WxH 640x480..1920x1080 <= 2048 pages!)
+                addr @t0, dev_info
+                w:32 = mem32[t0 + devt.DevInfo.block_bytes]
+                h:32 = mem32[t0 + devt.DevInfo.aux0]
+                // Ensure even width and bounded within 640x480..1920x1080 and <= DISP_MAX_PAGES
+                w &= (~1)
+                if w <u 640 then
+                    movi @w, 1024
+                    movi @h, 768
+                elseif h <u 480 then
+                    movi @w, 1024
+                    movi @h, 768
+                end
+                if w >u 1920 then
+                    movi @w, 1920
+                end
+                if h >u 1200 then
+                    movi @h, 1080
+                end
                 a0 := w
                 a1 := h
                 invoke try_modeset
                 if r0 == 0 then
-                    movi @w, 800
-                    movi @h, 600
+                    movi @w, 1024
+                    movi @h, 768
                     a0 := w
                     a1 := h
                     invoke try_modeset
                     if r0 == 0 then
-                        movi @w, 640
-                        movi @h, 480
+                        movi @w, 800
+                        movi @h, 600
                         a0 := w
                         a1 := h
                         invoke try_modeset
+                        if r0 == 0 then
+                            movi @w, 640
+                            movi @h, 480
+                            a0 := w
+                            a1 := h
+                            invoke try_modeset
+                        end
                     end
                 end
 

@@ -8001,8 +8001,8 @@ end
                 mem16[qva + 12] = t1
                 t1 = 1
                 mem16[qva + 14] = t1
-                // desc[1]: response (device-writable @ disp_gpu_att_pa + 0x3F00)
-                movi @t1, 0x3F00
+                // desc[1]: response (device-writable @ disp_gpu_att_pa + DISP_GPU_ATT_RESP_OFF)
+                movi @t1, devt.DISP_GPU_ATT_RESP_OFF
                 t0 += t1
                 mem64[qva + 16] = t0
                 mem32[qva + 24] = in_rsl:32
@@ -8291,14 +8291,14 @@ end
                     end
                 end
 
-                // One-time GPU 2D init (or re-init after MODESET_COMMIT): reuse 16 KiB attach DMA buffer!
+                // One-time GPU 2D init (or re-init after MODESET_COMMIT): reuse 64 KiB attach DMA buffer!
                 addr @t0, disp_gpu_inited
                 t1:32 = mem32[t0]
                 if t1:32 == 0 then
                     addr @t0, disp_gpu_att_pa
                     t1 = mem64[t0]
                     if t1 == 0 then
-                        a0 = 2                                  // order-2 = 4 contiguous pages (16 KiB)
+                        a0 = 4                                  // order-4 = 16 contiguous pages (64 KiB)
                         a1 = 0
                         invoke pmm.pmm_alloc_order
                         if r1 ~= err.OK then

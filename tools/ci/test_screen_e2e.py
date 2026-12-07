@@ -133,22 +133,25 @@ def count_bright_pixels(w: int, pixels: bytes, x0: int, y0: int, x1: int, y1: in
 
 def verify_screen(label: str, ppm_path: str) -> str:
     w, h, pixels = parse_ppm(ppm_path)
-    if w < 1024 or h < 768:
-        raise RuntimeError(f"[{label}] screen too small: {w}x{h} (expected >= 1024x768 Catalina desktop)")
-    # Desktop viewport is 1024x768 at origin (0,0) on both VirtIO-GPU and UEFI GOP!
-    # 1. Top Catalina menu bar (y=0..24, x=0..1024)
-    hdr_bright, hdr_cols = count_bright_pixels(w, pixels, 10, 2, 1010, 22)
-    # 2. Centered Catalina Terminal window body (x=190..830, y=155..360) with shell glyphs
-    mid_bright, mid_cols = count_bright_pixels(w, pixels, 190, 155, 830, 360)
-    # 3. Bottom flush Catalina Dock (x=364..660, y=714..766 — deep in the 768-page / 3 MiB VMO!)
-    bot_bright, bot_cols = count_bright_pixels(w, pixels, 364, 714, 660, 766)
-    if hdr_bright < 1000 or len(hdr_cols) < 3:
+    if w < 640 or h < 480:
+        raise RuntimeError(f"[{label}] screen too small: {w}x{h} (expected >= 640x480)")
+    # Compute landmarks relative to native desktop dimensions (works at 640x480, 1024x768, 1280x800, 1920x1080!)
+    # 1. Top Catalina menu bar (y=0..24)
+    hdr_bright, hdr_cols = count_bright_pixels(w, pixels, 10, 2, w - 10, 22)
+    # 2. Centered Catalina Terminal window body with shell glyphs
+    tx0 = max(8, (w - 650) // 2 + 4)
+    ty0 = max(32, 24 + (h - 80 - 478) // 2 + 26)
+    mid_bright, mid_cols = count_bright_pixels(w, pixels, tx0, ty0, min(w - 8, tx0 + 620), min(h - 60, ty0 + 220))
+    # 3. Bottom flush Catalina Dock (deep in the backing VMO: y = h-54 .. h-2!)
+    dx0 = max(0, (w - 296) // 2)
+    bot_bright, bot_cols = count_bright_pixels(w, pixels, dx0, h - 54, min(w, dx0 + 296), h - 2)
+    if hdr_bright < 500 or len(hdr_cols) < 3:
         raise RuntimeError(f"[{label}] top menu bar invalid (bright={hdr_bright}, cols={len(hdr_cols)})")
-    if mid_bright < 500 or len(mid_cols) < 2:
+    if mid_bright < 400 or len(mid_cols) < 2:
         raise RuntimeError(f"[{label}] Terminal window body missing glyphs (bright={mid_bright}, cols={len(mid_cols)})")
-    if bot_bright < 1000 or len(bot_cols) < 8:
-        raise RuntimeError(f"[{label}] bottom Catalina Dock missing icons at y=714..766 (bright={bot_bright}, cols={len(bot_cols)})")
-    return f"{w}x{h} (menubar={hdr_bright}px, term={mid_bright}px, dock@y714={bot_bright}px/{len(bot_cols)}c)"
+    if bot_bright < 800 or len(bot_cols) < 8:
+        raise RuntimeError(f"[{label}] bottom Catalina Dock missing icons at y={h-54}..{h-2} (bright={bot_bright}, cols={len(bot_cols)})")
+    return f"{w}x{h} (menubar={hdr_bright}px, term={mid_bright}px, dock@y{h-54}={bot_bright}px/{len(bot_cols)}c)"
 
 
 def run_case(label: str, cmd: list[str], qmp_sock: str, out_ppm: str) -> str:
@@ -214,6 +217,22 @@ def main() -> int:
         ]
         res_gpu = run_case("VirtIO-GPU-2D", cmd_gpu, qmp1, ppm1)
 
+        # 1b. Direct PVH + Modern VirtIO-GPU 2D at full 1920x1080 (2025 pages / 8 MiB VMO!)
+        qmp1b = str(tmp / "qmp_1080p.sock")
+        ppm1b = str(tmp / "screen_1080p.ppm")
+        cmd_gpu_1080p = qemu_cmd("x86_64") + [
+            "-M", "q35", "-cpu", "qemu64,+smep,+smap,+nx",
+            "-smp", "4", "-m", "256M",
+            "-vga", "none",
+            "-kernel", "build/groudon-pvh.elf",
+            "-initrd", "build/initrd-x64.img",
+            "-device", "virtio-gpu-pci,xres=1920,yres=1080,disable-legacy=on",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-qmp", f"unix:{qmp1b},server,nowait",
+            "-serial", "stdio", "-display", "none", "-no-reboot",
+        ]
+        res_gpu_1080p = run_case("VirtIO-GPU-1080p", cmd_gpu_1080p, qmp1b, ppm1b)
+
         # 2. OVMF UEFI GOP Linear WC Framebuffer
         ovmf_code, ovmf_vars_src = find_ovmf()
         res_gop = "UEFI-GOP: skipped (OVMF not installed)"
@@ -241,6 +260,7 @@ def main() -> int:
 
         print(f"[FBTERM E2E PASS] Full-screen multi-page blit verified via QMP screendump!")
         print(f"  | {res_gpu}")
+        print(f"  | {res_gpu_1080p}")
         print(f"  | {res_gop}")
         return 0
 

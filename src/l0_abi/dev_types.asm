@@ -66,7 +66,8 @@ IN_POINTER_BTN               = 4
 IN_POINTER_WHEEL             = 5
 IN_OVERFLOW_RESET            = 8
 PTR_F_ABS                    = 1 << 0
-DISP_MAX_PAGES               = 1000             // max pages in 16 KiB VirtIO-GPU attach buffer (32+1000*16=16032 < 0x3F00)
+DISP_MAX_PAGES               = 2048             // max pages in 64 KiB VirtIO-GPU attach buffer (32+2048*16=0x8020 < 0xFF00)
+DISP_GPU_ATT_RESP_OFF        = 0xFF00
 KEY_DOWN                     = 1 << 0
 KEY_UP                       = 1 << 1
 KEY_REPEAT                   = 1 << 2

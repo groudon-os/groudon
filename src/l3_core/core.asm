@@ -657,7 +657,7 @@ region text
             let jidx @ abi.s0, npages @ abi.s1, vidx @ abi.s2, arr_pa @ abi.s3, alloc_i @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            // Validate size: nonzero, page-aligned, <= 1024 pages (4 MiB: order-0/1 PA table)
+            // Validate size: nonzero, page-aligned, <= 2048 pages (8 MiB: order-0/1/2 PA table)
             if in_sz == 0 then
                 r0 = 0
                 r1 = err.ERR_INVAL
@@ -672,7 +672,7 @@ region text
             end
             t0 = in_sz
             t0 >>= typ.PAGE_SHIFT
-            if t0 >u 1024 then
+            if t0 >u 2048 then
                 r0 = 0
                 r1 = err.ERR_OOM
                 ret
@@ -713,8 +713,12 @@ region text
                     goto .done
                 end
 
-                // Gate 2a: Allocate PA array (order 0 if <=512 pages, order 1 if 513..1024 pages)
-                if npages >u 512 then
+                // Gate 2a: Allocate PA array (order 0: <=512, order 1: 513..1024, order 2: 1025..2048 pages)
+                if npages >u 1024 then
+                    a0 = 2
+                    a1 = mem64[stack + frame.resv_s]
+                    invoke pmm.pmm_alloc_order
+                elseif npages >u 512 then
                     a0 = 1
                     a1 = mem64[stack + frame.resv_s]
                     invoke pmm.pmm_alloc_order
@@ -800,7 +804,9 @@ region text
                     invoke pmm.pmm_free_order
                 end
                 a0 := arr_pa
-                if npages >u 512 then
+                if npages >u 1024 then
+                    a1 = 2
+                elseif npages >u 512 then
                     a1 = 1
                 else
                     a1 = 0
@@ -9879,7 +9885,9 @@ end
                     movi @t1, typ.GROUDON_HHDM_BASE
                     a0 -= t1
                     a2 = mem64[t0 + st.VmObjRec.page_count]
-                    if a2 >u 512 then
+                    if a2 >u 1024 then
+                        a1 = 2
+                    elseif a2 >u 512 then
                         a1 = 1
                     else
                         a1 = 0

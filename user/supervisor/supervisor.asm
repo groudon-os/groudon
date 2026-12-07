@@ -3174,7 +3174,7 @@ _start:
                     a0 = 'D'
                     invoke fail_step
                 end
-                // Odd width -> ERR_INVAL; > DISP_MAX_PAGES (1600x1200 = 1875 pages) -> ERR_RANGE!
+                // Odd width -> ERR_INVAL; 1920x1080 (2025 pages <= 2048) -> OK; 1920x1200 (2250 pages > 2048) -> ERR_RANGE!
                 a0 = sc.SYS_DEV_CONTROL
                 a1 := r_a
                 a2 = devt.DEV_OP_MODESET_TEST
@@ -3189,7 +3189,7 @@ _start:
                 a0 = sc.SYS_DEV_CONTROL
                 a1 := r_a
                 a2 = devt.DEV_OP_MODESET_TEST
-                movi @a3, (1600 << 32) | 1200
+                movi @a3, (1920 << 32) | 1200
                 a4 = devt.FMT_XRGB8888
                 invoke usys.u_syscall5
                 t1 = err.ERR_RANGE
@@ -6927,7 +6927,7 @@ _start:
                         mem64[t0] = r0
 
                         addr @t0, quota_buf
-                        movi @t1, 8388608                   // 8 MiB (covers 1.2 MiB 640x480 framebuffer + stack)
+                        movi @t1, 41943040                  // 40 MiB (covers 1080p scanout + wallpaper cache + TTF + icons)
                         mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
                         t1 = 100
                         mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
