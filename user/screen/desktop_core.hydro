@@ -4263,12 +4263,16 @@ region text
         local ty: i32 = (mb - text_h) >> 1
         local pad_x: i32 = _S(ctx, 8)
 
-        // Highlight active open top-level menu in authentic Catalina accent blue (#0063E1)!
+        // Highlight active open top-level menu in authentic Catalina translucent accent blue!
         if ctx.open_menu >= 0 then
             if ctx.open_menu < 7 then
                 local hx: i32 = ctx.menu_x[ctx.open_menu as u32]
                 local hw: i32 = ctx.menu_x[(ctx.open_menu + 1) as u32] - hx
-                blit.fill_rect(&ctx.surf, hx, 0, hw, mb - 1, 0xFF0063E1)
+                local hl_bar: u32 = 0xEA2B7CF6
+                if ctx.theme == THEME_DARK then
+                    hl_bar = 0xEA2474EA
+                end
+                blit.blend_straight_rect(&ctx.surf, hx, 0, hw, mb - 1, hl_bar)
             end
         end
 
@@ -4673,6 +4677,237 @@ region text
         ctx.text_lcd_ok = prev_lcd
     end
 
+    // ---- Real Live Blurred Frosted-Glass Panel (Catalina Dropdowns, Context Menus & Overlays!) ----
+    // Captures live framebuffer behind [px..px+pw, py..py+ph), runs 2-pass near-Gaussian blur + BT.601 vibrancy
+    // + Catalina glass tint, and composites with 16x subpixel-AA corners and delicate specular hairline rim!
+    // rad_flags: low 8 bits = corner radius, bit 8 = square_top (1 for top-bar dropdowns, 0 for 4-rounded)
+    function _paint_frosted_panel(ctx: *DeskCtx, xy: u64, wh: u32, rad_flags: u32, tint_argb: u32)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        local rad: i32 = (rad_flags & 0xFF) as i32
+        local sq_top: u32 = (rad_flags >> 8) & 1
+        if pw <= 2 then
+            return
+        end
+        if ph <= 2 then
+            return
+        end
+        if (ctx.png_tmp_va as u64) == 0 then
+            return
+        end
+        if ((pw as u32) * (ph as u32)) > 524288 then
+            return
+        end
+
+        local buf_a: *u32 = ctx.png_tmp_va as *u32
+        local buf_b: *u32 = ((ctx.png_tmp_va as u64) + 2097152) as *u32
+        local stride: i32 = ctx.surf.stride_px as i32
+        local sw: i32 = ctx.scr_w
+        local sh: i32 = ctx.scr_h
+
+        // 1. Copy live framebuffer backdrop into buf_a (clamped safely to screen)
+        local ly: i32 = 0
+        while ly < ph do
+            local sy: i32 = py + ly
+            if sy < 0 then
+                sy = 0
+            elseif sy >= sh then
+                sy = sh - 1
+            end
+            local srow: i32 = sy * stride
+            local drow: i32 = ly * pw
+            local lx: i32 = 0
+            while lx < pw do
+                local sx: i32 = px + lx
+                if sx < 0 then
+                    sx = 0
+                elseif sx >= sw then
+                    sx = sw - 1
+                end
+                buf_a[drow + lx] = ctx.fb_va[srow + sx]
+                lx = lx + 1
+            end
+            ly = ly + 1
+        end
+
+        // 2. 2-iteration separable box blur (near-Gaussian frosted glass!)
+        local br_p: i32 = _S(ctx, 6)
+        if br_p < 4 then
+            br_p = 4
+        end
+        if br_p > 10 then
+            br_p = 10
+        end
+        _box_blur_h(buf_a as *const u32, 0, buf_b, pw, ph, br_p)
+        _box_blur_v_raw(buf_b as *const u32, buf_a, pw, ph, br_p)
+        _box_blur_h(buf_a as *const u32, 0, buf_b, pw, ph, br_p)
+        _box_blur_v_raw(buf_b as *const u32, buf_a, pw, ph, br_p)
+
+        // 3. Apply BT.601 vibrancy + tint + 16x AA corners + delicate Catalina glass border!
+        local tint_a: u32 = (tint_argb >> 24) & 0xFF
+        local inv_ta: u32 = 255 - tint_a
+        local tr: u32 = (tint_argb >> 16) & 0xFF
+        local tg: u32 = (tint_argb >> 8) & 0xFF
+        local tb: u32 = tint_argb & 0xFF
+        local rad16: i32 = rad * 16
+        local outer_a: u32 = 44
+        local inner_a: u32 = 64
+        if ctx.theme == THEME_DARK then
+            outer_a = 128
+            inner_a = 52
+        end
+
+        local cy0: i32 = py
+        local cy1: i32 = py + ph
+        local cx0: i32 = px
+        local cx1: i32 = px + pw
+        if cx0 < ctx.surf.clip_x0 then
+            cx0 = ctx.surf.clip_x0
+        end
+        if cy0 < ctx.surf.clip_y0 then
+            cy0 = ctx.surf.clip_y0
+        end
+        if cx1 > ctx.surf.clip_x1 then
+            cx1 = ctx.surf.clip_x1
+        end
+        if cy1 > ctx.surf.clip_y1 then
+            cy1 = ctx.surf.clip_y1
+        end
+
+        local yy: i32 = cy0
+        while yy < cy1 do
+            local ry: i32 = yy - py
+            local srow: i32 = ry * pw
+            local drow: i32 = yy * stride
+            local xx: i32 = cx0
+            while xx < cx1 do
+                local rx: i32 = xx - px
+                local cov: u32 = 255
+                local is_out: u32 = 0
+                local is_in: u32 = 0
+                local in_corner: u32 = 0
+                local ex16: i32 = 0
+                local ey16: i32 = 0
+                if sq_top == 0 then
+                    if ry < rad then
+                        if rx < rad then
+                            ex16 = rad16 - ((rx * 16) + 8)
+                            ey16 = rad16 - ((ry * 16) + 8)
+                            in_corner = 1
+                        elseif rx >= pw - rad then
+                            ex16 = ((rx * 16) + 8) - ((pw - rad) * 16)
+                            ey16 = rad16 - ((ry * 16) + 8)
+                            in_corner = 1
+                        end
+                    end
+                end
+                if ry >= ph - rad then
+                    if rx < rad then
+                        ex16 = rad16 - ((rx * 16) + 8)
+                        ey16 = ((ry * 16) + 8) - ((ph - rad) * 16)
+                        in_corner = 1
+                    elseif rx >= pw - rad then
+                        ex16 = ((rx * 16) + 8) - ((pw - rad) * 16)
+                        ey16 = ((ry * 16) + 8) - ((ph - rad) * 16)
+                        in_corner = 1
+                    end
+                end
+
+                if in_corner ~= 0 then
+                    local dist16: i32 = _isqrt32(((ex16 * ex16) + (ey16 * ey16)) as u32) as i32
+                    local sd: i32 = rad16 - dist16
+                    if sd <= -8 then
+                        cov = 0
+                    else
+                        if sd < 8 then
+                            cov = ((((sd + 8) * 255) + 8) >> 4) as u32
+                            is_out = 1
+                        elseif sd < 24 then
+                            is_in = 1
+                        end
+                    end
+                else
+                    if rx == 0 then
+                        is_out = 1
+                    elseif rx == pw - 1 then
+                        is_out = 1
+                    elseif ry == ph - 1 then
+                        is_out = 1
+                    elseif sq_top == 0 then
+                        if ry == 0 then
+                            is_out = 1
+                        elseif ry == 1 then
+                            is_in = 1
+                        end
+                    end
+                    if is_out == 0 then
+                        if rx == 1 then
+                            is_in = 1
+                        elseif rx == pw - 2 then
+                            is_in = 1
+                        elseif ry == ph - 2 then
+                            is_in = 1
+                        end
+                    end
+                end
+
+                if cov ~= 0 then
+                    local bp: u32 = buf_a[srow + rx]
+                    local br: i32 = ((bp >> 16) & 0xFF) as i32
+                    local bg: i32 = ((bp >> 8) & 0xFF) as i32
+                    local bb: i32 = (bp & 0xFF) as i32
+                    local lum: i32 = ((br * 77) + (bg * 150) + (bb * 29) + 128) >> 8
+                    br = br + ((br - lum) >> 2)
+                    bg = bg + ((bg - lum) >> 2)
+                    bb = bb + ((bb - lum) >> 2)
+                    if br < 0 then
+                        br = 0
+                    elseif br > 255 then
+                        br = 255
+                    end
+                    if bg < 0 then
+                        bg = 0
+                    elseif bg > 255 then
+                        bg = 255
+                    end
+                    if bb < 0 then
+                        bb = 0
+                    elseif bb > 255 then
+                        bb = 255
+                    end
+                    local fr: u32 = (((br as u32) * inv_ta) + (tr * tint_a) + 128) >> 8
+                    local fg_c: u32 = (((bg as u32) * inv_ta) + (tg * tint_a) + 128) >> 8
+                    local fb_c: u32 = (((bb as u32) * inv_ta) + (tb * tint_a) + 128) >> 8
+                    if is_out ~= 0 then
+                        local io: u32 = 255 - outer_a
+                        fr = ((fr * io) + 128) >> 8
+                        fg_c = ((fg_c * io) + 128) >> 8
+                        fb_c = ((fb_c * io) + 128) >> 8
+                    elseif is_in ~= 0 then
+                        local ii: u32 = 255 - inner_a
+                        fr = ((fr * ii) + (255 * inner_a) + 128) >> 8
+                        fg_c = ((fg_c * ii) + (255 * inner_a) + 128) >> 8
+                        fb_c = ((fb_c * ii) + (255 * inner_a) + 128) >> 8
+                    end
+                    if cov >= 255 then
+                        ctx.fb_va[drow + xx] = 0xFF000000 | (fr << 16) | (fg_c << 8) | fb_c
+                    else
+                        local dstp: u32 = ctx.fb_va[drow + xx]
+                        local ic: u32 = 255 - cov
+                        local cr: u32 = ((fr * cov) + (((dstp >> 16) & 0xFF) * ic) + 128) >> 8
+                        local cg: u32 = ((fg_c * cov) + (((dstp >> 8) & 0xFF) * ic) + 128) >> 8
+                        local cb: u32 = ((fb_c * cov) + ((dstp & 0xFF) * ic) + 128) >> 8
+                        ctx.fb_va[drow + xx] = 0xFF000000 | (cr << 16) | (cg << 8) | cb
+                    end
+                end
+                xx = xx + 1
+            end
+            yy = yy + 1
+        end
+    end
+
     // ---- Catalina Frosted Dropdown Menu Panel (Drawn Top-Most under Cursor!) ----
     function _paint_open_menu(ctx: *DeskCtx)
         if ctx.open_menu < 0 then
@@ -4689,32 +4924,33 @@ region text
         end
 
         // Continuous soft Catalina dropdown shadow (ZERO stepped dark ledges!)
-        local m_sp: u32 = _S(ctx, 13) as u32
-        local m_ix: u32 = _S(ctx, 3) as u32
-        local m_ma: u32 = 44
+        local m_sp: u32 = _S(ctx, 15) as u32
+        local m_ix: u32 = _S(ctx, 4) as u32
+        local m_ma: u32 = 42
         if ctx.theme == THEME_DARK then
-            m_ma = 64
+            m_ma = 72
         end
         _paint_soft_shadow(ctx, _pack_xy(px, py), _pack_wh(pw, ph), (m_sp << 16) | mr, (m_ma << 24) | (m_sp << 12) | m_ix)
 
-        local bg: u32 = 0xFFF5F5F7
-        local bdr: u32 = 0xFFC4C8D0
-        local fg: u32 = 0xFF1A1C20
-        local sh_fg: u32 = 0xFF7A7E88
-        local sep_col: u32 = 0xFFDCDFE5
+        local tint: u32 = (164 << 24) | 0xF3F6FA
+        local fg: u32 = 0xFF14161A
+        local sh_fg: u32 = 0xFF68707C
+        local sep_col: u32 = 0x22000000
+        local hl_col: u32 = 0xEA2B7CF6
         if ctx.theme == THEME_DARK then
-            bg = 0xFF282A2F
-            bdr = 0xFF454852
+            tint = (176 << 24) | 0x1D222D
             fg = 0xFFF4F6FA
-            sh_fg = 0xFF8E929E
-            sep_col = 0xFF3E414A
+            sh_fg = 0xFFA2A9B8
+            sep_col = 0x26FFFFFF
+            hl_col = 0xEA2474EA
         end
 
-        // Square top corners, rounded bottom corners (authentic macOS Catalina menu!)
-        blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), mr, bdr)
-        blit.fill_rect(&ctx.surf, px, py, pw, mr as i32, bdr)
-        blit.fill_round_rect_aa(&ctx.surf, px + 1, py, _pack_wh(pw - 2, ph - 1), mr - 1, bg)
-        blit.fill_rect(&ctx.surf, px + 1, py, pw - 2, mr as i32, bg)
+        // Real blurred Catalina frosted glass dropdown (square top, smooth AA rounded bottom!)
+        _paint_frosted_panel(ctx, _pack_xy(px, py), _pack_wh(pw, ph), mr | 256, tint)
+
+        // Grayscale linear-light AA over translucent glass (zero LCD color fringes!)
+        local prev_lcd: u32 = ctx.text_lcd_ok
+        ctx.text_lcd_ok = 0
 
         local n: i32 = _menu_row_count(ctx, ctx.open_menu)
         local row_h: i32 = _S(ctx, 22)
@@ -4727,35 +4963,26 @@ region text
         local r: i32 = 0
         while r < n do
             if _menu_row_is_sep(ctx, ctx.open_menu, r) ~= 0 then
-                blit.fill_rect(&ctx.surf, px + 1, ry + (sep_h >> 1), pw - 2, 1, sep_col)
+                blit.blend_straight_rect(&ctx.surf, px + 1, ry + (sep_h >> 1), pw - 2, 1, sep_col)
                 ry = ry + sep_h
             else
                 local rfg: u32 = fg
                 local sfg: u32 = sh_fg
                 if ctx.menu_hover_row == r then
-                    blit.fill_rect(&ctx.surf, px + 1, ry, pw - 2, row_h, 0xFF0063E1)
+                    blit.blend_straight_rect(&ctx.surf, px + 1, ry, pw - 2, row_h, hl_col)
                     rfg = 0xFFFFFFFF
-                    sfg = 0xFFDCEBFF
-                end
-                // Crisp delicate Catalina checkmark (✓) in left state gutter
-                if _menu_row_checked(ctx, ctx.open_menu, r) ~= 0 then
-                    local ck_x: i32 = px + _S(ctx, 6)
-                    local ck_y: i32 = ry + (row_h >> 1)
-                    local ck_t: i32 = _S_min1(ctx, 1)
-                    local k: i32 = 0
-                    local k1_n: i32 = _S(ctx, 3)
-                    while k <= k1_n do
-                        blit.fill_rect(&ctx.surf, ck_x + k, ck_y + k, ck_t, ck_t + 1, rfg)
-                        k = k + 1
-                    end
-                    local k2: i32 = 0
-                    local k2_n: i32 = _S(ctx, 6)
-                    while k2 <= k2_n do
-                        blit.fill_rect(&ctx.surf, ck_x + k1_n + k2, ck_y + k1_n - k2, ck_t, ck_t + 1, rfg)
-                        k2 = k2 + 1
-                    end
+                    sfg = 0xFFE6F0FF
                 end
                 local ty: i32 = ry + ((row_h - text_h) >> 1)
+                // Crisp FontService UTF-8 checkmark (U+2713) in left state gutter!
+                if _menu_row_checked(ctx, ctx.open_menu, r) ~= 0 then
+                    local ck_utf8: [4]u8
+                    ck_utf8[0] = 0xE2
+                    ck_utf8[1] = 0x9C
+                    ck_utf8[2] = 0x93
+                    ck_utf8[3] = 0
+                    _draw_str_styled(ctx, px + _S(ctx, 6), ty, &ck_utf8[0] as *const u8, 3 | (STYLE_SANS_UI << 16), rfg)
+                end
                 local lbl: *const u8 = _menu_row_label(ctx, ctx.open_menu, r)
                 _draw_cstr_styled(ctx, px + _S(ctx, 20), ty, lbl, STYLE_SANS_UI, rfg)
 
@@ -4768,6 +4995,7 @@ region text
             end
             r = r + 1
         end
+        ctx.text_lcd_ok = prev_lcd
     end
 
     // ---- Wave 8F: Authentic macOS Catalina Spotlight Search & Desktop Context Menu ----
@@ -5149,18 +5377,20 @@ region text
         end
         _paint_soft_shadow(ctx, _pack_xy(px, py), _pack_wh(pw, ph), (m_sp << 16) | mr, (m_ma << 24) | ((_S(ctx, 8) as u32) << 12) | (_S(ctx, 3) as u32))
 
-        local bg: u32 = 0xFFF5F5F7
-        local bdr: u32 = 0xFFC4C8D0
-        local fg: u32 = 0xFF1A1C20
-        local sep_col: u32 = 0xFFDCDFE5
+        local tint: u32 = (164 << 24) | 0xF3F6FA
+        local fg: u32 = 0xFF14161A
+        local sep_col: u32 = 0x22000000
+        local hl_col: u32 = 0xEA2B7CF6
         if ctx.theme == THEME_DARK then
-            bg = 0xFF282A2F
-            bdr = 0xFF454852
+            tint = (176 << 24) | 0x1D222D
             fg = 0xFFF4F6FA
-            sep_col = 0xFF3E414A
+            sep_col = 0x26FFFFFF
+            hl_col = 0xEA2474EA
         end
-        blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), mr, bdr)
-        blit.fill_round_rect_aa(&ctx.surf, px + 1, py + 1, _pack_wh(pw - 2, ph - 2), mr - 1, bg)
+        _paint_frosted_panel(ctx, _pack_xy(px, py), _pack_wh(pw, ph), mr, tint)
+
+        local prev_lcd: u32 = ctx.text_lcd_ok
+        ctx.text_lcd_ok = 0
 
         local row_h: i32 = _S(ctx, 22)
         local sep_h: i32 = _S(ctx, 9)
@@ -5172,12 +5402,12 @@ region text
         local r: i32 = 0
         while r < 8 do
             if _ctx_row_is_sep(r) ~= 0 then
-                blit.fill_rect(&ctx.surf, px + 1, ry + (sep_h >> 1), pw - 2, 1, sep_col)
+                blit.blend_straight_rect(&ctx.surf, px + 1, ry + (sep_h >> 1), pw - 2, 1, sep_col)
                 ry = ry + sep_h
             else
                 local rfg: u32 = fg
                 if ctx.ctx_hover == r then
-                    blit.fill_rect(&ctx.surf, px + 1, ry, pw - 2, row_h, 0xFF0063E1)
+                    blit.blend_straight_rect(&ctx.surf, px + 1, ry, pw - 2, row_h, hl_col)
                     rfg = 0xFFFFFFFF
                 end
                 _draw_cstr_styled(ctx, px + _S(ctx, 14), ry + ((row_h - text_h) >> 1), _ctx_row_label(ctx, r), STYLE_SANS_UI, rfg)
@@ -5185,6 +5415,7 @@ region text
             end
             r = r + 1
         end
+        ctx.text_lcd_ok = prev_lcd
     end
 
     // ---- Catalina Flush-Bottom Frosted Glass Dock (Scaled + Neutral Glass + Hover Labels) ----
