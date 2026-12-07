@@ -4281,7 +4281,7 @@ end
                     mem64[stack + frame.err_s] = a0
                     goto .unlock_fail
                 end
-                movi @t1, 262144                        // 256 KiB (order 6) hard cap on GEX1 image size!
+                movi @t1, 524288                        // 512 KiB (order 7) hard cap on GEX1 image size!
                 if a2 >u t1 then
                     a0 = err.ERR_RANGE
                     mem64[stack + frame.err_s] = a0
@@ -4294,7 +4294,7 @@ end
                 end
                 mem64[stack + frame.gbuf_len] = a2
 
-                // Pick smallest buddy order holding size_bytes (order 0..6 -> 4 KiB..256 KiB; never dip into recovery reserve!)
+                // Pick smallest buddy order holding size_bytes (order 0..7 -> 4 KiB..512 KiB; never dip into recovery reserve!)
                 a0 = 0
                 a1 = typ.PAGE_SIZE
                 while a1 <u a2 do
