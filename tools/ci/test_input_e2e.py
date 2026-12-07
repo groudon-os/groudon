@@ -12,6 +12,8 @@ Verifies REAL hardware keyboard input with ZERO serial stdin (`stdin=DEVNULL`) a
      - Proves absent i8042 (status port `0x64` = `0xFF`) boots cleanly to `groudon> ` without hanging.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import pathlib

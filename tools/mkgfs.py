@@ -15,6 +15,8 @@ On-disk layout (4 KiB blocks, little-endian):
   Block 6+:   Seeded file data blocks & GfsIndirectBlock metadata blocks
 """
 
+from __future__ import annotations
+
 import argparse
 import struct
 import sys

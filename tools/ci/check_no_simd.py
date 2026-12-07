@@ -4,6 +4,8 @@ Disassembles the executable PT_LOAD[0] of groudon-{x64,arm64}.elf and verifies
 zero FP/SIMD/vector instructions exist outside fpu.asm symbol ranges.
 """
 
+from __future__ import annotations
+
 import argparse
 import re
 import shutil

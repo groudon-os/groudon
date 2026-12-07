@@ -17,6 +17,8 @@ Verifies:
   5. Tampered ciphertext record (1-bit flip in encrypted appdata) -> MUST FAIL CLOSED (nonzero exit, 0 plaintext)
 """
 
+from __future__ import annotations
+
 import os
 import re
 import shutil

@@ -6,6 +6,8 @@
 - Per-tree and total v0.1 LOC ceilings (<= 30,000 LOC)
 """
 
+from __future__ import annotations
+
 import os
 import re
 import sys
