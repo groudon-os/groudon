@@ -517,14 +517,14 @@ def main() -> int:
     with temp_dir(prefix="groudon_desktop_") as td:
         r_1024 = test_full_1024(td)
         r_640 = test_scaled_mode(td, 640, 480, 208)
-        r_1080 = test_scaled_mode(td, 1920, 1080, 384)
+        r_1080 = test_scaled_mode(td, 1920, 1080, 288)
         r_ledger = test_ledger_prefs_editor_persistence(td)
         dt = (time.monotonic() - t0) * 1000.0
         print(
             f"[DESKTOP E2E PASS] Wave 6B/6D Catalina Desktop, WhiteSur/McMojave GVEC, TOML Ledger & Scaling verified! ({dt:.1f} ms)\n"
             f"  | 1024x768 (1.00x full WM + IPC): {r_1024}\n"
             f"  | 640x480  (0.81x compact scale): {r_640}\n"
-            f"  | 1920x1080 (1.50x Full HD):      {r_1080}\n"
+            f"  | 1920x1080 (1.125x Full HD):     {r_1080}\n"
             f"  | 1280x800 (GFS /icons.toml):     {r_ledger}"
         )
         return 0

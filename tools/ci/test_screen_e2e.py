@@ -135,13 +135,16 @@ def verify_screen(label: str, ppm_path: str) -> str:
     w, h, pixels = parse_ppm(ppm_path)
     if w < 640 or h < 480:
         raise RuntimeError(f"[{label}] screen too small: {w}x{h} (expected >= 640x480)")
-    # Compute landmarks dynamically for arbitrary UI scale (works at 640x480..1920x1080!)
+    # Compute landmarks dynamically for calibrated UI scale (works at 640x480..3840x2160!)
     sx = (w << 8) // 1024
     sy = (h << 8) // 700
-    scale = max(208, min(384, ((min(sx, sy) + 8) >> 4) << 4))
+    s_raw = min(sx, sy)
+    if s_raw > 256:
+        s_raw = 256 + ((s_raw - 256) >> 2)
+    scale = max(208, min(384, ((s_raw + 8) >> 4) << 4))
     def S(v: int) -> int:
         return (v * scale + 128) >> 8
-    mb_h = max(20, min(44, S(24)))
+    mb_h = max(20, min(36, S(22)))
     d_icon = max(28, min(64, S(42)))
     d_h = min(92, d_icon + S(16))
     d_w = min(w - 8, S(12) * 2 + d_icon * 8 + max(6, S(10)) * 6 + max(10, S(14)))
