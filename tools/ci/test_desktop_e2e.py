@@ -144,8 +144,8 @@ def test_full_1024(td: str) -> str:
         if wall_l == wall_r:
             raise RuntimeError(f"Wallpaper looks flat: {wall_l} == {wall_r}")
 
-        # Open Files, System Info, Clock, and Notes via scaled Frost Dock!
-        for name, idx in [("Files", 1), ("System Info", 2), ("Clock", 3), ("Notes", 4)]:
+        # Open Finder, System Info, Clock, and Notes via scaled Catalina Dock!
+        for name, idx in [("Finder", 1), ("System Info", 2), ("Clock", 3), ("Notes", 4)]:
             pos = len(out)
             click(b["dock_cx"](idx), b["dock_cy"])
             ok, out = read_since(fd, pos, f"[screen] opened {name}", out, timeout=5.0)
@@ -388,21 +388,22 @@ def test_ledger_prefs_editor_persistence(td: str) -> str:
         # Click `>` stepper on `terminal` role -> live ledger update!
         px0 = S(140) + 1
         py0 = b["mb"] + S(32) + b["title_h"]
-        cw = S(520) - 2
+        cw = S(540) - 2
         pad_x = S(12)
-        gap = S(10)
+        gap = S(8)
         col_w = (cw - pad_x * 2 - gap) >> 1
-        row_h = S(54)
-        btn_w = S(22)
+        row_h = S(50)
+        seg_sw = S(48)
+        gy0 = py0 + S(34) + S(10) + S(84) + S(26)
         pos = len(out)
-        click(px0 + pad_x + col_w - S(8) - btn_w // 2, py0 + S(74) + S(10) + row_h // 2)
+        click(px0 + pad_x + col_w - S(8) - seg_sw // 4, gy0 + row_h // 2)
         ok, out = read_since(fd, pos, "[screen] ledger updated: terminal=", out, timeout=5.0)
         if not ok:
             raise RuntimeError("System Preferences stepper did not update ledger live")
 
-        # Click `Edit icons.toml` -> opens built-in TOML Editor!
+        # Click `Edit icons.toml` -> opens built-in Catalina TextEdit TOML Editor!
         pos = len(out)
-        click(px0 + cw - S(132) - S(14) + S(66), py0 + S(10) + S(12))
+        click(px0 + cw - S(212) + S(57), py0 + S(34) + S(10) + S(46) + S(12))
         ok, out = read_since(fd, pos, "[screen] opened icons.toml", out, timeout=5.0)
         if not ok:
             raise RuntimeError("Edit icons.toml button did not open built-in TOML Editor")
@@ -410,13 +411,13 @@ def test_ledger_prefs_editor_persistence(td: str) -> str:
         # Type raw TOML override & click Save & Apply!
         ex0 = S(220) + 1
         ey0 = b["mb"] + S(56) + b["title_h"]
-        ew = S(500) - 2
-        click(ex0 + S(60), ey0 + S(36) + S(270))
+        ew = S(520) - 2
+        click(ex0 + S(60), ey0 + S(34) + S(20) + S(240))
         time.sleep(0.08)
         qmp.type_text('\nterminal = "browser"\ntheme = "mcmojave"\n')
         time.sleep(0.15)
         pos = len(out)
-        click(ex0 + ew - S(108) - S(10) + S(54), ey0 + S(6) + S(12))
+        click(ex0 + ew - S(104) - S(10) + S(52), ey0 + S(6) + S(11))
         ok, out = read_since(fd, pos, "[screen] ledger saved & applied", out, timeout=6.0)
         if not ok:
             raise RuntimeError("TOML Editor Save & Apply failed")
