@@ -2461,27 +2461,15 @@ region text
         _log_cstr(ctx, "[screen] ledger saved & applied\n")
     end
 
-    // ---- O(1) Running-Sum 2-Pass Separable Box Blur + Catalina Vibrancy Tint ----
-    function _blur_vibrancy_strip(ctx: *DeskCtx, src_y0: i32, h: i32, rad: i32, tint_argb: u32, dst: *u32)
-        local src_wall: *const u32 = ctx.wall_va
-        local tmp: *u32 = ctx.png_tmp_va as *u32
-        local w: i32 = ctx.scr_w
-        local tint_a: u32 = (tint_argb >> 24) & 0xFF
-        local tint_rgb: u32 = tint_argb & 0x00FFFFFF
-        if w <= 0 then
-            return
-        end
-        if h <= 0 then
-            return
-        end
+    // ---- O(1) Running-Sum 2-Iteration Separable Box Blur (Near-Gaussian) + Catalina Vibrancy Tint ----
+    function _box_blur_h(src: *const u32, src_y0: i32, dst: *u32, w: i32, h: i32, rad: i32)
         local diam: u32 = ((rad * 2) + 1) as u32
         local inv_d: u32 = _udiv32(65536 + (diam >> 1), diam)
-        // Pass 1: Horizontal running sum (src_wall[src_y0..src_y0+h) -> tmp)
         local y: i32 = 0
         while y < h do
             local srow: i32 = (src_y0 + y) * w
             local trow: i32 = y * w
-            local p0: u32 = src_wall[srow]
+            local p0: u32 = src[srow]
             local sr: u32 = ((p0 >> 16) & 0xFF) * ((rad + 1) as u32)
             local sg: u32 = ((p0 >> 8) & 0xFF) * ((rad + 1) as u32)
             local sb: u32 = (p0 & 0xFF) * ((rad + 1) as u32)
@@ -2491,7 +2479,7 @@ region text
                 if kx >= w then
                     kx = w - 1
                 end
-                local pk: u32 = src_wall[srow + kx]
+                local pk: u32 = src[srow + kx]
                 sr = sr + ((pk >> 16) & 0xFF)
                 sg = sg + ((pk >> 8) & 0xFF)
                 sb = sb + (pk & 0xFF)
@@ -2511,7 +2499,7 @@ region text
                 if ob > 255 then
                     ob = 255
                 end
-                tmp[trow + x] = 0xFF000000 | (or_ << 16) | (og << 8) | ob
+                dst[trow + x] = 0xFF000000 | (or_ << 16) | (og << 8) | ob
                 local lx: i32 = x - rad
                 if lx < 0 then
                     lx = 0
@@ -2520,8 +2508,8 @@ region text
                 if rx >= w then
                     rx = w - 1
                 end
-                local pl: u32 = src_wall[srow + lx]
-                local pr: u32 = src_wall[srow + rx]
+                local pl: u32 = src[srow + lx]
+                local pr: u32 = src[srow + rx]
                 sr = (sr + ((pr >> 16) & 0xFF)) - ((pl >> 16) & 0xFF)
                 sg = (sg + ((pr >> 8) & 0xFF)) - ((pl >> 8) & 0xFF)
                 sb = (sb + (pr & 0xFF)) - (pl & 0xFF)
@@ -2529,8 +2517,83 @@ region text
             end
             y = y + 1
         end
+    end
 
-        // Pass 2: Vertical running sum (tmp -> dst) + saturation vibrancy + Catalina tint!
+    function _box_blur_v_raw(src: *const u32, dst: *u32, w: i32, h: i32, rad: i32)
+        local diam: u32 = ((rad * 2) + 1) as u32
+        local inv_d: u32 = _udiv32(65536 + (diam >> 1), diam)
+        local x: i32 = 0
+        while x < w do
+            local p0: u32 = src[x]
+            local sr: u32 = ((p0 >> 16) & 0xFF) * ((rad + 1) as u32)
+            local sg: u32 = ((p0 >> 8) & 0xFF) * ((rad + 1) as u32)
+            local sb: u32 = (p0 & 0xFF) * ((rad + 1) as u32)
+            local k: i32 = 1
+            while k <= rad do
+                local ky: i32 = k
+                if ky >= h then
+                    ky = h - 1
+                end
+                local pk: u32 = src[(ky * w) + x]
+                sr = sr + ((pk >> 16) & 0xFF)
+                sg = sg + ((pk >> 8) & 0xFF)
+                sb = sb + (pk & 0xFF)
+                k = k + 1
+            end
+            local yy: i32 = 0
+            while yy < h do
+                local or_: u32 = (sr * inv_d) >> 16
+                local og: u32 = (sg * inv_d) >> 16
+                local ob: u32 = (sb * inv_d) >> 16
+                if or_ > 255 then
+                    or_ = 255
+                end
+                if og > 255 then
+                    og = 255
+                end
+                if ob > 255 then
+                    ob = 255
+                end
+                dst[(yy * w) + x] = 0xFF000000 | (or_ << 16) | (og << 8) | ob
+                local ty: i32 = yy - rad
+                if ty < 0 then
+                    ty = 0
+                end
+                local by: i32 = yy + rad + 1
+                if by >= h then
+                    by = h - 1
+                end
+                local pt: u32 = src[(ty * w) + x]
+                local pb: u32 = src[(by * w) + x]
+                sr = (sr + ((pb >> 16) & 0xFF)) - ((pt >> 16) & 0xFF)
+                sg = (sg + ((pb >> 8) & 0xFF)) - ((pt >> 8) & 0xFF)
+                sb = (sb + (pb & 0xFF)) - (pt & 0xFF)
+                yy = yy + 1
+            end
+            x = x + 1
+        end
+    end
+
+    function _blur_vibrancy_strip(ctx: *DeskCtx, src_y0: i32, h: i32, rad: i32, tint_argb: u32, dst: *u32)
+        local src_wall: *const u32 = ctx.wall_va
+        local tmp: *u32 = ctx.png_tmp_va as *u32
+        local w: i32 = ctx.scr_w
+        local tint_a: u32 = (tint_argb >> 24) & 0xFF
+        local tint_rgb: u32 = tint_argb & 0x00FFFFFF
+        if w <= 0 then
+            return
+        end
+        if h <= 0 then
+            return
+        end
+        // Iteration 1: H+V box blur (src_wall -> tmp -> dst)
+        _box_blur_h(src_wall, src_y0, tmp, w, h, rad)
+        _box_blur_v_raw(tmp, dst, w, h, rad)
+        // Iteration 2: H box blur (dst -> tmp), then V box blur + BT.601 vibrancy + Catalina tint (tmp -> dst)
+        _box_blur_h(dst, 0, tmp, w, h, rad)
+
+        local diam: u32 = ((rad * 2) + 1) as u32
+        local inv_d: u32 = _udiv32(65536 + (diam >> 1), diam)
         local tr: u32 = (tint_rgb >> 16) & 0xFF
         local tg: u32 = (tint_rgb >> 8) & 0xFF
         local tb: u32 = tint_rgb & 0xFF
@@ -2558,8 +2621,8 @@ region text
                 local br: i32 = ((sr * inv_d) >> 16) as i32
                 local bg: i32 = ((sg * inv_d) >> 16) as i32
                 local bb: i32 = ((sb * inv_d) >> 16) as i32
-                // Subtle vibrancy saturation boost (1.25x around luma)
-                local lum: i32 = (br * 3 + bg * 6 + bb) >> 3
+                // True normalized BT.601 luma (77+150+29 = 256) + 1.25x saturation vibrancy boost
+                local lum: i32 = ((br * 77) + (bg * 150) + (bb * 29) + 128) >> 8
                 br = br + ((br - lum) >> 2)
                 bg = bg + ((bg - lum) >> 2)
                 bb = bb + ((bb - lum) >> 2)
@@ -2725,19 +2788,26 @@ region text
         end
 
         // Pre-build frosted glass blurred strips for Menu Bar & Dock (zero per-frame blur!)
-        local blur_r: i32 = _S(ctx, 8)
-        if blur_r < 5 then
-            blur_r = 5
+        local bar_r: i32 = _S(ctx, 6)
+        if bar_r < 4 then
+            bar_r = 4
         end
-        if blur_r > 14 then
-            blur_r = 14
+        if bar_r > 12 then
+            bar_r = 12
+        end
+        local dock_r: i32 = _S(ctx, 8)
+        if dock_r < 5 then
+            dock_r = 5
+        end
+        if dock_r > 14 then
+            dock_r = 14
         end
         if ctx.theme == THEME_DARK then
-            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, blur_r, (190 << 24) | 0x161922, ctx.bar_va)
-            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, blur_r, (148 << 24) | 0x141A26, ctx.dock_va)
+            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (186 << 24) | 0x161820, ctx.bar_va)
+            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (144 << 24) | 0x161B26, ctx.dock_va)
         else
-            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, blur_r, (192 << 24) | 0xF5F7FA, ctx.bar_va)
-            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, blur_r, (124 << 24) | 0xF0F4FA, ctx.dock_va)
+            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (202 << 24) | 0xF5F6F8, ctx.bar_va)
+            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (132 << 24) | 0xEDF1F7, ctx.dock_va)
         end
         ctx.vec_chunk_cid = 0xFFFFFFFF
         ctx.has_wall = 1
@@ -4956,16 +5026,16 @@ region text
         local dy: i32 = ctx.scr_h - ctx.dock_h
         local dw: i32 = ctx.dock_w
         local dh: i32 = ctx.dock_h
-        local rad: i32 = _S(ctx, 9)
-        if rad < 6 then
-            rad = 6
+        local rad: i32 = _S(ctx, 6)
+        if rad < 5 then
+            rad = 5
         end
-        if rad > 16 then
-            rad = 16
+        if rad > 10 then
+            rad = 10
         end
 
         if ctx.has_wall ~= 0 then
-            // Composite real pre-blurred frosted glass wallpaper strip into rounded top-corner Dock pill!
+            // Composite real pre-blurred frosted glass wallpaper strip with smooth 16x subpixel-AA rounded top corners!
             local stride: i32 = ctx.surf.stride_px as i32
             local cx0: i32 = dx
             local cy0: i32 = dy
@@ -4983,14 +5053,13 @@ region text
             if cy1 > ctx.surf.clip_y1 then
                 cy1 = ctx.surf.clip_y1
             end
-            local rim_a: u32 = 165
-            local hi_a: u32 = 64
+            local rim_a: u32 = 84
+            local hi_a: u32 = 24
             if ctx.theme == THEME_DARK then
-                rim_a = 92
-                hi_a = 34
+                rim_a = 56
+                hi_a = 16
             end
-            local r2: i32 = rad * rad
-            local r_in: i32 = (rad - 1) * (rad - 1)
+            local rad16: i32 = rad * 16
             local py: i32 = cy0
             while py < cy1 do
                 local ly: i32 = py - dy
@@ -4999,53 +5068,74 @@ region text
                 local px: i32 = cx0
                 while px < cx1 do
                     local lx: i32 = px - dx
-                    local inside: u32 = 1
-                    local on_rim: u32 = 0
+                    local cov: u32 = 255
+                    local ra: u32 = 0
                     if ly < rad then
                         if lx < rad then
-                            local ex: i32 = rad - 1 - lx
-                            local ey: i32 = rad - 1 - ly
-                            local d2: i32 = (ex * ex) + (ey * ey)
-                            if d2 > r2 then
-                                inside = 0
-                            elseif d2 >= r_in then
-                                on_rim = 1
+                            local ex16: i32 = rad16 - ((lx * 16) + 8)
+                            local ey16: i32 = rad16 - ((ly * 16) + 8)
+                            local dist16: i32 = _isqrt32(((ex16 * ex16) + (ey16 * ey16)) as u32) as i32
+                            local sd: i32 = rad16 - dist16
+                            if sd <= -8 then
+                                cov = 0
+                            else
+                                if sd < 8 then
+                                    cov = ((((sd + 8) * 255) + 8) >> 4) as u32
+                                    ra = rim_a
+                                elseif sd < 24 then
+                                    ra = hi_a + ((((rim_a - hi_a) * ((24 - sd) as u32)) + 8) >> 4)
+                                elseif sd < 32 then
+                                    ra = ((hi_a * ((32 - sd) as u32)) + 4) >> 3
+                                end
                             end
                         elseif lx >= dw - rad then
-                            local ex: i32 = lx - (dw - rad)
-                            local ey: i32 = rad - 1 - ly
-                            local d2: i32 = (ex * ex) + (ey * ey)
-                            if d2 > r2 then
-                                inside = 0
-                            elseif d2 >= r_in then
-                                on_rim = 1
+                            local ex16: i32 = ((lx * 16) + 8) - ((dw - rad) * 16)
+                            local ey16: i32 = rad16 - ((ly * 16) + 8)
+                            local dist16: i32 = _isqrt32(((ex16 * ex16) + (ey16 * ey16)) as u32) as i32
+                            local sd: i32 = rad16 - dist16
+                            if sd <= -8 then
+                                cov = 0
+                            else
+                                if sd < 8 then
+                                    cov = ((((sd + 8) * 255) + 8) >> 4) as u32
+                                    ra = rim_a
+                                elseif sd < 24 then
+                                    ra = hi_a + ((((rim_a - hi_a) * ((24 - sd) as u32)) + 8) >> 4)
+                                elseif sd < 32 then
+                                    ra = ((hi_a * ((32 - sd) as u32)) + 4) >> 3
+                                end
                             end
                         elseif ly == 0 then
-                            on_rim = 1
+                            ra = rim_a
                         elseif ly == 1 then
-                            on_rim = 2
+                            ra = hi_a
                         end
                     else
                         if lx == 0 then
-                            on_rim = 1
+                            ra = rim_a
                         elseif lx == dw - 1 then
-                            on_rim = 1
+                            ra = rim_a
                         end
                     end
-                    if inside ~= 0 then
+                    if cov ~= 0 then
                         local gp: u32 = ctx.dock_va[srow + px]
-                        if on_rim ~= 0 then
-                            local ra: u32 = rim_a
-                            if on_rim == 2 then
-                                ra = hi_a
-                            end
+                        if ra ~= 0 then
                             local inv: u32 = 255 - ra
                             local rr: u32 = ((((gp >> 16) & 0xFF) * inv) + (255 * ra) + 128) >> 8
                             local rg: u32 = ((((gp >> 8) & 0xFF) * inv) + (255 * ra) + 128) >> 8
                             local rb: u32 = (((gp & 0xFF) * inv) + (255 * ra) + 128) >> 8
                             gp = 0xFF000000 | (rr << 16) | (rg << 8) | rb
                         end
-                        ctx.fb_va[drow + px] = gp
+                        if cov >= 255 then
+                            ctx.fb_va[drow + px] = gp
+                        else
+                            local bgp: u32 = ctx.fb_va[drow + px]
+                            local ic: u32 = 255 - cov
+                            local cr: u32 = ((((gp >> 16) & 0xFF) * cov) + (((bgp >> 16) & 0xFF) * ic) + 128) >> 8
+                            local cg: u32 = ((((gp >> 8) & 0xFF) * cov) + (((bgp >> 8) & 0xFF) * ic) + 128) >> 8
+                            local cb: u32 = (((gp & 0xFF) * cov) + ((bgp & 0xFF) * ic) + 128) >> 8
+                            ctx.fb_va[drow + px] = 0xFF000000 | (cr << 16) | (cg << 8) | cb
+                        end
                     end
                     px = px + 1
                 end
