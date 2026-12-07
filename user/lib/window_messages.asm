@@ -1,0 +1,119 @@
+// user/lib/window_messages.asm — Groudon Plain-English Window & Graphics Protocol (0 bytes emitted)
+// Blends Wayland (shared-memory VMO surfaces, explicit damage, capability isolation, 2-credit pacing)
+// with X11 (server-side Catalina decorations, drag/resize/zoom/minimize, + retained draw-list mode).
+
+// ---- Protocol Version & Limits ----
+WIN_PROTO_VER          = 1
+WIN_MAX_TITLE          = 48
+WIN_MAX_DAMAGE         = 16
+WIN_MAX_DRAW_BYTES     = 3968                // fits in one 4 KiB ChannelEnd message with header
+WIN_MAX_CLIENTS        = 6
+
+// ---- Theme Modes ----
+THEME_LIGHT            = 0
+THEME_DARK             = 1
+
+// ---- Window Flags ----
+WIN_F_VISIBLE          = 1 << 0
+WIN_F_MINIMIZED        = 1 << 1
+WIN_F_ZOOMED           = 1 << 2
+WIN_F_RESIZABLE        = 1 << 3
+WIN_F_BUILTIN_TERM     = 1 << 4
+WIN_F_CLOSABLE         = 1 << 5
+
+// ---- Client -> Desktop Message Kinds ----
+WIN_MSG_OPEN           = 1                   // WinOpenReq: request a window
+WIN_MSG_USE_PIXELS     = 2                   // WinPixelsReq + attached RO VmObj handle
+WIN_MSG_SHOW_PIXELS    = 3                   // WinShowPixelsReq + inline RectU32[0..16]
+WIN_MSG_SHOW_DRAWING   = 4                   // WinMsgHeader + packed draw-list op stream
+WIN_MSG_SET_TITLE      = 5                   // WinTitleReq
+WIN_MSG_CLOSE          = 6                   // WinMsgHeader (voluntary close)
+
+// ---- Desktop -> Client Message Kinds ----
+WIN_MSG_READY          = 101                 // WinConfigEv: initial window size & theme
+WIN_MSG_RESIZED        = 102                 // WinConfigEv: new content size
+WIN_MSG_FOCUS          = 103                 // WinFocusEv: 1=focused, 0=unfocused
+WIN_MSG_THEME          = 104                 // WinConfigEv: Light/Dark theme switched
+WIN_MSG_PLEASE_CLOSE   = 105                 // WinMsgHeader: red traffic light clicked
+WIN_MSG_INPUT          = 106                 // WinMsgHeader + 48B InputEvent (window-local coords!)
+WIN_MSG_FRAME_SHOWN    = 107                 // WinFrameEv: frame presented on display
+WIN_MSG_PIXELS_FREE    = 108                 // WinFrameEv: pixel buffer slot safe to reuse
+
+// ---- Desktop <-> Supervisor Launch Message Kinds ----
+SUP_MSG_LAUNCH_APP     = 201                 // Desktop -> Supervisor: launch allowlisted app + attach window chan
+SUP_MSG_APP_STARTED    = 202                 // Supervisor -> Desktop: app launched (with window ChannelEnd handle)
+SUP_MSG_APP_FAILED     = 203                 // Supervisor -> Desktop: launch failed (err in pad/flags)
+
+// ---- Retained Draw-List Opcodes (4-byte aligned records: op:u8, flags:u8, len:u16) ----
+DRAW_OP_FILL           = 1                   // {x:i16, y:i16, w:u16, h:u16, color:u32} (16 B)
+DRAW_OP_ROUND_RECT     = 2                   // {x:i16, y:i16, w:u16, h:u16, radius:u16, pad:u16, color:u32} (20 B)
+DRAW_OP_TEXT           = 3                   // {x:i16, y:i16, color:u32, text_len:u16, pad:u16, bytes[...]} (16+align4)
+DRAW_OP_LINE_H         = 4                   // {x:i16, y:i16, w:u16, pad:u16, color:u32} (16 B)
+DRAW_OP_GRAD_V         = 5                   // {x:i16, y:i16, w:u16, h:u16, top_col:u32, bot_col:u32} (20 B)
+DRAW_OP_CIRCLE         = 6                   // {cx:i16, cy:i16, r:u16, pad:u16, color:u32} (16 B)
+
+// ---- Semantic Theme Color IDs (low 8 bits when DRAW_COL_RAW bit 31 is 0) ----
+DRAW_COL_RAW           = 0x80000000          // if set, low 24 bits are literal 0x00RRGGBB (alpha 0xFF)
+THEME_COL_WINDOW_BG    = 1
+THEME_COL_CONTROL_BG   = 2
+THEME_COL_LABEL        = 3
+THEME_COL_SECONDARY    = 4
+THEME_COL_ACCENT       = 5
+THEME_COL_HAIRLINE     = 6
+THEME_COL_CARD_BG      = 7
+
+// ---- Frozen Wire Structs ----
+struct WinMsgHeader, layout=c
+    kind:         u16                        // +0x00 WIN_MSG_*
+    flags:        u16                        // +0x02
+    size:         u32                        // +0x04 total message byte length
+    serial:       u32                        // +0x08 monotonic serial / frame id
+    aux:          u32                        // +0x0C buffer slot / err / extra
+end
+assert WinMsgHeader.SIZE == 16
+
+struct WinOpenReq, layout=c
+    hdr:          WinMsgHeader               // +0x00 (16 B)
+    width:        u32                        // +0x10 requested content width
+    height:       u32                        // +0x14 requested content height
+    min_w:        u32                        // +0x18 minimum content width
+    min_h:        u32                        // +0x1C minimum content height
+    win_flags:    u32                        // +0x20 WIN_F_*
+    title_len:    u32                        // +0x24 bytes in title (0..47)
+    title:        u8[48]                     // +0x28 UTF-8 title
+end
+assert WinOpenReq.SIZE == 88
+
+struct WinPixelsReq, layout=c
+    hdr:          WinMsgHeader               // +0x00 (16 B)
+    width:        u32                        // +0x10 pixel width
+    height:       u32                        // +0x14 pixel height
+    stride_bytes: u32                        // +0x18 bytes per row
+    buffers:      u32                        // +0x1C 1 or 2 buffer slots inside VMO
+    slot_stride:  u64                        // +0x20 byte offset between buffer 0 and buffer 1
+end
+assert WinPixelsReq.SIZE == 40
+
+struct WinShowPixelsReq, layout=c
+    hdr:          WinMsgHeader               // +0x00 (16 B)
+    slot:         u32                        // +0x10 buffer slot (0 or 1)
+    dmg_count:    u32                        // +0x14 0..16 inline RectU32s following struct
+end
+assert WinShowPixelsReq.SIZE == 24
+
+struct WinConfigEv, layout=c
+    hdr:          WinMsgHeader               // +0x00 (16 B)
+    width:        u32                        // +0x10 content width
+    height:       u32                        // +0x14 content height
+    theme:        u32                        // +0x18 THEME_LIGHT / THEME_DARK
+    focused:      u32                        // +0x1C 1 if focused
+end
+assert WinConfigEv.SIZE == 32
+
+struct WinLaunchReq, layout=c
+    hdr:          WinMsgHeader               // +0x00 (16 B)
+    name_len:     u32                        // +0x10
+    pad:          u32                        // +0x14
+    name:         u8[40]                     // +0x18 e.g. "clock", "info", "files"
+end
+assert WinLaunchReq.SIZE == 64

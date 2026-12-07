@@ -45,7 +45,7 @@ OVMF_VARS        ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 AAVMF_CODE       ?= /usr/share/AAVMF/AAVMF_CODE.fd
 AAVMF_VARS       ?= /usr/share/AAVMF/AAVMF_VARS.fd
 
-.PHONY: all kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-screen test-input test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-screen test-input test-desktop test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
@@ -153,11 +153,14 @@ $(LUA_ARM64): user/apps/lua.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard 
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
-$(SCREEN_X64): user/screen/screen.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+user/screen/desktop_core.asm: user/screen/desktop_core.hydro
+	$(HYDRO) compile -t portable $< -o $@
+
+$(SCREEN_X64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(SCREEN_ARM64): user/screen/screen.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SCREEN_ARM64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
@@ -390,6 +393,9 @@ test-screen: check direct uefi initrd
 
 test-input: check direct uefi initrd
 	$(PYTHON) tools/ci/test_input_e2e.py
+
+test-desktop: check direct initrd
+	$(PYTHON) tools/ci/test_desktop_e2e.py
 
 test-reclaim: check direct initrd
 	$(PYTHON) tools/ci/test_reclaim_e2e.py

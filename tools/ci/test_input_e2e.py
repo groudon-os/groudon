@@ -130,7 +130,7 @@ def run_virtio_kbd_matrix() -> str:
             "-vga", "none",
             "-kernel", "build/groudon-pvh.elf",
             "-initrd", "build/initrd-x64.img",
-            "-device", "virtio-gpu-pci,disable-legacy=on",
+            "-device", "virtio-gpu-pci,xres=1024,yres=768,disable-legacy=on",
             "-device", "virtio-tablet-pci,disable-legacy=on",
             "-device", "virtio-keyboard-pci,disable-legacy=on",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
@@ -175,21 +175,14 @@ def run_virtio_kbd_matrix() -> str:
             if not ok:
                 raise RuntimeError('VirtIO-Kbd: lua print("HI!") output not observed')
 
-            # 2b. Burst 100 absolute pointer moves (tests in-place coalescing, zero overflow!) to center (16384,16384) -> (320,240)
+            # 2b. Burst 100 absolute pointer moves (tests in-place coalescing, zero overflow!) to center (16384,16384) -> (512,384)
             for step in range(100):
                 qmp.pointer_abs(8000 + step * 80, 8000 + step * 80)
             qmp.pointer_abs(16384, 16384)
-            pos = len(out)
-            qmp.pointer_btn("left", True)
-            qmp.pointer_btn("left", False)
-            ok, out = read_since(fd, pos, "[screen] click", out, timeout=5.0)
-            if not ok:
-                raise RuntimeError("VirtIO-Kbd+Ptr: left click not observed")
-
             time.sleep(0.25)
             qmp.screendump(ppm_path)
             screen_summary = verify_screen("VirtIO-Kbd+GPU", ppm_path)
-            # Verify software arrow cursor tip at (320, 240): white outline at (320,240), black fill at (321,242)!
+            # Verify software arrow cursor tip at (512, 384): white outline at (512,384), black fill at (513,386)!
             with open(ppm_path, "rb") as pf:
                 hdr = b""
                 while len(hdr.split()) < 4:
@@ -200,10 +193,27 @@ def run_virtio_kbd_matrix() -> str:
             def get_rgb(x: int, y: int) -> tuple[int, int, int]:
                 o = (y * pw + x) * 3
                 return (pix[o], pix[o + 1], pix[o + 2])
-            if get_rgb(320, 240) != (255, 255, 255) or get_rgb(321, 242) != (0, 0, 0):
+            if get_rgb(512, 384) != (255, 255, 255) or get_rgb(513, 386) != (0, 0, 0):
                 raise RuntimeError(
-                    f"VirtIO-Kbd+Ptr: cursor pixels wrong at (320,240)={get_rgb(320,240)}, (321,242)={get_rgb(321,242)}"
+                    f"VirtIO-Kbd+Ptr: cursor pixels wrong at (512,384)={get_rgb(512,384)}, (513,386)={get_rgb(513,386)}"
                 )
+            # Click Dock Files icon (450, 735) -> verify "[screen] opened Files", then restore Terminal (398, 735)!
+            pos = len(out)
+            qmp.pointer_abs(int(450 * 32767 / 1024), int(735 * 32767 / 768))
+            time.sleep(0.06)
+            qmp.pointer_btn("left", True)
+            qmp.pointer_btn("left", False)
+            ok, out = read_since(fd, pos, "[screen] opened Files", out, timeout=5.0)
+            if not ok:
+                raise RuntimeError("VirtIO-Kbd+Ptr: Dock Files click not observed")
+            pos = len(out)
+            qmp.pointer_abs(int(398 * 32767 / 1024), int(735 * 32767 / 768))
+            time.sleep(0.06)
+            qmp.pointer_btn("left", True)
+            qmp.pointer_btn("left", False)
+            ok, out = read_since(fd, pos, "[screen] restored Terminal", out, timeout=5.0)
+            if not ok:
+                raise RuntimeError("VirtIO-Kbd+Ptr: Dock Terminal refocus not observed")
 
             # 3. Type `halt\n` purely over VirtIO-Keyboard
             qmp.type_text("power off\n")

@@ -97,7 +97,7 @@ str_kahlua_gex: byte "lua.gex", 0
 str_fbterm_gex: byte "screen.gex", 0
 msg_k_agent:    byte "[supervisor] AI helper ready (no file or screen access)\n", 0
 msg_k_netd:     byte "[supervisor] network ready (10.0.2.15)\n", 0
-msg_k_fbterm:   byte "[supervisor] display ready (640x480)\n", 0
+msg_k_fbterm:   byte "[supervisor] display ready\n", 0
 msg_k_gfs_ok:   byte "[supervisor] disk ready\n", 0
 msg_k_gfs_eph:  byte "[supervisor] no disk found; files will not be saved\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0

@@ -131,21 +131,22 @@ def count_bright_pixels(w: int, pixels: bytes, x0: int, y0: int, x1: int, y1: in
 
 def verify_screen(label: str, ppm_path: str) -> str:
     w, h, pixels = parse_ppm(ppm_path)
-    if w < 640 or h < 480:
-        raise RuntimeError(f"[{label}] screen too small: {w}x{h} (expected >= 640x480)")
-    # 1. Top header bar (y=0..16, x=0..640) — well past 32x32!
-    hdr_bright, hdr_cols = count_bright_pixels(w, pixels, 40, 0, 600, 16)
-    # 2. Middle console text region (y=16..200, x=0..600) — past first 4 KiB page AND past 32x32 tile!
-    mid_bright, mid_cols = count_bright_pixels(w, pixels, 0, 20, 600, 200)
-    # 3. Bottom footer bar (y=464..480, x=40..600) — >1.1 MiB into the 300-page backing VMO!
-    bot_bright, bot_cols = count_bright_pixels(w, pixels, 40, 464, 600, 480)
-    if hdr_bright < 100 or len(hdr_cols) < 2:
-        raise RuntimeError(f"[{label}] top header bar missing glyphs (bright={hdr_bright}, cols={len(hdr_cols)})")
-    if mid_bright < 100 or len(mid_cols) < 2:
-        raise RuntimeError(f"[{label}] middle console body missing glyphs (bright={mid_bright}, cols={len(mid_cols)})")
-    if bot_bright < 100 or len(bot_cols) < 2:
-        raise RuntimeError(f"[{label}] bottom footer bar (y=464..479, >1.1 MiB) missing! bright={bot_bright}, cols={len(bot_cols)}")
-    return f"{w}x{h} (hdr={hdr_bright}px, body={mid_bright}px, footer@y464={bot_bright}px)"
+    if w < 1024 or h < 768:
+        raise RuntimeError(f"[{label}] screen too small: {w}x{h} (expected >= 1024x768 Catalina desktop)")
+    # Desktop viewport is 1024x768 at origin (0,0) on both VirtIO-GPU and UEFI GOP!
+    # 1. Top Catalina menu bar (y=0..24, x=0..1024)
+    hdr_bright, hdr_cols = count_bright_pixels(w, pixels, 10, 2, 1010, 22)
+    # 2. Centered Catalina Terminal window body (x=190..830, y=155..360) with shell glyphs
+    mid_bright, mid_cols = count_bright_pixels(w, pixels, 190, 155, 830, 360)
+    # 3. Bottom flush Catalina Dock (x=364..660, y=714..766 — deep in the 768-page / 3 MiB VMO!)
+    bot_bright, bot_cols = count_bright_pixels(w, pixels, 364, 714, 660, 766)
+    if hdr_bright < 1000 or len(hdr_cols) < 3:
+        raise RuntimeError(f"[{label}] top menu bar invalid (bright={hdr_bright}, cols={len(hdr_cols)})")
+    if mid_bright < 500 or len(mid_cols) < 2:
+        raise RuntimeError(f"[{label}] Terminal window body missing glyphs (bright={mid_bright}, cols={len(mid_cols)})")
+    if bot_bright < 1000 or len(bot_cols) < 8:
+        raise RuntimeError(f"[{label}] bottom Catalina Dock missing icons at y=714..766 (bright={bot_bright}, cols={len(bot_cols)})")
+    return f"{w}x{h} (menubar={hdr_bright}px, term={mid_bright}px, dock@y714={bot_bright}px/{len(bot_cols)}c)"
 
 
 def run_case(label: str, cmd: list[str], qmp_sock: str, out_ppm: str) -> str:
@@ -204,7 +205,7 @@ def main() -> int:
             "-vga", "none",
             "-kernel", "build/groudon-pvh.elf",
             "-initrd", "build/initrd-x64.img",
-            "-device", "virtio-gpu-pci,disable-legacy=on",
+            "-device", "virtio-gpu-pci,xres=1024,yres=768,disable-legacy=on",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-qmp", f"unix:{qmp1},server,nowait",
             "-serial", "stdio", "-display", "none", "-no-reboot",

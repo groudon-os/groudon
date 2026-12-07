@@ -1,0 +1,2384 @@
+// user/screen/desktop_core.hydro — Groudon macOS Catalina-Inspired Graphical Desktop & Smart Compositor
+// Portable Hydro -> Dual-Arch (`sysv_x64` + `aapcs64`) Kyogre Assembly
+//
+// Features:
+//   - Authentic macOS Catalina Light & Dark aesthetics (blue-sky/twilight island wallpaper,
+//     frosted 24px menu bar, flush bottom glass Dock with vector icons + running dots,
+//     rounded windows with feathered drop shadows, gradient titlebars, and traffic-light buttons)
+//   - Smart Window Manager: Z-order stacking, focus, titlebar drag, corner resize,
+//     green zoom/restore, yellow minimize/Dock-restore, red close/hide
+//   - Damage-only compositing (up to 16 coalesced dirty rects) + fast save-under 12x19 arrow cursor
+//   - Dual rendering engine: built-in Terminal/Files/Info/Clock + retained draw-list + shared VMO pixel blit
+
+import "std/gfx/blit.asm" as blit
+
+const MAX_WINS: u32 = 8
+const MAX_DMG: u32 = 16
+const DRAW_BUF_SIZE: u32 = 4096
+const TERM_COLS: u32 = 80
+const TERM_ROWS: u32 = 28
+const TERM_CELLS: u32 = 2240
+
+const MENUBAR_H: i32 = 24
+const DOCK_H: i32 = 56
+const DOCK_W: i32 = 296
+const TITLE_H: i32 = 24
+const WIN_RADIUS: u32 = 6
+const SHADOW_PAD: i32 = 12
+
+const THEME_LIGHT: u32 = 0
+const THEME_DARK: u32 = 1
+
+const WIN_F_VISIBLE: u32 = 1
+const WIN_F_MINIMIZED: u32 = 2
+const WIN_F_ZOOMED: u32 = 4
+const WIN_F_RESIZABLE: u32 = 8
+const WIN_F_BUILTIN_TERM: u32 = 16
+const WIN_F_CLOSABLE: u32 = 32
+
+const APP_TERMINAL: u32 = 0
+const APP_FILES: u32 = 1
+const APP_INFO: u32 = 2
+const APP_CLOCK: u32 = 3
+const APP_EXTERNAL: u32 = 5
+
+const DRAG_NONE: u32 = 0
+const DRAG_MOVE: u32 = 1
+const DRAG_RESIZE: u32 = 2
+
+const DRAW_OP_FILL: u8 = 1
+const DRAW_OP_ROUND_RECT: u8 = 2
+const DRAW_OP_TEXT: u8 = 3
+const DRAW_OP_LINE_H: u8 = 4
+const DRAW_OP_GRAD_V: u8 = 5
+const DRAW_OP_CIRCLE: u8 = 6
+
+const DRAW_COL_RAW: u32 = 0x80000000
+const THEME_COL_WINDOW_BG: u32 = 1
+const THEME_COL_CONTROL_BG: u32 = 2
+const THEME_COL_LABEL: u32 = 3
+const THEME_COL_SECONDARY: u32 = 4
+const THEME_COL_ACCENT: u32 = 5
+const THEME_COL_HAIRLINE: u32 = 6
+const THEME_COL_CARD_BG: u32 = 7
+
+// Exact mirror of std/gfx/blit.asm BlitSurface (40 bytes)
+struct BlitSurface
+    pixels:    *u32
+    width:     u32
+    height:    u32
+    stride_px: u32
+    _pad:      u32
+    clip_x0:   i32
+    clip_y0:   i32
+    clip_x1:   i32
+    clip_y1:   i32
+end
+const assert(sizeof(BlitSurface) == 40)
+
+// Window descriptor (160 bytes)
+struct DeskWin
+    in_use:          u32
+    flags:           u32
+    app_kind:        u32
+    id:              u32
+    x:               i32
+    y:               i32
+    w:               i32
+    h:               i32
+    saved_x:         i32
+    saved_y:         i32
+    saved_w:         i32
+    saved_h:         i32
+    min_w:           i32
+    min_h:           i32
+    title_len:       u32
+    client_slot:     u32
+    pix_va:          u64
+    pix_slot_off:    u64
+    pix_w:           u32
+    pix_h:           u32
+    pix_stride:      u32
+    pix_active_slot: u32
+    draw_len:        u32
+    content_dirty:   u32
+    title:           [48]u8
+    _pad0:           u64
+end
+const assert(sizeof(DeskWin) == 160)
+
+// Caller-owned desktop state context (BSS in screen.asm)
+struct DeskCtx
+    surf:            BlitSurface
+    fb_va:           *u32
+    font_va:         *u8
+    wins:            *DeskWin
+    draw_bufs:       *u8
+    term_cells:      *u8
+    term_attr:       *u8
+    sky_lut:         *u32
+    isl_top:         *u16
+    isl_bot:         *u16
+    isl_ridge:       *u16
+    dmg_rects:       *u32
+    ptr_save:        *u32
+    cursor_sprite:   *u8
+    log_buf:         *u8
+    scr_w:           i32
+    scr_h:           i32
+    theme:           u32
+    z_count:         u32
+    focused_win:     i32
+    dmg_cnt:         u32
+    full_dirty:      u32
+    scene_dirty:     u32
+    ptr_x:           i32
+    ptr_y:           i32
+    ptr_old_x:       i32
+    ptr_old_y:       i32
+    ptr_vis:         u32
+    ptr_saved:       u32
+    ptr_btn:         u32
+    drag_mode:       u32
+    drag_win:        i32
+    drag_off_x:      i32
+    drag_off_y:      i32
+    drag_start_w:    i32
+    drag_start_h:    i32
+    term_col:        u32
+    term_row:        u32
+    term_attr_cur:   u32
+    term_esc:        u32
+    term_csi_num:    u32
+    term_csi_has:    u32
+    uptime_sec:      u32
+    log_len:         u32
+    launch_req:      u32
+    z_order:         [8]u32
+    term_row_dirty:  [28]u8
+    frames_total:    u64
+    pixels_total:    u64
+    last_ev_win:     i32
+    last_ev_kind:    u32
+end
+
+region text
+
+    // ---- Low-Level Helpers ----
+    function _win_ptr(ctx: *DeskCtx, idx: u32): *DeskWin
+        local base: u64 = ctx.wins as u64
+        local off: u64 = (idx as u64) * (sizeof(DeskWin) as u64)
+        return (base + off) as *DeskWin
+    end
+
+    function _draw_buf_ptr(ctx: *DeskCtx, idx: u32): *u8
+        local base: u64 = ctx.draw_bufs as u64
+        local off: u64 = (idx as u64) * (DRAW_BUF_SIZE as u64)
+        return (base + off) as *u8
+    end
+
+    function _pack_wh(w: i32, h: i32): u32
+        local wu: u32 = 0
+        local hu: u32 = 0
+        if w > 0 then
+            wu = w as u32
+        end
+        if h > 0 then
+            hu = h as u32
+        end
+        return ((hu & 0xFFFF) << 16) | (wu & 0xFFFF)
+    end
+
+    // Portable unsigned 32-bit integer division (returns 0 if den == 0)
+    function _udiv32(num: u32, den: u32): u32
+        if den == 0 then
+            return 0
+        end
+        local q: u32 = 0
+        local r: u32 = 0
+        local i: i32 = 31
+        while i >= 0 do
+            r = (r << 1) | ((num >> (i as u32)) & 1)
+            if r >= den then
+                r = r - den
+                q = q | (1 << (i as u32))
+            end
+            i = i - 1
+        end
+        return q
+    end
+
+    function _pack_xy(x: i32, y: i32): u64
+        return (((x as u32) as u64) << 32) | ((y as u32) as u64)
+    end
+
+    function _log_reset(ctx: *DeskCtx)
+        ctx.log_len = 0
+    end
+
+    function _log_byte(ctx: *DeskCtx, ch: u8)
+        if ctx.log_len < 126 then
+            ctx.log_buf[ctx.log_len] = ch
+            ctx.log_len = ctx.log_len + 1
+        end
+    end
+
+    function _log_bytes(ctx: *DeskCtx, ptr: *const u8, n: u32)
+        local i: u32 = 0
+        while i < n do
+            _log_byte(ctx, ptr[i])
+            i = i + 1
+        end
+    end
+
+    function _log_cstr(ctx: *DeskCtx, s: *const u8)
+        local i: u32 = 0
+        while s[i] ~= 0 do
+            _log_byte(ctx, s[i])
+            i = i + 1
+        end
+    end
+
+    function _log_u32(ctx: *DeskCtx, val: u32)
+        local tmp: [12]u8
+        local n: u32 = 0
+        local v: u32 = val
+        if v == 0 then
+            _log_byte(ctx, 48)
+            return
+        end
+        while v > 0 do
+            local q: u32 = _udiv32(v, 10)
+            local d: u32 = v - (q * 10)
+            tmp[n] = (48 + d) as u8
+            n = n + 1
+            v = q
+        end
+        while n > 0 do
+            n = n - 1
+            _log_byte(ctx, tmp[n])
+        end
+    end
+
+    function _set_win_title(w: *DeskWin, s: *const u8)
+        local i: u32 = 0
+        while i < 47 do
+            local ch: u8 = s[i]
+            if ch == 0 then
+                break
+            end
+            w.title[i] = ch
+            i = i + 1
+        end
+        w.title[i] = 0
+        w.title_len = i
+    end
+
+    // ---- Semantic Theme Colors ----
+    function _resolve_color(theme: u32, col: u32): u32
+        if (col & DRAW_COL_RAW) ~= 0 then
+            return 0xFF000000 | (col & 0x00FFFFFF)
+        end
+        local id: u32 = col & 0xFF
+        if theme == THEME_DARK then
+            if id == THEME_COL_WINDOW_BG then
+                return 0xFF282A2E
+            elseif id == THEME_COL_CONTROL_BG then
+                return 0xFF383A40
+            elseif id == THEME_COL_LABEL then
+                return 0xFFF2F2F7
+            elseif id == THEME_COL_SECONDARY then
+                return 0xFFA1A6B3
+            elseif id == THEME_COL_ACCENT then
+                return 0xFF0A84FF
+            elseif id == THEME_COL_HAIRLINE then
+                return 0xFF42454D
+            elseif id == THEME_COL_CARD_BG then
+                return 0xFF32353B
+            end
+            return 0xFF282A2E
+        end
+        if id == THEME_COL_WINDOW_BG then
+            return 0xFFECECEC
+        elseif id == THEME_COL_CONTROL_BG then
+            return 0xFFE2E4E8
+        elseif id == THEME_COL_LABEL then
+            return 0xFF1D1D1F
+        elseif id == THEME_COL_SECONDARY then
+            return 0xFF63666D
+        elseif id == THEME_COL_ACCENT then
+            return 0xFF007AFF
+        elseif id == THEME_COL_HAIRLINE then
+            return 0xFFC8CCD2
+        elseif id == THEME_COL_CARD_BG then
+            return 0xFFFFFFFF
+        end
+        return 0xFFECECEC
+    end
+
+    // ---- Clipped 8x16 Bitmap Font Rendering ----
+    function _draw_glyph_8x16(ctx: *DeskCtx, gx: i32, gy: i32, ch: u8, fg: u32, bold: u32)
+        local c: u32 = ch as u32
+        if c < 32 then
+            return
+        end
+        if c > 126 then
+            return
+        end
+        local x0: i32 = ctx.surf.clip_x0
+        local y0: i32 = ctx.surf.clip_y0
+        local x1: i32 = ctx.surf.clip_x1
+        local y1: i32 = ctx.surf.clip_y1
+        if gx + 9 <= x0 then
+            return
+        end
+        if gy + 16 <= y0 then
+            return
+        end
+        if gx >= x1 then
+            return
+        end
+        if gy >= y1 then
+            return
+        end
+        local goff: u64 = ((c - 32) as u64) * 16
+        local stride: i32 = ctx.surf.stride_px as i32
+        local row: i32 = 0
+        while row < 16 do
+            local py: i32 = gy + row
+            if py >= y0 then
+                if py < y1 then
+                    local bits: u8 = ctx.font_va[goff + (row as u64)]
+                    if bits ~= 0 then
+                        local row_base: i32 = py * stride
+                        local col: i32 = 0
+                        while col < 8 do
+                            local shift: u32 = (7 - col) as u32
+                            if (((bits as u32) >> shift) & 1) ~= 0 then
+                                local px: i32 = gx + col
+                                if px >= x0 then
+                                    if px < x1 then
+                                        ctx.fb_va[row_base + px] = fg
+                                    end
+                                end
+                                if bold ~= 0 then
+                                    local px2: i32 = px + 1
+                                    if px2 >= x0 then
+                                        if px2 < x1 then
+                                            ctx.fb_va[row_base + px2] = fg
+                                        end
+                                    end
+                                end
+                            end
+                            col = col + 1
+                        end
+                    end
+                end
+            end
+            row = row + 1
+        end
+    end
+
+    // len_bold: low 16 bits = len, bit 24 = bold
+    function _draw_text(ctx: *DeskCtx, x: i32, y: i32, s: *const u8, len_bold: u32, fg: u32)
+        local len: u32 = len_bold & 0xFFFF
+        local bold: u32 = (len_bold >> 24) & 1
+        local i: u32 = 0
+        local cur_x: i32 = x
+        while i < len do
+            local ch: u8 = s[i]
+            if ch == 0 then
+                break
+            end
+            _draw_glyph_8x16(ctx, cur_x, y, ch, fg, bold)
+            cur_x = cur_x + 8
+            i = i + 1
+        end
+    end
+
+    function _draw_cstr(ctx: *DeskCtx, x: i32, y: i32, s: *const u8, fg: u32, bold: u32)
+        local i: u32 = 0
+        local cur_x: i32 = x
+        while s[i] ~= 0 do
+            _draw_glyph_8x16(ctx, cur_x, y, s[i], fg, bold)
+            cur_x = cur_x + 8
+            i = i + 1
+        end
+    end
+
+    function _draw_u32_at(ctx: *DeskCtx, x: i32, y: i32, val: u32, fg: u32, bold: u32): i32
+        local tmp: [12]u8
+        local n: u32 = 0
+        local v: u32 = val
+        if v == 0 then
+            _draw_glyph_8x16(ctx, x, y, 48, fg, bold)
+            return x + 8
+        end
+        while v > 0 do
+            local q: u32 = _udiv32(v, 10)
+            local d: u32 = v - (q * 10)
+            tmp[n] = (48 + d) as u8
+            n = n + 1
+            v = q
+        end
+        local cx: i32 = x
+        while n > 0 do
+            n = n - 1
+            _draw_glyph_8x16(ctx, cx, y, tmp[n], fg, bold)
+            cx = cx + 8
+        end
+        return cx
+    end
+
+    // ---- Damage Rect Coalescer (up to 16 rects, smart merge) ----
+    function desk_add_damage(ctx: *DeskCtx, rx: i32, ry: i32, rw: i32, rh: i32)
+        if rw <= 0 then
+            return
+        end
+        if rh <= 0 then
+            return
+        end
+        local x0: i32 = rx
+        local y0: i32 = ry
+        local x1: i32 = rx + rw
+        local y1: i32 = ry + rh
+        if x0 < 0 then
+            x0 = 0
+        end
+        if y0 < 0 then
+            y0 = 0
+        end
+        if x1 > ctx.scr_w then
+            x1 = ctx.scr_w
+        end
+        if y1 > ctx.scr_h then
+            y1 = ctx.scr_h
+        end
+        if x1 <= x0 then
+            return
+        end
+        if y1 <= y0 then
+            return
+        end
+        local nw: u32 = (x1 - x0) as u32
+        local nh: u32 = (y1 - y0) as u32
+
+        if ctx.full_dirty ~= 0 then
+            return
+        end
+
+        // Try merging with an existing rect if overlapping/adjacent with <= 25% area waste
+        local i: u32 = 0
+        while i < ctx.dmg_cnt do
+            local base: u32 = i * 4
+            local ex0: i32 = ctx.dmg_rects[base + 0] as i32
+            local ey0: i32 = ctx.dmg_rects[base + 1] as i32
+            local ew: i32 = ctx.dmg_rects[base + 2] as i32
+            local eh: i32 = ctx.dmg_rects[base + 3] as i32
+            local ex1: i32 = ex0 + ew
+            local ey1: i32 = ey0 + eh
+
+            local ux0: i32 = ex0
+            if x0 < ux0 then
+                ux0 = x0
+            end
+            local uy0: i32 = ey0
+            if y0 < uy0 then
+                uy0 = y0
+            end
+            local ux1: i32 = ex1
+            if x1 > ux1 then
+                ux1 = x1
+            end
+            local uy1: i32 = ey1
+            if y1 > uy1 then
+                uy1 = y1
+            end
+
+            local u_area: u64 = ((ux1 - ux0) as u64) * ((uy1 - uy0) as u64)
+            local s_area: u64 = ((ew as u64) * (eh as u64)) + ((nw as u64) * (nh as u64))
+            // Merge if union area <= 125% of sum (s_area + s_area/4)
+            if u_area <= (s_area + (s_area >> 2)) then
+                ctx.dmg_rects[base + 0] = ux0 as u32
+                ctx.dmg_rects[base + 1] = uy0 as u32
+                ctx.dmg_rects[base + 2] = (ux1 - ux0) as u32
+                ctx.dmg_rects[base + 3] = (uy1 - uy0) as u32
+                ctx.scene_dirty = 1
+                return
+            end
+            i = i + 1
+        end
+
+        if ctx.dmg_cnt < MAX_DMG then
+            local base: u32 = ctx.dmg_cnt * 4
+            ctx.dmg_rects[base + 0] = x0 as u32
+            ctx.dmg_rects[base + 1] = y0 as u32
+            ctx.dmg_rects[base + 2] = nw
+            ctx.dmg_rects[base + 3] = nh
+            ctx.dmg_cnt = ctx.dmg_cnt + 1
+            ctx.scene_dirty = 1
+            return
+        end
+
+        // Overflow > 16 rects -> collapse to full screen
+        ctx.full_dirty = 1
+        ctx.scene_dirty = 1
+    end
+
+    function _damage_win(ctx: *DeskCtx, w: *DeskWin)
+        desk_add_damage(ctx, w.x - SHADOW_PAD, w.y - 4, w.w + (SHADOW_PAD * 2), w.h + SHADOW_PAD + 10)
+    end
+
+    // ---- Catalina Wallpaper LUT Generator (Daytime Light + Twilight Dark!) ----
+    function _build_wallpaper_luts(ctx: *DeskCtx)
+        local sw: i32 = ctx.scr_w
+        local sh: i32 = ctx.scr_h
+        local horiz: i32 = _udiv32((sh as u32) * 37, 100) as i32
+
+        // 1. Precompute per-row sky & ocean colors
+        local y: i32 = 0
+        while y < sh do
+            local col: u32 = 0xFF0A2140
+            if y < horiz then
+                local mid: i32 = horiz >> 1
+                if mid < 1 then
+                    mid = 1
+                end
+                if y < mid then
+                    local t: u32 = _udiv32((y as u32) * 255, mid as u32)
+                    if ctx.theme == THEME_DARK then
+                        col = blit.lerp_rgb(0xFF152544, 0xFF2B4670, t)
+                    else
+                        col = blit.lerp_rgb(0xFF5BA1E6, 0xFF9AC7F2, t)
+                    end
+                else
+                    local span: i32 = horiz - mid
+                    if span < 1 then
+                        span = 1
+                    end
+                    local t: u32 = _udiv32(((y - mid) as u32) * 255, span as u32)
+                    if ctx.theme == THEME_DARK then
+                        col = blit.lerp_rgb(0xFF2B4670, 0xFF4C688E, t)
+                    else
+                        col = blit.lerp_rgb(0xFF9AC7F2, 0xFFD4E8FA, t)
+                    end
+                end
+            else
+                local sea_h: i32 = sh - horiz
+                if sea_h < 2 then
+                    sea_h = 2
+                end
+                local dy: i32 = y - horiz
+                local mid_s: i32 = sea_h >> 1
+                if dy < mid_s then
+                    local t: u32 = _udiv32((dy as u32) * 255, mid_s as u32)
+                    if ctx.theme == THEME_DARK then
+                        col = blit.lerp_rgb(0xFF203A60, 0xFF10223C, t)
+                    else
+                        col = blit.lerp_rgb(0xFF275484, 0xFF163A64, t)
+                    end
+                else
+                    local span: i32 = sea_h - mid_s
+                    if span < 1 then
+                        span = 1
+                    end
+                    local t: u32 = _udiv32(((dy - mid_s) as u32) * 255, span as u32)
+                    if ctx.theme == THEME_DARK then
+                        col = blit.lerp_rgb(0xFF10223C, 0xFF071324, t)
+                    else
+                        col = blit.lerp_rgb(0xFF163A64, 0xFF0A2140, t)
+                    end
+                end
+            end
+            ctx.sky_lut[y] = 0xFF000000 | (col & 0x00FFFFFF)
+            y = y + 1
+        end
+
+        // 2. Precompute iconic Catalina Island rocky peninsula profile (smooth parabolic mountain ridges!)
+        local x: i32 = 0
+        while x < sw do
+            local xn: i32 = _udiv32((x as u32) * 1000, sw as u32) as i32
+            local h_top: i32 = 0
+            local h_bot: i32 = 0
+            local ridge: i32 = horiz
+
+            // Far western islet (xn = 70..230, smooth dome)
+            if xn >= 70 then
+                if xn <= 230 then
+                    local d: i32 = xn - 150
+                    local q: i32 = 6400 - (d * d)
+                    if q > 0 then
+                        h_top = _udiv32((q as u32) * (sh as u32), 140000) as i32
+                        h_bot = _udiv32((q as u32) * (sh as u32), 260000) as i32
+                    end
+                end
+            end
+
+            // Main Catalina central mountain mass (xn = 160..920)
+            if xn >= 160 then
+                if xn <= 920 then
+                    local d1: i32 = xn - 540
+                    local q1: i32 = 144400 - (d1 * d1)
+                    if q1 > 0 then
+                        local t1: i32 = _udiv32((q1 as u32) * (sh as u32), 680000) as i32
+                        if t1 > h_top then
+                            h_top = t1
+                        end
+                    end
+                    // Secondary sunlit peak (xn ~ 430)
+                    local d2: i32 = xn - 430
+                    local q2: i32 = 28900 - (d2 * d2)
+                    if q2 > 0 then
+                        local t2: i32 = _udiv32((q2 as u32) * (sh as u32), 175000) as i32
+                        if t2 > h_top then
+                            h_top = t2
+                        end
+                    end
+                    // Eastern coastal ridge (xn ~ 760)
+                    local d3: i32 = xn - 760
+                    local q3: i32 = 25600 - (d3 * d3)
+                    if q3 > 0 then
+                        local t3: i32 = _udiv32((q3 as u32) * (sh as u32), 195000) as i32
+                        if t3 > h_top then
+                            h_top = t3
+                        end
+                    end
+                    // Foreground headland jutting gently into Pacific ocean (xn = 240..780)
+                    local d4: i32 = xn - 510
+                    local q4: i32 = 72900 - (d4 * d4)
+                    if q4 > 0 then
+                        local b4: i32 = _udiv32((q4 as u32) * (sh as u32), 240000) as i32
+                        if b4 > h_bot then
+                            h_bot = b4
+                        end
+                    end
+                    // Subtle natural crag modulation
+                    local jag: i32 = (((x * 11) ^ (x >> 3)) & 3) - 1
+                    if h_top > 12 then
+                        h_top = h_top + jag
+                    end
+                    if h_bot > 16 then
+                        h_bot = h_bot + jag
+                    end
+                end
+            end
+
+            if h_top > 0 then
+                local ty: i32 = horiz - h_top
+                local by: i32 = horiz + h_bot
+                if ty < MENUBAR_H then
+                    ty = MENUBAR_H
+                end
+                if by > sh - 1 then
+                    by = sh - 1
+                end
+                // Ridge line splits sunlit eastern rock vs shadowed western slope
+                ridge = ty + (_udiv32(((by - ty) as u32) * 42, 100) as i32)
+                ctx.isl_top[x] = ty as u16
+                ctx.isl_bot[x] = by as u16
+                ctx.isl_ridge[x] = ridge as u16
+            else
+                ctx.isl_top[x] = 0
+                ctx.isl_bot[x] = 0
+                ctx.isl_ridge[x] = 0
+            end
+            x = x + 1
+        end
+    end
+
+    // Fast scanline wallpaper renderer clipped strictly to (rx0, ry0)..(rx1, ry1)
+    function _paint_wallpaper_rect(ctx: *DeskCtx, rx0: i32, ry0: i32, rx1: i32, ry1: i32)
+        local stride: i32 = ctx.surf.stride_px as i32
+        local dark: u32 = ctx.theme
+        local horiz: i32 = _udiv32((ctx.scr_h as u32) * 37, 100) as i32
+        local sun_x1: i32 = _udiv32((ctx.scr_w as u32) * 48, 100) as i32
+        local sun_x2: i32 = _udiv32((ctx.scr_w as u32) * 52, 100) as i32
+
+        local col_sun_top: u32 = 0xFFA4947A
+        local col_sun_bot: u32 = 0xFF7D6D58
+        local col_shd_top: u32 = 0xFF5D5748
+        local col_shd_bot: u32 = 0xFF3A3934
+        local col_foam: u32 = 0xFFB8D4EB
+        if dark == THEME_DARK then
+            col_sun_top = 0xFF3E4552
+            col_sun_bot = 0xFF282E38
+            col_shd_top = 0xFF20252F
+            col_shd_bot = 0xFF131820
+            col_foam = 0xFF3A5170
+        end
+
+        local y: i32 = ry0
+        while y < ry1 do
+            local base_col: u32 = ctx.sky_lut[y]
+            local row_off: i32 = y * stride
+            local is_sea: i32 = 0
+            if y >= horiz then
+                is_sea = 1
+            end
+            local x: i32 = rx0
+            while x < rx1 do
+                local px: u32 = base_col
+                local itop: i32 = ctx.isl_top[x] as i32
+                if itop > 0 then
+                    local ibot: i32 = ctx.isl_bot[x] as i32
+                    if y >= itop then
+                        if y <= ibot then
+                            local iridge: i32 = ctx.isl_ridge[x] as i32
+                            local tex: i32 = (((x * 7) + (y * 11)) ^ (x >> 3)) & 15
+                            if y >= ibot - 2 then
+                                if tex > 8 then
+                                    px = col_foam
+                                else
+                                    px = col_shd_bot
+                                end
+                            elseif y < iridge then
+                                // Sunlit upper/eastern Catalina ridge
+                                if x > sun_x1 then
+                                    if tex > 7 then
+                                        px = col_sun_top
+                                    else
+                                        px = col_sun_bot
+                                    end
+                                else
+                                    if tex > 10 then
+                                        px = col_sun_bot
+                                    else
+                                        px = col_shd_top
+                                    end
+                                end
+                            else
+                                // Deeper rocky coastal slope
+                                if x > sun_x2 then
+                                    if tex > 9 then
+                                        px = col_sun_bot
+                                    else
+                                        px = col_shd_top
+                                    end
+                                else
+                                    if tex > 11 then
+                                        px = col_shd_top
+                                    else
+                                        px = col_shd_bot
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                if is_sea ~= 0 then
+                    if px == base_col then
+                        // Subtle Pacific wave highlight lines
+                        if (((y * 3) + (x >> 4)) & 31) == 0 then
+                            px = blit.lerp_rgb(px, col_foam, 28)
+                        end
+                    end
+                end
+                ctx.fb_va[row_off + x] = px
+                x = x + 1
+            end
+            y = y + 1
+        end
+    end
+
+    // ---- Top macOS Catalina Menu Bar (24px) ----
+    function _paint_menubar(ctx: *DeskCtx)
+        local sw: i32 = ctx.scr_w
+        if ctx.theme == THEME_DARK then
+            blit.blend_straight_rect(&ctx.surf, 0, 0, sw, MENUBAR_H - 1, 0xE21E2533)
+            blit.fill_rect(&ctx.surf, 0, MENUBAR_H - 1, sw, 1, 0xFF0E131D)
+        else
+            blit.blend_straight_rect(&ctx.surf, 0, 0, sw, MENUBAR_H - 1, 0xE0ECF3FA)
+            blit.fill_rect(&ctx.surf, 0, MENUBAR_H - 1, sw, 1, 0xFFC2CCD6)
+        end
+
+        local fg: u32 = 0xFF1D1D1F
+        local sub_fg: u32 = 0xFF3A3D42
+        local pill_bg: u32 = 0x26000000
+        if ctx.theme == THEME_DARK then
+            fg = 0xFFF5F5F7
+            sub_fg = 0xFFD0D5DE
+            pill_bg = 0x33FFFFFF
+        end
+
+        // Groudon ruby gem emblem (left)
+        blit.fill_round_rect_aa(&ctx.surf, 12, 5, _pack_wh(14, 14), 4, 0xFFE11D48)
+        blit.fill_disc_aa(&ctx.surf, 19, 12, 3, 0xFFFFB3C1)
+
+        // Active App Title (bold)
+        local app_x: i32 = 36
+        if ctx.focused_win >= 0 then
+            local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+            _draw_text(ctx, app_x, 4, &fw.title[0], fw.title_len | (1 << 24), fg)
+            app_x = app_x + ((fw.title_len as i32) * 8) + 20
+        else
+            _draw_cstr(ctx, app_x, 4, "Groudon", fg, 1)
+            app_x = app_x + 76
+        end
+
+        // Classic Catalina Menu Items
+        _draw_cstr(ctx, app_x, 4, "File   Edit   View   Window   Help", sub_fg, 0)
+
+        // Right-side clickable Light/Dark Appearance Toggle Pill: [sw-148 .. sw-78)
+        local pill_x: i32 = sw - 148
+        blit.blend_straight_rect(&ctx.surf, pill_x, 3, 66, 18, pill_bg)
+        if ctx.theme == THEME_DARK then
+            _draw_cstr(ctx, pill_x + 12, 4, "Light", fg, 0)
+        else
+            _draw_cstr(ctx, pill_x + 16, 4, "Dark", fg, 0)
+        end
+
+        // Right-side Uptime / Clock (MM:SS)
+        local tot_m: u32 = _udiv32(ctx.uptime_sec, 60)
+        local mins: u32 = tot_m - (_udiv32(tot_m, 60) * 60)
+        local secs: u32 = ctx.uptime_sec - (tot_m * 60)
+        local m10: u32 = _udiv32(mins, 10)
+        local s10: u32 = _udiv32(secs, 10)
+        local clk_x: i32 = sw - 62
+        local d0: u8 = (48 + m10) as u8
+        local d1: u8 = (48 + (mins - (m10 * 10))) as u8
+        local d2: u8 = (48 + s10) as u8
+        local d3: u8 = (48 + (secs - (s10 * 10))) as u8
+        _draw_glyph_8x16(ctx, clk_x + 0, 4, d0, fg, 1)
+        _draw_glyph_8x16(ctx, clk_x + 8, 4, d1, fg, 1)
+        _draw_glyph_8x16(ctx, clk_x + 16, 4, 58, fg, 1)
+        _draw_glyph_8x16(ctx, clk_x + 24, 4, d2, fg, 1)
+        _draw_glyph_8x16(ctx, clk_x + 32, 4, d3, fg, 1)
+    end
+
+    // ---- Catalina Flush-Bottom Frosted Glass Dock (56px) ----
+    function _has_app_open(ctx: *DeskCtx, kind: u32): u32
+        local i: u32 = 0
+        while i < MAX_WINS do
+            local w: *DeskWin = _win_ptr(ctx, i)
+            if w.in_use ~= 0 then
+                if w.app_kind == kind then
+                    return 1
+                end
+            end
+            i = i + 1
+        end
+        return 0
+    end
+
+    function _paint_dock(ctx: *DeskCtx)
+        local dx: i32 = (ctx.scr_w - DOCK_W) >> 1
+        local dy: i32 = ctx.scr_h - DOCK_H
+        local dw: i32 = DOCK_W
+        local dh: i32 = DOCK_H
+
+        // Frosted glass shelf flush at bottom edge (premultiplied ARGB for fill_round_rect_aa!)
+        if ctx.theme == THEME_DARK then
+            local rim_d: u32 = blit.premul_rgb(0xFFFFFF, 0x38)
+            local glass_d: u32 = blit.premul_rgb(0x1A2130, 0xB8)
+            blit.fill_round_rect_aa(&ctx.surf, dx - 1, dy - 1, _pack_wh(dw + 2, dh + 12), 11, rim_d)
+            blit.fill_round_rect_aa(&ctx.surf, dx, dy, _pack_wh(dw, dh + 10), 10, glass_d)
+        else
+            local rim_l: u32 = blit.premul_rgb(0xFFFFFF, 0x70)
+            local glass_l: u32 = blit.premul_rgb(0xEEF5FC, 0x78)
+            blit.fill_round_rect_aa(&ctx.surf, dx - 1, dy - 1, _pack_wh(dw + 2, dh + 12), 11, rim_l)
+            blit.fill_round_rect_aa(&ctx.surf, dx, dy, _pack_wh(dw, dh + 10), 10, glass_l)
+        end
+
+        local dot_col: u32 = 0xFF1D1D1F
+        if ctx.theme == THEME_DARK then
+            dot_col = 0xFFF5F5F7
+        end
+
+        local iy: i32 = dy + 7
+        local ix0: i32 = dx + 14
+
+        // Icon 0: Terminal (charcoal screen + emerald ">_")
+        blit.fill_round_rect_aa(&ctx.surf, ix0, iy, _pack_wh(40, 40), 9, 0xFF3A3F4B)
+        blit.fill_round_rect_aa(&ctx.surf, ix0 + 2, iy + 2, _pack_wh(36, 36), 7, 0xFF181B20)
+        _draw_cstr(ctx, ix0 + 8, iy + 11, ">_", 0xFF34D399, 1)
+        if _has_app_open(ctx, APP_TERMINAL) ~= 0 then
+            blit.fill_disc_aa(&ctx.surf, ix0 + 20, dy + dh - 4, 2, dot_col)
+        end
+
+        // Icon 1: Files (classic Catalina blue Finder squircle)
+        local ix1: i32 = ix0 + 52
+        blit.fill_round_rect_aa(&ctx.surf, ix1, iy, _pack_wh(40, 40), 9, 0xFF2B7DE9)
+        blit.fill_rect(&ctx.surf, ix1 + 20, iy + 2, 18, 36, 0xFF74B9FF)
+        blit.fill_round_rect_aa(&ctx.surf, ix1 + 22, iy + 2, _pack_wh(16, 36), 7, 0xFF74B9FF)
+        blit.fill_rect(&ctx.surf, ix1 + 19, iy + 4, 2, 32, 0xFF1A5BB5)
+        blit.fill_rect(&ctx.surf, ix1 + 11, iy + 12, 3, 6, 0xFF0E2A4D)
+        blit.fill_rect(&ctx.surf, ix1 + 26, iy + 12, 3, 6, 0xFF0E2A4D)
+        blit.fill_rect(&ctx.surf, ix1 + 11, iy + 28, 18, 3, 0xFFFFFFFF)
+        if _has_app_open(ctx, APP_FILES) ~= 0 then
+            blit.fill_disc_aa(&ctx.surf, ix1 + 20, dy + dh - 4, 2, dot_col)
+        end
+
+        // Icon 2: System Info (indigo/teal monitor + live bars)
+        local ix2: i32 = ix1 + 52
+        blit.fill_round_rect_aa(&ctx.surf, ix2, iy, _pack_wh(40, 40), 9, 0xFF0F766E)
+        blit.fill_round_rect_aa(&ctx.surf, ix2 + 3, iy + 3, _pack_wh(34, 34), 7, 0xFF14B8A6)
+        blit.fill_rect(&ctx.surf, ix2 + 9, iy + 22, 5, 10, 0xFFFFFFFF)
+        blit.fill_rect(&ctx.surf, ix2 + 17, iy + 14, 5, 18, 0xFFFFFFFF)
+        blit.fill_rect(&ctx.surf, ix2 + 25, iy + 9, 5, 23, 0xFFFEF08A)
+        if _has_app_open(ctx, APP_INFO) ~= 0 then
+            blit.fill_disc_aa(&ctx.surf, ix2 + 20, dy + dh - 4, 2, dot_col)
+        end
+
+        // Icon 3: Clock (crisp circular dial + hands)
+        local ix3: i32 = ix2 + 52
+        blit.fill_round_rect_aa(&ctx.surf, ix3, iy, _pack_wh(40, 40), 9, 0xFF25272E)
+        blit.fill_disc_aa(&ctx.surf, ix3 + 20, iy + 20, 15, 0xFFF8FAFC)
+        blit.fill_rect(&ctx.surf, ix3 + 19, iy + 10, 2, 10, 0xFF1E293B)
+        blit.fill_rect(&ctx.surf, ix3 + 20, iy + 19, 8, 2, 0xFFEF4444)
+        blit.fill_disc_aa(&ctx.surf, ix3 + 20, iy + 20, 2, 0xFF1E293B)
+        if _has_app_open(ctx, APP_CLOCK) ~= 0 then
+            blit.fill_disc_aa(&ctx.surf, ix3 + 20, dy + dh - 4, 2, dot_col)
+        end
+
+        // Catalina Vertical Dock Separator
+        local sep_x: i32 = ix3 + 50
+        if ctx.theme == THEME_DARK then
+            blit.blend_straight_rect(&ctx.surf, sep_x, dy + 10, 1, 36, 0x55FFFFFF)
+        else
+            blit.blend_straight_rect(&ctx.surf, sep_x, dy + 10, 1, 36, 0x55000000)
+        end
+
+        // Icon 4: Appearance (Sun / Moon Light-Dark Toggle!)
+        local ix4: i32 = sep_x + 12
+        blit.fill_round_rect_aa(&ctx.surf, ix4, iy, _pack_wh(40, 40), 9, 0xFF334155)
+        blit.fill_disc_aa(&ctx.surf, ix4 + 20, iy + 20, 13, 0xFFFBBF24)
+        blit.fill_disc_aa(&ctx.surf, ix4 + 25, iy + 16, 10, 0xFF334155)
+    end
+
+    // ---- Built-In Terminal Content Renderer ----
+    function _paint_terminal_content(ctx: *DeskCtx, w: *DeskWin)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + TITLE_H
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - TITLE_H - 1
+        if cw <= 0 then
+            return
+        end
+        if ch <= 0 then
+            return
+        end
+        blit.fill_rect(&ctx.surf, cx, cy, cw, ch, 0xFF181C24)
+
+        local pad_x: i32 = cx + 4
+        local pad_y: i32 = cy + 2
+        local row: u32 = 0
+        while row < TERM_ROWS do
+            local ry: i32 = pad_y + ((row as i32) * 16)
+            if ry + 16 > cy + ch then
+                break
+            end
+            if ry + 16 > ctx.surf.clip_y0 then
+                if ry < ctx.surf.clip_y1 then
+                    local col: u32 = 0
+                    while col < TERM_COLS do
+                        local gx: i32 = pad_x + ((col as i32) * 8)
+                        if gx + 8 > cx + cw then
+                            break
+                        end
+                        local idx: u32 = (row * TERM_COLS) + col
+                        local ch_b: u8 = ctx.term_cells[idx]
+                        local attr: u8 = ctx.term_attr[idx]
+                        local fg: u32 = 0xFFE5EAF2
+                        if attr == 1 then
+                            fg = 0xFF34D399
+                        elseif attr == 2 then
+                            fg = 0xFF38BDF8
+                        elseif attr == 3 then
+                            fg = 0xFFFACC15
+                        elseif attr == 4 then
+                            fg = 0xFFF87171
+                        end
+                        local is_cur: u32 = 0
+                        if row == ctx.term_row then
+                            if col == ctx.term_col then
+                                is_cur = 1
+                            end
+                        end
+                        if is_cur ~= 0 then
+                            blit.fill_rect(&ctx.surf, gx, ry, 8, 16, 0xFF38BDF8)
+                            if ch_b > 32 then
+                                _draw_glyph_8x16(ctx, gx, ry, ch_b, 0xFF0F172A, 0)
+                            end
+                        else
+                            if ch_b > 32 then
+                                _draw_glyph_8x16(ctx, gx, ry, ch_b, fg, 0)
+                            end
+                        end
+                        col = col + 1
+                    end
+                end
+            end
+            row = row + 1
+        end
+    end
+
+    // ---- Built-In Files, System Info & Clock Windows ----
+    function _paint_files_content(ctx: *DeskCtx, w: *DeskWin)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + TITLE_H
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - TITLE_H - 1
+        local bg: u32 = _resolve_color(ctx.theme, THEME_COL_CARD_BG)
+        local side_bg: u32 = _resolve_color(ctx.theme, THEME_COL_WINDOW_BG)
+        local fg: u32 = _resolve_color(ctx.theme, THEME_COL_LABEL)
+        local sec: u32 = _resolve_color(ctx.theme, THEME_COL_SECONDARY)
+        local acc: u32 = _resolve_color(ctx.theme, THEME_COL_ACCENT)
+        local line: u32 = _resolve_color(ctx.theme, THEME_COL_HAIRLINE)
+
+        blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
+        blit.fill_rect(&ctx.surf, cx, cy, 116, ch, side_bg)
+        blit.fill_rect(&ctx.surf, cx + 116, cy, 1, ch, line)
+
+        // Sidebar favorites
+        _draw_cstr(ctx, cx + 12, cy + 12, "Favorites", sec, 0)
+        blit.fill_round_rect_aa(&ctx.surf, cx + 8, cy + 34, _pack_wh(100, 22), 5, acc)
+        _draw_cstr(ctx, cx + 16, cy + 37, "Home", 0xFFFFFFFF, 1)
+        _draw_cstr(ctx, cx + 16, cy + 62, "Apps", fg, 0)
+        _draw_cstr(ctx, cx + 16, cy + 86, "System", fg, 0)
+
+        // File list rows
+        local fx: i32 = cx + 132
+        _draw_cstr(ctx, fx, cy + 12, "Name                  Kind", sec, 0)
+        blit.fill_rect(&ctx.surf, fx - 8, cy + 32, cw - 130, 1, line)
+        blit.fill_round_rect_aa(&ctx.surf, fx, cy + 44, _pack_wh(14, 12), 3, 0xFF3B82F6)
+        _draw_cstr(ctx, fx + 22, cy + 42, "apps/              Folder", fg, 0)
+        blit.fill_round_rect_aa(&ctx.surf, fx, cy + 70, _pack_wh(14, 12), 3, 0xFF10B981)
+        _draw_cstr(ctx, fx + 22, cy + 68, "startup.lua        Script", fg, 0)
+        blit.fill_round_rect_aa(&ctx.surf, fx, cy + 96, _pack_wh(14, 12), 3, 0xFF8B5CF6)
+        _draw_cstr(ctx, fx + 22, cy + 94, "apps/hello.gex     App", fg, 0)
+        blit.fill_round_rect_aa(&ctx.surf, fx, cy + 122, _pack_wh(14, 12), 3, 0xFF8B5CF6)
+        _draw_cstr(ctx, fx + 22, cy + 120, "apps/info.gex      App", fg, 0)
+    end
+
+    function _paint_info_content(ctx: *DeskCtx, w: *DeskWin)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + TITLE_H
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - TITLE_H - 1
+        local bg: u32 = _resolve_color(ctx.theme, THEME_COL_WINDOW_BG)
+        local card: u32 = _resolve_color(ctx.theme, THEME_COL_CARD_BG)
+        local fg: u32 = _resolve_color(ctx.theme, THEME_COL_LABEL)
+        local sec: u32 = _resolve_color(ctx.theme, THEME_COL_SECONDARY)
+        local acc: u32 = _resolve_color(ctx.theme, THEME_COL_ACCENT)
+
+        blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
+        // Groudon emblem + title
+        blit.fill_disc_aa(&ctx.surf, cx + 44, cy + 42, 22, 0xFFE11D48)
+        blit.fill_disc_aa(&ctx.surf, cx + 44, cy + 42, 10, 0xFFFFD1DC)
+        _draw_cstr(ctx, cx + 80, cy + 24, "Groudon OS 0.1", fg, 1)
+        _draw_cstr(ctx, cx + 80, cy + 44, "Catalina Desktop", sec, 0)
+
+        // Info card
+        blit.fill_round_rect_aa(&ctx.surf, cx + 16, cy + 78, _pack_wh(cw - 32, ch - 94), 8, card)
+        _draw_cstr(ctx, cx + 28, cy + 90, "Display :", sec, 0)
+        local nx: i32 = _draw_u32_at(ctx, cx + 108, cy + 90, ctx.scr_w as u32, fg, 1)
+        _draw_glyph_8x16(ctx, nx, cy + 90, 120, sec, 0)
+        _draw_u32_at(ctx, nx + 8, cy + 90, ctx.scr_h as u32, fg, 1)
+
+        _draw_cstr(ctx, cx + 28, cy + 114, "Memory  :", sec, 0)
+        _draw_cstr(ctx, cx + 108, cy + 114, "3.2 MiB Desktop", fg, 0)
+
+        _draw_cstr(ctx, cx + 28, cy + 138, "Kernel  :", sec, 0)
+        _draw_cstr(ctx, cx + 108, cy + 138, "W^X 4-CPU SMP", acc, 1)
+
+        _draw_cstr(ctx, cx + 28, cy + 162, "Theme   :", sec, 0)
+        if ctx.theme == THEME_DARK then
+            _draw_cstr(ctx, cx + 108, cy + 162, "Dark Catalina", fg, 0)
+        else
+            _draw_cstr(ctx, cx + 108, cy + 162, "Light Catalina", fg, 0)
+        end
+    end
+
+    function _paint_clock_content(ctx: *DeskCtx, w: *DeskWin)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + TITLE_H
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - TITLE_H - 1
+        local bg: u32 = _resolve_color(ctx.theme, THEME_COL_WINDOW_BG)
+        local fg: u32 = _resolve_color(ctx.theme, THEME_COL_LABEL)
+        local acc: u32 = _resolve_color(ctx.theme, THEME_COL_ACCENT)
+
+        blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
+        local mid_x: i32 = cx + (cw >> 1)
+        local mid_y: i32 = cy + (ch >> 1) - 12
+        blit.fill_disc_aa(&ctx.surf, mid_x, mid_y, 52, 0xFF2B2F3A)
+        blit.fill_disc_aa(&ctx.surf, mid_x, mid_y, 48, 0xFFF8FAFC)
+        // 12 / 3 / 6 / 9 ticks
+        blit.fill_rect(&ctx.surf, mid_x - 1, mid_y - 44, 2, 7, 0xFF1E293B)
+        blit.fill_rect(&ctx.surf, mid_x - 1, mid_y + 37, 2, 7, 0xFF1E293B)
+        blit.fill_rect(&ctx.surf, mid_x - 44, mid_y - 1, 7, 2, 0xFF1E293B)
+        blit.fill_rect(&ctx.surf, mid_x + 37, mid_y - 1, 7, 2, 0xFF1E293B)
+        // Hands (static hour/minute + quadrant second sweep from uptime_sec)
+        blit.fill_rect(&ctx.surf, mid_x - 1, mid_y - 28, 3, 28, 0xFF1E293B)
+        local q: u32 = _udiv32(ctx.uptime_sec, 15) & 3
+        if q == 0 then
+            blit.fill_rect(&ctx.surf, mid_x, mid_y - 36, 2, 36, 0xFFEF4444)
+        elseif q == 1 then
+            blit.fill_rect(&ctx.surf, mid_x, mid_y - 1, 36, 2, 0xFFEF4444)
+        elseif q == 2 then
+            blit.fill_rect(&ctx.surf, mid_x, mid_y, 2, 36, 0xFFEF4444)
+        else
+            blit.fill_rect(&ctx.surf, mid_x - 36, mid_y - 1, 36, 2, 0xFFEF4444)
+        end
+        blit.fill_disc_aa(&ctx.surf, mid_x, mid_y, 4, acc)
+
+        _draw_cstr(ctx, mid_x - 48, cy + ch - 26, "Uptime ", fg, 0)
+        local nx: i32 = _draw_u32_at(ctx, mid_x + 8, cy + ch - 26, ctx.uptime_sec, acc, 1)
+        _draw_glyph_8x16(ctx, nx, cy + ch - 26, 115, fg, 0)
+    end
+
+    // ---- Retained Draw-List & Shared-VMO Pixel Client Renderer ----
+    function _eval_draw_list(ctx: *DeskCtx, w: *DeskWin, win_idx: u32)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + TITLE_H
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - TITLE_H - 1
+        local bg: u32 = _resolve_color(ctx.theme, THEME_COL_WINDOW_BG)
+        blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
+
+        local buf: *u8 = _draw_buf_ptr(ctx, win_idx)
+        local total: u32 = w.draw_len
+        if total > DRAW_BUF_SIZE then
+            total = DRAW_BUF_SIZE
+        end
+        local pos: u32 = 0
+        while pos + 4 <= total do
+            local op: u8 = buf[pos + 0]
+            local rec_len: u32 = (buf[pos + 2] as u32) | ((buf[pos + 3] as u32) << 8)
+            if rec_len < 4 then
+                break
+            end
+            if pos + rec_len > total then
+                break
+            end
+            local p: u64 = (buf as u64) + (pos as u64)
+            if op == DRAW_OP_FILL then
+                if rec_len >= 16 then
+                    local rx: i32 = ((p + 4) as *i16)[0] as i32
+                    local ry: i32 = ((p + 6) as *i16)[0] as i32
+                    local rw: i32 = ((p + 8) as *u16)[0] as i32
+                    local rh: i32 = ((p + 10) as *u16)[0] as i32
+                    local col: u32 = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
+                    blit.fill_rect(&ctx.surf, cx + rx, cy + ry, rw, rh, col)
+                end
+            elseif op == DRAW_OP_ROUND_RECT then
+                if rec_len >= 20 then
+                    local rx: i32 = ((p + 4) as *i16)[0] as i32
+                    local ry: i32 = ((p + 6) as *i16)[0] as i32
+                    local rw: i32 = ((p + 8) as *u16)[0] as i32
+                    local rh: i32 = ((p + 10) as *u16)[0] as i32
+                    local rad: u32 = ((p + 12) as *u16)[0] as u32
+                    local col: u32 = _resolve_color(ctx.theme, ((p + 16) as *u32)[0])
+                    blit.fill_round_rect_aa(&ctx.surf, cx + rx, cy + ry, _pack_wh(rw, rh), rad, col)
+                end
+            elseif op == DRAW_OP_TEXT then
+                if rec_len >= 16 then
+                    local rx: i32 = ((p + 4) as *i16)[0] as i32
+                    local ry: i32 = ((p + 6) as *i16)[0] as i32
+                    local col: u32 = _resolve_color(ctx.theme, ((p + 8) as *u32)[0])
+                    local tlen: u32 = ((p + 12) as *u16)[0] as u32
+                    local bold: u32 = (buf[pos + 1] as u32) & 1
+                    if 16 + tlen <= rec_len then
+                        _draw_text(ctx, cx + rx, cy + ry, (p + 16) as *const u8, tlen | (bold << 24), col)
+                    end
+                end
+            elseif op == DRAW_OP_LINE_H then
+                if rec_len >= 16 then
+                    local rx: i32 = ((p + 4) as *i16)[0] as i32
+                    local ry: i32 = ((p + 6) as *i16)[0] as i32
+                    local rw: i32 = ((p + 8) as *u16)[0] as i32
+                    local col: u32 = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
+                    blit.fill_rect(&ctx.surf, cx + rx, cy + ry, rw, 1, col)
+                end
+            elseif op == DRAW_OP_GRAD_V then
+                if rec_len >= 20 then
+                    local rx: i32 = ((p + 4) as *i16)[0] as i32
+                    local ry: i32 = ((p + 6) as *i16)[0] as i32
+                    local rw: i32 = ((p + 8) as *u16)[0] as i32
+                    local rh: i32 = ((p + 10) as *u16)[0] as i32
+                    local ctop: u32 = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
+                    local cbot: u32 = _resolve_color(ctx.theme, ((p + 16) as *u32)[0])
+                    blit.vgrad_rect(&ctx.surf, cx + rx, cy + ry, _pack_wh(rw, rh), ctop, cbot)
+                end
+            elseif op == DRAW_OP_CIRCLE then
+                if rec_len >= 16 then
+                    local rx: i32 = ((p + 4) as *i16)[0] as i32
+                    local ry: i32 = ((p + 6) as *i16)[0] as i32
+                    local rad: u32 = ((p + 8) as *u16)[0] as u32
+                    local col: u32 = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
+                    blit.fill_disc_aa(&ctx.surf, cx + rx, cy + ry, rad, col)
+                end
+            end
+            pos = pos + rec_len
+        end
+    end
+
+    function _blit_client_pixels(ctx: *DeskCtx, w: *DeskWin)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + TITLE_H
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - TITLE_H - 1
+        local bg: u32 = _resolve_color(ctx.theme, THEME_COL_WINDOW_BG)
+        blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
+        if w.pix_va == 0 then
+            return
+        end
+        local bw: i32 = w.pix_w as i32
+        local bh: i32 = w.pix_h as i32
+        if bw > cw then
+            bw = cw
+        end
+        if bh > ch then
+            bh = ch
+        end
+        local sx0: i32 = cx
+        local sy0: i32 = cy
+        local sx1: i32 = cx + bw
+        local sy1: i32 = cy + bh
+        if sx0 < ctx.surf.clip_x0 then
+            sx0 = ctx.surf.clip_x0
+        end
+        if sy0 < ctx.surf.clip_y0 then
+            sy0 = ctx.surf.clip_y0
+        end
+        if sx1 > ctx.surf.clip_x1 then
+            sx1 = ctx.surf.clip_x1
+        end
+        if sy1 > ctx.surf.clip_y1 then
+            sy1 = ctx.surf.clip_y1
+        end
+        if sx1 <= sx0 then
+            return
+        end
+        if sy1 <= sy0 then
+            return
+        end
+        local src_base: u64 = w.pix_va + ((w.pix_active_slot as u64) * w.pix_slot_off)
+        local src_stride: u64 = w.pix_stride as u64
+        local dst_stride: i32 = ctx.surf.stride_px as i32
+        local y: i32 = sy0
+        while y < sy1 do
+            local ly: i32 = y - cy
+            local srow: *u32 = (src_base + ((ly as u64) * src_stride)) as *u32
+            local drow: i32 = y * dst_stride
+            local x: i32 = sx0
+            while x < sx1 do
+                local lx: i32 = x - cx
+                ctx.fb_va[drow + x] = 0xFF000000 | (srow[lx] & 0x00FFFFFF)
+                x = x + 1
+            end
+            y = y + 1
+        end
+    end
+
+    // ---- Catalina Window Chrome + Content Painter ----
+    function _paint_window(ctx: *DeskCtx, win_idx: u32, rx0: i32, ry0: i32, rx1: i32, ry1: i32)
+        local w: *DeskWin = _win_ptr(ctx, win_idx)
+        if w.in_use == 0 then
+            return
+        end
+        if (w.flags & WIN_F_VISIBLE) == 0 then
+            return
+        end
+        if (w.flags & WIN_F_MINIMIZED) ~= 0 then
+            return
+        end
+
+        // Bounding box reject against clip rect (including drop shadow!)
+        if w.x + w.w + SHADOW_PAD <= rx0 then
+            return
+        end
+        if w.y + w.h + SHADOW_PAD <= ry0 then
+            return
+        end
+        if w.x - SHADOW_PAD >= rx1 then
+            return
+        end
+        if w.y - 4 >= ry1 then
+            return
+        end
+
+        local is_focus: u32 = 0
+        if (win_idx as i32) == ctx.focused_win then
+            is_focus = 1
+        end
+
+        blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
+
+        // 1. Soft feathered drop shadow (3 concentric alpha rects — zero shadow texture RAM!)
+        if is_focus ~= 0 then
+            blit.blend_straight_rect(&ctx.surf, w.x - 6, w.y + 4, w.w + 12, w.h + 8, 0x16000000)
+            blit.blend_straight_rect(&ctx.surf, w.x - 3, w.y + 3, w.w + 6, w.h + 5, 0x24000000)
+            blit.blend_straight_rect(&ctx.surf, w.x - 1, w.y + 2, w.w + 2, w.h + 2, 0x30000000)
+        else
+            blit.blend_straight_rect(&ctx.surf, w.x - 3, w.y + 3, w.w + 6, w.h + 5, 0x14000000)
+            blit.blend_straight_rect(&ctx.surf, w.x - 1, w.y + 1, w.w + 2, w.h + 2, 0x1E000000)
+        end
+
+        // 2. Rounded outer frame + 1px border
+        local border_col: u32 = 0xFFB8BDC4
+        local tb_top: u32 = 0xFFEFEFEF
+        local tb_bot: u32 = 0xFFD6D6D6
+        local tb_line: u32 = 0xFFB5B9C0
+        local title_col: u32 = 0xFF3C3C40
+        if ctx.theme == THEME_DARK then
+            border_col = 0xFF141518
+            if is_focus ~= 0 then
+                tb_top = 0xFF3E3F44
+                tb_bot = 0xFF313236
+                tb_line = 0xFF1D1E22
+                title_col = 0xFFE8E8EE
+            else
+                tb_top = 0xFF2D2E32
+                tb_bot = 0xFF2A2B2F
+                tb_line = 0xFF1D1E22
+                title_col = 0xFF888A92
+            end
+        else
+            if is_focus == 0 then
+                tb_top = 0xFFF5F5F6
+                tb_bot = 0xFFEFEFF0
+                tb_line = 0xFFD2D4D8
+                title_col = 0xFF9A9CA2
+            end
+        end
+
+        blit.fill_round_rect_aa(&ctx.surf, w.x, w.y, _pack_wh(w.w, w.h), WIN_RADIUS, border_col)
+        blit.fill_round_rect_aa(&ctx.surf, w.x + 1, w.y + 1, _pack_wh(w.w - 2, w.h - 2), WIN_RADIUS - 1, tb_top)
+
+        // 3. Catalina 24px gradient titlebar
+        blit.vgrad_rect(&ctx.surf, w.x + 3, w.y + 1, _pack_wh(w.w - 6, TITLE_H - 2), tb_top, tb_bot)
+        blit.fill_rect(&ctx.surf, w.x + 1, w.y + TITLE_H - 1, w.w - 2, 1, tb_line)
+
+        // 4. Authentic macOS Catalina Traffic Lights (12px anti-aliased discs + 1px border rings!)
+        local ty: i32 = w.y + 12
+        if is_focus ~= 0 then
+            blit.fill_disc_aa(&ctx.surf, w.x + 14, ty, 6, 0xFFE0443E)
+            blit.fill_disc_aa(&ctx.surf, w.x + 14, ty, 5, 0xFFFF5F57)
+            blit.fill_disc_aa(&ctx.surf, w.x + 34, ty, 6, 0xFFDEA123)
+            blit.fill_disc_aa(&ctx.surf, w.x + 34, ty, 5, 0xFFFEBC2E)
+            blit.fill_disc_aa(&ctx.surf, w.x + 54, ty, 6, 0xFF1AAB29)
+            blit.fill_disc_aa(&ctx.surf, w.x + 54, ty, 5, 0xFF28C840)
+        else
+            local un_ring: u32 = 0xFFB8B8BC
+            local un_fill: u32 = 0xFFD2D2D4
+            if ctx.theme == THEME_DARK then
+                un_ring = 0xFF3E3F44
+                un_fill = 0xFF525358
+            end
+            blit.fill_disc_aa(&ctx.surf, w.x + 14, ty, 6, un_ring)
+            blit.fill_disc_aa(&ctx.surf, w.x + 14, ty, 5, un_fill)
+            blit.fill_disc_aa(&ctx.surf, w.x + 34, ty, 6, un_ring)
+            blit.fill_disc_aa(&ctx.surf, w.x + 34, ty, 5, un_fill)
+            blit.fill_disc_aa(&ctx.surf, w.x + 54, ty, 6, un_ring)
+            blit.fill_disc_aa(&ctx.surf, w.x + 54, ty, 5, un_fill)
+        end
+
+        // 5. Centered window title
+        local tw: i32 = (w.title_len as i32) * 8
+        local tx: i32 = w.x + ((w.w - tw) >> 1)
+        if tx < w.x + 70 then
+            tx = w.x + 70
+        end
+        _draw_text(ctx, tx, w.y + 4, &w.title[0], w.title_len | (is_focus << 24), title_col)
+
+        // 6. Content area (strictly clipped to intersection of window body and damage rect!)
+        local bx0: i32 = w.x + 1
+        local by0: i32 = w.y + TITLE_H
+        local bx1: i32 = w.x + w.w - 1
+        local by1: i32 = w.y + w.h - 1
+        if bx0 < rx0 then
+            bx0 = rx0
+        end
+        if by0 < ry0 then
+            by0 = ry0
+        end
+        if bx1 > rx1 then
+            bx1 = rx1
+        end
+        if by1 > ry1 then
+            by1 = ry1
+        end
+        if bx1 > bx0 then
+            if by1 > by0 then
+                blit.blit_set_clip(&ctx.surf, bx0, by0, bx1, by1)
+                if w.app_kind == APP_TERMINAL then
+                    _paint_terminal_content(ctx, w)
+                elseif w.app_kind == APP_FILES then
+                    _paint_files_content(ctx, w)
+                elseif w.app_kind == APP_INFO then
+                    _paint_info_content(ctx, w)
+                elseif w.app_kind == APP_CLOCK then
+                    _paint_clock_content(ctx, w)
+                else
+                    if w.pix_va ~= 0 then
+                        _blit_client_pixels(ctx, w)
+                    else
+                        _eval_draw_list(ctx, w, win_idx)
+                    end
+                end
+            end
+        end
+    end
+
+    // ---- Fast Save-Under Software Arrow Cursor (12x19) ----
+    function _cursor_restore(ctx: *DeskCtx)
+        if ctx.ptr_saved == 0 then
+            return
+        end
+        ctx.ptr_saved = 0
+        local cx: i32 = ctx.ptr_old_x
+        local cy: i32 = ctx.ptr_old_y
+        local stride: i32 = ctx.surf.stride_px as i32
+        local row: i32 = 0
+        while row < 19 do
+            local py: i32 = cy + row
+            if py >= 0 then
+                if py < ctx.scr_h then
+                    local row_off: i32 = py * stride
+                    local col: i32 = 0
+                    while col < 12 do
+                        local px: i32 = cx + col
+                        if px >= 0 then
+                            if px < ctx.scr_w then
+                                ctx.fb_va[row_off + px] = ctx.ptr_save[(row * 12) + col]
+                            end
+                        end
+                        col = col + 1
+                    end
+                end
+            end
+            row = row + 1
+        end
+        desk_add_damage(ctx, cx, cy, 12, 19)
+    end
+
+    function _cursor_paint(ctx: *DeskCtx)
+        if ctx.ptr_vis == 0 then
+            return
+        end
+        local cx: i32 = ctx.ptr_x
+        local cy: i32 = ctx.ptr_y
+        ctx.ptr_old_x = cx
+        ctx.ptr_old_y = cy
+        ctx.ptr_saved = 1
+        local stride: i32 = ctx.surf.stride_px as i32
+        local row: i32 = 0
+        while row < 19 do
+            local py: i32 = cy + row
+            if py >= 0 then
+                if py < ctx.scr_h then
+                    local row_off: i32 = py * stride
+                    local col: i32 = 0
+                    while col < 12 do
+                        local px: i32 = cx + col
+                        if px >= 0 then
+                            if px < ctx.scr_w then
+                                local si: i32 = (row * 12) + col
+                                ctx.ptr_save[si] = ctx.fb_va[row_off + px]
+                                local sp: u8 = ctx.cursor_sprite[si]
+                                if sp == 1 then
+                                    ctx.fb_va[row_off + px] = 0xFFFFFFFF
+                                elseif sp == 2 then
+                                    ctx.fb_va[row_off + px] = 0xFF000000
+                                end
+                            end
+                        end
+                        col = col + 1
+                    end
+                end
+            end
+            row = row + 1
+        end
+        desk_add_damage(ctx, cx, cy, 12, 19)
+    end
+
+    // ---- Z-Order & Window Management ----
+    function _z_remove(ctx: *DeskCtx, win_idx: u32)
+        local i: u32 = 0
+        while i < ctx.z_count do
+            if ctx.z_order[i] == win_idx then
+                local j: u32 = i
+                while j + 1 < ctx.z_count do
+                    ctx.z_order[j] = ctx.z_order[j + 1]
+                    j = j + 1
+                end
+                ctx.z_count = ctx.z_count - 1
+                return
+            end
+            i = i + 1
+        end
+    end
+
+    function _focus_top_visible(ctx: *DeskCtx)
+        local prev: i32 = ctx.focused_win
+        ctx.focused_win = -1
+        local i: i32 = (ctx.z_count as i32) - 1
+        while i >= 0 do
+            local wi: u32 = ctx.z_order[i as u32]
+            local w: *DeskWin = _win_ptr(ctx, wi)
+            if w.in_use ~= 0 then
+                if (w.flags & WIN_F_VISIBLE) ~= 0 then
+                    if (w.flags & WIN_F_MINIMIZED) == 0 then
+                        ctx.focused_win = wi as i32
+                        break
+                    end
+                end
+            end
+            i = i - 1
+        end
+        if ctx.focused_win ~= prev then
+            if prev >= 0 then
+                _damage_win(ctx, _win_ptr(ctx, prev as u32))
+            end
+            if ctx.focused_win >= 0 then
+                _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
+            end
+            desk_add_damage(ctx, 0, 0, ctx.scr_w, MENUBAR_H)
+        end
+    end
+
+    function desk_raise_focus(ctx: *DeskCtx, win_idx: u32)
+        local w: *DeskWin = _win_ptr(ctx, win_idx)
+        if w.in_use == 0 then
+            return
+        end
+        local prev: i32 = ctx.focused_win
+        w.flags = (w.flags | WIN_F_VISIBLE) & (~WIN_F_MINIMIZED)
+        _z_remove(ctx, win_idx)
+        if ctx.z_count < MAX_WINS then
+            ctx.z_order[ctx.z_count] = win_idx
+            ctx.z_count = ctx.z_count + 1
+        end
+        ctx.focused_win = win_idx as i32
+        if prev >= 0 then
+            if prev ~= (win_idx as i32) then
+                _damage_win(ctx, _win_ptr(ctx, prev as u32))
+            end
+        end
+        _damage_win(ctx, w)
+        desk_add_damage(ctx, 0, 0, ctx.scr_w, MENUBAR_H)
+        desk_add_damage(ctx, (ctx.scr_w - DOCK_W) >> 1, ctx.scr_h - DOCK_H, DOCK_W, DOCK_H)
+    end
+
+    function desk_create_window(ctx: *DeskCtx, app_kind: u32, xy: u64, wh: u64, flags: u32, title: *const u8): i32
+        local x: i32 = (xy >> 32) as u32 as i32
+        local y: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local w_px: i32 = (wh >> 32) as u32 as i32
+        local h_px: i32 = (wh & 0xFFFFFFFF) as u32 as i32
+        local idx: u32 = 0
+        while idx < MAX_WINS do
+            local w: *DeskWin = _win_ptr(ctx, idx)
+            if w.in_use == 0 then
+                w.in_use = 1
+                w.flags = flags | WIN_F_VISIBLE
+                w.app_kind = app_kind
+                w.id = idx + 1
+                w.x = x
+                w.y = y
+                w.w = w_px
+                w.h = h_px
+                w.saved_x = x
+                w.saved_y = y
+                w.saved_w = w_px
+                w.saved_h = h_px
+                w.min_w = 240
+                w.min_h = 160
+                w.client_slot = 0
+                w.pix_va = 0
+                w.pix_w = 0
+                w.pix_h = 0
+                w.pix_stride = 0
+                w.pix_active_slot = 0
+                w.pix_slot_off = 0
+                w.draw_len = 0
+                w.content_dirty = 1
+                _set_win_title(w, title)
+                desk_raise_focus(ctx, idx)
+                return idx as i32
+            end
+            idx = idx + 1
+        end
+        return -1
+    end
+
+    function desk_close_window(ctx: *DeskCtx, win_idx: u32)
+        local w: *DeskWin = _win_ptr(ctx, win_idx)
+        if w.in_use == 0 then
+            return
+        end
+        _damage_win(ctx, w)
+        if (w.flags & WIN_F_BUILTIN_TERM) ~= 0 then
+            // Red on Terminal hides it without killing the shell!
+            w.flags = w.flags | WIN_F_MINIMIZED
+            _focus_top_visible(ctx)
+            return
+        end
+        w.in_use = 0
+        w.flags = 0
+        w.pix_va = 0
+        w.draw_len = 0
+        _z_remove(ctx, win_idx)
+        _focus_top_visible(ctx)
+        desk_add_damage(ctx, (ctx.scr_w - DOCK_W) >> 1, ctx.scr_h - DOCK_H, DOCK_W, DOCK_H)
+    end
+
+    function desk_toggle_theme(ctx: *DeskCtx)
+        if ctx.theme == THEME_LIGHT then
+            ctx.theme = THEME_DARK
+            _log_reset(ctx)
+            _log_cstr(ctx, "[screen] appearance: dark\n")
+        else
+            ctx.theme = THEME_LIGHT
+            _log_reset(ctx)
+            _log_cstr(ctx, "[screen] appearance: light\n")
+        end
+        _build_wallpaper_luts(ctx)
+        ctx.full_dirty = 1
+        ctx.scene_dirty = 1
+    end
+
+    // ---- Built-In Terminal Feed (ANSI/VT subset matching existing shell output!) ----
+    function _term_scroll(ctx: *DeskCtx)
+        local i: u32 = 0
+        while i < (TERM_CELLS - TERM_COLS) do
+            ctx.term_cells[i] = ctx.term_cells[i + TERM_COLS]
+            ctx.term_attr[i] = ctx.term_attr[i + TERM_COLS]
+            i = i + 1
+        end
+        local j: u32 = TERM_CELLS - TERM_COLS
+        while j < TERM_CELLS do
+            ctx.term_cells[j] = 32
+            ctx.term_attr[j] = 0
+            j = j + 1
+        end
+        local r: u32 = 0
+        while r < TERM_ROWS do
+            ctx.term_row_dirty[r] = 1
+            r = r + 1
+        end
+    end
+
+    function desk_term_clear(ctx: *DeskCtx)
+        local i: u32 = 0
+        while i < TERM_CELLS do
+            ctx.term_cells[i] = 32
+            ctx.term_attr[i] = 0
+            i = i + 1
+        end
+        ctx.term_col = 0
+        ctx.term_row = 0
+        local r: u32 = 0
+        while r < TERM_ROWS do
+            ctx.term_row_dirty[r] = 1
+            r = r + 1
+        end
+    end
+
+    function _term_put_byte(ctx: *DeskCtx, ch: u8)
+        if ctx.term_esc == 1 then
+            if ch == 91 then
+                ctx.term_esc = 2
+                ctx.term_csi_num = 0
+                ctx.term_csi_has = 0
+                return
+            end
+            ctx.term_esc = 0
+            return
+        elseif ctx.term_esc == 2 then
+            if ch >= 48 then
+                if ch <= 57 then
+                    ctx.term_csi_num = (ctx.term_csi_num * 10) + ((ch - 48) as u32)
+                    ctx.term_csi_has = 1
+                    return
+                end
+            end
+            if ch == 59 then
+                ctx.term_csi_num = 0
+                ctx.term_csi_has = 0
+                return
+            end
+            if ch == 109 then
+                // SGR color
+                local n: u32 = ctx.term_csi_num
+                if n == 0 then
+                    ctx.term_attr_cur = 0
+                elseif n == 32 then
+                    ctx.term_attr_cur = 1
+                elseif n == 36 then
+                    ctx.term_attr_cur = 2
+                elseif n == 33 then
+                    ctx.term_attr_cur = 3
+                elseif n == 31 then
+                    ctx.term_attr_cur = 4
+                end
+            elseif ch == 74 then
+                if ctx.term_csi_num == 2 then
+                    desk_term_clear(ctx)
+                end
+            elseif ch == 72 then
+                ctx.term_col = 0
+                ctx.term_row = 0
+            elseif ch == 75 then
+                local c: u32 = ctx.term_col
+                while c < TERM_COLS do
+                    local idx: u32 = (ctx.term_row * TERM_COLS) + c
+                    ctx.term_cells[idx] = 32
+                    ctx.term_attr[idx] = 0
+                    c = c + 1
+                end
+                ctx.term_row_dirty[ctx.term_row] = 1
+            end
+            ctx.term_esc = 0
+            return
+        end
+
+        if ch == 27 then
+            ctx.term_esc = 1
+            return
+        elseif ch == 13 then
+            ctx.term_row_dirty[ctx.term_row] = 1
+            ctx.term_col = 0
+            return
+        elseif ch == 10 then
+            ctx.term_row_dirty[ctx.term_row] = 1
+            ctx.term_col = 0
+            if ctx.term_row + 1 < TERM_ROWS then
+                ctx.term_row = ctx.term_row + 1
+            else
+                _term_scroll(ctx)
+            end
+            ctx.term_row_dirty[ctx.term_row] = 1
+            return
+        elseif ch == 8 then
+            if ctx.term_col > 0 then
+                ctx.term_col = ctx.term_col - 1
+                ctx.term_row_dirty[ctx.term_row] = 1
+            end
+            return
+        elseif ch == 9 then
+            local next_c: u32 = (ctx.term_col + 8) & (~7)
+            if next_c >= TERM_COLS then
+                next_c = TERM_COLS - 1
+            end
+            ctx.term_col = next_c
+            ctx.term_row_dirty[ctx.term_row] = 1
+            return
+        end
+
+        if ch >= 32 then
+            if ch <= 126 then
+                local idx: u32 = (ctx.term_row * TERM_COLS) + ctx.term_col
+                ctx.term_cells[idx] = ch
+                ctx.term_attr[idx] = ctx.term_attr_cur as u8
+                ctx.term_row_dirty[ctx.term_row] = 1
+                ctx.term_col = ctx.term_col + 1
+                if ctx.term_col >= TERM_COLS then
+                    ctx.term_col = 0
+                    if ctx.term_row + 1 < TERM_ROWS then
+                        ctx.term_row = ctx.term_row + 1
+                    else
+                        _term_scroll(ctx)
+                    end
+                    ctx.term_row_dirty[ctx.term_row] = 1
+                end
+            end
+        end
+    end
+
+    function desk_term_feed(ctx: *DeskCtx, buf: *u8, len: u32)
+        local i: u32 = 0
+        while i < len do
+            _term_put_byte(ctx, buf[i])
+            i = i + 1
+        end
+        // Damage ONLY the dirty rows of Window 0 (Terminal) if visible!
+        local w: *DeskWin = _win_ptr(ctx, 0)
+        if w.in_use ~= 0 then
+            if (w.flags & WIN_F_VISIBLE) ~= 0 then
+                if (w.flags & WIN_F_MINIMIZED) == 0 then
+                    local r: u32 = 0
+                    while r < TERM_ROWS do
+                        if ctx.term_row_dirty[r] ~= 0 then
+                            local r_start: u32 = r
+                            while r < TERM_ROWS do
+                                if ctx.term_row_dirty[r] == 0 then
+                                    break
+                                end
+                                ctx.term_row_dirty[r] = 0
+                                r = r + 1
+                            end
+                            local ry: i32 = w.y + TITLE_H + 2 + ((r_start as i32) * 16)
+                            local rh: i32 = ((r - r_start) as i32) * 16
+                            desk_add_damage(ctx, w.x + 1, ry, w.w - 2, rh)
+                        else
+                            r = r + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    // ---- Desktop Initialization ----
+    function desk_init(ctx: *DeskCtx, sw: i32, sh: i32)
+        ctx.scr_w = sw
+        ctx.scr_h = sh
+        ctx.theme = THEME_LIGHT
+        ctx.z_count = 0
+        ctx.focused_win = -1
+        ctx.dmg_cnt = 0
+        ctx.full_dirty = 1
+        ctx.scene_dirty = 1
+        ctx.ptr_x = sw >> 1
+        ctx.ptr_y = sh >> 1
+        ctx.ptr_old_x = sw >> 1
+        ctx.ptr_old_y = sh >> 1
+        ctx.ptr_vis = 0
+        ctx.ptr_saved = 0
+        ctx.ptr_btn = 0
+        ctx.drag_mode = DRAG_NONE
+        ctx.drag_win = -1
+        ctx.uptime_sec = 0
+        ctx.log_len = 0
+        ctx.launch_req = 0
+        ctx.frames_total = 0
+        ctx.pixels_total = 0
+        ctx.last_ev_win = -1
+        ctx.last_ev_kind = 0
+
+        blit.blit_surface_init(&ctx.surf, ctx.fb_va, sw as u32, sh as u32, sw as u32)
+
+        local i: u32 = 0
+        while i < MAX_WINS do
+            local w: *DeskWin = _win_ptr(ctx, i)
+            w.in_use = 0
+            w.flags = 0
+            w.pix_va = 0
+            w.draw_len = 0
+            i = i + 1
+        end
+
+        desk_term_clear(ctx)
+        _build_wallpaper_luts(ctx)
+
+        // Window 0: Built-in Catalina Terminal (centered nicely in 1024x768, focused at boot!)
+        local tw: i32 = 650
+        local th: i32 = 478
+        if sw < 700 then
+            tw = sw - 16
+        end
+        if sh < 560 then
+            th = sh - 88
+        end
+        local tx: i32 = (sw - tw) >> 1
+        local ty: i32 = MENUBAR_H + ((sh - MENUBAR_H - DOCK_H - th) >> 1)
+        if ty < MENUBAR_H + 8 then
+            ty = MENUBAR_H + 8
+        end
+        desk_create_window(ctx, APP_TERMINAL, _pack_xy(tx, ty), _pack_xy(tw, th), WIN_F_RESIZABLE | WIN_F_BUILTIN_TERM | WIN_F_CLOSABLE, "Terminal")
+        ctx.full_dirty = 1
+        ctx.scene_dirty = 1
+    end
+
+    // ---- Pointer Hit-Testing & Interactive Window Manager ----
+    function _open_or_focus_builtin(ctx: *DeskCtx, app_kind: u32, xy: u64, wh: u64, title: *const u8)
+        local i: u32 = 0
+        while i < MAX_WINS do
+            local w: *DeskWin = _win_ptr(ctx, i)
+            if w.in_use ~= 0 then
+                if w.app_kind == app_kind then
+                    desk_raise_focus(ctx, i)
+                    _log_reset(ctx)
+                    _log_cstr(ctx, "[screen] restored ")
+                    _log_bytes(ctx, &w.title[0], w.title_len)
+                    _log_byte(ctx, 10)
+                    return
+                end
+            end
+            i = i + 1
+        end
+        local wi: i32 = desk_create_window(ctx, app_kind, xy, wh, WIN_F_RESIZABLE | WIN_F_CLOSABLE, title)
+        if wi >= 0 then
+            _log_reset(ctx)
+            _log_cstr(ctx, "[screen] opened ")
+            _log_cstr(ctx, title)
+            _log_byte(ctx, 10)
+        end
+    end
+
+    function _hit_window(ctx: *DeskCtx, px: i32, py: i32): i32
+        local i: i32 = (ctx.z_count as i32) - 1
+        while i >= 0 do
+            local wi: u32 = ctx.z_order[i as u32]
+            local w: *DeskWin = _win_ptr(ctx, wi)
+            if w.in_use ~= 0 then
+                if (w.flags & WIN_F_VISIBLE) ~= 0 then
+                    if (w.flags & WIN_F_MINIMIZED) == 0 then
+                        if px >= w.x then
+                            if px < w.x + w.w then
+                                if py >= w.y then
+                                    if py < w.y + w.h then
+                                        return wi as i32
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            i = i - 1
+        end
+        return -1
+    end
+
+    // Returns 1 if scene/cursor needs present
+    function desk_on_pointer_move(ctx: *DeskCtx, nx: i32, ny: i32): u32
+        local px: i32 = nx
+        local py: i32 = ny
+        if px < 0 then
+            px = 0
+        end
+        if py < 0 then
+            py = 0
+        end
+        if px >= ctx.scr_w then
+            px = ctx.scr_w - 1
+        end
+        if py >= ctx.scr_h then
+            py = ctx.scr_h - 1
+        end
+
+        ctx.ptr_vis = 1
+        if px == ctx.ptr_x then
+            if py == ctx.ptr_y then
+                if ctx.ptr_saved ~= 0 then
+                    return 0
+                end
+            end
+        end
+        ctx.ptr_x = px
+        ctx.ptr_y = py
+
+        if ctx.drag_mode == DRAG_MOVE then
+            if ctx.drag_win >= 0 then
+                local w: *DeskWin = _win_ptr(ctx, ctx.drag_win as u32)
+                if w.in_use ~= 0 then
+                    _damage_win(ctx, w)
+                    local wx: i32 = px - ctx.drag_off_x
+                    local wy: i32 = py - ctx.drag_off_y
+                    if wy < MENUBAR_H then
+                        wy = MENUBAR_H
+                    end
+                    if wy > ctx.scr_h - DOCK_H - TITLE_H then
+                        wy = ctx.scr_h - DOCK_H - TITLE_H
+                    end
+                    if wx < 40 - w.w then
+                        wx = 40 - w.w
+                    end
+                    if wx > ctx.scr_w - 40 then
+                        wx = ctx.scr_w - 40
+                    end
+                    w.x = wx
+                    w.y = wy
+                    w.flags = w.flags & (~WIN_F_ZOOMED)
+                    _damage_win(ctx, w)
+                end
+            end
+        elseif ctx.drag_mode == DRAG_RESIZE then
+            if ctx.drag_win >= 0 then
+                local w: *DeskWin = _win_ptr(ctx, ctx.drag_win as u32)
+                if w.in_use ~= 0 then
+                    _damage_win(ctx, w)
+                    local nw: i32 = ctx.drag_start_w + (px - ctx.drag_off_x)
+                    local nh: i32 = ctx.drag_start_h + (py - ctx.drag_off_y)
+                    if nw < w.min_w then
+                        nw = w.min_w
+                    end
+                    if nh < w.min_h then
+                        nh = w.min_h
+                    end
+                    if w.x + nw > ctx.scr_w then
+                        nw = ctx.scr_w - w.x
+                    end
+                    if w.y + nh > ctx.scr_h - DOCK_H then
+                        nh = (ctx.scr_h - DOCK_H) - w.y
+                    end
+                    w.w = nw
+                    w.h = nh
+                    w.flags = w.flags & (~WIN_F_ZOOMED)
+                    _damage_win(ctx, w)
+                end
+            end
+        end
+        return 1
+    end
+
+    // Returns 1 if scene needs present; fills ctx.log_buf with plain-English event telemetry!
+    function desk_on_pointer_btn(ctx: *DeskCtx, btn: u32, down: u32): u32
+        _log_reset(ctx)
+        ctx.last_ev_win = -1
+        ctx.last_ev_kind = 0
+        if btn ~= 1 then
+            return 0
+        end
+        ctx.ptr_btn = down
+        local px: i32 = ctx.ptr_x
+        local py: i32 = ctx.ptr_y
+
+        if down == 0 then
+            if ctx.drag_mode == DRAG_MOVE then
+                if ctx.drag_win >= 0 then
+                    local w: *DeskWin = _win_ptr(ctx, ctx.drag_win as u32)
+                    _log_cstr(ctx, "[screen] moved ")
+                    _log_bytes(ctx, &w.title[0], w.title_len)
+                    _log_cstr(ctx, " to ")
+                    _log_u32(ctx, w.x as u32)
+                    _log_byte(ctx, 44)
+                    _log_u32(ctx, w.y as u32)
+                    _log_byte(ctx, 10)
+                end
+            elseif ctx.drag_mode == DRAG_RESIZE then
+                if ctx.drag_win >= 0 then
+                    local w: *DeskWin = _win_ptr(ctx, ctx.drag_win as u32)
+                    ctx.last_ev_win = ctx.drag_win
+                    ctx.last_ev_kind = 102
+                    _log_cstr(ctx, "[screen] resized ")
+                    _log_bytes(ctx, &w.title[0], w.title_len)
+                    _log_cstr(ctx, " to ")
+                    _log_u32(ctx, w.w as u32)
+                    _log_byte(ctx, 120)
+                    _log_u32(ctx, w.h as u32)
+                    _log_byte(ctx, 10)
+                end
+            end
+            ctx.drag_mode = DRAG_NONE
+            ctx.drag_win = -1
+            return 1
+        end
+
+        // 1. Menu bar click (top 24px): Appearance Light/Dark pill at [scr_w-148 .. scr_w-82)
+        if py < MENUBAR_H then
+            if px >= ctx.scr_w - 148 then
+                if px < ctx.scr_w - 82 then
+                    desk_toggle_theme(ctx)
+                    return 1
+                end
+            end
+            return 0
+        end
+
+        // 2. Bottom Dock click (y >= scr_h - 56)
+        local dx: i32 = (ctx.scr_w - DOCK_W) >> 1
+        if py >= ctx.scr_h - DOCK_H then
+            if px >= dx then
+                if px < dx + DOCK_W then
+                    local lx: i32 = px - (dx + 14)
+                    if lx >= 0 then
+                        if lx < 44 then
+                            _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(180, 100), _pack_xy(650, 478), "Terminal")
+                            return 1
+                        elseif lx >= 52 then
+                            if lx < 96 then
+                                _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(96, 68), _pack_xy(460, 290), "Files")
+                                return 1
+                            elseif lx >= 104 then
+                                if lx < 148 then
+                                    _open_or_focus_builtin(ctx, APP_INFO, _pack_xy(540, 74), _pack_xy(340, 224), "System Info")
+                                    return 1
+                                elseif lx >= 156 then
+                                    if lx < 200 then
+                                        _open_or_focus_builtin(ctx, APP_CLOCK, _pack_xy(640, 320), _pack_xy(240, 220), "Clock")
+                                        return 1
+                                    elseif lx >= 218 then
+                                        if lx < 268 then
+                                            desk_toggle_theme(ctx)
+                                            return 1
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        // 3. Window hit-test (top-most first)
+        local hi: i32 = _hit_window(ctx, px, py)
+        if hi < 0 then
+            return 0
+        end
+        local w: *DeskWin = _win_ptr(ctx, hi as u32)
+        local was_focused: i32 = ctx.focused_win
+        desk_raise_focus(ctx, hi as u32)
+        if was_focused ~= hi then
+            _log_cstr(ctx, "[screen] focus: ")
+            _log_bytes(ctx, &w.title[0], w.title_len)
+            _log_byte(ctx, 10)
+        end
+
+        // Titlebar interaction (traffic lights + drag)
+        if py < w.y + TITLE_H then
+            local lx: i32 = px - w.x
+            // Red close/hide button (center x+14, hit 6..22)
+            if lx >= 6 then
+                if lx <= 22 then
+                    if w.app_kind == APP_EXTERNAL then
+                        ctx.last_ev_win = hi
+                        ctx.last_ev_kind = 105
+                    end
+                    _log_reset(ctx)
+                    _log_cstr(ctx, "[screen] closed ")
+                    _log_bytes(ctx, &w.title[0], w.title_len)
+                    _log_byte(ctx, 10)
+                    desk_close_window(ctx, hi as u32)
+                    return 1
+                end
+            end
+            // Yellow minimize button (center x+34, hit 26..42)
+            if lx >= 26 then
+                if lx <= 42 then
+                    _damage_win(ctx, w)
+                    w.flags = w.flags | WIN_F_MINIMIZED
+                    _focus_top_visible(ctx)
+                    _log_reset(ctx)
+                    _log_cstr(ctx, "[screen] minimized ")
+                    _log_bytes(ctx, &w.title[0], w.title_len)
+                    _log_byte(ctx, 10)
+                    return 1
+                end
+            end
+            // Green zoom/restore button (center x+54, hit 46..62)
+            if lx >= 46 then
+                if lx <= 62 then
+                    _damage_win(ctx, w)
+                    if (w.flags & WIN_F_ZOOMED) ~= 0 then
+                        w.x = w.saved_x
+                        w.y = w.saved_y
+                        w.w = w.saved_w
+                        w.h = w.saved_h
+                        w.flags = w.flags & (~WIN_F_ZOOMED)
+                    else
+                        w.saved_x = w.x
+                        w.saved_y = w.y
+                        w.saved_w = w.w
+                        w.saved_h = w.h
+                        w.x = 8
+                        w.y = MENUBAR_H + 4
+                        w.w = ctx.scr_w - 16
+                        w.h = ctx.scr_h - MENUBAR_H - DOCK_H - 12
+                        w.flags = w.flags | WIN_F_ZOOMED
+                    end
+                    _damage_win(ctx, w)
+                    ctx.last_ev_win = hi
+                    ctx.last_ev_kind = 102
+                    _log_reset(ctx)
+                    _log_cstr(ctx, "[screen] zoomed ")
+                    _log_bytes(ctx, &w.title[0], w.title_len)
+                    _log_byte(ctx, 10)
+                    return 1
+                end
+            end
+            // Begin titlebar drag
+            ctx.drag_mode = DRAG_MOVE
+            ctx.drag_win = hi
+            ctx.drag_off_x = px - w.x
+            ctx.drag_off_y = py - w.y
+            return 1
+        end
+
+        // Bottom-right corner resize grip (16x16 zone)
+        if (w.flags & WIN_F_RESIZABLE) ~= 0 then
+            if px >= w.x + w.w - 16 then
+                if py >= w.y + w.h - 16 then
+                    ctx.drag_mode = DRAG_RESIZE
+                    ctx.drag_win = hi
+                    ctx.drag_off_x = px
+                    ctx.drag_off_y = py
+                    ctx.drag_start_w = w.w
+                    ctx.drag_start_h = w.h
+                    return 1
+                end
+            end
+        end
+
+        return 1
+    end
+
+    // Tick uptime clock (called once per second by screen.asm -> damages ONLY menu bar clock + Clock window!)
+    function desk_tick_sec(ctx: *DeskCtx, sec: u32)
+        if sec == ctx.uptime_sec then
+            return
+        end
+        ctx.uptime_sec = sec
+        desk_add_damage(ctx, ctx.scr_w - 72, 0, 72, MENUBAR_H)
+        local i: u32 = 0
+        while i < MAX_WINS do
+            local w: *DeskWin = _win_ptr(ctx, i)
+            if w.in_use ~= 0 then
+                if w.app_kind == APP_CLOCK then
+                    if (w.flags & WIN_F_VISIBLE) ~= 0 then
+                        if (w.flags & WIN_F_MINIMIZED) == 0 then
+                            desk_add_damage(ctx, w.x + 1, w.y + TITLE_H, w.w - 2, w.h - TITLE_H - 1)
+                        end
+                    end
+                end
+            end
+            i = i + 1
+        end
+    end
+
+    // ---- Master Damage-Only Compositor Pass ----
+    // Returns damage rect count for PresentReq (0 = full-screen, 1..16 = partial rects, 0xFFFF = nothing to present)
+    function desk_compose(ctx: *DeskCtx): u32
+        local cursor_moved: u32 = 0
+        if ctx.ptr_vis ~= 0 then
+            if ctx.ptr_saved == 0 then
+                cursor_moved = 1
+            elseif ctx.ptr_x ~= ctx.ptr_old_x then
+                cursor_moved = 1
+            elseif ctx.ptr_y ~= ctx.ptr_old_y then
+                cursor_moved = 1
+            end
+        end
+
+        if ctx.full_dirty == 0 then
+            if ctx.scene_dirty == 0 then
+                if cursor_moved == 0 then
+                    return 0xFFFF
+                end
+            end
+        end
+
+        // FAST PATH: ONLY cursor moved (no scene damage!) -> restore save-under + paint new sprite (~450 px total!)
+        if ctx.full_dirty == 0 then
+            if ctx.scene_dirty == 0 then
+                ctx.dmg_cnt = 0
+                _cursor_restore(ctx)
+                _cursor_paint(ctx)
+                ctx.frames_total = ctx.frames_total + 1
+                ctx.pixels_total = ctx.pixels_total + 456
+                ctx.scene_dirty = 0
+                return ctx.dmg_cnt
+            end
+        end
+
+        // Restore cursor before painting damaged scene regions so save-under never bakes into windows!
+        _cursor_restore(ctx)
+
+        local is_full: u32 = ctx.full_dirty
+        if is_full ~= 0 then
+            ctx.dmg_cnt = 1
+            ctx.dmg_rects[0] = 0
+            ctx.dmg_rects[1] = 0
+            ctx.dmg_rects[2] = ctx.scr_w as u32
+            ctx.dmg_rects[3] = ctx.scr_h as u32
+            ctx.full_dirty = 0
+        end
+
+        // Paint each damaged rect back-to-front: Wallpaper -> Windows (Z-order) -> Dock -> Menu Bar
+        local ri: u32 = 0
+        local px_sum: u64 = 0
+        while ri < ctx.dmg_cnt do
+            local base: u32 = ri * 4
+            local rx0: i32 = ctx.dmg_rects[base + 0] as i32
+            local ry0: i32 = ctx.dmg_rects[base + 1] as i32
+            local rw: i32 = ctx.dmg_rects[base + 2] as i32
+            local rh: i32 = ctx.dmg_rects[base + 3] as i32
+            local rx1: i32 = rx0 + rw
+            local ry1: i32 = ry0 + rh
+            px_sum = px_sum + ((rw as u64) * (rh as u64))
+
+            _paint_wallpaper_rect(ctx, rx0, ry0, rx1, ry1)
+
+            // Windows in Z-order (bottom to top)
+            local zi: u32 = 0
+            while zi < ctx.z_count do
+                _paint_window(ctx, ctx.z_order[zi], rx0, ry0, rx1, ry1)
+                zi = zi + 1
+            end
+
+            // Bottom Dock (only if damage intersects bottom 56px!)
+            if ry1 > ctx.scr_h - DOCK_H then
+                blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
+                _paint_dock(ctx)
+            end
+
+            // Top Menu Bar (only if damage intersects top 24px!)
+            if ry0 < MENUBAR_H then
+                blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
+                _paint_menubar(ctx)
+            end
+
+            ri = ri + 1
+        end
+
+        // Paint software pointer cursor on top of freshly composited scene
+        _cursor_paint(ctx)
+
+        ctx.scene_dirty = 0
+        ctx.frames_total = ctx.frames_total + 1
+        ctx.pixels_total = ctx.pixels_total + px_sum
+
+        if is_full ~= 0 then
+            ctx.dmg_cnt = 0
+            return 0
+        end
+        return ctx.dmg_cnt
+    end
+
+    // Returns 1 if Terminal (Window 0) currently has keyboard focus
+    function desk_term_is_focused(ctx: *DeskCtx): u32
+        if ctx.focused_win == 0 then
+            return 1
+        end
+        return 0
+    end
+
+    // External IPC helper: update retained draw-list on a window and mark damaged
+    function desk_set_draw_list(ctx: *DeskCtx, win_idx: u32, src: *u8, len: u32)
+        local w: *DeskWin = _win_ptr(ctx, win_idx)
+        if w.in_use == 0 then
+            return
+        end
+        local n: u32 = len
+        if n > DRAW_BUF_SIZE then
+            n = DRAW_BUF_SIZE
+        end
+        local dst: *u8 = _draw_buf_ptr(ctx, win_idx)
+        local i: u32 = 0
+        while i < n do
+            dst[i] = src[i]
+            i = i + 1
+        end
+        w.draw_len = n
+        w.pix_va = 0
+        desk_add_damage(ctx, w.x + 1, w.y + TITLE_H, w.w - 2, w.h - TITLE_H - 1)
+    end
+
+    // External IPC helper: attach shared-memory VMO pixel surface to a window (wh = (pw<<32)|ph)
+    function desk_set_pixels(ctx: *DeskCtx, win_idx: u32, va: u64, wh: u64, stride: u32, slot_off: u64)
+        local w: *DeskWin = _win_ptr(ctx, win_idx)
+        if w.in_use == 0 then
+            return
+        end
+        w.pix_va = va
+        w.pix_w = (wh >> 32) as u32
+        w.pix_h = (wh & 0xFFFFFFFF) as u32
+        w.pix_stride = stride
+        w.pix_slot_off = slot_off
+        w.pix_active_slot = 0
+        desk_add_damage(ctx, w.x + 1, w.y + TITLE_H, w.w - 2, w.h - TITLE_H - 1)
+    end
+
+    function desk_show_pixel_slot(ctx: *DeskCtx, win_idx: u32, slot: u32)
+        local w: *DeskWin = _win_ptr(ctx, win_idx)
+        if w.in_use == 0 then
+            return
+        end
+        w.pix_active_slot = slot
+        desk_add_damage(ctx, w.x + 1, w.y + TITLE_H, w.w - 2, w.h - TITLE_H - 1)
+    end
+
+end
