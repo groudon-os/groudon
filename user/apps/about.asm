@@ -60,23 +60,14 @@ region text, exec, align=16
             // 2. Build retained theme-aware draw list at msg_buf + 16 (zero pixel VMO!)
             pos = 0
 
-            // Header ruby gem emblem
+            // Header vector icon by canonical ID (auto-switches between WhiteSur & McMojave at any scale!)
             addr @a0, msg_buf
             a0 += wmsg.WinMsgHeader.SIZE
             a1 := pos
-            movi @a2, (42 << 16) | 40
-            a3 = 20
-            movi @a4, wmsg.DRAW_COL_RAW | 0xE11D48
-            invoke win.win_draw_circle
-            pos := r0
-
-            addr @a0, msg_buf
-            a0 += wmsg.WinMsgHeader.SIZE
-            a1 := pos
-            movi @a2, (42 << 16) | 40
-            a3 = 9
-            movi @a4, wmsg.DRAW_COL_RAW | 0xFFD1DC
-            invoke win.win_draw_circle
+            movi @a2, (20 << 16) | 18
+            a3 = 44
+            a4 = wmsg.ICON_ID_INFO
+            invoke win.win_draw_icon
             pos := r0
 
             // Title & subtitle (auto Light/Dark via THEME_COL_LABEL / THEME_COL_SECONDARY!)

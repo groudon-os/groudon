@@ -10,6 +10,7 @@
 //   - Damage-only compositing (up to 16 coalesced dirty rects) + fast save-under 12x19 arrow cursor
 //   - Dual rendering engine: built-in Terminal/Files/Info/Clock + retained draw-list + shared VMO pixel blit
 
+import "std/compress/deflate.asm" as deflate
 import "std/gfx/blit.asm" as blit
 import "std/gfx/png.asm" as png
 import "std/gfx/ttf.asm" as ttf
@@ -24,22 +25,41 @@ const TERM_CELLS: u32 = 2240
 const THEME_LIGHT: u32 = 0
 const THEME_DARK: u32 = 1
 
+const ICON_THEME_WHITESUR: u32 = 0
+const ICON_THEME_MCMOJAVE: u32 = 1
+
 const STYLE_SANS_UI: u32 = 0
 const STYLE_SANS_BOLD: u32 = 1
 const STYLE_SANS_SMALL: u32 = 2
 const STYLE_SERIF: u32 = 3
 const STYLE_MONO: u32 = 4
 
-const ICON_FINDER: u32 = 0
-const ICON_TERMINAL: u32 = 1
-const ICON_INFO: u32 = 2
-const ICON_CLOCK: u32 = 3
-const ICON_NOTES: u32 = 4
-const ICON_SETTINGS: u32 = 5
-const ICON_FOLDER: u32 = 6
-const ICON_TRASH: u32 = 7
-const NUM_ICONS: u32 = 8
-const ICON_SRC_DIM: u32 = 96
+// Canonical System Icon IDs (u32 — apps consume IDs, never paths or duplicated image copies!)
+const ICON_ID_TERMINAL: u32 = 1
+const ICON_ID_FILES: u32 = 2
+const ICON_ID_INFO: u32 = 3
+const ICON_ID_CLOCK: u32 = 4
+const ICON_ID_NOTES: u32 = 5
+const ICON_ID_SETTINGS: u32 = 6
+const ICON_ID_FOLDER: u32 = 7
+const ICON_ID_TRASH: u32 = 8
+const ICON_ID_APP: u32 = 10
+const ICON_ID_TEXT_FILE: u32 = 11
+const ICON_ID_SCRIPT: u32 = 12
+const ICON_ID_ICONS: u32 = 25
+
+// GVEC v1 Binary Vector Opcodes
+const VEC_OP_SOLID_PATH: u8 = 1
+const VEC_OP_LIN_GRAD_PATH: u8 = 2
+const VEC_OP_RAD_GRAD_PATH: u8 = 3
+const VEC_OP_PNG_BLOB: u8 = 4
+const VEC_OP_PUSH_CLIP: u8 = 5
+const VEC_OP_POP_CLIP: u8 = 6
+const VEC_OP_SHADOW_SQUIRCLE: u8 = 7
+const VEC_OP_SHADOW_CIRCLE: u8 = 8
+const VEC_MAX_EDGES: u32 = 3072
+const VEC_MAX_XINGS: u32 = 256
+const ICON_CACHE_SLOTS: u32 = 64
 
 const WIN_F_VISIBLE: u32 = 1
 const WIN_F_MINIMIZED: u32 = 2
@@ -54,6 +74,7 @@ const APP_INFO: u32 = 2
 const APP_CLOCK: u32 = 3
 const APP_NOTES: u32 = 4
 const APP_EXTERNAL: u32 = 5
+const APP_ICONS: u32 = 6
 
 const DRAG_NONE: u32 = 0
 const DRAG_MOVE: u32 = 1
@@ -65,6 +86,7 @@ const DRAW_OP_TEXT: u8 = 3
 const DRAW_OP_LINE_H: u8 = 4
 const DRAW_OP_GRAD_V: u8 = 5
 const DRAW_OP_CIRCLE: u8 = 6
+const DRAW_OP_ICON: u8 = 7
 
 const DRAW_COL_RAW: u32 = 0x80000000
 const THEME_COL_WINDOW_BG: u32 = 1
@@ -223,14 +245,16 @@ struct DeskCtx
     pixels_total:    u64
     last_ev_win:     i32
     last_ev_kind:    u32
-    // Wave 6B: Desktop assets, caches & arbitrary UI scaling state
+    // Wave 6B/6C: Desktop assets, native GVEC vector engine & arbitrary UI scaling state
     assets_va:       *const u8
     assets_len:      u64
+    full_gvp_va:     *const u8
+    full_gvp_len:    u64
+    gvp_va:          *const u8
+    gvp_len:         u64
     wall_va:         *u32
     atlas_va:        *u8
-    icon_src_va:     *u32
-    icon_dock_va:    *u32
-    icon_small_va:   *u32
+    icon_cache_va:   *u32
     bar_va:          *u32
     dock_va:         *u32
     ttf_ws_va:       *u8
@@ -243,6 +267,23 @@ struct DeskCtx
     has_assets:      u32
     has_wall:        u32
     has_icons:       u32
+    icon_theme:      u32
+    gvp_num_ids:     u32
+    gvp_num_glyphs:  u32
+    gvp_num_chunks:  u32
+    gvp_num_blobs:   u32
+    gvp_ws_off:      u32
+    gvp_mj_off:      u32
+    gvp_gloc_off:    u32
+    gvp_cdir_off:    u32
+    gvp_bdir_off:    u32
+    gvp_noff_off:    u32
+    gvp_nstr_off:    u32
+    gvp_nstr_len:    u32
+    vec_chunk_cid:   u32
+    vec_chunk_len:   u32
+    ic_tick:         u32
+    gallery_page:    u32
     ui_scale:        u32
     menubar_h:       i32
     title_h:         i32
@@ -264,6 +305,8 @@ struct DeskCtx
     term_ch:         i32
     pill_x:          i32
     pill_w:          i32
+    ic_pill_x:       i32
+    ic_pill_w:       i32
     hover_tl_win:    i32
     hover_dock_idx:  i32
     style_gh:        [5]u32
@@ -271,6 +314,8 @@ struct DeskCtx
     fonts:           [4]TtfFont
     atlas_valid:     [480]u8
     atlas_adv:       [480]u8
+    ic_key:          [64]u32
+    ic_age:          [64]u32
 end
 
 region text
@@ -502,8 +547,8 @@ region text
             ctx.dock_h = 92
         end
 
-        // 7 Dock icons: Terminal, Files, Info, Clock, Notes | Settings(Theme), Trash
-        ctx.dock_w = (ctx.dock_pad * 2) + (ctx.dock_icon * 7) + (ctx.dock_gap * 5) + ctx.dock_sep_w
+        // 8 Dock icons: Terminal, Files, Info, Clock, Notes | Icon Gallery, Appearance, Trash
+        ctx.dock_w = (ctx.dock_pad * 2) + (ctx.dock_icon * 8) + (ctx.dock_gap * 6) + ctx.dock_sep_w
         if ctx.dock_w > sw - 8 then
             ctx.dock_w = sw - 8
         end
@@ -543,8 +588,10 @@ region text
             ctx.cursor_scale = 1
         end
 
-        ctx.pill_w = _S(ctx, 66)
-        ctx.pill_x = sw - _S(ctx, 148)
+        ctx.pill_w = _S(ctx, 64)
+        ctx.pill_x = sw - _S(ctx, 146)
+        ctx.ic_pill_w = _S(ctx, 84)
+        ctx.ic_pill_x = ctx.pill_x - ctx.ic_pill_w - _S(ctx, 8)
 
         // Style pixel heights (all cleanly <= TTF_MAX_GW = 32 for 1:1 square scaling!)
         local gh_ui: u32 = _S(ctx, 15) as u32
@@ -852,134 +899,1010 @@ region text
         return cx
     end
 
-    // ---- Premultiplied Frost Icon Decoding, Area Downsampling & Alpha-Over Blit ----
-    function _decode_icon_png(ctx: *DeskCtx, icon_id: u32, name: *const u8): u32
-        local plen: u64 = 0
-        local pptr: *const u8 = _grd_find(ctx.assets_va, ctx.assets_len, name, &plen)
-        if (pptr as u64) == 0 then
+    // ---- Native Integer GVEC v1 Vector Rasterizer + GVP1 Pack Reader + 64-Slot LRU Icon Cache ----
+    // Zero XML, zero FPU, 100% integer dual-arch (x86_64 + aarch64)! Apps consume u32 Icon IDs only.
+    function _sdiv32(num: i32, den: i32): i32
+        if den == 0 then
             return 0
         end
-        local info: PngInfo
-        local sc: PngScratch
-        local raw_rgba: *u8 = ctx.png_tmp_va
-        sc.buf = (ctx.png_tmp_va as u64) + 262144
-        sc.cap = ctx.png_tmp_cap - 262144
-        local ok: bool = png.png_decode(pptr, plen as usize, raw_rgba, 262144 as usize, &info, &sc as *const PngScratch)
-        if not ok then
+        local neg: u32 = 0
+        local un: u32 = num as u32
+        local ud: u32 = den as u32
+        if num < 0 then
+            neg = neg ^ 1
+            un = (-num) as u32
+        end
+        if den < 0 then
+            neg = neg ^ 1
+            ud = (-den) as u32
+        end
+        local q: u32 = _udiv32(un, ud)
+        if neg ~= 0 then
+            return -(q as i32)
+        end
+        return q as i32
+    end
+
+    function _isqrt32(n: u32): u32
+        if n == 0 then
             return 0
         end
-        if info.width ~= ICON_SRC_DIM then
-            return 0
+        local res: u32 = 0
+        local bit: u32 = 1 << 30
+        local x: u32 = n
+        while bit > x do
+            bit = bit >> 2
         end
-        if info.height ~= ICON_SRC_DIM then
-            return 0
+        while bit ~= 0 do
+            if x >= res + bit then
+                x = x - (res + bit)
+                res = (res >> 1) + bit
+            else
+                res = res >> 1
+            end
+            bit = bit >> 2
         end
-        // Convert straight RGBA bytes -> premultiplied 0xAARRGGBB u32 (zero dark halos when area-filtering!)
-        local dst: *u32 = ((ctx.icon_src_va as u64) + ((icon_id as u64) * 96 * 96 * 4)) as *u32
-        local n: u32 = 96 * 96
+        return res
+    end
+
+    function _le16u(p: *const u8, off: u32): u32
+        return (p[off] as u32) | ((p[off + 1] as u32) << 8)
+    end
+
+    function _le16s(p: *const u8, off: u32): i32
+        local u: u32 = _le16u(p, off)
+        if (u & 0x8000) ~= 0 then
+            return (u | 0xFFFF0000) as i32
+        end
+        return u as i32
+    end
+
+    function _le32u(p: *const u8, off: u32): u32
+        return (p[off] as u32) | ((p[off + 1] as u32) << 8) | ((p[off + 2] as u32) << 16) | ((p[off + 3] as u32) << 24)
+    end
+
+    function _icon_cache_clear(ctx: *DeskCtx)
         local i: u32 = 0
-        while i < n do
-            local bi: u32 = i << 2
-            local r: u32 = raw_rgba[bi] as u32
-            local g: u32 = raw_rgba[bi + 1] as u32
-            local b: u32 = raw_rgba[bi + 2] as u32
-            local a: u32 = raw_rgba[bi + 3] as u32
-            local pr: u32 = _udiv32((r * a) + 127, 255)
-            local pg: u32 = _udiv32((g * a) + 127, 255)
-            local pb: u32 = _udiv32((b * a) + 127, 255)
-            dst[i] = (a << 24) | (pr << 16) | (pg << 8) | pb
+        while i < ICON_CACHE_SLOTS do
+            ctx.ic_key[i] = 0xFFFFFFFF
+            ctx.ic_age[i] = 0
             i = i + 1
         end
+        ctx.ic_tick = 0
+    end
+
+    function _gvp_mount(ctx: *DeskCtx, va: *const u8, len: u64): u32
+        if (va as u64) == 0 then
+            return 0
+        end
+        if len < 64 then
+            return 0
+        end
+        if _le32u(va, 0) ~= 0x31505647 then
+            return 0
+        end
+        local tot: u32 = _le32u(va, 56)
+        if (tot as u64) > len then
+            return 0
+        end
+        ctx.gvp_va = va
+        ctx.gvp_len = len
+        ctx.gvp_num_ids = _le32u(va, 8)
+        ctx.gvp_num_glyphs = _le32u(va, 12)
+        ctx.gvp_num_chunks = _le32u(va, 16)
+        ctx.gvp_num_blobs = _le32u(va, 20)
+        ctx.gvp_ws_off = _le32u(va, 24)
+        ctx.gvp_mj_off = _le32u(va, 28)
+        ctx.gvp_gloc_off = _le32u(va, 32)
+        ctx.gvp_cdir_off = _le32u(va, 36)
+        ctx.gvp_bdir_off = _le32u(va, 40)
+        ctx.gvp_noff_off = _le32u(va, 44)
+        ctx.gvp_nstr_off = _le32u(va, 48)
+        ctx.gvp_nstr_len = _le32u(va, 52)
+        ctx.vec_chunk_cid = 0xFFFFFFFF
+        ctx.vec_chunk_len = 0
+        ctx.has_icons = 1
         return 1
     end
 
-    function _scale_icon_area(src: *const u32, dst: *u32, dst_dim: u32)
-        // High-quality 16.16 box/area filter from 96x96 premultiplied -> dst_dim x dst_dim!
-        local dy: u32 = 0
-        while dy < dst_dim do
-            local sy0: u32 = _udiv32(dy * 96, dst_dim)
-            local sy1: u32 = _udiv32((dy + 1) * 96, dst_dim)
-            if sy1 <= sy0 then
-                sy1 = sy0 + 1
+    function _gvp_icon_name(ctx: *DeskCtx, icon_id: u32): *const u8
+        if ctx.has_icons == 0 then
+            return ""
+        end
+        if icon_id >= ctx.gvp_num_ids then
+            return ""
+        end
+        local noff: u32 = _le32u(ctx.gvp_va, ctx.gvp_noff_off + (icon_id << 2))
+        if noff >= ctx.gvp_nstr_len then
+            return ""
+        end
+        return ((ctx.gvp_va as u64) + (ctx.gvp_nstr_off as u64) + (noff as u64)) as *const u8
+    end
+
+    function _vec_blend_dst(dst: *u32, idx: u32, sr: u32, sg: u32, sb: u32, sa: u32)
+        if sa == 0 then
+            return
+        end
+        local a: u32 = sa
+        if a > 255 then
+            a = 255
+        end
+        local pr: u32 = (((sr * a) + 128) + (((sr * a) + 128) >> 8)) >> 8
+        local pg: u32 = (((sg * a) + 128) + (((sg * a) + 128) >> 8)) >> 8
+        local pb: u32 = (((sb * a) + 128) + (((sb * a) + 128) >> 8)) >> 8
+        local dp: u32 = dst[idx]
+        local inv: u32 = 255 - a
+        local oa: u32 = a + (((((dp >> 24) & 0xFF) * inv) + 128) >> 8)
+        local or_: u32 = pr + (((((dp >> 16) & 0xFF) * inv) + 128) >> 8)
+        local og: u32 = pg + (((((dp >> 8) & 0xFF) * inv) + 128) >> 8)
+        local ob: u32 = pb + ((((dp & 0xFF) * inv) + 128) >> 8)
+        if oa > 255 then
+            oa = 255
+        end
+        if or_ > 255 then
+            or_ = 255
+        end
+        if og > 255 then
+            og = 255
+        end
+        if ob > 255 then
+            ob = 255
+        end
+        dst[idx] = (oa << 24) | (or_ << 16) | (og << 8) | ob
+    end
+
+    function _vec_blur_a16(ctx: *DeskCtx, cov: *u16, sz: i32, rad: i32)
+        if rad <= 0 then
+            return
+        end
+        local tmp: *u16 = ((ctx.png_tmp_va as u64) + 135168) as *u16
+        local diam: u32 = ((rad * 2) + 1) as u32
+        local inv_d: u32 = _udiv32(65536 + (diam >> 1), diam)
+        local y: i32 = 0
+        while y < sz do
+            local ro: i32 = y * sz
+            local s: u32 = (cov[ro] as u32) * ((rad + 1) as u32)
+            local k: i32 = 1
+            while k <= rad do
+                local kx: i32 = k
+                if kx >= sz then
+                    kx = sz - 1
+                end
+                s = s + (cov[ro + kx] as u32)
+                k = k + 1
             end
-            if sy1 > 96 then
-                sy1 = 96
+            local x: i32 = 0
+            while x < sz do
+                local v: u32 = (s * inv_d) >> 16
+                if v > 255 then
+                    v = 255
+                end
+                tmp[ro + x] = v as u16
+                local lx: i32 = x - rad
+                if lx < 0 then
+                    lx = 0
+                end
+                local rx: i32 = x + rad + 1
+                if rx >= sz then
+                    rx = sz - 1
+                end
+                s = (s + (cov[ro + rx] as u32)) - (cov[ro + lx] as u32)
+                x = x + 1
             end
-            local dx: u32 = 0
-            while dx < dst_dim do
-                local sx0: u32 = _udiv32(dx * 96, dst_dim)
-                local sx1: u32 = _udiv32((dx + 1) * 96, dst_dim)
-                if sx1 <= sx0 then
-                    sx1 = sx0 + 1
+            y = y + 1
+        end
+        local x: i32 = 0
+        while x < sz do
+            local s: u32 = (tmp[x] as u32) * ((rad + 1) as u32)
+            local k: i32 = 1
+            while k <= rad do
+                local ky: i32 = k
+                if ky >= sz then
+                    ky = sz - 1
                 end
-                if sx1 > 96 then
-                    sx1 = 96
-                end
-                local sa: u32 = 0
-                local sr: u32 = 0
-                local sg: u32 = 0
-                local sb: u32 = 0
-                local cnt: u32 = 0
-                local sy: u32 = sy0
-                while sy < sy1 do
-                    local row_off: u32 = sy * 96
-                    local sx: u32 = sx0
-                    while sx < sx1 do
-                        local p: u32 = src[row_off + sx]
-                        sa = sa + ((p >> 24) & 0xFF)
-                        sr = sr + ((p >> 16) & 0xFF)
-                        sg = sg + ((p >> 8) & 0xFF)
-                        sb = sb + (p & 0xFF)
-                        cnt = cnt + 1
-                        sx = sx + 1
-                    end
-                    sy = sy + 1
-                end
-                if cnt == 0 then
-                    cnt = 1
-                end
-                local half: u32 = cnt >> 1
-                local inv_c: u32 = _udiv32(65536 + half, cnt)
-                local oa: u32 = ((sa * inv_c) + 32768) >> 16
-                local or_: u32 = ((sr * inv_c) + 32768) >> 16
-                local og: u32 = ((sg * inv_c) + 32768) >> 16
-                local ob: u32 = ((sb * inv_c) + 32768) >> 16
-                if oa > 255 then
-                    oa = 255
-                end
-                if or_ > 255 then
-                    or_ = 255
-                end
-                if og > 255 then
-                    og = 255
-                end
-                if ob > 255 then
-                    ob = 255
-                end
-                dst[(dy * dst_dim) + dx] = (oa << 24) | (or_ << 16) | (og << 8) | ob
-                dx = dx + 1
+                s = s + (tmp[(ky * sz) + x] as u32)
+                k = k + 1
             end
-            dy = dy + 1
+            local yy: i32 = 0
+            while yy < sz do
+                local v: u32 = (s * inv_d) >> 16
+                if v > 255 then
+                    v = 255
+                end
+                cov[(yy * sz) + x] = v as u16
+                local ty: i32 = yy - rad
+                if ty < 0 then
+                    ty = 0
+                end
+                local by: i32 = yy + rad + 1
+                if by >= sz then
+                    by = sz - 1
+                end
+                s = (s + (tmp[(by * sz) + x] as u32)) - (tmp[(ty * sz) + x] as u32)
+                yy = yy + 1
+            end
+            x = x + 1
         end
     end
 
-    function _rebuild_scaled_icons(ctx: *DeskCtx)
-        if ctx.has_icons == 0 then
+    // Parses contours from GVEC stream at `pos` into edge arrays, runs 4x analytic AA scanline fill into cov_buf!
+    // Returns new stream offset `pos` (clamped to gv_len). Packs (min_py<<16)|max_py into out_yr[0].
+    function _vec_fill_contours(ctx: *DeskCtx, gv: *const u8, pos_len: u64, sz_rule: u32, out_yr: *u32): u32
+        local pos: u32 = (pos_len >> 32) as u32
+        local gv_len: u32 = (pos_len & 0xFFFFFFFF) as u32
+        local sz: i32 = (sz_rule & 0xFFFF) as i32
+        local rule: u32 = (sz_rule >> 16) & 1
+
+        local base: u64 = ctx.png_tmp_va as u64
+        local ey0: *i32 = (base + 40960) as *i32
+        local ey1: *i32 = (base + 53248) as *i32
+        local ex0: *i32 = (base + 65536) as *i32
+        local ex1: *i32 = (base + 77824) as *i32
+        local edir: *i32 = (base + 90112) as *i32
+        local cov: *u16 = (base + 102400) as *u16
+        local xing_x: *i32 = (base + 184320) as *i32
+        local xing_d: *i32 = (base + 185344) as *i32
+
+        local ecnt: u32 = 0
+        local min_sy: i32 = sz * 4
+        local max_sy: i32 = 0
+        if pos + 2 > gv_len then
+            out_yr[0] = 0x00010000
+            return gv_len
+        end
+        local nc: u32 = _le16u(gv, pos)
+        pos = pos + 2
+        local ci: u32 = 0
+        while ci < nc do
+            if pos + 2 > gv_len then
+                pos = gv_len
+                break
+            end
+            local np: u32 = _le16u(gv, pos)
+            pos = pos + 2
+            if pos + (np * 4) > gv_len then
+                pos = gv_len
+                break
+            end
+            if np >= 3 then
+                local f_x: i32 = (_le16s(gv, pos) * sz) >> 4
+                local f_y: i32 = (_le16s(gv, pos + 2) * sz) >> 10
+                local px: i32 = f_x
+                local py: i32 = f_y
+                local pi: u32 = 1
+                while pi <= np do
+                    local nx: i32 = f_x
+                    local ny: i32 = f_y
+                    if pi < np then
+                        local po: u32 = pos + (pi * 4)
+                        nx = (_le16s(gv, po) * sz) >> 4
+                        ny = (_le16s(gv, po + 2) * sz) >> 10
+                    end
+                    if py ~= ny then
+                        if ecnt < VEC_MAX_EDGES then
+                            if py < ny then
+                                ey0[ecnt] = py
+                                ey1[ecnt] = ny
+                                ex0[ecnt] = px
+                                ex1[ecnt] = nx
+                                edir[ecnt] = 1
+                                if py < min_sy then
+                                    min_sy = py
+                                end
+                                if ny > max_sy then
+                                    max_sy = ny
+                                end
+                            else
+                                ey0[ecnt] = ny
+                                ey1[ecnt] = py
+                                ex0[ecnt] = nx
+                                ex1[ecnt] = px
+                                edir[ecnt] = -1
+                                if ny < min_sy then
+                                    min_sy = ny
+                                end
+                                if py > max_sy then
+                                    max_sy = py
+                                end
+                            end
+                            ecnt = ecnt + 1
+                        end
+                    end
+                    px = nx
+                    py = ny
+                    pi = pi + 1
+                end
+            end
+            pos = pos + (np * 4)
+            ci = ci + 1
+        end
+
+        // Clear coverage buffer
+        local tot_px: u32 = (sz * sz) as u32
+        local k: u32 = 0
+        while k < tot_px do
+            cov[k] = 0
+            k = k + 1
+        end
+        if ecnt == 0 then
+            out_yr[0] = 0x00010000
+            return pos
+        end
+
+        local min_py: i32 = min_sy >> 2
+        local max_py: i32 = (max_sy + 3) >> 2
+        if min_py < 0 then
+            min_py = 0
+        end
+        if max_py >= sz then
+            max_py = sz - 1
+        end
+        if max_py < min_py then
+            out_yr[0] = 0x00010000
+            return pos
+        end
+
+        local max_x8: i32 = sz << 8
+        local py: i32 = min_py
+        while py <= max_py do
+            local row_off: i32 = py * sz
+            local sub: i32 = 0
+            while sub < 4 do
+                local sy: i32 = (py << 2) + sub
+                local xcnt: u32 = 0
+                local ei: u32 = 0
+                while ei < ecnt do
+                    local y0: i32 = ey0[ei]
+                    if sy >= y0 then
+                        local y1: i32 = ey1[ei]
+                        if sy < y1 then
+                            if xcnt < VEC_MAX_XINGS then
+                                local x0: i32 = ex0[ei]
+                                local dx: i32 = ex1[ei] - x0
+                                local xi: i32 = x0 + _sdiv32(dx * (sy - y0), y1 - y0)
+                                xing_x[xcnt] = xi
+                                xing_d[xcnt] = edir[ei]
+                                xcnt = xcnt + 1
+                            end
+                        end
+                    end
+                    ei = ei + 1
+                end
+
+                // Insertion sort crossings by X
+                if xcnt > 1 then
+                    local si: u32 = 1
+                    while si < xcnt do
+                        local kx: i32 = xing_x[si]
+                        local kd: i32 = xing_d[si]
+                        local sj: i32 = (si as i32) - 1
+                        while sj >= 0 do
+                            if xing_x[sj as u32] <= kx then
+                                break
+                            end
+                            xing_x[(sj + 1) as u32] = xing_x[sj as u32]
+                            xing_d[(sj + 1) as u32] = xing_d[sj as u32]
+                            sj = sj - 1
+                        end
+                        xing_x[(sj + 1) as u32] = kx
+                        xing_d[(sj + 1) as u32] = kd
+                        si = si + 1
+                    end
+                end
+
+                // Walk sorted crossings & accumulate analytic coverage
+                local wind: i32 = 0
+                local inside: u32 = 0
+                local xa: i32 = 0
+                local xi_i: u32 = 0
+                while xi_i < xcnt do
+                    wind = wind + xing_d[xi_i]
+                    local now_in: u32 = 0
+                    if rule ~= 0 then
+                        if (wind & 1) ~= 0 then
+                            now_in = 1
+                        end
+                    else
+                        if wind ~= 0 then
+                            now_in = 1
+                        end
+                    end
+                    if inside == 0 then
+                        if now_in ~= 0 then
+                            xa = xing_x[xi_i]
+                            inside = 1
+                        end
+                    else
+                        if now_in == 0 then
+                            local xb: i32 = xing_x[xi_i]
+                            inside = 0
+                            local c0: i32 = xa
+                            local c1: i32 = xb
+                            if c0 < 0 then
+                                c0 = 0
+                            end
+                            if c1 > max_x8 then
+                                c1 = max_x8
+                            end
+                            if c1 > c0 then
+                                local px0: i32 = c0 >> 8
+                                local px1: i32 = (c1 - 1) >> 8
+                                if px0 == px1 then
+                                    cov[row_off + px0] = cov[row_off + px0] + (((c1 - c0) >> 2) as u16)
+                                else
+                                    cov[row_off + px0] = cov[row_off + px0] + (((256 - (c0 & 255)) >> 2) as u16)
+                                    local fx: i32 = px0 + 1
+                                    while fx < px1 do
+                                        cov[row_off + fx] = cov[row_off + fx] + 64
+                                        fx = fx + 1
+                                    end
+                                    cov[row_off + px1] = cov[row_off + px1] + (((((c1 - 1) & 255) + 1) >> 2) as u16)
+                                end
+                            end
+                        end
+                    end
+                    xi_i = xi_i + 1
+                end
+                sub = sub + 1
+            end
+            py = py + 1
+        end
+
+        out_yr[0] = ((min_py as u32) << 16) | (max_py as u32)
+        return pos
+    end
+
+    function _vec_build_ramp(ctx: *DeskCtx, gv: *const u8, st_off: u32, n_stops: u32)
+        local ramp: *u32 = ((ctx.png_tmp_va as u64) + 186368) as *u32
+        if n_stops == 0 then
             return
         end
-        local d_dim: u32 = ctx.dock_icon as u32
-        local s_dim: u32 = ctx.small_icon as u32
-        local d_stride: u64 = (d_dim as u64) * (d_dim as u64) * 4
-        local s_stride: u64 = (s_dim as u64) * (s_dim as u64) * 4
+        local sp: [8]u32
+        local sr: [8]u32
+        local sg: [8]u32
+        local sb: [8]u32
+        local sa: [8]u32
+        local ns: u32 = n_stops
+        if ns > 8 then
+            ns = 8
+        end
+        local k: u32 = 0
+        while k < ns do
+            local o: u32 = st_off + (k * 6)
+            sp[k] = _le16u(gv, o)
+            sr[k] = gv[o + 2] as u32
+            sg[k] = gv[o + 3] as u32
+            sb[k] = gv[o + 4] as u32
+            sa[k] = gv[o + 5] as u32
+            k = k + 1
+        end
         local i: u32 = 0
-        while i < NUM_ICONS do
-            local src: *const u32 = ((ctx.icon_src_va as u64) + ((i as u64) * 96 * 96 * 4)) as *const u32
-            local ddst: *u32 = ((ctx.icon_dock_va as u64) + ((i as u64) * d_stride)) as *u32
-            local sdst: *u32 = ((ctx.icon_small_va as u64) + ((i as u64) * s_stride)) as *u32
-            _scale_icon_area(src, ddst, d_dim)
-            _scale_icon_area(src, sdst, s_dim)
+        while i < 256 do
+            local t: u32 = i * 257
+            local rv: u32 = sr[0]
+            local gv2: u32 = sg[0]
+            local bv: u32 = sb[0]
+            local av: u32 = sa[0]
+            if t >= sp[ns - 1] then
+                rv = sr[ns - 1]
+                gv2 = sg[ns - 1]
+                bv = sb[ns - 1]
+                av = sa[ns - 1]
+            elseif t > sp[0] then
+                local j: u32 = 0
+                while j + 1 < ns do
+                    if t <= sp[j + 1] then
+                        local span: u32 = sp[j + 1] - sp[j]
+                        if span == 0 then
+                            span = 1
+                        end
+                        local f: u32 = _udiv32((t - sp[j]) << 8, span)
+                        local inv: u32 = 256 - f
+                        rv = ((sr[j] * inv) + (sr[j + 1] * f)) >> 8
+                        gv2 = ((sg[j] * inv) + (sg[j + 1] * f)) >> 8
+                        bv = ((sb[j] * inv) + (sb[j + 1] * f)) >> 8
+                        av = ((sa[j] * inv) + (sa[j + 1] * f)) >> 8
+                        break
+                    end
+                    j = j + 1
+                end
+            end
+            ramp[i] = (av << 24) | (rv << 16) | (gv2 << 8) | bv
             i = i + 1
         end
+    end
+
+    function _vec_blit_png_blob(ctx: *DeskCtx, blob_id: u32, rect_pack: u64, dst: *u32, sz_op: u32)
+        if blob_id >= ctx.gvp_num_blobs then
+            return
+        end
+        local boff: u32 = _le32u(ctx.gvp_va, ctx.gvp_bdir_off + (blob_id * 8))
+        local blen: u32 = _le32u(ctx.gvp_va, ctx.gvp_bdir_off + (blob_id * 8) + 4)
+        if (boff as u64) + (blen as u64) > ctx.gvp_len then
+            return
+        end
+        local info: PngInfo
+        local sc: PngScratch
+        local raw_rgba: *u8 = ((ctx.png_tmp_va as u64) + 262144) as *u8
+        sc.buf = (ctx.png_tmp_va as u64) + 524288
+        sc.cap = 1048576
+        local pptr: *const u8 = ((ctx.gvp_va as u64) + (boff as u64)) as *const u8
+        local ok: bool = png.png_decode(pptr, blen as usize, raw_rgba, 262144 as usize, &info, &sc as *const PngScratch)
+        if not ok then
+            return
+        end
+        if info.width == 0 then
+            return
+        end
+        if info.height == 0 then
+            return
+        end
+        local sz: i32 = (sz_op & 0xFFFF) as i32
+        local eff_op: u32 = (sz_op >> 16) & 0xFF
+        local rx0_n: i32 = (((rect_pack >> 48) & 0xFFFF) as u16 as i16) as i32
+        local ry0_n: i32 = (((rect_pack >> 32) & 0xFFFF) as u16 as i16) as i32
+        local rx1_n: i32 = (((rect_pack >> 16) & 0xFFFF) as u16 as i16) as i32
+        local ry1_n: i32 = ((rect_pack & 0xFFFF) as u16 as i16) as i32
+        local x0: i32 = (rx0_n * sz) >> 12
+        local y0: i32 = (ry0_n * sz) >> 12
+        local x1: i32 = ((rx1_n * sz) + 4095) >> 12
+        local y1: i32 = ((ry1_n * sz) + 4095) >> 12
+        local rw: i32 = x1 - x0
+        local rh: i32 = y1 - y0
+        if rw <= 0 then
+            return
+        end
+        if rh <= 0 then
+            return
+        end
+        local py: i32 = y0
+        while py < y1 do
+            if py >= 0 then
+                if py < sz then
+                    local sy: u32 = _udiv32(((py - y0) as u32) * info.height, rh as u32)
+                    if sy >= info.height then
+                        sy = info.height - 1
+                    end
+                    local srow: u32 = sy * info.width
+                    local drow: i32 = py * sz
+                    local px: i32 = x0
+                    while px < x1 do
+                        if px >= 0 then
+                            if px < sz then
+                                local sx: u32 = _udiv32(((px - x0) as u32) * info.width, rw as u32)
+                                if sx >= info.width then
+                                    sx = info.width - 1
+                                end
+                                local bi: u32 = (srow + sx) << 2
+                                local sa: u32 = ((raw_rgba[bi + 3] as u32) * eff_op) >> 8
+                                if sa > 0 then
+                                    _vec_blend_dst(dst, (drow + px) as u32, raw_rgba[bi] as u32, raw_rgba[bi + 1] as u32, raw_rgba[bi + 2] as u32, sa)
+                                end
+                            end
+                        end
+                        px = px + 1
+                    end
+                end
+            end
+            py = py + 1
+        end
+    end
+
+    // Master Native Integer GVEC v1 Rasterizer -> premultiplied 0xAARRGGBB into `dst[sz*sz]`
+    function _rasterize_gvec(ctx: *DeskCtx, gv: *const u8, gv_len: u32, dst: *u32, sz: i32)
+        local tot: u32 = (sz * sz) as u32
+        local k: u32 = 0
+        while k < tot do
+            dst[k] = 0
+            k = k + 1
+        end
+        if gv_len < 8 then
+            return
+        end
+        if _le32u(gv, 0) ~= 0x43455647 then
+            return
+        end
+        local op_cnt: u32 = _le16u(gv, 6)
+        local pos: u32 = 8
+        local has_clip: u32 = 0
+        local base: u64 = ctx.png_tmp_va as u64
+        local cov: *u16 = (base + 102400) as *u16
+        local clip: *u8 = (base + 167936) as *u8
+        local ramp: *u32 = (base + 186368) as *u32
+        local yr: u32 = 0
+
+        local oi: u32 = 0
+        while oi < op_cnt do
+            if pos >= gv_len then
+                break
+            end
+            local tag: u8 = gv[pos]
+            if tag == VEC_OP_SOLID_PATH then
+                if pos + 8 > gv_len then
+                    break
+                end
+                local rule: u32 = gv[pos + 1] as u32
+                local eff_op: u32 = gv[pos + 2] as u32
+                local blur_u8: u32 = gv[pos + 3] as u32
+                local cr: u32 = gv[pos + 4] as u32
+                local cg: u32 = gv[pos + 5] as u32
+                local cb: u32 = gv[pos + 6] as u32
+                local ca: u32 = gv[pos + 7] as u32
+                pos = pos + 8
+                pos = _vec_fill_contours(ctx, gv, ((pos as u64) << 32) | (gv_len as u64), (sz as u32) | (rule << 16), &yr)
+                local y0: i32 = (yr >> 16) as i32
+                local y1: i32 = (yr & 0xFFFF) as i32
+                if blur_u8 > 0 then
+                    local rad: i32 = ((blur_u8 * (sz as u32)) >> 8) as i32
+                    if rad < 1 then
+                        rad = 1
+                    end
+                    if rad > 10 then
+                        rad = 10
+                    end
+                    _vec_blur_a16(ctx, cov, sz, rad)
+                    _vec_blur_a16(ctx, cov, sz, rad)
+                    y0 = 0
+                    y1 = sz - 1
+                end
+                local eff_a: u32 = ((eff_op * ca) + 128) >> 8
+                local py: i32 = y0
+                while py <= y1 do
+                    local ro: i32 = py * sz
+                    local px: i32 = 0
+                    while px < sz do
+                        local c: u32 = cov[ro + px] as u32
+                        if c > 0 then
+                            if c > 255 then
+                                c = 255
+                            end
+                            if has_clip ~= 0 then
+                                c = (c * (clip[ro + px] as u32)) >> 8
+                            end
+                            local sa: u32 = (c * eff_a) >> 8
+                            if sa > 0 then
+                                _vec_blend_dst(dst, (ro + px) as u32, cr, cg, cb, sa)
+                            end
+                        end
+                        px = px + 1
+                    end
+                    py = py + 1
+                end
+            elseif tag == VEC_OP_LIN_GRAD_PATH then
+                if pos + 12 > gv_len then
+                    break
+                end
+                local rule: u32 = gv[pos + 1] as u32
+                local eff_op: u32 = gv[pos + 2] as u32
+                local ns: u32 = gv[pos + 3] as u32
+                local gx0: i32 = _le16s(gv, pos + 4)
+                local gy0: i32 = _le16s(gv, pos + 6)
+                local gx1: i32 = _le16s(gv, pos + 8)
+                local gy1: i32 = _le16s(gv, pos + 10)
+                pos = pos + 12
+                if pos + (ns * 6) > gv_len then
+                    break
+                end
+                _vec_build_ramp(ctx, gv, pos, ns)
+                pos = pos + (ns * 6)
+                pos = _vec_fill_contours(ctx, gv, ((pos as u64) << 32) | (gv_len as u64), (sz as u32) | (rule << 16), &yr)
+                local y0: i32 = (yr >> 16) as i32
+                local y1: i32 = (yr & 0xFFFF) as i32
+                local dx: i32 = gx1 - gx0
+                local dy: i32 = gy1 - gy0
+                local den: i32 = (dx * dx) + (dy * dy)
+                if den < 1 then
+                    den = 1
+                end
+                // Precompute step per pixel in 0..4096 space: nstep = 4096 / sz
+                local nstep: i32 = _udiv32(4096, sz as u32) as i32
+                local py: i32 = y0
+                while py <= y1 do
+                    local ro: i32 = py * sz
+                    local ny: i32 = (py * nstep) + (nstep >> 1)
+                    local dy_term: i32 = (ny - gy0) * dy
+                    local px: i32 = 0
+                    while px < sz do
+                        local c: u32 = cov[ro + px] as u32
+                        if c > 0 then
+                            if c > 255 then
+                                c = 255
+                            end
+                            if has_clip ~= 0 then
+                                c = (c * (clip[ro + px] as u32)) >> 8
+                            end
+                            local nx: i32 = (px * nstep) + (nstep >> 1)
+                            local num: i32 = ((nx - gx0) * dx) + dy_term
+                            local t: i32 = _sdiv32(num * 255, den)
+                            if t < 0 then
+                                t = 0
+                            end
+                            if t > 255 then
+                                t = 255
+                            end
+                            local col: u32 = ramp[t as u32]
+                            local sa: u32 = (((c * ((col >> 24) & 0xFF)) >> 8) * eff_op) >> 8
+                            if sa > 0 then
+                                _vec_blend_dst(dst, (ro + px) as u32, (col >> 16) & 0xFF, (col >> 8) & 0xFF, col & 0xFF, sa)
+                            end
+                        end
+                        px = px + 1
+                    end
+                    py = py + 1
+                end
+            elseif tag == VEC_OP_RAD_GRAD_PATH then
+                if pos + 12 > gv_len then
+                    break
+                end
+                local rule: u32 = gv[pos + 1] as u32
+                local eff_op: u32 = gv[pos + 2] as u32
+                local ns: u32 = gv[pos + 3] as u32
+                local cx: i32 = _le16s(gv, pos + 4)
+                local cy: i32 = _le16s(gv, pos + 6)
+                local rx: i32 = _le16s(gv, pos + 8)
+                local ry: i32 = _le16s(gv, pos + 10)
+                if rx < 1 then
+                    rx = 1
+                end
+                if ry < 1 then
+                    ry = 1
+                end
+                pos = pos + 12
+                if pos + (ns * 6) > gv_len then
+                    break
+                end
+                _vec_build_ramp(ctx, gv, pos, ns)
+                pos = pos + (ns * 6)
+                pos = _vec_fill_contours(ctx, gv, ((pos as u64) << 32) | (gv_len as u64), (sz as u32) | (rule << 16), &yr)
+                local y0: i32 = (yr >> 16) as i32
+                local y1: i32 = (yr & 0xFFFF) as i32
+                local nstep: i32 = _udiv32(4096, sz as u32) as i32
+                local py: i32 = y0
+                while py <= y1 do
+                    local ro: i32 = py * sz
+                    local ny: i32 = (py * nstep) + (nstep >> 1)
+                    local vy: i32 = _sdiv32((ny - cy) * 255, ry)
+                    local vy2: u32 = (vy * vy) as u32
+                    local px: i32 = 0
+                    while px < sz do
+                        local c: u32 = cov[ro + px] as u32
+                        if c > 0 then
+                            if c > 255 then
+                                c = 255
+                            end
+                            if has_clip ~= 0 then
+                                c = (c * (clip[ro + px] as u32)) >> 8
+                            end
+                            local nx: i32 = (px * nstep) + (nstep >> 1)
+                            local vx: i32 = _sdiv32((nx - cx) * 255, rx)
+                            local t: u32 = _isqrt32(((vx * vx) as u32) + vy2)
+                            if t > 255 then
+                                t = 255
+                            end
+                            local col: u32 = ramp[t]
+                            local sa: u32 = (((c * ((col >> 24) & 0xFF)) >> 8) * eff_op) >> 8
+                            if sa > 0 then
+                                _vec_blend_dst(dst, (ro + px) as u32, (col >> 16) & 0xFF, (col >> 8) & 0xFF, col & 0xFF, sa)
+                            end
+                        end
+                        px = px + 1
+                    end
+                    py = py + 1
+                end
+            elseif tag == VEC_OP_PNG_BLOB then
+                if pos + 12 > gv_len then
+                    break
+                end
+                local eff_op: u32 = gv[pos + 1] as u32
+                local bid: u32 = _le16u(gv, pos + 2)
+                local rp: u64 = ((_le16u(gv, pos + 4) as u64) << 48) | ((_le16u(gv, pos + 6) as u64) << 32) | ((_le16u(gv, pos + 8) as u64) << 16) | (_le16u(gv, pos + 10) as u64)
+                pos = pos + 12
+                _vec_blit_png_blob(ctx, bid, rp, dst, (sz as u32) | (eff_op << 16))
+            elseif tag == VEC_OP_PUSH_CLIP then
+                if pos + 2 > gv_len then
+                    break
+                end
+                local rule: u32 = gv[pos + 1] as u32
+                pos = pos + 2
+                pos = _vec_fill_contours(ctx, gv, ((pos as u64) << 32) | (gv_len as u64), (sz as u32) | (rule << 16), &yr)
+                local j: u32 = 0
+                while j < tot do
+                    local v: u32 = cov[j] as u32
+                    if v > 255 then
+                        v = 255
+                    end
+                    clip[j] = v as u8
+                    j = j + 1
+                end
+                has_clip = 1
+            elseif tag == VEC_OP_POP_CLIP then
+                pos = pos + 4
+                has_clip = 0
+            elseif tag == VEC_OP_SHADOW_SQUIRCLE then
+                if pos + 4 > gv_len then
+                    break
+                end
+                local eff_op: u32 = gv[pos + 1] as u32
+                pos = pos + 4
+                local rad: i32 = _udiv32(sz as u32, 14) as i32
+                if rad < 2 then
+                    rad = 2
+                end
+                local m0: i32 = (sz * 3) >> 5
+                local m1: i32 = sz - m0
+                local dy_o: i32 = _udiv32(sz as u32, 28) as i32
+                if dy_o < 1 then
+                    dy_o = 1
+                end
+                local cr: i32 = (sz * 7) >> 5
+                if cr < 2 then
+                    cr = 2
+                end
+                local cr2: i32 = cr * cr
+                local py: i32 = 0
+                while py < sz do
+                    local ro: i32 = py * sz
+                    local ly: i32 = py - dy_o
+                    local px: i32 = 0
+                    while px < sz do
+                        local v: u16 = 0
+                        if ly >= m0 then
+                            if ly < m1 then
+                                if px >= m0 then
+                                    if px < m1 then
+                                        local ins: u32 = 1
+                                        if px < m0 + cr then
+                                            if ly < m0 + cr then
+                                                local ex: i32 = (m0 + cr) - px
+                                                local ey: i32 = (m0 + cr) - ly
+                                                if (ex * ex) + (ey * ey) > cr2 then
+                                                    ins = 0
+                                                end
+                                            elseif ly >= m1 - cr then
+                                                local ex: i32 = (m0 + cr) - px
+                                                local ey: i32 = ly - (m1 - cr - 1)
+                                                if (ex * ex) + (ey * ey) > cr2 then
+                                                    ins = 0
+                                                end
+                                            end
+                                        elseif px >= m1 - cr then
+                                            if ly < m0 + cr then
+                                                local ex: i32 = px - (m1 - cr - 1)
+                                                local ey: i32 = (m0 + cr) - ly
+                                                if (ex * ex) + (ey * ey) > cr2 then
+                                                    ins = 0
+                                                end
+                                            elseif ly >= m1 - cr then
+                                                local ex: i32 = px - (m1 - cr - 1)
+                                                local ey: i32 = ly - (m1 - cr - 1)
+                                                if (ex * ex) + (ey * ey) > cr2 then
+                                                    ins = 0
+                                                end
+                                            end
+                                        end
+                                        if ins ~= 0 then
+                                            v = 92
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        cov[ro + px] = v
+                        px = px + 1
+                    end
+                    py = py + 1
+                end
+                _vec_blur_a16(ctx, cov, sz, rad)
+                _vec_blur_a16(ctx, cov, sz, rad)
+                local j: u32 = 0
+                while j < tot do
+                    local sa: u32 = ((cov[j] as u32) * eff_op) >> 8
+                    if sa > 0 then
+                        _vec_blend_dst(dst, j, 0, 0, 0, sa)
+                    end
+                    j = j + 1
+                end
+            elseif tag == VEC_OP_SHADOW_CIRCLE then
+                pos = pos + 4
+            else
+                break
+            end
+            oi = oi + 1
+        end
+    end
+
+    // Fetch/inflate GVEC for `(icon_theme, icon_id)` and rasterize into 64-slot LRU cache at exact `sz`!
+    function _get_rendered_icon(ctx: *DeskCtx, icon_id: u32, sz: i32): *const u32
+        if ctx.has_icons == 0 then
+            return 0 as *const u32
+        end
+        if (ctx.icon_cache_va as u64) == 0 then
+            return 0 as *const u32
+        end
+        local dim: i32 = sz
+        if dim < 8 then
+            dim = 8
+        end
+        if dim > 64 then
+            dim = 64
+        end
+        local iid: u32 = icon_id
+        if iid >= ctx.gvp_num_ids then
+            iid = 0
+        end
+        local key: u32 = ((ctx.icon_theme & 1) << 24) | ((dim as u32) << 16) | (iid & 0xFFFF)
+
+        // 1. O(1) scan of 64-slot LRU cache
+        local i: u32 = 0
+        local victim: u32 = 0
+        local min_age: u32 = 0xFFFFFFFF
+        while i < ICON_CACHE_SLOTS do
+            if ctx.ic_key[i] == key then
+                ctx.ic_tick = ctx.ic_tick + 1
+                ctx.ic_age[i] = ctx.ic_tick
+                return ((ctx.icon_cache_va as u64) + ((i as u64) * 16384)) as *const u32
+            end
+            if ctx.ic_age[i] < min_age then
+                min_age = ctx.ic_age[i]
+                victim = i
+            end
+            i = i + 1
+        end
+
+        // 2. Resolve canonical Icon ID -> content-deduplicated glyph index in active theme (with cross-theme fallback!)
+        local tbl_pri: u32 = ctx.gvp_ws_off
+        local tbl_sec: u32 = ctx.gvp_mj_off
+        if ctx.icon_theme == ICON_THEME_MCMOJAVE then
+            tbl_pri = ctx.gvp_mj_off
+            tbl_sec = ctx.gvp_ws_off
+        end
+        local gidx: u32 = _le16u(ctx.gvp_va, tbl_pri + (iid * 2))
+        if gidx == 0xFFFF then
+            gidx = _le16u(ctx.gvp_va, tbl_sec + (iid * 2))
+        end
+        if gidx >= ctx.gvp_num_glyphs then
+            gidx = _le16u(ctx.gvp_va, tbl_pri)
+            if gidx >= ctx.gvp_num_glyphs then
+                return 0 as *const u32
+            end
+        end
+
+        // 3. Ensure 32 KiB zlib chunk containing `gidx` is inflated in chunk_buf
+        local gloc: u32 = ctx.gvp_gloc_off + (gidx * 8)
+        local cid: u32 = _le16u(ctx.gvp_va, gloc)
+        local goff: u32 = _le16u(ctx.gvp_va, gloc + 2)
+        local glen: u32 = _le16u(ctx.gvp_va, gloc + 4)
+        local chunk_buf: *u8 = ((ctx.png_tmp_va as u64) + 8192) as *u8
+        if cid ~= ctx.vec_chunk_cid then
+            if cid >= ctx.gvp_num_chunks then
+                return 0 as *const u32
+            end
+            local cdir: u32 = ctx.gvp_cdir_off + (cid * 12)
+            local doff: u32 = _le32u(ctx.gvp_va, cdir)
+            local clen: u32 = _le32u(ctx.gvp_va, cdir + 4)
+            if (doff as u64) + (clen as u64) > ctx.gvp_len then
+                return 0 as *const u32
+            end
+            local src_c: *const u8 = ((ctx.gvp_va as u64) + (doff as u64)) as *const u8
+            local out_n, ok_z = deflate.zlib_decompress(src_c, clen as usize, chunk_buf, 32768 as usize, ctx.png_tmp_va)
+            if not ok_z then
+                return 0 as *const u32
+            end
+            ctx.vec_chunk_cid = cid
+            ctx.vec_chunk_len = out_n as u32
+        end
+        if goff + glen > ctx.vec_chunk_len then
+            return 0 as *const u32
+        end
+
+        // 4. Rasterize GVEC vector natively at exact target pixel size into LRU victim slot!
+        local dst: *u32 = ((ctx.icon_cache_va as u64) + ((victim as u64) * 16384)) as *u32
+        local gv_ptr: *const u8 = ((chunk_buf as u64) + (goff as u64)) as *const u8
+        _rasterize_gvec(ctx, gv_ptr, glen, dst, dim)
+        ctx.ic_key[victim] = key
+        ctx.ic_tick = ctx.ic_tick + 1
+        ctx.ic_age[victim] = ctx.ic_tick
+        return dst as *const u32
     end
 
     function _blit_premul_icon(ctx: *DeskCtx, dx: i32, dy: i32, src: *const u32, dim: i32)
@@ -1040,24 +1963,26 @@ region text
         end
     end
 
-    function _blit_dock_icon(ctx: *DeskCtx, dx: i32, dy: i32, icon_id: u32)
-        if ctx.has_icons == 0 then
-            return
+    function _blit_icon_id(ctx: *DeskCtx, dx: i32, dy: i32, icon_id: u32, size_px: i32)
+        local dim: i32 = size_px
+        if dim < 8 then
+            dim = 8
         end
-        local dim: u32 = ctx.dock_icon as u32
-        local stride: u64 = (dim as u64) * (dim as u64) * 4
-        local src: *const u32 = ((ctx.icon_dock_va as u64) + ((icon_id as u64) * stride)) as *const u32
-        _blit_premul_icon(ctx, dx, dy, src, dim as i32)
+        if dim > 64 then
+            dim = 64
+        end
+        local src: *const u32 = _get_rendered_icon(ctx, icon_id, dim)
+        if (src as u64) ~= 0 then
+            _blit_premul_icon(ctx, dx, dy, src, dim)
+        end
+    end
+
+    function _blit_dock_icon(ctx: *DeskCtx, dx: i32, dy: i32, icon_id: u32)
+        _blit_icon_id(ctx, dx, dy, icon_id, ctx.dock_icon)
     end
 
     function _blit_small_icon(ctx: *DeskCtx, dx: i32, dy: i32, icon_id: u32)
-        if ctx.has_icons == 0 then
-            return
-        end
-        local dim: u32 = ctx.small_icon as u32
-        local stride: u64 = (dim as u64) * (dim as u64) * 4
-        local src: *const u32 = ((ctx.icon_small_va as u64) + ((icon_id as u64) * stride)) as *const u32
-        _blit_premul_icon(ctx, dx, dy, src, dim as i32)
+        _blit_icon_id(ctx, dx, dy, icon_id, ctx.small_icon)
     end
 
     // ---- O(1) Running-Sum 2-Pass Separable Box Blur + Catalina Vibrancy Tint ----
@@ -1341,6 +2266,7 @@ region text
             _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, blur_r, (184 << 24) | 0xF4F7FC, ctx.bar_va)
             _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, blur_r, (154 << 24) | 0xF2F6FC, ctx.dock_va)
         end
+        ctx.vec_chunk_cid = 0xFFFFFFFF
         ctx.has_wall = 1
     end
 
@@ -1396,19 +2322,14 @@ region text
         ctx.wall_light_ptr = _grd_find(ctx.assets_va, ctx.assets_len, "wall_light.png", &ctx.wall_light_len)
         ctx.wall_dark_ptr = _grd_find(ctx.assets_va, ctx.assets_len, "wall_dark.png", &ctx.wall_dark_len)
 
-        // Decode & premultiply all 8 Frost MIT 96x96 icons ONCE at boot!
-        if (ctx.icon_src_va as u64) ~= 0 then
-            local ok_cnt: u32 = 0
-            ok_cnt = ok_cnt + _decode_icon_png(ctx, ICON_FINDER, "icon_finder.png")
-            ok_cnt = ok_cnt + _decode_icon_png(ctx, ICON_TERMINAL, "icon_terminal.png")
-            ok_cnt = ok_cnt + _decode_icon_png(ctx, ICON_INFO, "icon_info.png")
-            ok_cnt = ok_cnt + _decode_icon_png(ctx, ICON_CLOCK, "icon_clock.png")
-            ok_cnt = ok_cnt + _decode_icon_png(ctx, ICON_NOTES, "icon_notes.png")
-            ok_cnt = ok_cnt + _decode_icon_png(ctx, ICON_SETTINGS, "icon_settings.png")
-            ok_cnt = ok_cnt + _decode_icon_png(ctx, ICON_FOLDER, "icon_folder.png")
-            ok_cnt = ok_cnt + _decode_icon_png(ctx, ICON_TRASH, "icon_trash.png")
-            if ok_cnt == NUM_ICONS then
-                ctx.has_icons = 1
+        // Mount unified WhiteSur + McMojave GVEC icon pack: prefer full 6,758-ID GFS pack (Slot 9),
+        // seamlessly falling back to core_icons.gvp in desktop.grd (Slot 8) on diskless boot!
+        _icon_cache_clear(ctx)
+        if _gvp_mount(ctx, ctx.full_gvp_va, ctx.full_gvp_len) == 0 then
+            local clen: u64 = 0
+            local cptr: *const u8 = _grd_find(ctx.assets_va, ctx.assets_len, "core_icons.gvp", &clen)
+            if (cptr as u64) ~= 0 then
+                _gvp_mount(ctx, cptr, clen)
             end
         end
     end
@@ -1976,9 +2897,7 @@ region text
             _draw_cstr_styled(ctx, app_x, ty, "File   View   Window", STYLE_SANS_UI, sub_fg)
         end
 
-        // Right-side clickable Light/Dark Appearance Pill
-        local pill_x: i32 = ctx.pill_x
-        local pill_w: i32 = ctx.pill_w
+        // Right-side clickable Icon Theme Pill (WhiteSur <-> McMojave live vector switch!)
         local pill_h: i32 = mb - 6
         if pill_h < 14 then
             pill_h = 14
@@ -1988,20 +2907,30 @@ region text
         if ctx.theme == THEME_DARK then
             pill_pm = blit.premul_rgb(0xFFFFFF, 0x2C)
         end
+        local sm_h: i32 = ctx.style_gh[STYLE_SANS_SMALL] as i32
+        if ctx.has_assets == 0 then
+            sm_h = 16
+        end
+        if sw >= 720 then
+            blit.fill_round_rect_aa(&ctx.surf, ctx.ic_pill_x, 3, _pack_wh(ctx.ic_pill_w, pill_h), pill_r, pill_pm)
+            if ctx.icon_theme == ICON_THEME_MCMOJAVE then
+                local mw: i32 = _measure_cstr_styled(ctx, "McMojave", STYLE_SANS_SMALL)
+                _draw_cstr_styled(ctx, ctx.ic_pill_x + ((ctx.ic_pill_w - mw) >> 1), (mb - sm_h) >> 1, "McMojave", STYLE_SANS_SMALL, fg)
+            else
+                local ww: i32 = _measure_cstr_styled(ctx, "WhiteSur", STYLE_SANS_SMALL)
+                _draw_cstr_styled(ctx, ctx.ic_pill_x + ((ctx.ic_pill_w - ww) >> 1), (mb - sm_h) >> 1, "WhiteSur", STYLE_SANS_SMALL, fg)
+            end
+        end
+
+        // Right-side clickable Light/Dark Appearance Pill
+        local pill_x: i32 = ctx.pill_x
+        local pill_w: i32 = ctx.pill_w
         blit.fill_round_rect_aa(&ctx.surf, pill_x, 3, _pack_wh(pill_w, pill_h), pill_r, pill_pm)
         if ctx.theme == THEME_DARK then
             local lw: i32 = _measure_cstr_styled(ctx, "Light", STYLE_SANS_SMALL)
-            local sm_h: i32 = ctx.style_gh[STYLE_SANS_SMALL] as i32
-            if ctx.has_assets == 0 then
-                sm_h = 16
-            end
             _draw_cstr_styled(ctx, pill_x + ((pill_w - lw) >> 1), (mb - sm_h) >> 1, "Light", STYLE_SANS_SMALL, fg)
         else
             local dw2: i32 = _measure_cstr_styled(ctx, "Dark", STYLE_SANS_SMALL)
-            local sm_h: i32 = ctx.style_gh[STYLE_SANS_SMALL] as i32
-            if ctx.has_assets == 0 then
-                sm_h = 16
-            end
             _draw_cstr_styled(ctx, pill_x + ((pill_w - dw2) >> 1), (mb - sm_h) >> 1, "Dark", STYLE_SANS_SMALL, fg)
         end
 
@@ -2166,25 +3095,27 @@ region text
         local base_iy: i32 = dy + _S(ctx, 5)
         local lift_px: i32 = _S(ctx, 4)
 
-        // Draw 7 studio-grade Frost MIT icons (with subtle hover lift + active running dots!)
-        local icon_ids: [7]u32
-        icon_ids[0] = ICON_TERMINAL
-        icon_ids[1] = ICON_FINDER
-        icon_ids[2] = ICON_INFO
-        icon_ids[3] = ICON_CLOCK
-        icon_ids[4] = ICON_NOTES
-        icon_ids[5] = ICON_SETTINGS
-        icon_ids[6] = ICON_TRASH
+        // Draw 8 native GVEC vector icons by canonical Icon ID (with hover lift + active running dots!)
+        local icon_ids: [8]u32
+        icon_ids[0] = ICON_ID_TERMINAL
+        icon_ids[1] = ICON_ID_FILES
+        icon_ids[2] = ICON_ID_INFO
+        icon_ids[3] = ICON_ID_CLOCK
+        icon_ids[4] = ICON_ID_NOTES
+        icon_ids[5] = ICON_ID_ICONS
+        icon_ids[6] = ICON_ID_SETTINGS
+        icon_ids[7] = ICON_ID_TRASH
 
-        local app_ids: [5]u32
+        local app_ids: [6]u32
         app_ids[0] = APP_TERMINAL
         app_ids[1] = APP_FILES
         app_ids[2] = APP_INFO
         app_ids[3] = APP_CLOCK
         app_ids[4] = APP_NOTES
+        app_ids[5] = APP_ICONS
 
         local idx: i32 = 0
-        while idx < 7 do
+        while idx < 8 do
             local ix: i32 = _dock_icon_x(ctx, idx)
             local iy: i32 = base_iy
             if ctx.hover_dock_idx == idx then
@@ -2203,11 +3134,13 @@ region text
                 elseif idx == 4 then
                     fb_col = 0xFFFBBF24
                 elseif idx == 5 then
+                    fb_col = 0xFF8B5CF6
+                elseif idx == 6 then
                     fb_col = 0xFF10B981
                 end
                 blit.fill_round_rect_aa(&ctx.surf, ix, iy, _pack_wh(ctx.dock_icon, ctx.dock_icon), (_S(ctx, 9) as u32), fb_col)
             end
-            if idx < 5 then
+            if idx < 6 then
                 if _has_app_open(ctx, app_ids[idx as u32]) ~= 0 then
                     blit.fill_disc_aa(&ctx.surf, ix + (ctx.dock_icon >> 1), dot_y, dot_r, dot_col)
                 end
@@ -2328,22 +3261,22 @@ region text
         local row_h: i32 = _S(ctx, 28)
         local r0y: i32 = cy + _S(ctx, 42)
         local tx_off: i32 = ctx.small_icon + _S(ctx, 8)
-        _blit_small_icon(ctx, fx, r0y, ICON_FOLDER)
+        _blit_small_icon(ctx, fx, r0y, ICON_ID_FOLDER)
         _draw_cstr_styled(ctx, fx + tx_off, r0y + _S(ctx, 2), "apps/", STYLE_SANS_UI, fg)
         _draw_cstr_styled(ctx, kx, r0y + _S(ctx, 2), "Folder", STYLE_SANS_SMALL, sec)
 
         local r1y: i32 = r0y + row_h
-        _blit_small_icon(ctx, fx, r1y, ICON_NOTES)
+        _blit_small_icon(ctx, fx, r1y, ICON_ID_SCRIPT)
         _draw_cstr_styled(ctx, fx + tx_off, r1y + _S(ctx, 2), "startup.lua", STYLE_SANS_UI, fg)
         _draw_cstr_styled(ctx, kx, r1y + _S(ctx, 2), "Script", STYLE_SANS_SMALL, sec)
 
         local r2y: i32 = r1y + row_h
-        _blit_small_icon(ctx, fx, r2y, ICON_INFO)
+        _blit_small_icon(ctx, fx, r2y, ICON_ID_APP)
         _draw_cstr_styled(ctx, fx + tx_off, r2y + _S(ctx, 2), "about.gex", STYLE_SANS_UI, fg)
         _draw_cstr_styled(ctx, kx, r2y + _S(ctx, 2), "App", STYLE_SANS_SMALL, sec)
 
         local r3y: i32 = r2y + row_h
-        _blit_small_icon(ctx, fx, r3y, ICON_NOTES)
+        _blit_small_icon(ctx, fx, r3y, ICON_ID_TEXT_FILE)
         _draw_cstr_styled(ctx, fx + tx_off, r3y + _S(ctx, 2), "notes.txt", STYLE_SANS_UI, fg)
         _draw_cstr_styled(ctx, kx, r3y + _S(ctx, 2), "Text", STYLE_SANS_SMALL, sec)
     end
@@ -2360,9 +3293,9 @@ region text
         local acc: u32 = _resolve_color(ctx.theme, THEME_COL_ACCENT)
 
         blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
-        // Frost Info icon + IBM Plex Serif heading!
+        // Native GVEC vector icon by canonical ICON_ID_INFO + IBM Plex Serif heading!
         if ctx.has_icons ~= 0 then
-            _blit_dock_icon(ctx, cx + _S(ctx, 20), cy + _S(ctx, 16), ICON_INFO)
+            _blit_dock_icon(ctx, cx + _S(ctx, 20), cy + _S(ctx, 16), ICON_ID_INFO)
         else
             blit.fill_disc_aa(&ctx.surf, cx + _S(ctx, 42), cy + _S(ctx, 38), (_S(ctx, 20) as u32), 0xFFE11D48)
         end
@@ -2394,8 +3327,15 @@ region text
             _draw_cstr_styled(ctx, vx, ry, "IBM Plex Sans / Serif / Mono", STYLE_SANS_UI, fg)
 
             ry = ry + step
-            _draw_cstr_styled(ctx, lx, ry, "Kernel", STYLE_SANS_SMALL, sec)
-            _draw_cstr_styled(ctx, vx, ry, "Strict W^X 4-CPU SMP", STYLE_SANS_BOLD, acc)
+            _draw_cstr_styled(ctx, lx, ry, "Icons", STYLE_SANS_SMALL, sec)
+            local inx: i32 = vx
+            if ctx.icon_theme == ICON_THEME_MCMOJAVE then
+                inx = _draw_cstr_styled(ctx, inx, ry, "McMojave GVEC (", STYLE_SANS_BOLD, acc)
+            else
+                inx = _draw_cstr_styled(ctx, inx, ry, "WhiteSur GVEC (", STYLE_SANS_BOLD, acc)
+            end
+            inx = _draw_u32_styled(ctx, inx, ry, ctx.gvp_num_ids, STYLE_MONO, fg)
+            _draw_cstr_styled(ctx, inx, ry, " IDs)", STYLE_SANS_SMALL, sec)
 
             ry = ry + step
             _draw_cstr_styled(ctx, lx, ry, "Theme", STYLE_SANS_SMALL, sec)
@@ -2479,6 +3419,92 @@ region text
         _draw_cstr_styled(ctx, px, py, "IBM Plex SemiBold for window titles and menus.", STYLE_SANS_BOLD, acc)
         py = py + _S(ctx, 28)
         _draw_cstr_styled(ctx, px, py, "IBM Plex Mono: 0xDEADBEEF -> 1920x1080 OK", STYLE_MONO, sec)
+    end
+
+    // ---- Built-In Native Vector Icon Gallery (Browses all WhiteSur + McMojave Icon IDs live!) ----
+    function _paint_icons_content(ctx: *DeskCtx, w: *DeskWin)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + ctx.title_h
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - ctx.title_h - 1
+        local bg: u32 = _resolve_color(ctx.theme, THEME_COL_WINDOW_BG)
+        local card: u32 = _resolve_color(ctx.theme, THEME_COL_CARD_BG)
+        local ctl: u32 = _resolve_color(ctx.theme, THEME_COL_CONTROL_BG)
+        local fg: u32 = _resolve_color(ctx.theme, THEME_COL_LABEL)
+        local sec: u32 = _resolve_color(ctx.theme, THEME_COL_SECONDARY)
+        local acc: u32 = _resolve_color(ctx.theme, THEME_COL_ACCENT)
+        local line: u32 = _resolve_color(ctx.theme, THEME_COL_HAIRLINE)
+
+        blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
+
+        // Top toolbar: Theme Switcher + < Prev / Next > + catalog count
+        local tb_h: i32 = _S(ctx, 36)
+        blit.fill_rect(&ctx.surf, cx, cy, cw, tb_h, card)
+        blit.fill_rect(&ctx.surf, cx, cy + tb_h - 1, cw, 1, line)
+
+        local bx: i32 = cx + _S(ctx, 12)
+        local by: i32 = cy + _S(ctx, 6)
+        local bh: i32 = _S(ctx, 24)
+        local bw_t: i32 = _S(ctx, 92)
+        blit.fill_round_rect_aa(&ctx.surf, bx, by, _pack_wh(bw_t, bh), (_S(ctx, 6) as u32), acc)
+        if ctx.icon_theme == ICON_THEME_MCMOJAVE then
+            _draw_cstr_styled(ctx, bx + _S(ctx, 12), by + _S(ctx, 4), "McMojave", STYLE_SANS_BOLD, 0xFFFFFFFF)
+        else
+            _draw_cstr_styled(ctx, bx + _S(ctx, 12), by + _S(ctx, 4), "WhiteSur", STYLE_SANS_BOLD, 0xFFFFFFFF)
+        end
+
+        local bx_p: i32 = bx + bw_t + _S(ctx, 10)
+        local bw_n: i32 = _S(ctx, 56)
+        blit.fill_round_rect_aa(&ctx.surf, bx_p, by, _pack_wh(bw_n, bh), (_S(ctx, 6) as u32), ctl)
+        _draw_cstr_styled(ctx, bx_p + _S(ctx, 12), by + _S(ctx, 4), "Prev", STYLE_SANS_SMALL, fg)
+
+        local bx_n: i32 = bx_p + bw_n + _S(ctx, 8)
+        blit.fill_round_rect_aa(&ctx.surf, bx_n, by, _pack_wh(bw_n, bh), (_S(ctx, 6) as u32), ctl)
+        _draw_cstr_styled(ctx, bx_n + _S(ctx, 12), by + _S(ctx, 4), "Next", STYLE_SANS_SMALL, fg)
+
+        // Status: IDs start..end / total
+        local start_id: u32 = 1 + (ctx.gallery_page * 15)
+        if start_id >= ctx.gvp_num_ids then
+            start_id = 1
+        end
+        local tx: i32 = bx_n + bw_n + _S(ctx, 14)
+        tx = _draw_cstr_styled(ctx, tx, by + _S(ctx, 4), "IDs ", STYLE_SANS_SMALL, sec)
+        tx = _draw_u32_styled(ctx, tx, by + _S(ctx, 4), start_id, STYLE_MONO, fg)
+        tx = _draw_cstr_styled(ctx, tx, by + _S(ctx, 4), " / ", STYLE_SANS_SMALL, sec)
+        _draw_u32_styled(ctx, tx, by + _S(ctx, 4), ctx.gvp_num_ids, STYLE_MONO, acc)
+
+        // 5x3 grid of live native GVEC vector icons!
+        local cell_w: i32 = _udiv32((cw - _S(ctx, 20)) as u32, 5) as i32
+        local cell_h: i32 = _udiv32((ch - tb_h - _S(ctx, 12)) as u32, 3) as i32
+        local ic_sz: i32 = ctx.dock_icon
+        if ic_sz > cell_h - _S(ctx, 22) then
+            ic_sz = cell_h - _S(ctx, 22)
+        end
+        if ic_sz < 24 then
+            ic_sz = 24
+        end
+        if ic_sz > 64 then
+            ic_sz = 64
+        end
+
+        local idx: u32 = 0
+        while idx < 15 do
+            local iid: u32 = start_id + idx
+            if iid >= ctx.gvp_num_ids then
+                break
+            end
+            local row: i32 = _udiv32(idx, 5) as i32
+            local col: i32 = (idx as i32) - (row * 5)
+            local gx: i32 = cx + _S(ctx, 10) + (col * cell_w)
+            local gy: i32 = cy + tb_h + _S(ctx, 6) + (row * cell_h)
+            local ix: i32 = gx + ((cell_w - ic_sz) >> 1)
+            local iy: i32 = gy + _S(ctx, 4)
+            _blit_icon_id(ctx, ix, iy, iid, ic_sz)
+            local nm: *const u8 = _gvp_icon_name(ctx, iid)
+            // Short label (#ID or first 10 chars of name)
+            _draw_str_styled(ctx, gx + _S(ctx, 6), iy + ic_sz + _S(ctx, 3), nm, 10 | (STYLE_SANS_SMALL << 16), sec)
+            idx = idx + 1
+        end
     end
 
     // ---- Retained Draw-List & Shared-VMO Pixel Client Renderer (Scaled!) ----
@@ -2565,6 +3591,14 @@ region text
                     local rad: u32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32) as u32
                     local col: u32 = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
                     blit.fill_disc_aa(&ctx.surf, cx + rx, cy + ry, rad, col)
+                end
+            elseif op == DRAW_OP_ICON then
+                if rec_len >= 16 then
+                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
+                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
+                    local sz: i32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
+                    local iid: u32 = ((p + 12) as *u32)[0]
+                    _blit_icon_id(ctx, cx + rx, cy + ry, iid, sz)
                 end
             end
             pos = pos + rec_len
@@ -2827,6 +3861,8 @@ region text
                     _paint_clock_content(ctx, w)
                 elseif w.app_kind == APP_NOTES then
                     _paint_notes_content(ctx, w)
+                elseif w.app_kind == APP_ICONS then
+                    _paint_icons_content(ctx, w)
                 else
                     if w.pix_va ~= 0 then
                         _blit_client_pixels(ctx, w)
@@ -3078,6 +4114,21 @@ region text
         ctx.scene_dirty = 1
     end
 
+    function desk_toggle_icon_theme(ctx: *DeskCtx)
+        if ctx.icon_theme == ICON_THEME_WHITESUR then
+            ctx.icon_theme = ICON_THEME_MCMOJAVE
+            _log_reset(ctx)
+            _log_cstr(ctx, "[screen] icon theme: mcmojave\n")
+        else
+            ctx.icon_theme = ICON_THEME_WHITESUR
+            _log_reset(ctx)
+            _log_cstr(ctx, "[screen] icon theme: whitesur\n")
+        end
+        _icon_cache_clear(ctx)
+        ctx.full_dirty = 1
+        ctx.scene_dirty = 1
+    end
+
     // ---- Built-In Terminal Feed (ANSI/VT subset matching existing shell output!) ----
     function _term_scroll(ctx: *DeskCtx)
         local i: u32 = 0
@@ -3288,6 +4339,8 @@ region text
         ctx.last_ev_kind = 0
         ctx.hover_tl_win = -1
         ctx.hover_dock_idx = -1
+        ctx.icon_theme = ICON_THEME_WHITESUR
+        ctx.gallery_page = 0
 
         blit.blit_surface_init(&ctx.surf, ctx.fb_va, sw as u32, sh as u32, sw as u32)
 
@@ -3303,11 +4356,10 @@ region text
 
         desk_term_clear(ctx)
 
-        // Load IBM Plex TTFs, WhiteSur PNGs & Frost MIT Icons + compute scaled metrics!
+        // Load IBM Plex TTFs, WhiteSur PNGs & Unified WhiteSur+McMojave GVEC Vector Pack!
         _init_assets(ctx)
         _compute_metrics(ctx, sw, sh)
         _reset_font_atlas(ctx)
-        _rebuild_scaled_icons(ctx)
         _build_wallpaper_and_glass(ctx)
         if ctx.has_wall == 0 then
             _build_wallpaper_luts(ctx)
@@ -3505,7 +4557,7 @@ region text
                 if px >= ctx.dock_x then
                     if px < ctx.dock_x + ctx.dock_w then
                         local di: i32 = 0
-                        while di < 7 do
+                        while di < 8 do
                             local ix: i32 = _dock_icon_x(ctx, di)
                             if px >= ix then
                                 if px < ix + ctx.dock_icon then
@@ -3569,7 +4621,7 @@ region text
             return 1
         end
 
-        // 1. Menu bar click (top menubar_h): Appearance Light/Dark pill at [pill_x .. pill_x+pill_w)
+        // 1. Menu bar click (top menubar_h): Icon Theme pill (WhiteSur/McMojave) + Appearance Light/Dark pill
         if py < ctx.menubar_h then
             if px >= ctx.pill_x then
                 if px < ctx.pill_x + ctx.pill_w then
@@ -3577,15 +4629,23 @@ region text
                     return 1
                 end
             end
+            if ctx.scr_w >= 720 then
+                if px >= ctx.ic_pill_x then
+                    if px < ctx.ic_pill_x + ctx.ic_pill_w then
+                        desk_toggle_icon_theme(ctx)
+                        return 1
+                    end
+                end
+            end
             return 0
         end
 
-        // 2. Bottom Dock click (scaled 7-icon Frost Dock!)
+        // 2. Bottom Dock click (scaled 8-icon Native Vector Dock!)
         if py >= ctx.scr_h - ctx.dock_h then
             if px >= ctx.dock_x then
                 if px < ctx.dock_x + ctx.dock_w then
                     local di: i32 = 0
-                    while di < 7 do
+                    while di < 8 do
                         local ix: i32 = _dock_icon_x(ctx, di)
                         if px >= ix - 2 then
                             if px < ix + ctx.dock_icon + 2 then
@@ -3605,6 +4665,9 @@ region text
                                     _open_or_focus_builtin(ctx, APP_NOTES, _pack_xy(_S(ctx, 160), ctx.menubar_h + _S(ctx, 140)), _pack_xy(_S(ctx, 480), _S(ctx, 240)), "Notes")
                                     return 1
                                 elseif di == 5 then
+                                    _open_or_focus_builtin(ctx, APP_ICONS, _pack_xy(_S(ctx, 120), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 520), _S(ctx, 360)), "Icon Gallery")
+                                    return 1
+                                elseif di == 6 then
                                     desk_toggle_theme(ctx)
                                     return 1
                                 end
@@ -3703,6 +4766,46 @@ region text
             ctx.drag_off_x = px - w.x
             ctx.drag_off_y = py - w.y
             return 1
+        end
+
+        // Icon Gallery interactive toolbar (WhiteSur/McMojave toggle + Prev / Next page!)
+        if w.app_kind == APP_ICONS then
+            local cy: i32 = w.y + ctx.title_h
+            local tb_h: i32 = _S(ctx, 36)
+            if py >= cy then
+                if py < cy + tb_h then
+                    local lx: i32 = px - (w.x + 1)
+                    local b0: i32 = _S(ctx, 12)
+                    local bw_t: i32 = _S(ctx, 92)
+                    local bp: i32 = b0 + bw_t + _S(ctx, 10)
+                    local bw_n: i32 = _S(ctx, 56)
+                    local bn: i32 = bp + bw_n + _S(ctx, 8)
+                    if lx >= b0 then
+                        if lx < b0 + bw_t then
+                            desk_toggle_icon_theme(ctx)
+                            return 1
+                        end
+                    end
+                    if lx >= bp then
+                        if lx < bp + bw_n then
+                            if ctx.gallery_page > 0 then
+                                ctx.gallery_page = ctx.gallery_page - 1
+                                desk_add_damage(ctx, w.x + 1, cy, w.w - 2, w.h - ctx.title_h - 1)
+                            end
+                            return 1
+                        end
+                    end
+                    if lx >= bn then
+                        if lx < bn + bw_n then
+                            if 1 + ((ctx.gallery_page + 1) * 15) < ctx.gvp_num_ids then
+                                ctx.gallery_page = ctx.gallery_page + 1
+                                desk_add_damage(ctx, w.x + 1, cy, w.w - 2, w.h - ctx.title_h - 1)
+                            end
+                            return 1
+                        end
+                    end
+                end
+            end
         end
 
         // Bottom-right corner resize grip (scaled!)

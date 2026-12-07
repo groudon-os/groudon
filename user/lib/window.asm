@@ -208,6 +208,34 @@ region text, exec, align=16
             ret
         end
 
+    // win_draw_icon(arg0=buf, arg1=pos, arg2=(x<<16)|y, arg3=size_px, arg4=icon_id) -> ret0=new_pos
+    // Apps consume canonical u32 icon IDs; compositor renders native vector icon in active theme & scale!
+    align 4
+    win_draw_icon:
+        do
+            let bptr @ abi.arg0, pos @ abi.arg1, xy @ abi.arg2, sz @ abi.arg3, iid @ abi.arg4
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            t0 := bptr
+            t0 += pos
+            t1 = wmsg.DRAW_OP_ICON
+            mem8[t0 + 0] = t1
+            t1 = 0
+            mem8[t0 + 1] = t1
+            t1 = 16
+            mem16[t0 + 2] = t1
+            t1 := xy
+            t1 >>= 16
+            mem16[t0 + 4] = t1
+            mem16[t0 + 6] = xy
+            mem16[t0 + 8] = sz
+            t1 = 0
+            mem16[t0 + 10] = t1
+            mem32[t0 + 12] = iid:32
+            r0 := pos
+            r0 += 16
+            ret
+        end
+
     // win_draw_text(arg0=buf, arg1=pos, arg2=(x<<16)|y, arg3=color, arg4=sptr, arg5=bold) -> ret0=new_pos
     align 4
     win_draw_text:

@@ -48,6 +48,7 @@ H_FB_SHELL_IO     = (1 << 16) | 5
 H_FB_INPUT        = (1 << 16) | 6
 H_FB_SUP          = (1 << 16) | 7
 H_FB_ASSETS       = (1 << 16) | 8
+H_FB_FULL_ICONS   = (1 << 16) | 9
 
 // ---- Port User Keys ----
 KEY_SERIAL        = 1
@@ -181,6 +182,8 @@ region bss, write, nobits, align=16
     desk_log_buf: reserve u8[128]
     assets_va:    reserve u64
     assets_len:   reserve u64
+    full_gvp_va:  reserve u64
+    full_gvp_len: reserve u64
     wall_va:      reserve u64
     gfx_cache_va: reserve u64
     ttf_ws_va:    reserve u64
@@ -1290,7 +1293,52 @@ region text, exec, align=16
                     end
                 end
 
-                // Allocate wall_va (fb_bytes), gfx_cache_va (2.5 MiB), ttf_ws_va (TTF_WORKSPACE_SZ), png_tmp_va (4.5 MiB)
+                // Optional Slot 9 (H_FB_FULL_ICONS = full 6,758-ID WhiteSur+McMojave GVP1 pack assembled from GFS!)
+                movi @a0, H_FB_FULL_ICONS
+                invoke probe_handle
+                if r0 ~= 0 then
+                    movi @a0, H_SLOT_SELF_SPACE
+                    a1 = 0
+                    movi @a2, H_FB_FULL_ICONS
+                    a3 = 0
+                    movi @a4, typ.PAGE_SIZE
+                    a5 = mm.VM_PROT_READ
+                    invoke usys.u_sys_vm_map
+                    if r1 == err.OK then
+                        a3 := r0
+                        t0 = mem64[a3 + 0]
+                        addr @t1, full_gvp_len
+                        mem64[t1] = t0
+                        a0 = sc.SYS_VM_UNMAP
+                        movi @a1, H_SLOT_SELF_SPACE
+                        a2 := a3
+                        movi @a3, typ.PAGE_SIZE
+                        a4 = 0
+                        a5 = 0
+                        invoke usys.u_syscall5
+                        addr @t0, full_gvp_len
+                        a4 = mem64[t0]
+                        if a4 ~= 0 then
+                            a4 += 8
+                            a4 += 4095
+                            a4 >>= 12
+                            a4 <<= 12
+                            movi @a0, H_SLOT_SELF_SPACE
+                            a1 = 0
+                            movi @a2, H_FB_FULL_ICONS
+                            a3 = 0
+                            a5 = mm.VM_PROT_READ
+                            invoke usys.u_sys_vm_map
+                            if r1 == err.OK then
+                                r0 += 8
+                                addr @t0, full_gvp_va
+                                mem64[t0] = r0
+                            end
+                        end
+                    end
+                end
+
+                // Allocate wall_va (fb_bytes), gfx_cache_va (3.0 MiB), ttf_ws_va (TTF_WORKSPACE_SZ), png_tmp_va (4.5 MiB)
                 a0 = sc.SYS_VMOBJ_CREATE
                 movi @a1, H_SLOT_SELF_JOB
                 a2 := fb_bytes
@@ -1314,7 +1362,7 @@ region text, exec, align=16
 
                 a0 = sc.SYS_VMOBJ_CREATE
                 movi @a1, H_SLOT_SELF_JOB
-                movi @a2, 2621440                           // 2.5 MiB (atlas + icons + bar_va + dock_va)
+                movi @a2, 3145728                           // 3.0 MiB (atlas 512K + 64-slot icon LRU 1M + bar 512K + dock 1M)
                 a3 = 0
                 a4 = 0
                 a5 = 0
@@ -1324,7 +1372,7 @@ region text, exec, align=16
                     movi @a0, H_SLOT_SELF_SPACE
                     a1 = 0
                     a3 = 0
-                    movi @a4, 2621440
+                    movi @a4, 3145728
                     a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
                     invoke usys.u_sys_vm_map
                     if r1 == err.OK then
@@ -1412,6 +1460,12 @@ region text, exec, align=16
                 addr @t1, assets_len
                 t1 = mem64[t1]
                 mem64[t0 + desk.DeskCtx.assets_len] = t1
+                addr @t1, full_gvp_va
+                t1 = mem64[t1]
+                mem64[t0 + desk.DeskCtx.full_gvp_va] = t1
+                addr @t1, full_gvp_len
+                t1 = mem64[t1]
+                mem64[t0 + desk.DeskCtx.full_gvp_len] = t1
                 addr @t1, wall_va
                 t1 = mem64[t1]
                 mem64[t0 + desk.DeskCtx.wall_va] = t1
@@ -1421,17 +1475,11 @@ region text, exec, align=16
                     mem64[t0 + desk.DeskCtx.atlas_va] = a0
                     movi @t1, 524288
                     t1 += a0
-                    mem64[t0 + desk.DeskCtx.icon_src_va] = t1
-                    movi @t1, 851968
-                    t1 += a0
-                    mem64[t0 + desk.DeskCtx.icon_dock_va] = t1
-                    movi @t1, 1048576
-                    t1 += a0
-                    mem64[t0 + desk.DeskCtx.icon_small_va] = t1
-                    movi @t1, 1081344
+                    mem64[t0 + desk.DeskCtx.icon_cache_va] = t1
+                    movi @t1, 1572864
                     t1 += a0
                     mem64[t0 + desk.DeskCtx.bar_va] = t1
-                    movi @t1, 1572864
+                    movi @t1, 2097152
                     t1 += a0
                     mem64[t0 + desk.DeskCtx.dock_va] = t1
                 end

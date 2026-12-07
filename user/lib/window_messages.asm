@@ -51,6 +51,44 @@ DRAW_OP_TEXT           = 3                   // {x:i16, y:i16, color:u32, text_l
 DRAW_OP_LINE_H         = 4                   // {x:i16, y:i16, w:u16, pad:u16, color:u32} (16 B)
 DRAW_OP_GRAD_V         = 5                   // {x:i16, y:i16, w:u16, h:u16, top_col:u32, bot_col:u32} (20 B)
 DRAW_OP_CIRCLE         = 6                   // {cx:i16, cy:i16, r:u16, pad:u16, color:u32} (16 B)
+DRAW_OP_ICON           = 7                   // {x:i16, y:i16, size:u16, flags:u16, icon_id:u32} (16 B)
+
+// ---- Icon Theme IDs & Canonical System Icon IDs (apps consume u32 IDs, never paths or image copies!) ----
+ICON_THEME_WHITESUR    = 0
+ICON_THEME_MCMOJAVE    = 1
+
+ICON_ID_TERMINAL       = 1
+ICON_ID_FILES          = 2
+ICON_ID_INFO           = 3
+ICON_ID_CLOCK          = 4
+ICON_ID_NOTES          = 5
+ICON_ID_SETTINGS       = 6
+ICON_ID_FOLDER         = 7
+ICON_ID_TRASH          = 8
+ICON_ID_TRASH_FULL     = 9
+ICON_ID_APP            = 10
+ICON_ID_TEXT_FILE      = 11
+ICON_ID_SCRIPT         = 12
+ICON_ID_HOME           = 13
+ICON_ID_DOCUMENTS      = 14
+ICON_ID_DOWNLOADS      = 15
+ICON_ID_NETWORK        = 16
+ICON_ID_SEARCH         = 17
+ICON_ID_CALCULATOR     = 18
+ICON_ID_CALENDAR       = 19
+ICON_ID_BROWSER        = 20
+ICON_ID_MUSIC          = 21
+ICON_ID_PHOTOS         = 22
+ICON_ID_MAIL           = 23
+ICON_ID_STORE          = 24
+ICON_ID_ICONS          = 25
+ICON_ID_CODE           = 26
+ICON_ID_CAMERA         = 27
+ICON_ID_WEATHER        = 28
+ICON_ID_MAPS           = 29
+ICON_ID_ARCHIVE        = 30
+ICON_ID_DISK           = 31
+ICON_ID_POWER          = 32
 
 // ---- Semantic Theme Color IDs (low 8 bits when DRAW_COL_RAW bit 31 is 0) ----
 DRAW_COL_RAW           = 0x80000000          // if set, low 24 bits are literal 0x00RRGGBB (alpha 0xFF)
