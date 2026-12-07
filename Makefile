@@ -253,7 +253,10 @@ $(ABOUT_ARM64): user/apps/about.asm $(wildcard user/lib/*.asm) $(wildcard src/l0
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
 
 DESKTOP_GRD := $(BUILD_DIR)/desktop.grd
-DESKTOP_ASSETS := $(wildcard assets/desktop/*.ttf assets/desktop/wall_*.png) assets/icons/core_icons.gvp assets/icons/icons.toml
+DESKTOP_ASSETS := $(wildcard assets/desktop/*.ttf assets/desktop/wall_*.png) assets/desktop/core_fonts.gfnt assets/icons/core_icons.gvp assets/icons/icons.toml
+
+assets/desktop/core_fonts.gfnt: tools/mkfonts.py $(wildcard assets/desktop/*.ttf)
+	$(PYTHON) tools/mkfonts.py -o $@
 
 $(DESKTOP_GRD): $(DESKTOP_ASSETS) tools/mkinitrd.py | $(BUILD_DIR)
 	$(PYTHON) tools/mkinitrd.py -o $@ \
@@ -261,6 +264,7 @@ $(DESKTOP_GRD): $(DESKTOP_ASSETS) tools/mkinitrd.py | $(BUILD_DIR)
 		sans_bold.ttf=assets/desktop/sans_bold.ttf \
 		serif.ttf=assets/desktop/serif.ttf \
 		mono.ttf=assets/desktop/mono.ttf \
+		core_fonts.gfnt=assets/desktop/core_fonts.gfnt \
 		wall_light.png=assets/desktop/wall_light.png \
 		wall_dark.png=assets/desktop/wall_dark.png \
 		core_icons.gvp=assets/icons/core_icons.gvp \
@@ -486,6 +490,9 @@ test-reclaim: check direct initrd
 
 icons:
 	$(PYTHON) tools/mkicons.py
+
+fonts:
+	$(PYTHON) tools/mkfonts.py -o assets/desktop/core_fonts.gfnt
 
 $(DISK_IMG_X64): tools/mkgfs.py user/startup.lua assets/icons/icons.toml $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(ABOUT_X64) | $(BUILD_DIR)
 	@ICON_SEEDS=""; \
