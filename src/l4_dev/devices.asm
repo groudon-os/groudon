@@ -5925,13 +5925,13 @@ end
         end
 
     // ---- Syscall 0x51: dev_sys_dir_list(dir_h, out_va, out_len, cursor, cpu) -> (count, err) ----
-    // Writes 32-byte entries {ino: u32, kind: u16, name_len: u8, pad: u8, name: u8[24]}
+    // Writes 64-byte DirEntry records {ino: u32, kind: u16, name_len: u8, pad: u8, name: u8[56]} (full 27B GFS names!)
     align 4
     contract dev_sys_dir_list
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 384
+        stack_max 416
         stack_net 0
     end
     dev_sys_dir_list:
@@ -5940,7 +5940,7 @@ end
             let uva @ abi.s0, ulen @ abi.s1, hidx @ abi.s2, cnt @ abi.s3, saved @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ent: u8[32], dino: u64, idx: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ent: u8[64], dino: u64, idx: u64), align 16
                 uva = in_va
                 ulen = in_len
                 cnt = 0
@@ -5984,30 +5984,35 @@ end
                             if a0:32 ~= a2:32 then      // exclude root self-parent
                                 a1 = cnt
                                 a1 += 1
-                                a1 <<= 5                // (cnt+1) * 32
+                                a1 <<= 6                // (cnt+1) * 64 (DirEntry.SIZE)
                                 if a1 <=u ulen then
                                     addr_stack @a2, frame.ent
-                                    mem32[a2 + 0] = a0:32
+                                    mem32[a2 + devt.DirEntry.ino] = a0:32
                                     a0 = mem16[t1 + GfsInode.kind]
-                                    mem16[a2 + 4] = a0
+                                    mem16[a2 + devt.DirEntry.kind] = a0
                                     a0 = mem8[t1 + GfsInode.name_len]
-                                    mem8[a2 + 6] = a0
+                                    mem8[a2 + devt.DirEntry.name_len] = a0
                                     a0 = 0
-                                    mem8[a2 + 7] = a0
+                                    mem8[a2 + devt.DirEntry.pad] = a0
                                     a1 = 0
                                     t1 += GfsInode.name
-                                    a2 += 8
-                                    while a1 <u 24 do
+                                    a2 += devt.DirEntry.name
+                                    while a1 <u 27 do
                                         a0 = mem8[t1 + a1]
                                         mem8[a2 + a1] = a0
                                         a1 += 1
                                     end
-                                    a2 -= 8
+                                    a0 = 0
+                                    while a1 <u 56 do
+                                        mem8[a2 + a1] = a0
+                                        a1 += 1
+                                    end
+                                    a2 -= devt.DirEntry.name
                                     a0 = cnt
-                                    a0 <<= 5
+                                    a0 <<= 6
                                     a0 += uva
                                     a1 := a2
-                                    a2 = 32
+                                    a2 = devt.DirEntry.SIZE
                                     invoke uacc.copy_to_user
                                     if r0 == err.OK then
                                         cnt += 1

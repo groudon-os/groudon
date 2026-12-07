@@ -59,6 +59,8 @@ region rodata, alloc, align=8
     str_nat_fswr:   byte "write_file", 0
     str_nat_fsrm:   byte "delete_file", 0
     str_nat_mfoc:   byte "focus_pane", 0
+    str_nat_mkdir:  byte "make_folder", 0
+    str_nat_ren:    byte "rename_file", 0
     str_init_lua:   byte "startup.lua", 0
     msg_safe_mode:  byte "[shell] safe mode (restarts >= 2): skipping startup.lua\n", 0
     msg_init_err:   byte "[startup.lua error] ", 0
@@ -100,16 +102,23 @@ region rodata, alloc, align=8
     msg_cat_usage:  byte "Usage: read <file>\n", 0
     msg_wr_usage:   byte "Usage: write <file> <text>\n", 0
     msg_rm_usage:   byte "Usage: delete <path>\n", 0
+    msg_mk_usage:   byte "Usage: newfolder <path>\n", 0
+    msg_rn_usage:   byte "Usage: rename <path> <new-name>\n", 0
     msg_lf_usage:   byte "Usage: run <file.lua>\n", 0
     msg_fs_ls_err:  byte "cannot list files: ", 0
     msg_fs_cat_err: byte "cannot read file: ", 0
     msg_fs_wr_err:  byte "cannot save file: ", 0
     msg_fs_rm_err:  byte "cannot delete: ", 0
+    msg_fs_mk_err:  byte "cannot create folder: ", 0
+    msg_fs_rn_err:  byte "cannot rename: ", 0
     msg_fs_not_emp: byte "cannot delete: folder is not empty\n", 0
     msg_fs_lf_err:  byte "cannot run script: ", 0
     msg_fs_wrote1:  byte "saved ", 0
     msg_fs_wrote2:  byte " bytes to ", 0
     msg_fs_rm_ok:   byte "deleted ", 0
+    msg_fs_mk_ok:   byte "created folder ", 0
+    msg_fs_rn_ok1:  byte "renamed ", 0
+    msg_fs_rn_ok2:  byte " to ", 0
     str_cfg_http1:  byte "{\"mode\":\"http\",\"url\":\"", 0
     str_cfg_http2:  byte "\",\"model\":\"", 0
     str_cfg_http3:  byte "\",\"key\":\"", 0
@@ -120,7 +129,8 @@ region rodata, alloc, align=8
     emit gfs.rodata
     emit errt.rodata
     msg_prompt:     byte "groudon> ", 0
-    msg_help:       byte "Files:   list, read <file>, write <file> <text>, delete <path>\n"
+    msg_help:       byte "Files:   list [folder], read <file>, write <file> <text>, delete <path>,\n"
+                    byte "         newfolder <path>, rename <path> <new-name>\n"
                     byte "Apps:    run <clock | lua | /bin/app.gex | file.lua>, lua <code>\n"
                     byte "Panes:   panes [split right|down | list | focus <n> | close | peek <n> | off]\n"
                     byte "Network: network <status | lookup <host> | time [ip] [port]>\n"
@@ -216,11 +226,15 @@ region rodata, alloc, align=8
     cmd_cat:        byte "read", 0
     cmd_write:      byte "write", 0
     cmd_rm:         byte "delete", 0
+    cmd_mkdir:      byte "newfolder", 0
+    cmd_rename:     byte "rename", 0
     cmd_run:        byte "run", 0
     // Old Unix/jargon words for friendly "Did you mean '...'?" hints
     hint_ls:        byte "ls", 0
     hint_cat:       byte "cat", 0
     hint_rm:        byte "rm", 0
+    hint_mkdir:     byte "mkdir", 0
+    hint_mv:        byte "mv", 0
     hint_mux:       byte "mux", 0
     hint_net:       byte "net", 0
     hint_halt:      byte "halt", 0
@@ -3156,10 +3170,20 @@ region text, exec, align=16
                     mem64[slot + 8] = r0
                     r0 = 1
                 elseif nid == 103 then
-                    // fs_ls() -> string or nil
-                    addr @a0, fs_io_buf
-                    movi @a1, 4096
-                    invoke gfs.fs_list
+                    // list_files([folder]) -> string or nil
+                    a0 = 0
+                    a1 = 0
+                    if nargs >=u 1 then
+                        t0:32 = mem32[slot + 0]
+                        if t0:32 == 4 then
+                            t1 = mem64[slot + 8]
+                            a0 = mem64[t1 + 24]         // KStr.ptr
+                            a1:32 = mem32[t1 + 16]      // KStr.len
+                        end
+                    end
+                    addr @a2, fs_io_buf
+                    movi @a3, 4096
+                    invoke gfs.fs_list_dir
                     if r1 ~= err.OK then
                         goto .ret_nil
                     end
@@ -3265,6 +3289,49 @@ region text, exec, align=16
                     a1 = mem64[slot + 8]
                     invoke mux.mux_focus_id
                     if r0 >=s 0 then
+                        goto .ret_true
+                    else
+                        goto .ret_false
+                    end
+                elseif nid == 108 then
+                    // make_folder(path) -> true / false
+                    if nargs <u 1 then
+                        goto .ret_false
+                    end
+                    t0:32 = mem32[slot + 0]
+                    if t0:32 ~= 4 then
+                        goto .ret_false
+                    end
+                    t0 = mem64[slot + 8]
+                    a0 = mem64[t0 + 24]
+                    a1:32 = mem32[t0 + 16]
+                    invoke gfs.fs_mkdir
+                    if r0 == err.OK then
+                        goto .ret_true
+                    else
+                        goto .ret_false
+                    end
+                elseif nid == 109 then
+                    // rename_file(path, new_name) -> true / false
+                    if nargs <u 2 then
+                        goto .ret_false
+                    end
+                    t0:32 = mem32[slot + 0]
+                    if t0:32 ~= 4 then
+                        goto .ret_false
+                    end
+                    t0:32 = mem32[slot + 16]
+                    if t0:32 ~= 4 then
+                        goto .ret_false
+                    end
+                    t0 = mem64[slot + 8]
+                    t1 = mem64[slot + 24]
+                    a0 = mem64[t0 + 24]
+                    a1:32 = mem32[t0 + 16]
+                    a2 = mem64[t1 + 24]
+                    a3:32 = mem32[t1 + 16]
+                    invoke gfs.fs_rename
+                    if r0 == err.OK then
                         goto .ret_true
                     else
                         goto .ret_false
@@ -4853,15 +4920,17 @@ region text, exec, align=16
             ret
         end
 
-    // cmd_do_ls(arg0=pane_id)
+    // cmd_do_ls(arg0=pane_id, arg1=arg_ptr, arg2=arg_len)
     align 4
     cmd_do_ls:
         do
-            let pid @ abi.s0
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let pid @ abi.s0, ap @ abi.s1, alen @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
-            frame save abi.lr, abi.s0, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 pid = a0
+                ap = a1
+                alen = a2
                 addr @t0, has_gfs
                 t0 = mem64[t0]
                 if t0 == 0 then
@@ -4870,9 +4939,21 @@ region text, exec, align=16
                     invoke pane_out_cstr
                     goto .done
                 end
-                addr @a0, fs_io_buf
-                movi @a1, 4096
-                invoke gfs.fs_list
+                a0 := ap
+                a1 := alen
+                a2 = 0
+                invoke next_token
+                if r1 == 0 then
+                    a0 = 0
+                    a1 = 0
+                else
+                    a0 = ap
+                    a0 += r0
+                    a1 := r1
+                end
+                addr @a2, fs_io_buf
+                movi @a3, 4096
+                invoke gfs.fs_list_dir
                 if r1 ~= err.OK then
                     t0 := r1
                     a0 := pid
@@ -4890,6 +4971,144 @@ region text, exec, align=16
                     a2 := t0
                     invoke pane_out_bytes
                 end
+            .done:
+            end
+            ret
+        end
+
+    // cmd_do_mkdir(arg0=pane_id, arg1=arg_ptr, arg2=arg_len)
+    align 4
+    cmd_do_mkdir:
+        do
+            let pid @ abi.s0, p_ptr @ abi.s1, p_len @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                pid = a0
+                p_ptr = a1
+                p_len = a2
+                a0 := p_ptr
+                a1 := p_len
+                a2 = 0
+                invoke next_token
+                if r1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_mk_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                p_ptr += r0
+                p_len = r1
+                addr @t0, has_gfs
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    a0 := pid
+                    addr @a1, msg_fs_unmnt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                a0 := p_ptr
+                a1 := p_len
+                invoke gfs.fs_mkdir
+                if r0 ~= err.OK then
+                    t0 := r0
+                    a0 := pid
+                    addr @a1, msg_fs_mk_err
+                    a2 := t0
+                    invoke pane_out_fs_err
+                    goto .done
+                end
+                a0 := pid
+                addr @a1, msg_fs_mk_ok
+                invoke pane_out_cstr
+                a0 := pid
+                a1 := p_ptr
+                a2 := p_len
+                invoke pane_out_bytes
+                a0 := pid
+                addr @a1, msg_nl
+                invoke pane_out_cstr
+            .done:
+            end
+            ret
+        end
+
+    // cmd_do_rename(arg0=pane_id, arg1=arg_ptr, arg2=arg_len)
+    align 4
+    cmd_do_rename:
+        do
+            let pid @ abi.s0, ap @ abi.s1, alen @ abi.s2, p_ptr @ abi.s3, p_len @ abi.s4, n_ptr @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(n_len: u64), align 16
+                pid = a0
+                ap = a1
+                alen = a2
+                a0 := ap
+                a1 := alen
+                a2 = 0
+                invoke next_token
+                if r1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_rn_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                p_ptr = ap
+                p_ptr += r0
+                p_len = r1
+                a2 := r0
+                a2 += p_len
+                a0 := ap
+                a1 := alen
+                invoke next_token
+                if r1 == 0 then
+                    a0 := pid
+                    addr @a1, msg_rn_usage
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                n_ptr = ap
+                n_ptr += r0
+                mem64[stack + frame.n_len] = r1
+                addr @t0, has_gfs
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    a0 := pid
+                    addr @a1, msg_fs_unmnt
+                    invoke pane_out_cstr
+                    goto .done
+                end
+                a0 := p_ptr
+                a1 := p_len
+                a2 := n_ptr
+                a3 = mem64[stack + frame.n_len]
+                invoke gfs.fs_rename
+                if r0 ~= err.OK then
+                    t0 := r0
+                    a0 := pid
+                    addr @a1, msg_fs_rn_err
+                    a2 := t0
+                    invoke pane_out_fs_err
+                    goto .done
+                end
+                a0 := pid
+                addr @a1, msg_fs_rn_ok1
+                invoke pane_out_cstr
+                a0 := pid
+                a1 := p_ptr
+                a2 := p_len
+                invoke pane_out_bytes
+                a0 := pid
+                addr @a1, msg_fs_rn_ok2
+                invoke pane_out_cstr
+                a0 := pid
+                a1 := n_ptr
+                a2 = mem64[stack + frame.n_len]
+                invoke pane_out_bytes
+                a0 := pid
+                addr @a1, msg_nl
+                invoke pane_out_cstr
             .done:
             end
             ret
@@ -5701,13 +5920,22 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 13. list
+                // 13. list [folder]
                 a0 := lbuf
                 a1 := llen
                 addr @a2, cmd_ls
                 invoke match_word
                 if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 4
+                    invoke skip_spaces
+                    off = r0
                     a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
                     invoke cmd_do_ls
                     r0 = 0
                     goto .done
@@ -5776,6 +6004,48 @@ region text, exec, align=16
                     goto .done
                 end
 
+                // 16b. newfolder <path>
+                a0 := lbuf
+                a1 := llen
+                addr @a2, cmd_mkdir
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 9
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_mkdir
+                    r0 = 0
+                    goto .done
+                end
+
+                // 16c. rename <path> <new-name>
+                a0 := lbuf
+                a1 := llen
+                addr @a2, cmd_rename
+                invoke match_word
+                if r0 ~= 0 then
+                    a0 := lbuf
+                    a1 := llen
+                    a2 = 6
+                    invoke skip_spaces
+                    off = r0
+                    a0 := pid
+                    a1 := lbuf
+                    a1 += off
+                    a2 := llen
+                    a2 -= off
+                    invoke cmd_do_rename
+                    r0 = 0
+                    goto .done
+                end
+
                 // 17. run <app | file.lua>
                 a0 := lbuf
                 a1 := llen
@@ -5819,6 +6089,22 @@ region text, exec, align=16
                 invoke match_word
                 if r0 ~= 0 then
                     addr @a2, cmd_rm
+                    goto .show_hint
+                end
+                a0 := lbuf
+                a1 := llen
+                addr @a2, hint_mkdir
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @a2, cmd_mkdir
+                    goto .show_hint
+                end
+                a0 := lbuf
+                a1 := llen
+                addr @a2, hint_mv
+                invoke match_word
+                if r0 ~= 0 then
+                    addr @a2, cmd_rename
                     goto .show_hint
                 end
                 a0 := lbuf
@@ -6571,6 +6857,16 @@ _start:
                     addr @a1, str_nat_mfoc
                     a2 = 10                             // "focus_pane"
                     a3 = 107
+                    invoke klua.kahlua_register_native
+                    addr @a0, kahlua_vm
+                    addr @a1, str_nat_mkdir
+                    a2 = 11                             // "make_folder"
+                    a3 = 108
+                    invoke klua.kahlua_register_native
+                    addr @a0, kahlua_vm
+                    addr @a1, str_nat_ren
+                    a2 = 11                             // "rename_file"
+                    a3 = 109
                     invoke klua.kahlua_register_native
                     addr @t0, kahlua_ready
                     t1 = 1

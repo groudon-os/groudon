@@ -140,6 +140,15 @@ struct FileStat, layout=c
 end
 assert FileStat.SIZE == 32
 
+struct DirEntry, layout=c
+    ino:            u32                     // +0x00 inode number
+    kind:           u16                     // +0x04 GFS_INO_DIR or GFS_INO_FILE
+    name_len:       u8                      // +0x06 byte length (1..27)
+    pad:            u8                      // +0x07 reserved zero
+    name:           u8[56]                  // +0x08 NUL-padded UTF-8 name (fits full 27B GFS name!)
+end
+assert DirEntry.SIZE == 64
+
 struct Surface, layout=c
     backing_id:   u64                       // +0x00
     byte_offset:  u64                       // +0x08

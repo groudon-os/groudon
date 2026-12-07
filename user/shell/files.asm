@@ -20,8 +20,8 @@ FS_MAX_FILE_BYTES = devt.GFS_FILE_VMO_MAX_PAGES * devt.GFS_BLOCK_SIZE // 256 KiB
 FS_CHUNK_BYTES    = devt.GFS_BLOCK_SIZE                               // 4 KiB per WRITE_EXTENT op
 FS_MAX_PATH_LEN   = 127
 FS_MAX_COMP_LEN   = 27
-FS_DIR_ENT_SIZE   = 32
-FS_DIR_BUF_BYTES  = 2048            // 64 * 32 B entries (GFS_MAX_INODES == 63)
+FS_DIR_ENT_SIZE   = devt.DirEntry.SIZE                                // 64 B (full 27B GFS names!)
+FS_DIR_BUF_BYTES  = 4096                                              // 64 * 64 B entries (GFS_MAX_INODES == 63)
 
 region rodata
     fs_str_dir_suf:  byte "/\n", 0
@@ -308,19 +308,45 @@ region text, exec, align=16
             ret
         end
 
-    // fs_list(arg0=out_buf, arg1=out_cap) -> (ret0=bytes_written, ret1=err)
-    // Calls SYS_DIR_LIST and formats entries one per line:
-    //   `<name> (<size> B)\n` for files, `<name>/\n` for directories.
+    // fs_split_parent(arg0=path, arg1=plen) -> (ret0=dir_len, ret1=leaf_off)
+    // Finds the last '/' in path[0..plen). Returns (0, 0) if flat, or (k, k+1) if nested.
     align 4
-    fs_list:
+    fs_split_parent:
+        do
+            let ptr @ abi.arg0, plen @ abi.arg1
+            let i @ abi.t1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            r0 = 0
+            r1 = 0
+            i = 0
+            while i <u plen do
+                t0 = mem8[ptr + i]
+                if t0 == '/' then
+                    r0 := i
+                    r1 := i
+                    r1 += 1
+                end
+                i += 1
+            end
+            ret
+        end
+
+    // fs_list_dir(arg0=folder_ptr, arg1=folder_len, arg2=out_buf, arg3=out_cap) -> (ret0=bytes_written, ret1=err)
+    // Opens optional subfolder (or uses root if folder_len == 0 or "/"), lists full 27-byte DirEntry names!
+    align 4
+    fs_list_dir:
         do
             let obuf @ abi.s0, ocap @ abi.s1, cnt @ abi.s2, idx @ abi.s3, wpos @ abi.s4, ent @ abi.s5
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(nlen: u64, fsz: u64, fh: u64), align 16
-                obuf = a0
-                ocap = a1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(nlen: u64, fsz: u64, fh: u64, dir_h: u64, own_dir: u64, fp: u64, fl: u64), align 16
+                mem64[stack + frame.fp] = a0
+                mem64[stack + frame.fl] = a1
+                obuf = a2
+                ocap = a3
                 wpos = 0
+                t0 = 0
+                mem64[stack + frame.dir_h] = t0
+                mem64[stack + frame.own_dir] = t0
 
                 addr @t0, fs_ready
                 t0 = mem64[t0]
@@ -330,28 +356,66 @@ region text, exec, align=16
                     goto .done
                 end
 
+                // Strip optional leading '/' so "/" -> root and "/notes" -> "notes"
+                a0 = mem64[stack + frame.fp]
+                a1 = mem64[stack + frame.fl]
+                if a1 ~= 0 then
+                    t0 = mem8[a0]
+                    if t0 == '/' then
+                        a0 += 1
+                        a1 -= 1
+                        mem64[stack + frame.fp] = a0
+                        mem64[stack + frame.fl] = a1
+                    end
+                end
+                if a1 == 0 then
+                    addr @t0, fs_root_h
+                    t0 = mem64[t0]
+                    mem64[stack + frame.dir_h] = t0
+                else
+                    invoke fs_validate_path
+                    if r0 == 0 then
+                        r0 = 0
+                        r1 = err.ERR_INVAL
+                        goto .done
+                    end
+                    a0 = sc.SYS_DIR_OPEN
+                    addr @t0, fs_root_h
+                    a1 = mem64[t0]
+                    a2 = mem64[stack + frame.fp]
+                    a3 = mem64[stack + frame.fl]
+                    movi @a4, typ.RIGHT_READ | typ.RIGHT_ENUMERATE | typ.RIGHT_INSPECT
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        r0 = 0
+                        goto .done
+                    end
+                    mem64[stack + frame.dir_h] = r0
+                    t0 = 1
+                    mem64[stack + frame.own_dir] = t0
+                end
+
                 a0 = sc.SYS_DIR_LIST
-                addr @t0, fs_root_h
-                a1 = mem64[t0]
+                a1 = mem64[stack + frame.dir_h]
                 addr @a2, fs_dents
                 movi @a3, FS_DIR_BUF_BYTES
                 a4 = 0
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then
                     r0 = 0
-                    goto .done
+                    goto .cleanup
                 end
                 cnt = r0
                 idx = 0
                 while idx <u cnt do
                     ent = idx
-                    ent <<= 5                       // * 32 (FS_DIR_ENT_SIZE)
+                    ent <<= 6                       // * 64 (devt.DirEntry.SIZE)
                     addr @t0, fs_dents
                     ent += t0
 
-                    t0 = mem8[ent + 6]              // name_len
-                    if t0 >u 24 then
-                        t0 = 24
+                    t0 = mem8[ent + devt.DirEntry.name_len]
+                    if t0 >u FS_MAX_COMP_LEN then
+                        t0 = FS_MAX_COMP_LEN
                     end
                     mem64[stack + frame.nlen] = t0
 
@@ -360,12 +424,12 @@ region text, exec, align=16
                     a1 := wpos
                     a2 := ocap
                     a3 := ent
-                    a3 += 8
+                    a3 += devt.DirEntry.name
                     a4 := t0
                     invoke fs_append_bytes
                     wpos = r0
 
-                    t0 = mem16[ent + 4]             // kind
+                    t0 = mem16[ent + devt.DirEntry.kind]
                     if t0 == devt.GFS_INO_DIR then
                         a0 := obuf
                         a1 := wpos
@@ -374,14 +438,13 @@ region text, exec, align=16
                         invoke fs_append_cstr
                         wpos = r0
                     else
-                        // Stat file to fetch exact byte size
+                        // Stat file under dir_h to fetch exact byte size
                         t1 = 0
                         mem64[stack + frame.fsz] = t1
                         a0 = sc.SYS_FILE_OPEN
-                        addr @t0, fs_root_h
-                        a1 = mem64[t0]
+                        a1 = mem64[stack + frame.dir_h]
                         a2 := ent
-                        a2 += 8
+                        a2 += devt.DirEntry.name
                         a3 = mem64[stack + frame.nlen]
                         a4 = typ.RIGHT_READ | typ.RIGHT_INSPECT
                         invoke usys.u_syscall5
@@ -427,7 +490,33 @@ region text, exec, align=16
                 end
                 r0 := wpos
                 r1 = err.OK
+            .cleanup:
+                t0 = mem64[stack + frame.own_dir]
+                if t0 ~= 0 then
+                    wpos := r0
+                    cnt := r1
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 = mem64[stack + frame.dir_h]
+                    invoke usys.u_syscall5
+                    r0 := wpos
+                    r1 := cnt
+                end
             .done:
+            end
+            ret
+        end
+
+    // fs_list(arg0=out_buf, arg1=out_cap) -> (ret0=bytes_written, ret1=err)
+    align 4
+    fs_list:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            frame save abi.lr, align 16
+                a3 := a1
+                a2 := a0
+                a0 = 0
+                a1 = 0
+                invoke fs_list_dir
             end
             ret
         end
@@ -584,19 +673,22 @@ region text, exec, align=16
         end
 
     // fs_write(arg0=path, arg1=plen, arg2=data, arg3=dlen) -> ret0 = err.OK (0) or negative err
-    // Transactional multi-block CoW GFS write (chunks <= 4096 B, up to 256 KiB); ALWAYS aborts tx on error!
+    // Transactional multi-block CoW write (supports subfolders via SYS_DIR_OPEN + chunks <= 4096 B up to 256 KiB)!
     align 4
     fs_write:
         do
             let p_ptr @ abi.s0, p_len @ abi.s1, d_ptr @ abi.s2, d_len @ abi.s3, tx_id @ abi.s4, res_e @ abi.s5
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(off: u64, ch: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(off: u64, ch: u64, dir_h: u64, own_dir: u64, leaf_p: u64, leaf_l: u64), align 16
                 p_ptr = a0
                 p_len = a1
                 d_ptr = a2
                 d_len = a3
                 tx_id = 0
+                t0 = 0
+                mem64[stack + frame.dir_h] = t0
+                mem64[stack + frame.own_dir] = t0
 
                 addr @t0, fs_ready
                 t0 = mem64[t0]
@@ -619,19 +711,54 @@ region text, exec, align=16
                     goto .done
                 end
 
+                // Resolve parent folder if path contains '/' (e.g. "notes/todo.txt")
+                a0 := p_ptr
+                a1 := p_len
+                invoke fs_split_parent
+                if r0 ~= 0 then
+                    t0 := r0                            // parent dir len
+                    t1 := r1                            // leaf start offset
+                    a0 = p_ptr
+                    a0 += t1
+                    mem64[stack + frame.leaf_p] = a0
+                    a1 = p_len
+                    a1 -= t1
+                    mem64[stack + frame.leaf_l] = a1
+
+                    a0 = sc.SYS_DIR_OPEN
+                    addr @a1, fs_root_h
+                    a1 = mem64[a1]
+                    a2 := p_ptr
+                    a3 := t0
+                    movi @a4, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_FLUSH
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        r0 := r1
+                        goto .done
+                    end
+                    mem64[stack + frame.dir_h] = r0
+                    t0 = 1
+                    mem64[stack + frame.own_dir] = t0
+                else
+                    mem64[stack + frame.leaf_p] = p_ptr
+                    mem64[stack + frame.leaf_l] = p_len
+                    addr @t0, fs_root_h
+                    t0 = mem64[t0]
+                    mem64[stack + frame.dir_h] = t0
+                end
+
                 // 1. Begin GFS CoW transaction
                 a0 = sc.SYS_FS_TX_BEGIN
-                addr @t0, fs_root_h
-                a1 = mem64[t0]
+                a1 = mem64[stack + frame.dir_h]
                 a2 = 0
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then
-                    r0 := r1
-                    goto .done
+                    res_e = r1
+                    goto .abort_tx
                 end
                 tx_id = r0
 
-                // 2. Stage CREATE_FILE (ERR_EXISTS is OK -> overwrite existing file!)
+                // 2. Stage CREATE_FILE on anchor dir_h with leaf name (ERR_EXISTS is OK -> overwrite!)
                 addr @a0, fs_txop_buf
                 a1 = 0
                 a2 = devt.FsTxOp.SIZE
@@ -639,12 +766,13 @@ region text, exec, align=16
                 addr @t0, fs_txop_buf
                 t1 = devt.FS_TX_OP_CREATE_FILE
                 mem32[t0 + devt.FsTxOp.opcode]   = t1:32
-                mem64[t0 + devt.FsTxOp.path_ptr] = p_ptr
-                mem32[t0 + devt.FsTxOp.path_len] = p_len:32
+                t1 = mem64[stack + frame.leaf_p]
+                mem64[t0 + devt.FsTxOp.path_ptr] = t1
+                t1 = mem64[stack + frame.leaf_l]
+                mem32[t0 + devt.FsTxOp.path_len] = t1:32
 
                 a0 = sc.SYS_FS_TX_STAGE
-                addr @t0, fs_root_h
-                a1 = mem64[t0]
+                a1 = mem64[stack + frame.dir_h]
                 a2 := tx_id
                 addr @a3, fs_txop_buf
                 invoke usys.u_syscall5
@@ -676,8 +804,10 @@ region text, exec, align=16
                 addr @t0, fs_txop_buf
                 t1 = devt.FS_TX_OP_WRITE_EXTENT
                 mem32[t0 + devt.FsTxOp.opcode]   = t1:32
-                mem64[t0 + devt.FsTxOp.path_ptr] = p_ptr
-                mem32[t0 + devt.FsTxOp.path_len] = p_len:32
+                t1 = mem64[stack + frame.leaf_p]
+                mem64[t0 + devt.FsTxOp.path_ptr] = t1
+                t1 = mem64[stack + frame.leaf_l]
+                mem32[t0 + devt.FsTxOp.path_len] = t1:32
                 t1 = mem64[stack + frame.off]
                 a0 = d_ptr
                 a0 += t1
@@ -687,8 +817,7 @@ region text, exec, align=16
                 mem32[t0 + devt.FsTxOp.file_off] = t1:32
 
                 a0 = sc.SYS_FS_TX_STAGE
-                addr @t0, fs_root_h
-                a1 = mem64[t0]
+                a1 = mem64[stack + frame.dir_h]
                 a2 := tx_id
                 addr @a3, fs_txop_buf
                 invoke usys.u_syscall5
@@ -707,8 +836,7 @@ region text, exec, align=16
 
                 // 4. Commit on private fs_port_h & wait for terminal completion event!
                 a0 = sc.SYS_FS_TX_COMMIT
-                addr @t0, fs_root_h
-                a1 = mem64[t0]
+                a1 = mem64[stack + frame.dir_h]
                 a2 := tx_id
                 addr @t0, fs_port_h
                 a3 = mem64[t0]
@@ -719,6 +847,7 @@ region text, exec, align=16
                     res_e = r1
                     goto .abort_tx
                 end
+                tx_id = 0
 
                 a0 = sc.SYS_PORT_WAIT
                 addr @t0, fs_port_h
@@ -728,21 +857,27 @@ region text, exec, align=16
                 a4 = 0
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then
-                    r0 := r1
-                    goto .done
+                    res_e = r1
+                    goto .close_dir
                 end
 
                 addr @t0, fs_ev_buf
-                r0:32 = mem32[t0 + ipc.PortEvent.status]
-                r0 = sext32(r0)
-                goto .done
+                res_e:32 = mem32[t0 + ipc.PortEvent.status]
+                res_e = sext32(res_e)
+                goto .close_dir
 
             .abort_tx:
                 if tx_id ~= 0 then
                     a0 = sc.SYS_FS_TX_ABORT
-                    addr @t0, fs_root_h
-                    a1 = mem64[t0]
+                    a1 = mem64[stack + frame.dir_h]
                     a2 := tx_id
+                    invoke usys.u_syscall5
+                end
+            .close_dir:
+                t0 = mem64[stack + frame.own_dir]
+                if t0 ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 = mem64[stack + frame.dir_h]
                     invoke usys.u_syscall5
                 end
                 r0 := res_e
@@ -818,6 +953,279 @@ region text, exec, align=16
                 addr @t0, fs_port_h
                 a3 = mem64[t0]
                 a4 = 2
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    res_e = r1
+                    goto .abort_tx
+                end
+
+                a0 = sc.SYS_PORT_WAIT
+                addr @t0, fs_port_h
+                a1 = mem64[t0]
+                addr @a2, fs_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    r0 := r1
+                    goto .done
+                end
+
+                addr @t0, fs_ev_buf
+                r0:32 = mem32[t0 + ipc.PortEvent.status]
+                r0 = sext32(r0)
+                goto .done
+
+            .abort_tx:
+                if tx_id ~= 0 then
+                    a0 = sc.SYS_FS_TX_ABORT
+                    addr @t0, fs_root_h
+                    a1 = mem64[t0]
+                    a2 := tx_id
+                    invoke usys.u_syscall5
+                end
+                r0 := res_e
+            .done:
+            end
+            ret
+        end
+
+    // fs_mkdir(arg0=path, arg1=plen) -> ret0 = err.OK (0) or negative err
+    // Creates a single folder under root or an existing parent folder.
+    align 4
+    fs_mkdir:
+        do
+            let p_ptr @ abi.s0, p_len @ abi.s1, tx_id @ abi.s2, res_e @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(dir_h: u64, own_dir: u64, leaf_p: u64, leaf_l: u64), align 16
+                p_ptr = a0
+                p_len = a1
+                tx_id = 0
+                t0 = 0
+                mem64[stack + frame.dir_h] = t0
+                mem64[stack + frame.own_dir] = t0
+
+                addr @t0, fs_ready
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    r0 = err.ERR_UNSUPPORTED
+                    goto .done
+                end
+
+                a0 := p_ptr
+                a1 := p_len
+                invoke fs_validate_path
+                if r0 == 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+
+                a0 := p_ptr
+                a1 := p_len
+                invoke fs_split_parent
+                if r0 ~= 0 then
+                    t0 := r0
+                    t1 := r1
+                    a0 = p_ptr
+                    a0 += t1
+                    mem64[stack + frame.leaf_p] = a0
+                    a1 = p_len
+                    a1 -= t1
+                    mem64[stack + frame.leaf_l] = a1
+
+                    a0 = sc.SYS_DIR_OPEN
+                    addr @a1, fs_root_h
+                    a1 = mem64[a1]
+                    a2 := p_ptr
+                    a3 := t0
+                    movi @a4, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_FLUSH
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        r0 := r1
+                        goto .done
+                    end
+                    mem64[stack + frame.dir_h] = r0
+                    t0 = 1
+                    mem64[stack + frame.own_dir] = t0
+                else
+                    mem64[stack + frame.leaf_p] = p_ptr
+                    mem64[stack + frame.leaf_l] = p_len
+                    addr @t0, fs_root_h
+                    t0 = mem64[t0]
+                    mem64[stack + frame.dir_h] = t0
+                end
+
+                a0 = sc.SYS_FS_TX_BEGIN
+                a1 = mem64[stack + frame.dir_h]
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    res_e = r1
+                    goto .abort_tx
+                end
+                tx_id = r0
+
+                addr @a0, fs_txop_buf
+                a1 = 0
+                a2 = devt.FsTxOp.SIZE
+                invoke uuser.g_memset
+                addr @t0, fs_txop_buf
+                t1 = devt.FS_TX_OP_CREATE_DIR
+                mem32[t0 + devt.FsTxOp.opcode]   = t1:32
+                t1 = mem64[stack + frame.leaf_p]
+                mem64[t0 + devt.FsTxOp.path_ptr] = t1
+                t1 = mem64[stack + frame.leaf_l]
+                mem32[t0 + devt.FsTxOp.path_len] = t1:32
+
+                a0 = sc.SYS_FS_TX_STAGE
+                a1 = mem64[stack + frame.dir_h]
+                a2 := tx_id
+                addr @a3, fs_txop_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    res_e = r1
+                    goto .abort_tx
+                end
+
+                a0 = sc.SYS_FS_TX_COMMIT
+                a1 = mem64[stack + frame.dir_h]
+                a2 := tx_id
+                addr @t0, fs_port_h
+                a3 = mem64[t0]
+                a4 = 3
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    res_e = r1
+                    goto .abort_tx
+                end
+                tx_id = 0
+
+                a0 = sc.SYS_PORT_WAIT
+                addr @t0, fs_port_h
+                a1 = mem64[t0]
+                addr @a2, fs_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    res_e = r1
+                    goto .close_dir
+                end
+
+                addr @t0, fs_ev_buf
+                res_e:32 = mem32[t0 + ipc.PortEvent.status]
+                res_e = sext32(res_e)
+                goto .close_dir
+
+            .abort_tx:
+                if tx_id ~= 0 then
+                    a0 = sc.SYS_FS_TX_ABORT
+                    a1 = mem64[stack + frame.dir_h]
+                    a2 := tx_id
+                    invoke usys.u_syscall5
+                end
+            .close_dir:
+                t0 = mem64[stack + frame.own_dir]
+                if t0 ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 = mem64[stack + frame.dir_h]
+                    invoke usys.u_syscall5
+                end
+                r0 := res_e
+            .done:
+            end
+            ret
+        end
+
+    // fs_rename(arg0=path, arg1=plen, arg2=new_name, arg3=nlen) -> ret0 = err.OK (0) or negative err
+    // Atomically renames a file or folder within its parent folder (never overwrites existing siblings).
+    align 4
+    fs_rename:
+        do
+            let p_ptr @ abi.s0, p_len @ abi.s1, n_ptr @ abi.s2, n_len @ abi.s3, tx_id @ abi.s4, res_e @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+                p_ptr = a0
+                p_len = a1
+                n_ptr = a2
+                n_len = a3
+                tx_id = 0
+
+                addr @t0, fs_ready
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    r0 = err.ERR_UNSUPPORTED
+                    goto .done
+                end
+
+                a0 := p_ptr
+                a1 := p_len
+                invoke fs_validate_path
+                if r0 == 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                // Validate new_name is a single component (no '/')
+                a0 := n_ptr
+                a1 := n_len
+                invoke fs_validate_path
+                if r0 == 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+                a0 := n_ptr
+                a1 := n_len
+                invoke fs_split_parent
+                if r0 ~= 0 then
+                    r0 = err.ERR_INVAL
+                    goto .done
+                end
+
+                a0 = sc.SYS_FS_TX_BEGIN
+                addr @t0, fs_root_h
+                a1 = mem64[t0]
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    r0 := r1
+                    goto .done
+                end
+                tx_id = r0
+
+                addr @a0, fs_txop_buf
+                a1 = 0
+                a2 = devt.FsTxOp.SIZE
+                invoke uuser.g_memset
+                addr @t0, fs_txop_buf
+                t1 = devt.FS_TX_OP_RENAME
+                mem32[t0 + devt.FsTxOp.opcode]   = t1:32
+                mem64[t0 + devt.FsTxOp.path_ptr] = p_ptr
+                mem32[t0 + devt.FsTxOp.path_len] = p_len:32
+                mem64[t0 + devt.FsTxOp.dst_ptr]  = n_ptr
+                mem32[t0 + devt.FsTxOp.dst_len]  = n_len:32
+
+                a0 = sc.SYS_FS_TX_STAGE
+                addr @t0, fs_root_h
+                a1 = mem64[t0]
+                a2 := tx_id
+                addr @a3, fs_txop_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    res_e = r1
+                    goto .abort_tx
+                end
+
+                a0 = sc.SYS_FS_TX_COMMIT
+                addr @t0, fs_root_h
+                a1 = mem64[t0]
+                a2 := tx_id
+                addr @t0, fs_port_h
+                a3 = mem64[t0]
+                a4 = 4
                 a5 = 0
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then

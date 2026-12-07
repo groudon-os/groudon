@@ -185,6 +185,34 @@ def main() -> int:
         p.stdin.flush()
         ok, out = read_since(fd, pos, "groudon> ", out, timeout=5.0)
 
+        # Wave 5C folder operations: newfolder, subfolder write, 27-byte filename round-trip,
+        # rename + collision check, non-empty folder delete rejection, and Lua folder API!
+        long27 = "abcdefghijklmnopqrstuvw.txt"
+        assert len(long27) == 27
+        for cmd_str, exp in [
+            ("newfolder notes", "created folder notes"),
+            ("write notes/todo.txt buy milk", "saved 8 bytes to notes/todo.txt"),
+            (f"write notes/{long27} long27-ok", f"saved 9 bytes to notes/{long27}"),
+            ("list notes", long27),
+            (f"read notes/{long27}", "long27-ok"),
+            ("rename notes/todo.txt done.txt", "renamed notes/todo.txt to done.txt"),
+            (f"rename notes/done.txt {long27}", "cannot rename: already exists"),
+            ("read notes/done.txt", "buy milk"),
+            ("delete notes", "cannot delete: folder is not empty"),
+            ("delete notes/done.txt", "deleted notes/done.txt"),
+            (f"delete notes/{long27}", f"deleted notes/{long27}"),
+            ("delete notes", "deleted notes"),
+            ("lua print('MK=' .. tostring(make_folder('sub')) .. ',' .. tostring(write_file('sub/a.txt', 'from-lua')) .. ',' .. tostring(rename_file('sub/a.txt', 'b.txt')))", "MK=true,true,true"),
+            ("lua print('SUB=' .. tostring(list_files('sub')))", "b.txt"),
+        ]:
+            pos = len(out)
+            p.stdin.write((cmd_str + "\n").encode("ascii"))
+            p.stdin.flush()
+            ok, out = read_since(fd, pos, exp, out, timeout=5.0)
+            if not ok:
+                raise RuntimeError(f"Command {cmd_str!r} did not produce {exp!r}")
+            ok, out = read_since(fd, out.rfind(exp), "groudon> ", out, timeout=5.0)
+
         p.stdin.write(b"power off\n")
         p.stdin.flush()
         rc = p.wait(timeout=5.0)
@@ -219,7 +247,15 @@ def main() -> int:
             raise RuntimeError("Boot 2 did not persist note.txt across reboot!")
         ok, out = read_since(fd, out.rfind("hello persistent gfs"), "groudon> ", out, timeout=5.0)
 
-        # Safe mode test: crash twice -> 3rd boot (restarts == 2) skips init.lua!
+        pos = len(out)
+        p.stdin.write(b"read sub/b.txt\n")
+        p.stdin.flush()
+        ok, out = read_since(fd, pos, "from-lua", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("Boot 2 did not persist sub/b.txt across reboot!")
+        ok, out = read_since(fd, out.rfind("from-lua"), "groudon> ", out, timeout=5.0)
+
+        # Safe mode test: crash twice -> 3rd boot (restarts == 2) skips startup.lua!
         for _ in range(2):
             pos = len(out)
             p.stdin.write(b"crash\n")
@@ -244,10 +280,16 @@ def main() -> int:
             p.kill()
             p.wait(timeout=3.0)
 
+    # Verify live post-reboot disk image structural & bitmap integrity (0 leaked blocks!)
+    from pathlib import Path
+    sys.path.insert(0, str(Path("tools").resolve()))
+    import mkgfs  # noqa: E402
+    vinfo = mkgfs.verify_gfs_image(Path(gfs_img).read_bytes(), allow_live_gen=True)
+
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     print(
-        f"[GFS E2E PASS] x86_64 ({elapsed_ms:.1f} ms): blank-disk safety + 2-boot CoW GFS persistence + "
-        f"Kahlua fs.* + custom /init.lua precedence + safe mode OK!"
+        f"[GFS E2E PASS] x86_64 ({elapsed_ms:.1f} ms): blank-disk safety + 2-boot CoW persistence + "
+        f"folders/27B-names/rename/delete + Lua files API + startup.lua + safe mode (free={vinfo['free_blocks']}, 0 leaks) OK!"
     )
     return 0
 
