@@ -4552,16 +4552,17 @@ end
         inputs    abi.arg0
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 32
+        stack_max 48
         stack_net 0
     end
     gfs_alloc_blk_locked:
         do
-            let tx_a @ abi.arg0, c_a @ abi.arg1, blk @ abi.arg4
-            let p_a @ abi.s0, tot @ abi.s1
+            let in_tx_a @ abi.arg0, blk @ abi.arg4
+            let p_a @ abi.s0, tot @ abi.s1, tx_a @ abi.s2, c_a @ abi.s3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.s0, abi.s1, align 16
+            frame save abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                tx_a = in_tx_a
                 addr @t0, gfs_alloc_va
                 c_a = mem64[t0]
                 addr @t0, gfs_pinned_bm_va
