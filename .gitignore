@@ -20,3 +20,6 @@ out/
 *~
 __pycache__/
 *.pyc
+
+# Local reference assets (screenshots, design refs)
+reference/
