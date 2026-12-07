@@ -414,15 +414,16 @@ region text, exec, align=16
     align 4
     cstr_len:
         do
-            let s @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0
-            r0 = 0
-            while r0 <u 4095 do
-                t0 = mem8[s + r0]
+            let s @ abi.arg0, i @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0
+            i = 0
+            while i <u 4095 do
+                t0 = mem8[s + i]
                 if t0 == 0 then
                     break
                 end
-                r0 += 1
+                i += 1
             end
+            r0 := i
             ret
         end
 
@@ -436,8 +437,8 @@ region text, exec, align=16
                 s = a0
                 invoke cstr_len
                 if r0 ~= 0 then
-                    a0 := s
                     a1 := r0
+                    a0 := s
                     invoke con_write_all
                 end
             end
@@ -468,10 +469,10 @@ region text, exec, align=16
                 invoke uuser.g_clock_mono
                 movi @t1, DRAW_COALESCE_NS
                 r0 += t1
+                a2 := r0
                 a0 = sc.SYS_PORT_TIMER
                 addr @t0, port_h
                 a1 = mem64[t0]
-                a2 := r0
                 a3 = KEY_TIMER_DRAW
                 a4 = 0
                 invoke usys.u_syscall5
@@ -506,8 +507,8 @@ region text, exec, align=16
                 movi @a2, 16384
                 invoke mux.mux_compose_and_diff
                 if r0 ~= 0 then
-                    addr @a0, render_buf
                     a1 := r0
+                    addr @a0, render_buf
                     invoke con_write_all
                 end
             .done:
@@ -565,9 +566,9 @@ region text, exec, align=16
                 a0 := s
                 invoke cstr_len
                 if r0 ~= 0 then
+                    a2 := r0
                     a0 := pid
                     a1 := s
-                    a2 := r0
                     invoke pane_out_bytes
                 end
             end
@@ -640,25 +641,28 @@ region text, exec, align=16
     parse_u32:
         do
             let p @ abi.arg0, n @ abi.arg1
+            let val @ abi.arg2, idx @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            r0 = 0
-            r1 = 0
-            while r1 <u n do
-                t0 = mem8[p + r1]
+            val = 0
+            idx = 0
+            while idx <u n do
+                t0 = mem8[p + idx]
                 if t0 <u '0' then
                     break
                 end
                 if t0 >u '9' then
                     break
                 end
-                t1 = r0
-                r0 <<= 3
+                t1 = val
+                val <<= 3
                 t1 <<= 1
-                r0 += t1
+                val += t1
                 t0 -= '0'
-                r0 += t0
-                r1 += 1
+                val += t0
+                idx += 1
             end
+            r0 := val
+            r1 := idx
             ret
         end
 
@@ -668,14 +672,14 @@ region text, exec, align=16
         do
             let p @ abi.arg0, n @ abi.arg1, pos @ abi.arg2
             let r0 @ abi.ret0, t0 @ abi.t0
-            r0 := pos
-            while r0 <u n do
-                t0 = mem8[p + r0]
+            while pos <u n do
+                t0 = mem8[p + pos]
                 if t0 ~= ' ' then
                     break
                 end
-                r0 += 1
+                pos += 1
             end
+            r0 := pos
             ret
         end
 
@@ -933,24 +937,25 @@ region text, exec, align=16
     next_token:
         do
             let p @ abi.arg0, n @ abi.arg1, pos @ abi.arg2
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
-            r0 := pos
-            while r0 <u n do
-                t0 = mem8[p + r0]
+            let endp @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            while pos <u n do
+                t0 = mem8[p + pos]
                 if t0 ~= ' ' then
                     break
                 end
-                r0 += 1
+                pos += 1
             end
-            r1 = r0
-            while r1 <u n do
-                t0 = mem8[p + r1]
+            endp = pos
+            while endp <u n do
+                t0 = mem8[p + endp]
                 if t0 == ' ' then
                     break
                 end
-                r1 += 1
+                endp += 1
             end
-            r1 -= r0
+            endp -= pos
+            r0 := pos
+            r1 := endp
             ret
         end
 
@@ -960,17 +965,17 @@ region text, exec, align=16
         do
             let dst @ abi.arg0, wpos @ abi.arg1, cap @ abi.arg2, s @ abi.arg3
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            r0 := wpos
             t1 = 0
-            while r0 <u cap do
+            while wpos <u cap do
                 t0 = mem8[s + t1]
                 if t0 == 0 then
                     break
                 end
-                mem8[dst + r0] = t0
-                r0 += 1
+                mem8[dst + wpos] = t0
+                wpos += 1
                 t1 += 1
             end
+            r0 := wpos
             ret
         end
 
@@ -981,47 +986,46 @@ region text, exec, align=16
         do
             let dst @ abi.arg0, wpos @ abi.arg1, cap @ abi.arg2, src @ abi.arg3, slen @ abi.arg4
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1, i @ abi.arg5
-            r0 := wpos
             i = 0
             while i <u slen do
                 t0 = mem8[src + i]
                 if t0 == 34 then
-                    t1 = r0
+                    t1 = wpos
                     t1 += 2
                     if t1 >u cap then
                         break
                     end
                     t1 = 92
-                    mem8[dst + r0] = t1
-                    r0 += 1
+                    mem8[dst + wpos] = t1
+                    wpos += 1
                     t1 = 34
-                    mem8[dst + r0] = t1
-                    r0 += 1
+                    mem8[dst + wpos] = t1
+                    wpos += 1
                 elseif t0 == 92 then
-                    t1 = r0
+                    t1 = wpos
                     t1 += 2
                     if t1 >u cap then
                         break
                     end
                     t1 = 92
-                    mem8[dst + r0] = t1
-                    r0 += 1
-                    mem8[dst + r0] = t1
-                    r0 += 1
+                    mem8[dst + wpos] = t1
+                    wpos += 1
+                    mem8[dst + wpos] = t1
+                    wpos += 1
                 elseif t0 == 10 then
-                    t1 = r0
+                    t1 = wpos
                     t1 += 2
                     if t1 >u cap then
                         break
                     end
                     t1 = 92
-                    mem8[dst + r0] = t1
-                    r0 += 1
+                    mem8[dst + wpos] = t1
+                    wpos += 1
                     t1 = 'n'
-                    mem8[dst + r0] = t1
-                    r0 += 1
+                    mem8[dst + wpos] = t1
+                    wpos += 1
                 else
-                    if r0 >=u cap then
+                    if wpos >=u cap then
                         break
                     end
                     if t0 <u 32 then
@@ -1029,11 +1033,12 @@ region text, exec, align=16
                     elseif t0 >=u 127 then
                         t0 = 32
                     end
-                    mem8[dst + r0] = t0
-                    r0 += 1
+                    mem8[dst + wpos] = t0
+                    wpos += 1
                 end
                 i += 1
             end
+            r0 := wpos
             ret
         end
 
@@ -1151,7 +1156,7 @@ region text, exec, align=16
                                         if t0 == 34 then
                                             // Found value string! Parse & unescape into dst[0..cap)
                                             a0 += 1
-                                            r0 = 0
+                                            a2 = 0
                                             while a0 <u jn do
                                                 t0 = mem8[jp + a0]
                                                 if t0 == 34 then
@@ -1173,12 +1178,13 @@ region text, exec, align=16
                                                         t0 = 9
                                                     end
                                                 end
-                                                if r0 <u cap then
-                                                    mem8[dst + r0] = t0
-                                                    r0 += 1
+                                                if a2 <u cap then
+                                                    mem8[dst + a2] = t0
+                                                    a2 += 1
                                                 end
                                                 a0 += 1
                                             end
+                                            r0 := a2
                                             r1 = 1
                                             goto .done
                                         end
@@ -2816,9 +2822,9 @@ region text, exec, align=16
                 if r0 == 0 then
                     goto .done
                 end
+                a2 := r0
                 a0 := pid
                 addr @a1, pane_rx_chunk
-                a2 := r0
                 invoke pane_out_bytes
                 goto .loop
             .done:
@@ -4393,9 +4399,9 @@ region text, exec, align=16
                     t1 = ' '
                     mem8[t0 + r0] = t1
                     r0 += 1
+                    a2 := r0
                     a0 := pid
                     addr @a1, tmp_buf
-                    a2 := r0
                     invoke pane_out_bytes
 
                     // Compute slot = (start + idx) & 15; offset = (pid*16 + slot)*256
@@ -4534,9 +4540,9 @@ region text, exec, align=16
                         t1 = 10
                         mem8[t0 + r0] = t1
                         r0 += 1
+                        a2 := r0
                         a0 := out_pid
                         addr @a1, tmp_buf
-                        a2 := r0
                         invoke pane_out_bytes
                     end
                     i += 1
@@ -4677,10 +4683,11 @@ region text, exec, align=16
                         r0 = 0
                         goto .done
                     end
+                    t0 := r0
                     a0 := ap
-                    a0 += r0
+                    a0 += t0
                     a1 := alen
-                    a1 -= r0
+                    a1 -= t0
                     invoke parse_u32
                     if r1 == 0 then
                         a0 := pid
@@ -4777,10 +4784,11 @@ region text, exec, align=16
                     if r0 >=u alen then
                         sub_id = pid
                     else
+                        t0 := r0
                         a0 := ap
-                        a0 += r0
+                        a0 += t0
                         a1 := alen
-                        a1 -= r0
+                        a1 -= t0
                         invoke parse_u32
                         if r1 == 0 then
                             a0 := pid
@@ -4819,9 +4827,9 @@ region text, exec, align=16
                     movi @a3, 8192
                     invoke mux.pane_snapshot
                     if r0 ~= 0 then
+                        a2 := r0
                         a0 := pid
                         addr @a1, snap_buf
-                        a2 := r0
                         invoke pane_out_bytes
                     end
                     a0 := pid
@@ -4861,9 +4869,9 @@ region text, exec, align=16
                     goto .done
                 end
                 cols = r0
+                a2 := r1
                 a0 := ap
                 a1 := alen
-                a2 := r1
                 invoke skip_spaces
                 if r0 >=u alen then
                     a0 := pid
@@ -4871,10 +4879,11 @@ region text, exec, align=16
                     invoke pane_out_cstr
                     goto .done
                 end
+                t0 := r0
                 a0 := ap
-                a0 += r0
+                a0 += t0
                 a1 := alen
-                a1 -= r0
+                a1 -= t0
                 invoke parse_u32
                 if r1 == 0 then
                     a0 := pid
@@ -5012,9 +5021,10 @@ region text, exec, align=16
                     a0 = 0
                     a1 = 0
                 else
-                    a0 = ap
-                    a0 += r0
+                    t0 := r0
                     a1 := r1
+                    a0 = ap
+                    a0 += t0
                 end
                 addr @a2, fs_io_buf
                 movi @a3, 4096
@@ -5104,7 +5114,7 @@ region text, exec, align=16
         do
             let pid @ abi.s0, ap @ abi.s1, alen @ abi.s2, p_ptr @ abi.s3, p_len @ abi.s4, n_ptr @ abi.s5
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(n_len: u64), align 16
                 pid = a0
                 ap = a1
@@ -5154,8 +5164,8 @@ region text, exec, align=16
                         a3 = 1
                         while a0 <u a1 do
                             t0 = mem8[p_ptr + a0]
-                            r0 = mem8[n_ptr + a0]
-                            if t0 ~= r0 then
+                            t1 = mem8[n_ptr + a0]
+                            if t0 ~= t1 then
                                 a3 = 0
                             end
                             a0 += 1
@@ -7173,10 +7183,10 @@ region text, exec, align=16
                     invoke uuser.g_clock_mono
                     movi @t1, ESC_DISAMBIG_NS
                     r0 += t1
+                    a2 := r0
                     a0 = sc.SYS_PORT_TIMER
                     addr @t0, port_h
                     a1 = mem64[t0]
-                    a2 := r0
                     a3 = KEY_TIMER_ESC
                     a4 = 0
                     invoke usys.u_syscall5
@@ -7458,16 +7468,16 @@ _start:
         a3 = 0
         invoke usys.u_syscall5
         if r1 == err.OK then
+            a2 := r0
             movi @a0, pcon.H_SLOT_SELF_SPACE
             a1 = 0
-            a2 := r0
             a3 = 0
             movi @a4, 262144
             a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
             invoke usys.u_sys_vm_map
             if r1 == err.OK then
-                addr @a0, kahlua_vm
                 a1 := r0
+                addr @a0, kahlua_vm
                 movi @a2, 262144
                 invoke klua.kahlua_init
                 if r0 == 0 then

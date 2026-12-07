@@ -223,17 +223,17 @@ region text, exec, align=16
         do
             let dst @ abi.arg0, wpos @ abi.arg1, cap @ abi.arg2, src @ abi.arg3, slen @ abi.arg4
             let r0 @ abi.ret0, i @ abi.arg5, t0 @ abi.t0
-            r0 := wpos
             i = 0
             while i <u slen do
-                if r0 >=u cap then
+                if wpos >=u cap then
                     break
                 end
                 t0 = mem8[src + i]
-                mem8[dst + r0] = t0
-                r0 += 1
+                mem8[dst + wpos] = t0
+                wpos += 1
                 i += 1
             end
+            r0 := wpos
             ret
         end
 
@@ -243,17 +243,17 @@ region text, exec, align=16
         do
             let dst @ abi.arg0, wpos @ abi.arg1, cap @ abi.arg2, src @ abi.arg3
             let r0 @ abi.ret0, i @ abi.arg4, t0 @ abi.t0
-            r0 := wpos
             i = 0
-            while r0 <u cap do
+            while wpos <u cap do
                 t0 = mem8[src + i]
                 if t0 == 0 then
                     break
                 end
-                mem8[dst + r0] = t0
-                r0 += 1
+                mem8[dst + wpos] = t0
+                wpos += 1
                 i += 1
             end
+            r0 := wpos
             ret
         end
 
@@ -314,19 +314,21 @@ region text, exec, align=16
     fs_split_parent:
         do
             let ptr @ abi.arg0, plen @ abi.arg1
-            let i @ abi.t1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
-            r0 = 0
-            r1 = 0
+            let dlen @ abi.arg2, loff @ abi.arg3, i @ abi.t1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            dlen = 0
+            loff = 0
             i = 0
             while i <u plen do
                 t0 = mem8[ptr + i]
                 if t0 == '/' then
-                    r0 := i
-                    r1 := i
-                    r1 += 1
+                    dlen := i
+                    loff := i
+                    loff += 1
                 end
                 i += 1
             end
+            r0 := dlen
+            r1 := loff
             ret
         end
 
