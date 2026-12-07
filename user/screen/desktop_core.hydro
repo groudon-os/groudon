@@ -345,6 +345,17 @@ struct DeskCtx
     notes_sel:       u32
     icons_sel:       u32
     desk_vol_sel:    u32
+    // Wave 8F: Catalina Spotlight Search, Desktop Context Menu & Double-Click Titlebar Zoom
+    spot_open:       u32
+    spot_len:        u32
+    spot_sel:        i32
+    spot_q:          [32]u8
+    ctx_open:        u32
+    ctx_x:           i32
+    ctx_y:           i32
+    ctx_hover:       i32
+    tb_last_win:     i32
+    tb_last_sec:     u32
 end
 
 region text
@@ -4499,6 +4510,423 @@ region text
         end
     end
 
+    // ---- Wave 8F: Authentic macOS Catalina Spotlight Search & Desktop Context Menu ----
+    function _spot_title(idx: u32): *const u8
+        if idx == 0 then
+            return "Terminal"
+        elseif idx == 1 then
+            return "Finder"
+        elseif idx == 2 then
+            return "System Preferences"
+        elseif idx == 3 then
+            return "Activity Monitor"
+        elseif idx == 4 then
+            return "Notes"
+        elseif idx == 5 then
+            return "Icon Gallery"
+        elseif idx == 6 then
+            return "Clock"
+        elseif idx == 7 then
+            return "icons.toml"
+        end
+        return "About Groudon"
+    end
+
+    function _spot_cat(idx: u32): *const u8
+        if idx == 0 then
+            return "Application"
+        elseif idx == 1 then
+            return "Application"
+        elseif idx == 2 then
+            return "Settings"
+        elseif idx == 3 then
+            return "Utility"
+        elseif idx == 4 then
+            return "Application"
+        elseif idx == 5 then
+            return "Themes"
+        elseif idx == 6 then
+            return "Utility"
+        elseif idx == 7 then
+            return "TOML Ledger"
+        end
+        return "System"
+    end
+
+    function _spot_icon(idx: u32): u32
+        if idx == 0 then
+            return ICON_ID_TERMINAL
+        elseif idx == 1 then
+            return ICON_ID_FILES
+        elseif idx == 2 then
+            return ICON_ID_SETTINGS
+        elseif idx == 3 then
+            return ICON_ID_INFO
+        elseif idx == 4 then
+            return ICON_ID_NOTES
+        elseif idx == 5 then
+            return ICON_ID_ICONS
+        elseif idx == 6 then
+            return ICON_ID_CLOCK
+        elseif idx == 7 then
+            return ICON_ID_TEXT_FILE
+        end
+        return ICON_ID_INFO
+    end
+
+    function _spot_matches(ctx: *DeskCtx, idx: u32): u32
+        if ctx.spot_len == 0 then
+            return 1
+        end
+        local s: *const u8 = _spot_title(idx)
+        local i: u32 = 0
+        while s[i] ~= 0 do
+            local j: u32 = 0
+            local ok: u32 = 1
+            while j < ctx.spot_len do
+                if s[i + j] == 0 then
+                    ok = 0
+                    break
+                end
+                if _tolower_ascii(s[i + j]) ~= _tolower_ascii(ctx.spot_q[j]) then
+                    ok = 0
+                    break
+                end
+                j = j + 1
+            end
+            if ok ~= 0 then
+                return 1
+            end
+            i = i + 1
+        end
+        return 0
+    end
+
+    function _spot_match_count(ctx: *DeskCtx): i32
+        local cnt: i32 = 0
+        local i: u32 = 0
+        while i < 9 do
+            if _spot_matches(ctx, i) ~= 0 then
+                cnt = cnt + 1
+                if cnt >= 6 then
+                    return 6
+                end
+            end
+            i = i + 1
+        end
+        return cnt
+    end
+
+    function _spot_nth_match(ctx: *DeskCtx, n: i32): i32
+        local seen: i32 = 0
+        local i: u32 = 0
+        while i < 9 do
+            if _spot_matches(ctx, i) ~= 0 then
+                if seen == n then
+                    return i as i32
+                end
+                seen = seen + 1
+            end
+            i = i + 1
+        end
+        return -1
+    end
+
+    function _spot_damage(ctx: *DeskCtx)
+        local sw_s: i32 = _S(ctx, 480)
+        if sw_s > ctx.scr_w - _S(ctx, 32) then
+            sw_s = ctx.scr_w - _S(ctx, 32)
+        end
+        local sx: i32 = (ctx.scr_w - sw_s) >> 1
+        local sy: i32 = ctx.menubar_h + _S(ctx, 88)
+        local max_h: i32 = _S(ctx, 48) + (6 * _S(ctx, 32)) + _S(ctx, 24)
+        local pad: i32 = _S(ctx, 22)
+        desk_add_damage(ctx, sx - pad, sy - _S(ctx, 10), sw_s + (pad * 2), max_h + _S(ctx, 30))
+    end
+
+    function _spot_close(ctx: *DeskCtx)
+        if ctx.spot_open == 0 then
+            return
+        end
+        _spot_damage(ctx)
+        ctx.spot_open = 0
+        ctx.spot_len = 0
+        ctx.spot_sel = 0
+    end
+
+    function _spot_toggle(ctx: *DeskCtx)
+        if ctx.spot_open ~= 0 then
+            _spot_close(ctx)
+            return
+        end
+        _close_open_menu(ctx)
+        if ctx.ctx_open ~= 0 then
+            _ctx_close(ctx)
+        end
+        ctx.spot_open = 1
+        ctx.spot_len = 0
+        ctx.spot_sel = 0
+        _spot_damage(ctx)
+    end
+
+    function _paint_spotlight(ctx: *DeskCtx)
+        if ctx.spot_open == 0 then
+            return
+        end
+        local sw_s: i32 = _S(ctx, 480)
+        if sw_s > ctx.scr_w - _S(ctx, 32) then
+            sw_s = ctx.scr_w - _S(ctx, 32)
+        end
+        local sx: i32 = (ctx.scr_w - sw_s) >> 1
+        local sy: i32 = ctx.menubar_h + _S(ctx, 88)
+        local bar_h: i32 = _S(ctx, 48)
+        local row_h: i32 = _S(ctx, 32)
+        local n_res: i32 = _spot_match_count(ctx)
+        local sh_s: i32 = bar_h
+        if n_res > 0 then
+            sh_s = bar_h + (n_res * row_h) + _S(ctx, 16)
+        end
+        local rad: u32 = _S(ctx, 9) as u32
+        local sp: u32 = _S(ctx, 18) as u32
+        local ma: u32 = 60
+        if ctx.theme == THEME_DARK then
+            ma = 84
+        end
+        _paint_soft_shadow(ctx, _pack_xy(sx, sy), _pack_wh(sw_s, sh_s), (sp << 16) | rad, (ma << 24) | ((_S(ctx, 10) as u32) << 12) | (_S(ctx, 3) as u32))
+
+        local bg_p: u32 = blit.premul_rgb(0xF4F5F8, 0xEA)
+        local bdr: u32 = 0xFFB8BCC6
+        local sep: u32 = 0xFFD4D8E0
+        local fg: u32 = 0xFF1A1C20
+        local ph: u32 = 0xFF828690
+        if ctx.theme == THEME_DARK then
+            bg_p = blit.premul_rgb(0x262830, 0xEC)
+            bdr = 0xFF0A0B0E
+            sep = 0xFF424550
+            fg = 0xFFF4F6FA
+            ph = 0xFF8C909C
+        end
+        blit.fill_round_rect_aa(&ctx.surf, sx, sy, _pack_wh(sw_s, sh_s), rad, bdr)
+        blit.fill_round_rect_aa(&ctx.surf, sx + 1, sy + 1, _pack_wh(sw_s - 2, sh_s - 2), rad - 1, bg_p)
+        if ctx.theme == THEME_DARK then
+            // Authentic Catalina Dark Mode 1px inner light-gray hairline along all 4 sides!
+            blit.blend_straight_rect(&ctx.surf, sx + (rad as i32), sy + 1, sw_s - ((rad as i32) * 2), 1, 0x3CFFFFFF)
+            blit.blend_straight_rect(&ctx.surf, sx + (rad as i32), sy + sh_s - 2, sw_s - ((rad as i32) * 2), 1, 0x26FFFFFF)
+            blit.blend_straight_rect(&ctx.surf, sx + 1, sy + (rad as i32), 1, sh_s - ((rad as i32) * 2), 0x2CFFFFFF)
+            blit.blend_straight_rect(&ctx.surf, sx + sw_s - 2, sy + (rad as i32), 1, sh_s - ((rad as i32) * 2), 0x2CFFFFFF)
+        end
+
+        // Left Spotlight magnifying glass glyph
+        local gcx: i32 = sx + _S(ctx, 24)
+        local gcy: i32 = sy + (bar_h >> 1) - _S(ctx, 1)
+        local ro: i32 = _S(ctx, 8)
+        local ri: i32 = ro - _S_min1(ctx, 2)
+        local ro2: i32 = ro * ro + ro
+        local ri2: i32 = ri * ri - ri
+        local gy_i: i32 = -ro
+        while gy_i <= ro do
+            local gx_i: i32 = -ro
+            while gx_i <= ro do
+                local d2: i32 = (gx_i * gx_i) + (gy_i * gy_i)
+                if d2 <= ro2 then
+                    if d2 >= ri2 then
+                        blit.fill_rect(&ctx.surf, gcx + gx_i, gcy + gy_i, 1, 1, ph)
+                    end
+                end
+                gx_i = gx_i + 1
+            end
+            gy_i = gy_i + 1
+        end
+        local hd: i32 = 0
+        while hd < _S(ctx, 6) do
+            blit.fill_rect(&ctx.surf, gcx + _S(ctx, 5) + hd, gcy + _S(ctx, 5) + hd, _S_min1(ctx, 2), _S_min1(ctx, 2), ph)
+            hd = hd + 1
+        end
+
+        // Query text or placeholder + Catalina accent caret
+        local qx: i32 = sx + _S(ctx, 46)
+        local qh: i32 = ctx.style_gh[STYLE_SANS_BOLD] as i32
+        if ctx.has_assets == 0 then
+            qh = 16
+        end
+        local qy: i32 = sy + ((bar_h - qh) >> 1)
+        if ctx.spot_len == 0 then
+            _draw_cstr_styled(ctx, qx, qy, "Spotlight Search", STYLE_SANS_UI, ph)
+            blit.fill_rect(&ctx.surf, qx - 1, qy - 1, _S_min1(ctx, 2), qh + 2, 0xFF0063E1)
+        else
+            local ex_q: i32 = _draw_str_styled(ctx, qx, qy, &ctx.spot_q[0], ctx.spot_len | (STYLE_SANS_BOLD << 16), fg)
+            blit.fill_rect(&ctx.surf, ex_q + 1, qy - 1, _S_min1(ctx, 2), qh + 2, 0xFF0063E1)
+        end
+
+        // Matched results list
+        if n_res > 0 then
+            blit.fill_rect(&ctx.surf, sx + 1, sy + bar_h, sw_s - 2, 1, sep)
+            local ico_s: i32 = _S(ctx, 20)
+            local r_i: i32 = 0
+            while r_i < n_res do
+                local item_id: i32 = _spot_nth_match(ctx, r_i)
+                if item_id >= 0 then
+                    local ry: i32 = sy + bar_h + _S(ctx, 5) + (r_i * row_h)
+                    local rfg: u32 = fg
+                    local cfg: u32 = ph
+                    if r_i == ctx.spot_sel then
+                        blit.fill_rect(&ctx.surf, sx + 1, ry, sw_s - 2, row_h, 0xFF0063E1)
+                        rfg = 0xFFFFFFFF
+                        cfg = 0xFFDCEBFF
+                    end
+                    _blit_role_icon(ctx, sx + _S(ctx, 16), ry + ((row_h - ico_s) >> 1), _spot_icon(item_id as u32), ico_s)
+                    local th_r: i32 = ctx.style_gh[STYLE_SANS_UI] as i32
+                    if ctx.has_assets == 0 then
+                        th_r = 16
+                    end
+                    _draw_cstr_styled(ctx, sx + _S(ctx, 44), ry + ((row_h - th_r) >> 1), _spot_title(item_id as u32), STYLE_SANS_UI, rfg)
+                    local cat_s: *const u8 = _spot_cat(item_id as u32)
+                    local cat_w: i32 = _measure_cstr_styled(ctx, cat_s, STYLE_SANS_SMALL)
+                    _draw_cstr_styled(ctx, sx + sw_s - cat_w - _S(ctx, 16), ry + ((row_h - (ctx.style_gh[STYLE_SANS_SMALL] as i32)) >> 1), cat_s, STYLE_SANS_SMALL, cfg)
+                end
+                r_i = r_i + 1
+            end
+        end
+    end
+
+    // ---- Authentic Catalina Right-Click Desktop Context Menu ----
+    function _ctx_row_is_sep(row: i32): u32
+        if row == 2 then
+            return 1
+        elseif row == 6 then
+            return 1
+        end
+        return 0
+    end
+
+    function _ctx_row_label(ctx: *DeskCtx, row: i32): *const u8
+        if row == 0 then
+            return "New Finder Window"
+        elseif row == 1 then
+            return "Open Terminal"
+        elseif row == 3 then
+            if ctx.theme == THEME_DARK then
+                return "Switch to Light Appearance"
+            end
+            return "Switch to Dark Appearance"
+        elseif row == 4 then
+            return "System Preferences..."
+        elseif row == 5 then
+            return "Icon Gallery..."
+        elseif row == 7 then
+            return "About This System"
+        end
+        return ""
+    end
+
+    function _ctx_panel_h(ctx: *DeskCtx): i32
+        return _S(ctx, 12) + (6 * _S(ctx, 22)) + (2 * _S(ctx, 9))
+    end
+
+    function _ctx_damage(ctx: *DeskCtx)
+        if ctx.ctx_open == 0 then
+            return
+        end
+        local pw: i32 = _S(ctx, 214)
+        local ph: i32 = _ctx_panel_h(ctx)
+        local pad: i32 = _S(ctx, 16)
+        desk_add_damage(ctx, ctx.ctx_x - pad, ctx.ctx_y - _S(ctx, 6), pw + (pad * 2), ph + _S(ctx, 22))
+    end
+
+    function _ctx_close(ctx: *DeskCtx)
+        if ctx.ctx_open == 0 then
+            return
+        end
+        _ctx_damage(ctx)
+        ctx.ctx_open = 0
+        ctx.ctx_hover = -1
+    end
+
+    function _ctx_hit_row(ctx: *DeskCtx, px: i32, py: i32): i32
+        if ctx.ctx_open == 0 then
+            return -1
+        end
+        local pw: i32 = _S(ctx, 214)
+        if px < ctx.ctx_x then
+            return -1
+        end
+        if px >= ctx.ctx_x + pw then
+            return -1
+        end
+        local y: i32 = ctx.ctx_y + _S(ctx, 6)
+        local row_h: i32 = _S(ctx, 22)
+        local sep_h: i32 = _S(ctx, 9)
+        local r: i32 = 0
+        while r < 8 do
+            if _ctx_row_is_sep(r) ~= 0 then
+                y = y + sep_h
+            else
+                if py >= y then
+                    if py < y + row_h then
+                        return r
+                    end
+                end
+                y = y + row_h
+            end
+            r = r + 1
+        end
+        return -1
+    end
+
+    function _paint_ctx_menu(ctx: *DeskCtx)
+        if ctx.ctx_open == 0 then
+            return
+        end
+        local px: i32 = ctx.ctx_x
+        local py: i32 = ctx.ctx_y
+        local pw: i32 = _S(ctx, 214)
+        local ph: i32 = _ctx_panel_h(ctx)
+        local mr: u32 = _S(ctx, 5) as u32
+        local m_sp: u32 = _S(ctx, 13) as u32
+        local m_ma: u32 = 44
+        if ctx.theme == THEME_DARK then
+            m_ma = 66
+        end
+        _paint_soft_shadow(ctx, _pack_xy(px, py), _pack_wh(pw, ph), (m_sp << 16) | mr, (m_ma << 24) | ((_S(ctx, 8) as u32) << 12) | (_S(ctx, 3) as u32))
+
+        local bg: u32 = 0xFFF5F5F7
+        local bdr: u32 = 0xFFC4C8D0
+        local fg: u32 = 0xFF1A1C20
+        local sep_col: u32 = 0xFFDCDFE5
+        if ctx.theme == THEME_DARK then
+            bg = 0xFF282A2F
+            bdr = 0xFF454852
+            fg = 0xFFF4F6FA
+            sep_col = 0xFF3E414A
+        end
+        blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), mr, bdr)
+        blit.fill_round_rect_aa(&ctx.surf, px + 1, py + 1, _pack_wh(pw - 2, ph - 2), mr - 1, bg)
+
+        local row_h: i32 = _S(ctx, 22)
+        local sep_h: i32 = _S(ctx, 9)
+        local text_h: i32 = ctx.style_gh[STYLE_SANS_UI] as i32
+        if ctx.has_assets == 0 then
+            text_h = 16
+        end
+        local ry: i32 = py + _S(ctx, 6)
+        local r: i32 = 0
+        while r < 8 do
+            if _ctx_row_is_sep(r) ~= 0 then
+                blit.fill_rect(&ctx.surf, px + 1, ry + (sep_h >> 1), pw - 2, 1, sep_col)
+                ry = ry + sep_h
+            else
+                local rfg: u32 = fg
+                if ctx.ctx_hover == r then
+                    blit.fill_rect(&ctx.surf, px + 1, ry, pw - 2, row_h, 0xFF0063E1)
+                    rfg = 0xFFFFFFFF
+                end
+                _draw_cstr_styled(ctx, px + _S(ctx, 14), ry + ((row_h - text_h) >> 1), _ctx_row_label(ctx, r), STYLE_SANS_UI, rfg)
+                ry = ry + row_h
+            end
+            r = r + 1
+        end
+    end
+
     // ---- Catalina Flush-Bottom Frosted Glass Dock (Scaled + Neutral Glass + Hover Labels) ----
     function _has_app_open(ctx: *DeskCtx, kind: u32): u32
         local i: u32 = 0
@@ -5414,7 +5842,7 @@ region text
             end
             local rfg: u32 = fg
             local sfg: u32 = sec
-            if ri == 1 then
+            if ri == 0 then
                 if is_f_a ~= 0 then
                     blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, 0xFF0063E1)
                     rfg = 0xFFFFFFFF
@@ -5425,47 +5853,47 @@ region text
             elseif (ri & 1) ~= 0 then
                 blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, stripe)
             end
-            local pname: *const u8 = "kernel (W^X SMP)"
-            local pcpu: *const u8 = "1.4%"
-            local pmem: *const u8 = "14.2 MB"
-            local pthr: *const u8 = "4"
-            local pvmo: *const u8 = "W^X"
-            local ppid: *const u8 = "0"
+            local pname: *const u8 = "screen.gex (Catalina)"
+            local pcpu: *const u8 = "3.2%"
+            local pmem: *const u8 = "18.6 MB"
+            local pthr: *const u8 = "2"
+            local pvmo: *const u8 = "FB+GVP"
+            local ppid: *const u8 = "4"
             if ri == 1 then
-                pname = "screen.gex (Catalina)"
-                pcpu = "3.2%"
-                pmem = "18.6 MB"
-                pthr = "2"
-                pvmo = "FB+GVP"
-                ppid = "4"
+                pname = "kernel (W^X SMP)"
+                pcpu = "1.4%"
+                pmem = "14.2 MB"
+                pthr = "4"
+                pvmo = "W^X"
+                ppid = "0"
             elseif ri == 2 then
-                pname = "supervisor.gex"
-                pcpu = "0.2%"
-                pmem = "2.4 MB"
-                pthr = "1"
-                pvmo = "GFS"
-                ppid = "1"
-            elseif ri == 3 then
                 pname = "shell.gex (Kahlua)"
-                pcpu = "0.1%"
+                pcpu = "0.2%"
                 pmem = "3.1 MB"
                 pthr = "1"
                 pvmo = "TTY"
                 ppid = "2"
-            elseif ri == 4 then
-                pname = "network.gex (TLS)"
-                pcpu = "0.0%"
-                pmem = "1.8 MB"
+            elseif ri == 3 then
+                pname = "supervisor.gex"
+                pcpu = "0.1%"
+                pmem = "2.4 MB"
                 pthr = "1"
-                pvmo = "NIC"
-                ppid = "3"
-            elseif ri == 5 then
+                pvmo = "GFS"
+                ppid = "1"
+            elseif ri == 4 then
                 pname = "agent.gex (Isolated)"
                 pcpu = "0.0%"
                 pmem = "2.1 MB"
                 pthr = "1"
                 pvmo = "ZeroFS"
                 ppid = "5"
+            elseif ri == 5 then
+                pname = "network.gex (TLS)"
+                pcpu = "0.0%"
+                pmem = "1.8 MB"
+                pthr = "1"
+                pvmo = "NIC"
+                ppid = "3"
             end
             local ty_r: i32 = ry + _S(ctx, 4)
             _draw_cstr_styled(ctx, c1x, ty_r, pname, STYLE_SANS_SMALL, rfg)
@@ -5485,14 +5913,18 @@ region text
         blit.fill_rect(&ctx.surf, cx, by0, cw, bot_h, dock_bg)
         blit.fill_rect(&ctx.surf, cx, by0, cw, 1, line)
 
-        // Left stats column (Catalina authentic System=Red #FF3B30, User=Blue #007AFF, Idle=Gray!)
+        // Left stats column (Catalina authentic System=Red #FF3B30, User=Blue #007AFF, Idle=Gray, pixel-aligned values!)
         local lx: i32 = cx + _S(ctx, 12)
+        local vx_s: i32 = lx + _S(ctx, 64)
         blit.fill_rect(&ctx.surf, lx, by0 + _S(ctx, 14), _S(ctx, 7), _S(ctx, 7), 0xFFFF3B30)
-        _draw_cstr_styled(ctx, lx + _S(ctx, 12), by0 + _S(ctx, 10), "System: 1.6%", STYLE_SANS_SMALL, fg)
+        _draw_cstr_styled(ctx, lx + _S(ctx, 12), by0 + _S(ctx, 10), "System:", STYLE_SANS_SMALL, fg)
+        _draw_cstr_styled(ctx, vx_s, by0 + _S(ctx, 10), "1.6%", STYLE_SANS_SMALL, fg)
         blit.fill_rect(&ctx.surf, lx, by0 + _S(ctx, 34), _S(ctx, 7), _S(ctx, 7), 0xFF007AFF)
-        _draw_cstr_styled(ctx, lx + _S(ctx, 12), by0 + _S(ctx, 30), "User:   3.3%", STYLE_SANS_SMALL, fg)
+        _draw_cstr_styled(ctx, lx + _S(ctx, 12), by0 + _S(ctx, 30), "User:", STYLE_SANS_SMALL, fg)
+        _draw_cstr_styled(ctx, vx_s, by0 + _S(ctx, 30), "3.3%", STYLE_SANS_SMALL, fg)
         blit.fill_rect(&ctx.surf, lx, by0 + _S(ctx, 54), _S(ctx, 7), _S(ctx, 7), 0xFF9498A4)
-        _draw_cstr_styled(ctx, lx + _S(ctx, 12), by0 + _S(ctx, 50), "Idle:   95.1%", STYLE_SANS_SMALL, sec)
+        _draw_cstr_styled(ctx, lx + _S(ctx, 12), by0 + _S(ctx, 50), "Idle:", STYLE_SANS_SMALL, sec)
+        _draw_cstr_styled(ctx, vx_s, by0 + _S(ctx, 50), "95.1%", STYLE_SANS_SMALL, sec)
 
         // Center dark Catalina CPU Load History Box (Red System + Blue User stacked bars!)
         local gx: i32 = cx + _S(ctx, 134)
@@ -7516,6 +7948,14 @@ region text
         ctx.act_tab = 0
         ctx.notes_sel = 0
         ctx.icons_sel = 0
+        ctx.desk_vol_sel = 0
+        ctx.spot_open = 0
+        ctx.spot_len = 0
+        ctx.spot_sel = 0
+        ctx.ctx_open = 0
+        ctx.ctx_hover = -1
+        ctx.tb_last_win = -1
+        ctx.tb_last_sec = 0
         ctx.icon_theme = ICON_THEME_WHITESUR
         ctx.gallery_page = 0
 
@@ -7650,6 +8090,7 @@ region text
 
         if ctx.drag_mode == DRAG_MOVE then
             if ctx.drag_win >= 0 then
+                ctx.tb_last_win = -1
                 local w: *DeskWin = _win_ptr(ctx, ctx.drag_win as u32)
                 if w.in_use ~= 0 then
                     _damage_win(ctx, w)
@@ -7770,6 +8211,43 @@ region text
                     if hr ~= ctx.menu_hover_row then
                         ctx.menu_hover_row = hr
                         _damage_open_menu(ctx)
+                    end
+                end
+            end
+
+            // Right-click Desktop Context Menu row hover highlight
+            if ctx.ctx_open ~= 0 then
+                local chr: i32 = _ctx_hit_row(ctx, px, py)
+                if chr ~= ctx.ctx_hover then
+                    ctx.ctx_hover = chr
+                    _ctx_damage(ctx)
+                end
+            end
+
+            // Spotlight result row hover highlight
+            if ctx.spot_open ~= 0 then
+                local sw_s: i32 = _S(ctx, 480)
+                if sw_s > ctx.scr_w - _S(ctx, 32) then
+                    sw_s = ctx.scr_w - _S(ctx, 32)
+                end
+                local sx: i32 = (ctx.scr_w - sw_s) >> 1
+                local sy: i32 = ctx.menubar_h + _S(ctx, 88)
+                local bar_h: i32 = _S(ctx, 48)
+                local row_h: i32 = _S(ctx, 32)
+                local n_res: i32 = _spot_match_count(ctx)
+                if px >= sx then
+                    if px < sx + sw_s then
+                        if py >= sy + bar_h + _S(ctx, 5) then
+                            local sr: i32 = _udiv32((py - (sy + bar_h + _S(ctx, 5))) as u32, row_h as u32) as i32
+                            if sr >= 0 then
+                                if sr < n_res then
+                                    if sr ~= ctx.spot_sel then
+                                        ctx.spot_sel = sr
+                                        _spot_damage(ctx)
+                                    end
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -8110,17 +8588,338 @@ region text
         end
     end
 
+    function _spot_launch(ctx: *DeskCtx, item_id: i32)
+        _spot_close(ctx)
+        if item_id == 0 then
+            _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 640), _S(ctx, 440)), "Terminal")
+        elseif item_id == 1 then
+            _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 560), _S(ctx, 360)), "Finder")
+        elseif item_id == 2 then
+            _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
+        elseif item_id == 3 then
+            _open_or_focus_builtin(ctx, APP_INFO, _pack_xy(_S(ctx, 420), ctx.menubar_h + _S(ctx, 44)), _pack_xy(_S(ctx, 500), _S(ctx, 316)), "Activity Monitor")
+        elseif item_id == 4 then
+            _open_or_focus_builtin(ctx, APP_NOTES, _pack_xy(_S(ctx, 160), ctx.menubar_h + _S(ctx, 140)), _pack_xy(_S(ctx, 520), _S(ctx, 300)), "Notes")
+        elseif item_id == 5 then
+            _open_or_focus_builtin(ctx, APP_ICONS, _pack_xy(_S(ctx, 120), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 540), _S(ctx, 380)), "Icon Gallery")
+        elseif item_id == 6 then
+            _open_or_focus_builtin(ctx, APP_CLOCK, _pack_xy(_S(ctx, 560), ctx.menubar_h + _S(ctx, 220)), _pack_xy(_S(ctx, 228), _S(ctx, 232)), "Clock")
+        elseif item_id == 7 then
+            _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 200), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 520), _S(ctx, 370)), "icons.toml")
+        elseif item_id == 8 then
+            ctx.sup_action_req = 1
+        end
+        _log_cstr(ctx, "[screen] spotlight: ")
+        _log_cstr(ctx, _spot_title(item_id as u32))
+        _log_byte(ctx, 10)
+    end
+
+    function _ctx_exec(ctx: *DeskCtx, row: i32)
+        _ctx_close(ctx)
+        if row == 0 then
+            _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 560), _S(ctx, 360)), "Finder")
+        elseif row == 1 then
+            _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 640), _S(ctx, 440)), "Terminal")
+        elseif row == 3 then
+            desk_toggle_theme(ctx)
+        elseif row == 4 then
+            _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
+        elseif row == 5 then
+            _open_or_focus_builtin(ctx, APP_ICONS, _pack_xy(_S(ctx, 120), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 540), _S(ctx, 380)), "Icon Gallery")
+        elseif row == 7 then
+            ctx.sup_action_req = 1
+            _log_cstr(ctx, "[screen] menu: about\n")
+        end
+    end
+
+    // Global Catalina Keyboard Handler (Spotlight Ctrl+Space, Menu/Context navigation, Global Ctrl shortcuts!)
+    // Returns 1 if key was consumed by desktop chrome/Spotlight/menu, 0 to forward to focused Editor/Terminal!
+    function desk_on_global_key(ctx: *DeskCtx, hid: u32, mods: u32): u32
+        _log_reset(ctx)
+        ctx.last_ev_win = -1
+        ctx.last_ev_kind = 0
+        local ctrl: u32 = mods & 4
+        local shift: u32 = mods & 1
+
+        // 1. Ctrl+Space toggles Catalina Spotlight Search!
+        if ctrl ~= 0 then
+            if hid == 44 then
+                _spot_toggle(ctx)
+                return 1
+            end
+        end
+
+        // 2. Spotlight Search active: capture Escape, Enter, Up/Down, Backspace, and typing!
+        if ctx.spot_open ~= 0 then
+            if hid == 41 then
+                _spot_close(ctx)
+                return 1
+            elseif hid == 40 then
+                local iid: i32 = _spot_nth_match(ctx, ctx.spot_sel)
+                if iid >= 0 then
+                    _spot_launch(ctx, iid)
+                else
+                    _spot_close(ctx)
+                end
+                return 1
+            elseif hid == 81 then
+                local nr: i32 = _spot_match_count(ctx)
+                if nr > 0 then
+                    ctx.spot_sel = ctx.spot_sel + 1
+                    if ctx.spot_sel >= nr then
+                        ctx.spot_sel = 0
+                    end
+                    _spot_damage(ctx)
+                end
+                return 1
+            elseif hid == 82 then
+                local nr: i32 = _spot_match_count(ctx)
+                if nr > 0 then
+                    ctx.spot_sel = ctx.spot_sel - 1
+                    if ctx.spot_sel < 0 then
+                        ctx.spot_sel = nr - 1
+                    end
+                    _spot_damage(ctx)
+                end
+                return 1
+            elseif hid == 42 then
+                if ctx.spot_len > 0 then
+                    ctx.spot_len = ctx.spot_len - 1
+                    ctx.spot_sel = 0
+                    _spot_damage(ctx)
+                end
+                return 1
+            end
+            // Printable ASCII into Spotlight query buffer (max 28 chars)
+            local ch: u8 = 0
+            if hid >= 4 then
+                if hid <= 29 then
+                    if shift ~= 0 then
+                        ch = (65 + (hid - 4)) as u8
+                    else
+                        ch = (97 + (hid - 4)) as u8
+                    end
+                end
+            elseif hid >= 30 then
+                if hid <= 38 then
+                    ch = (49 + (hid - 30)) as u8
+                elseif hid == 39 then
+                    ch = 48
+                elseif hid == 44 then
+                    ch = 32
+                elseif hid == 45 then
+                    ch = 45
+                elseif hid == 55 then
+                    ch = 46
+                end
+            end
+            if ch ~= 0 then
+                if ctx.spot_len < 28 then
+                    ctx.spot_q[ctx.spot_len] = ch
+                    ctx.spot_len = ctx.spot_len + 1
+                    ctx.spot_sel = 0
+                    _spot_damage(ctx)
+                end
+            end
+            return 1
+        end
+
+        // 3. Desktop Context Menu keyboard navigation
+        if ctx.ctx_open ~= 0 then
+            if hid == 41 then
+                _ctx_close(ctx)
+                return 1
+            elseif hid == 40 then
+                if ctx.ctx_hover >= 0 then
+                    _ctx_exec(ctx, ctx.ctx_hover)
+                else
+                    _ctx_close(ctx)
+                end
+                return 1
+            elseif hid == 81 then
+                local nr_c: i32 = ctx.ctx_hover + 1
+                while nr_c < 8 do
+                    if _ctx_row_is_sep(nr_c) == 0 then
+                        ctx.ctx_hover = nr_c
+                        _ctx_damage(ctx)
+                        return 1
+                    end
+                    nr_c = nr_c + 1
+                end
+                ctx.ctx_hover = 0
+                _ctx_damage(ctx)
+                return 1
+            elseif hid == 82 then
+                local nr_u: i32 = ctx.ctx_hover - 1
+                if nr_u < 0 then
+                    nr_u = 7
+                end
+                while nr_u >= 0 do
+                    if _ctx_row_is_sep(nr_u) == 0 then
+                        ctx.ctx_hover = nr_u
+                        _ctx_damage(ctx)
+                        return 1
+                    end
+                    nr_u = nr_u - 1
+                end
+                return 1
+            end
+        end
+
+        // 4. Open Global Menu Bar dropdown keyboard navigation (Escape, Arrows, Enter!)
+        if ctx.open_menu >= 0 then
+            if hid == 41 then
+                _close_open_menu(ctx)
+                return 1
+            elseif hid == 40 then
+                if ctx.menu_hover_row >= 0 then
+                    local om_k: i32 = ctx.open_menu
+                    local hr_k: i32 = ctx.menu_hover_row
+                    _close_open_menu(ctx)
+                    _menu_exec_action(ctx, om_k, hr_k)
+                else
+                    _close_open_menu(ctx)
+                end
+                return 1
+            elseif hid == 79 then
+                // Right arrow: switch to next top-level menu!
+                _damage_open_menu(ctx)
+                ctx.open_menu = ctx.open_menu + 1
+                if ctx.open_menu >= 7 then
+                    ctx.open_menu = 0
+                end
+                ctx.menu_hover_row = -1
+                _compute_menu_panel_geom(ctx, ctx.open_menu)
+                _damage_open_menu(ctx)
+                return 1
+            elseif hid == 80 then
+                // Left arrow: switch to previous top-level menu!
+                _damage_open_menu(ctx)
+                ctx.open_menu = ctx.open_menu - 1
+                if ctx.open_menu < 0 then
+                    ctx.open_menu = 6
+                end
+                ctx.menu_hover_row = -1
+                _compute_menu_panel_geom(ctx, ctx.open_menu)
+                _damage_open_menu(ctx)
+                return 1
+            elseif hid == 81 then
+                // Down arrow: next non-separator row!
+                local cnt_m: i32 = _menu_row_count(ctx, ctx.open_menu)
+                local rm: i32 = ctx.menu_hover_row + 1
+                while rm < cnt_m do
+                    if _menu_row_is_sep(ctx, ctx.open_menu, rm) == 0 then
+                        ctx.menu_hover_row = rm
+                        _damage_open_menu(ctx)
+                        return 1
+                    end
+                    rm = rm + 1
+                end
+                ctx.menu_hover_row = 0
+                _damage_open_menu(ctx)
+                return 1
+            elseif hid == 82 then
+                // Up arrow: previous non-separator row!
+                local cnt_m2: i32 = _menu_row_count(ctx, ctx.open_menu)
+                local rm2: i32 = ctx.menu_hover_row - 1
+                if rm2 < 0 then
+                    rm2 = cnt_m2 - 1
+                end
+                while rm2 >= 0 do
+                    if _menu_row_is_sep(ctx, ctx.open_menu, rm2) == 0 then
+                        ctx.menu_hover_row = rm2
+                        _damage_open_menu(ctx)
+                        return 1
+                    end
+                    rm2 = rm2 - 1
+                end
+                return 1
+            end
+        end
+
+        // 5. Authentic Global Catalina Keyboard Shortcuts (Ctrl+, / Ctrl+W / Ctrl+M / Ctrl+N / Ctrl+K!)
+        if ctrl ~= 0 then
+            if hid == 54 then
+                // Ctrl+, -> System Preferences
+                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
+                return 1
+            elseif hid == 26 then
+                // Ctrl+W -> Close focused window
+                _close_focused_win(ctx)
+                return 1
+            elseif hid == 16 then
+                // Ctrl+M -> Minimize focused window
+                _exec_window_menu_row(ctx, 0)
+                return 1
+            elseif hid == 17 then
+                // Ctrl+N -> New Finder (if Finder focused) or Terminal
+                if _focused_app_kind(ctx) == APP_FILES then
+                    _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 560), _S(ctx, 360)), "Finder")
+                else
+                    _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 640), _S(ctx, 440)), "Terminal")
+                end
+                return 1
+            elseif hid == 14 then
+                // Ctrl+K -> Clear Terminal scrollback when Terminal is focused
+                if _focused_app_kind(ctx) == APP_TERMINAL then
+                    desk_term_clear(ctx)
+                    _damage_win(ctx, _win_ptr(ctx, 0))
+                    return 1
+                end
+            end
+        end
+        return 0
+    end
+
     // Returns 1 if scene needs present; fills ctx.log_buf with plain-English event telemetry!
     function desk_on_pointer_btn(ctx: *DeskCtx, btn: u32, down: u32): u32
         _log_reset(ctx)
         ctx.last_ev_win = -1
         ctx.last_ev_kind = 0
+        local px: i32 = ctx.ptr_x
+        local py: i32 = ctx.ptr_y
+
+        // Right-click (btn == 2) on empty desktop wallpaper -> Authentic Catalina Context Menu!
+        if btn == 2 then
+            if down == 0 then
+                return 0
+            end
+            _close_open_menu(ctx)
+            _spot_close(ctx)
+            if py >= ctx.menubar_h then
+                if py < ctx.scr_h - ctx.dock_h then
+                    if _hit_window(ctx, px, py) < 0 then
+                        _ctx_close(ctx)
+                        local pw_c: i32 = _S(ctx, 214)
+                        local ph_c: i32 = _ctx_panel_h(ctx)
+                        local cx_m: i32 = px
+                        local cy_m: i32 = py
+                        if cx_m + pw_c > ctx.scr_w - _S(ctx, 8) then
+                            cx_m = ctx.scr_w - pw_c - _S(ctx, 8)
+                        end
+                        if cy_m + ph_c > ctx.scr_h - ctx.dock_h - _S(ctx, 8) then
+                            cy_m = ctx.scr_h - ctx.dock_h - ph_c - _S(ctx, 8)
+                        end
+                        if cy_m < ctx.menubar_h + _S(ctx, 4) then
+                            cy_m = ctx.menubar_h + _S(ctx, 4)
+                        end
+                        ctx.ctx_x = cx_m
+                        ctx.ctx_y = cy_m
+                        ctx.ctx_hover = -1
+                        ctx.ctx_open = 1
+                        _ctx_damage(ctx)
+                        _log_cstr(ctx, "[screen] desktop context menu\n")
+                        return 1
+                    end
+                end
+            end
+            return 0
+        end
+
         if btn ~= 1 then
             return 0
         end
         ctx.ptr_btn = down
-        local px: i32 = ctx.ptr_x
-        local py: i32 = ctx.ptr_y
 
         if down == 0 then
             if ctx.drag_mode == DRAG_MOVE then
@@ -8153,8 +8952,63 @@ region text
             return 1
         end
 
+        // 0. If Desktop Context Menu or Spotlight is open, handle click/dismiss first!
+        if ctx.ctx_open ~= 0 then
+            local chr: i32 = _ctx_hit_row(ctx, px, py)
+            if chr >= 0 then
+                _ctx_exec(ctx, chr)
+                return 1
+            end
+            _ctx_close(ctx)
+            return 1
+        end
+        if ctx.spot_open ~= 0 then
+            local sw_s: i32 = _S(ctx, 480)
+            if sw_s > ctx.scr_w - _S(ctx, 32) then
+                sw_s = ctx.scr_w - _S(ctx, 32)
+            end
+            local sx: i32 = (ctx.scr_w - sw_s) >> 1
+            local sy: i32 = ctx.menubar_h + _S(ctx, 88)
+            local bar_h: i32 = _S(ctx, 48)
+            local row_h: i32 = _S(ctx, 32)
+            local n_res: i32 = _spot_match_count(ctx)
+            local sh_s: i32 = bar_h + (n_res * row_h) + _S(ctx, 16)
+            if px >= sx then
+                if px < sx + sw_s then
+                    if py >= sy then
+                        if py < sy + sh_s then
+                            if py >= sy + bar_h + _S(ctx, 5) then
+                                local sr: i32 = _udiv32((py - (sy + bar_h + _S(ctx, 5))) as u32, row_h as u32) as i32
+                                if sr >= 0 then
+                                    if sr < n_res then
+                                        local iid: i32 = _spot_nth_match(ctx, sr)
+                                        if iid >= 0 then
+                                            _spot_launch(ctx, iid)
+                                        end
+                                        return 1
+                                    end
+                                end
+                            end
+                            return 1
+                        end
+                    end
+                end
+            end
+            _spot_close(ctx)
+            return 1
+        end
+
         // 1. Global Menu Bar & Open Dropdown Interaction (authentic macOS Catalina!)
         if py < ctx.menubar_h then
+            // Click Spotlight magnifying glass in right status tray -> toggle Spotlight Search!
+            local sp_x0: i32 = ctx.scr_w - _S(ctx, 54)
+            local sp_x1: i32 = ctx.scr_w - _S(ctx, 26)
+            if px >= sp_x0 then
+                if px <= sp_x1 then
+                    _spot_toggle(ctx)
+                    return 1
+                end
+            end
             local hm: i32 = _menu_hit_top(ctx, px)
             if hm >= 0 then
                 if ctx.open_menu == hm then
@@ -8338,7 +9192,16 @@ region text
                     return 1
                 end
             end
-            // Begin titlebar drag
+            // Double-click titlebar to zoom/restore (authentic macOS Catalina!), else begin drag
+            if ctx.tb_last_win == hi then
+                if ctx.uptime_sec <= ctx.tb_last_sec + 1 then
+                    ctx.tb_last_win = -1
+                    _toggle_zoom_focused(ctx)
+                    return 1
+                end
+            end
+            ctx.tb_last_win = hi
+            ctx.tb_last_sec = ctx.uptime_sec
             ctx.drag_mode = DRAG_MOVE
             ctx.drag_win = hi
             ctx.drag_off_x = px - w.x
@@ -8966,10 +9829,18 @@ region text
                 _paint_menubar(ctx)
             end
 
-            // Open Catalina Global Menu Dropdown (top-most, right below cursor!)
+            // Open Catalina Global Menu Dropdown, Desktop Context Menu & Spotlight Overlay (top-most, below cursor!)
             if ctx.open_menu >= 0 then
                 blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
                 _paint_open_menu(ctx)
+            end
+            if ctx.ctx_open ~= 0 then
+                blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
+                _paint_ctx_menu(ctx)
+            end
+            if ctx.spot_open ~= 0 then
+                blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
+                _paint_spotlight(ctx)
             end
 
             ri = ri + 1

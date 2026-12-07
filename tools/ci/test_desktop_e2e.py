@@ -249,7 +249,7 @@ def test_full_1024(td: str) -> str:
         if not ok:
             raise RuntimeError("Red close on About Groudon did not cleanly exit app")
 
-        # Also test Groudon Global Menu -> About This System (Slot 7 launch) + clean power off!
+        # Also test Groudon Global Menu -> About This System (Slot 7 launch)!
         pos = len(out)
         click(b["menu_groudon_cx"], b["mb"] // 2)
         click(b["menu_groudon_cx"] + S(40), b["menu_row0_cy"])
@@ -259,6 +259,29 @@ def test_full_1024(td: str) -> str:
         time.sleep(0.15)
         click(136 + b["tl_x0"], 76 + b["title_h"] // 2)
         time.sleep(0.15)
+
+        # Wave 8F: Test Right-Click Desktop Context Menu on empty desktop wallpaper + Spotlight Search!
+        pos = len(out)
+        ax_r, ay_r = to_abs(S(24), b["mb"] + S(60))
+        qmp.pointer_abs(ax_r, ay_r)
+        time.sleep(0.06)
+        qmp.pointer_btn("right", True)
+        time.sleep(0.05)
+        qmp.pointer_btn("right", False)
+        ok, out = read_since(fd, pos, "[screen] desktop context menu", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("Right-click on empty wallpaper did not open Catalina Desktop Context Menu")
+        # Dismiss context menu & click Spotlight magnifying glass in top-right menu bar -> type "notes\n"!
+        click(b["w"] - S(40), b["mb"] // 2)
+        time.sleep(0.08)
+        click(b["w"] - S(40), b["mb"] // 2)
+        time.sleep(0.12)
+        pos = len(out)
+        qmp.type_text("notes\n")
+        ok, out = read_since(fd, pos, "[screen] spotlight: Notes", out, timeout=6.0)
+        if not ok:
+            raise RuntimeError("Spotlight Search did not filter & launch Notes")
+        time.sleep(0.12)
 
         # Refocus Terminal via Dock and power off cleanly!
         pos = len(out)

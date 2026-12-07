@@ -892,20 +892,27 @@ region text, exec, align=16
                             a5 = 0
                             invoke usys.u_syscall5
                         elseif t0 == devt.IN_KEY then
-                            // Route physical keyboard keys: Escape closes open menu, else Editor or Terminal!
+                            // Route physical keyboard keys: Global Catalina Shortcuts / Spotlight / Menus first, then Editor or Terminal!
                             t1 = mem16[evp + devt.InputEvent.flags]
                             t0 = devt.KEY_DOWN | devt.KEY_REPEAT
                             t1 &= t0
                             if t1 ~= 0 then
+                                addr @a0, desk_ctx
                                 a1:32 = mem32[evp + devt.InputEvent.code]
                                 a1 &= 0xffff
-                                if a1 == 41 then
-                                    addr @a0, desk_ctx
-                                    invoke desk.desk_close_menu_if_open
-                                    if r0 ~= 0 then
-                                        need_draw |= r0
-                                        goto .next_ev
+                                a2:32 = mem32[evp + devt.InputEvent.mods]
+                                invoke desk.desk_on_global_key
+                                if r0 ~= 0 then
+                                    need_draw |= r0
+                                    invoke flush_desk_log
+                                    invoke flush_ledger_save
+                                    addr @t0, desk_ctx
+                                    a0:32 = mem32[t0 + desk.DeskCtx.last_ev_kind]
+                                    if a0 == wmsg.WIN_MSG_PLEASE_CLOSE then
+                                        a0:32 = mem32[t0 + desk.DeskCtx.last_ev_win]
+                                        invoke notify_client_close
                                     end
+                                    goto .next_ev
                                 end
                                 addr @a0, desk_ctx
                                 invoke desk.desk_editor_is_focused
