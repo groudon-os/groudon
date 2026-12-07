@@ -549,13 +549,8 @@ else
 $(error Unsupported ARCH='$(ARCH)': expected auto, aarch64, arm64, or x86_64)
 endif
 
-ifeq ($(_HOST_OS),Darwin)
-XRES ?= 1440
-YRES ?= 900
-else
 XRES ?= 1920
 YRES ?= 1080
-endif
 
 _RUN_ACCEL := $(ACCEL)
 ifeq ($(_RUN_ACCEL),auto)
@@ -616,7 +611,7 @@ GUI_DISPLAY ?= $(shell \
 	if $(RUN_QEMU) -display help 2>/dev/null | grep -qx gtk; then \
 		echo "-display gtk,zoom-to-fit=off,show-menubar=off"; \
 	elif $(RUN_QEMU) -display help 2>/dev/null | grep -qx cocoa; then \
-		echo "-display cocoa,zoom-to-fit=on,show-cursor=off,left-command-key=off"; \
+		echo "-display cocoa,zoom-to-fit=off,show-cursor=off,left-command-key=off"; \
 	elif $(RUN_QEMU) -display help 2>/dev/null | grep -qx sdl; then \
 		echo "-display sdl"; \
 	fi)
