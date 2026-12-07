@@ -215,19 +215,23 @@ def test_full_1024(td: str) -> str:
             raise RuntimeError("`open about` did not open isolated graphical About Groudon window")
         time.sleep(0.2)
 
-        # Refocus Terminal via Dock, then test Global Menu Bar (`View` -> McMojave & Dark Appearance)!
-        click(b["dock_cx"](0), b["dock_cy"])
+        # Open Icon Gallery via Dock icon 5 & switch WhiteSur -> McMojave live via its segmented toolbar!
+        click(b["dock_cx"](5), b["dock_cy"])
+        time.sleep(0.15)
         pos = len(out)
-        click(b["menu_view_cx"], b["mb"] // 2)
-        click(b["menu_view_cx"] + S(20), b["menu_row1_cy"])
+        click(S(120) + 1 + S(10) + S(120), b["mb"] + S(36) + b["title_h"] + S(17))
         ok, out = read_since(fd, pos, "[screen] icon theme: mcmojave", out, timeout=6.0)
         if not ok:
-            raise RuntimeError("Global Menu View -> Use McMojave Icons failed")
-        time.sleep(0.25)
+            raise RuntimeError("Icon Gallery WhiteSur -> McMojave live switch failed")
+        # Close Icon Gallery so About Groudon is unobstructed
+        click(S(120) + b["tl_x0"], b["mb"] + S(36) + b["title_h"] // 2)
+        time.sleep(0.15)
 
+        # Refocus Terminal via Dock, then test Terminal's per-app Global Menu (`View -> Dark Appearance`)!
+        click(b["dock_cx"](0), b["dock_cy"])
         pos = len(out)
-        click(b["menu_view_cx"], b["mb"] // 2)
-        click(b["menu_view_cx"] + S(20), b["menu_row0_cy"])
+        click(b["menu_view_cx"] + S(6), b["mb"] // 2)
+        click(b["menu_view_cx"] + S(26), b["menu_row0_cy"])
         ok, out = read_since(fd, pos, "[screen] appearance: dark", out, timeout=6.0)
         if not ok:
             raise RuntimeError("Global Menu View -> Dark Appearance failed")
@@ -456,11 +460,15 @@ def test_ledger_prefs_editor_persistence(td: str) -> str:
         b2 = parse_beacon(out2)
         qmp2 = QmpClient(qmp_sock)
         _, click2 = make_clicker(qmp2, b2["w"], b2["h"])
-        # Toggling icon theme via Global Menu `View -> Use WhiteSur Icons` must switch McMojave -> WhiteSur (proving Boot 2 loaded theme="mcmojave"!)
+        # Open System Preferences & click WhiteSur segment -> must log whitesur (proving Boot 2 auto-loaded mcmojave!)
         S2 = b2["S"]
+        click2(b2["dock_cx"](6), b2["dock_cy"])
+        time.sleep(0.15)
+        px2 = S2(140) + 1
+        py2 = b2["mb"] + S2(32) + b2["title_h"]
+        cw2 = S2(540) - 2
         pos = len(out2)
-        click2(b2["menu_view_cx"], b2["mb"] // 2)
-        click2(b2["menu_view_cx"] + S2(20), b2["menu_row1_cy"])
+        click2(px2 + cw2 - S2(212) + S2(45), py2 + S2(34) + S2(10) + S2(24))
         ok, out2 = read_since(fd2, pos, "[screen] icon theme: whitesur", out2, timeout=6.0)
         if not ok:
             raise RuntimeError("Boot 2 did not auto-load persisted theme=\"mcmojave\" from /icons.toml")

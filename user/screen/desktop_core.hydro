@@ -3274,17 +3274,37 @@ region text
         end
     end
 
-    // ---- Authentic macOS Catalina Global Menu Bar & Working Dropdown Menus ----
+    // ---- Authentic Per-App macOS Catalina Global Menu Bar & Working Dropdown Menus ----
+    function _focused_app_kind(ctx: *DeskCtx): u32
+        if ctx.focused_win >= 0 then
+            local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+            if fw.in_use ~= 0 then
+                return fw.app_kind
+            end
+        end
+        return 99
+    end
+
     function _menu_top_label(ctx: *DeskCtx, idx: i32): *const u8
+        local ak: u32 = _focused_app_kind(ctx)
         if idx == 2 then
+            if ak == APP_TERMINAL then
+                return "Shell"
+            end
             return "File"
         elseif idx == 3 then
             return "Edit"
         elseif idx == 4 then
             return "View"
         elseif idx == 5 then
+            if ak == APP_FILES then
+                return "Go"
+            end
             return "Window"
         elseif idx == 6 then
+            if ak == APP_FILES then
+                return "Window"
+            end
             return "Help"
         end
         return ""
@@ -3293,10 +3313,8 @@ region text
     function _compute_menu_bar_layout(ctx: *DeskCtx)
         local pad_x: i32 = _S(ctx, 10)
         local x: i32 = _S(ctx, 6)
-        // Menu 0: Groudon emblem slot
         ctx.menu_x[0] = x
         x = x + _S(ctx, 32)
-        // Menu 1: Active App name (IBM Plex SemiBold!)
         ctx.menu_x[1] = x
         local aw: i32 = 0
         if ctx.focused_win >= 0 then
@@ -3306,7 +3324,6 @@ region text
             aw = _measure_cstr_styled(ctx, "Groudon", STYLE_SANS_BOLD)
         end
         x = x + aw + (pad_x * 2)
-        // Menus 2..6: File, Edit, View, Window, Help
         local i: i32 = 2
         while i < 7 do
             ctx.menu_x[i as u32] = x
@@ -3317,27 +3334,61 @@ region text
         ctx.menu_x[7] = x
     end
 
-    function _menu_row_count(menu_id: i32): i32
+    function _menu_row_count(ctx: *DeskCtx, menu_id: i32): i32
+        local ak: u32 = _focused_app_kind(ctx)
         if menu_id == 0 then
             return 6
         elseif menu_id == 1 then
             return 6
         elseif menu_id == 2 then
-            return 6
-        elseif menu_id == 3 then
+            if ak == APP_TERMINAL then
+                return 5
+            elseif ak == APP_FILES then
+                return 4
+            elseif ak == APP_EDITOR then
+                return 4
+            elseif ak == APP_NOTES then
+                return 3
+            end
             return 4
+        elseif menu_id == 3 then
+            if ak == APP_TERMINAL then
+                return 3
+            elseif ak == APP_EDITOR then
+                return 4
+            elseif ak == APP_PREFS then
+                return 2
+            elseif ak == APP_NOTES then
+                return 2
+            end
+            return 1
         elseif menu_id == 4 then
-            return 5
+            if ak == APP_FILES then
+                return 5
+            elseif ak == APP_INFO then
+                return 5
+            elseif ak == APP_ICONS then
+                return 7
+            elseif ak == APP_PREFS then
+                return 4
+            end
+            return 4
         elseif menu_id == 5 then
-            return 7
+            if ak == APP_FILES then
+                return 6
+            end
+            return 6
         elseif menu_id == 6 then
+            if ak == APP_FILES then
+                return 6
+            end
             return 2
         end
         return 0
     end
 
-    // Returns 1 if row is a thin separator line, 0 if normal clickable item
-    function _menu_row_is_sep(menu_id: i32, row: i32): u32
+    function _menu_row_is_sep(ctx: *DeskCtx, menu_id: i32, row: i32): u32
+        local ak: u32 = _focused_app_kind(ctx)
         if menu_id == 0 then
             if row == 1 then
                 return 1
@@ -3351,26 +3402,141 @@ region text
                 return 1
             end
         elseif menu_id == 2 then
-            if row == 3 then
-                return 1
+            if ak == APP_TERMINAL then
+                if row == 3 then
+                    return 1
+                end
+            elseif ak == APP_NOTES then
+                if row == 1 then
+                    return 1
+                end
+            else
+                if row == 2 then
+                    return 1
+                end
             end
         elseif menu_id == 3 then
-            if row == 2 then
-                return 1
+            if ak == APP_TERMINAL then
+                if row == 1 then
+                    return 1
+                end
+            elseif ak == APP_EDITOR then
+                if row == 2 then
+                    return 1
+                end
             end
         elseif menu_id == 4 then
-            if row == 2 then
-                return 1
+            if ak == APP_FILES then
+                if row == 2 then
+                    return 1
+                end
+            elseif ak == APP_INFO then
+                if row == 2 then
+                    return 1
+                end
+            elseif ak == APP_ICONS then
+                if row == 2 then
+                    return 1
+                elseif row == 5 then
+                    return 1
+                end
+            elseif ak == APP_PREFS then
+                if row == 2 then
+                    return 1
+                end
+            else
+                if row == 1 then
+                    return 1
+                end
             end
         elseif menu_id == 5 then
-            if row == 2 then
-                return 1
+            if ak == APP_FILES then
+                if row == 4 then
+                    return 1
+                end
+            else
+                if row == 2 then
+                    return 1
+                end
+            end
+        elseif menu_id == 6 then
+            if ak == APP_FILES then
+                if row == 2 then
+                    return 1
+                end
+            end
+        end
+        return 0
+    end
+
+    function _menu_row_checked(ctx: *DeskCtx, menu_id: i32, row: i32): u32
+        local ak: u32 = _focused_app_kind(ctx)
+        if menu_id == 4 then
+            if ak == APP_FILES then
+                if row == 0 then
+                    if ctx.finder_view == 0 then
+                        return 1
+                    end
+                elseif row == 1 then
+                    if ctx.finder_view == 1 then
+                        return 1
+                    end
+                elseif row == 3 then
+                    if ctx.theme == THEME_DARK then
+                        return 1
+                    end
+                end
+            elseif ak == APP_INFO then
+                if row == 0 then
+                    if ctx.act_tab == 0 then
+                        return 1
+                    end
+                elseif row == 1 then
+                    if ctx.act_tab == 1 then
+                        return 1
+                    end
+                elseif row == 3 then
+                    if ctx.theme == THEME_DARK then
+                        return 1
+                    end
+                end
+            elseif ak == APP_ICONS then
+                if row == 0 then
+                    if ctx.icon_theme == ICON_THEME_WHITESUR then
+                        return 1
+                    end
+                elseif row == 1 then
+                    if ctx.icon_theme == ICON_THEME_MCMOJAVE then
+                        return 1
+                    end
+                elseif row == 6 then
+                    if ctx.theme == THEME_DARK then
+                        return 1
+                    end
+                end
+            elseif ak == APP_PREFS then
+                if row == 0 then
+                    if ctx.theme == THEME_DARK then
+                        return 1
+                    end
+                elseif row == 1 then
+                    if ctx.icon_theme == ICON_THEME_MCMOJAVE then
+                        return 1
+                    end
+                end
+            else
+                if row == 0 then
+                    if ctx.theme == THEME_DARK then
+                        return 1
+                    end
+                end
             end
         end
         return 0
     end
 
     function _menu_row_label(ctx: *DeskCtx, menu_id: i32, row: i32): *const u8
+        local ak: u32 = _focused_app_kind(ctx)
         if menu_id == 0 then
             if row == 0 then
                 return "About This System"
@@ -3392,66 +3558,182 @@ region text
                 return "Quit App"
             end
         elseif menu_id == 2 then
-            if row == 0 then
-                return "New Terminal"
-            elseif row == 1 then
-                return "New Finder Window"
-            elseif row == 2 then
-                return "Edit icons.toml"
-            elseif row == 4 then
-                return "Save Ledger"
-            elseif row == 5 then
-                return "Close Window"
+            if ak == APP_TERMINAL then
+                if row == 0 then
+                    return "New Window"
+                elseif row == 1 then
+                    return "Clear Scrollback"
+                elseif row == 2 then
+                    return "Reset Terminal"
+                elseif row == 4 then
+                    return "Close Window"
+                end
+            elseif ak == APP_FILES then
+                if row == 0 then
+                    return "New Finder Window"
+                elseif row == 1 then
+                    return "Open Selected"
+                elseif row == 3 then
+                    return "Close Window"
+                end
+            elseif ak == APP_EDITOR then
+                if row == 0 then
+                    return "Save & Apply"
+                elseif row == 1 then
+                    return "Reload from Ledger"
+                elseif row == 3 then
+                    return "Close Window"
+                end
+            elseif ak == APP_NOTES then
+                if row == 0 then
+                    return "New Note"
+                elseif row == 2 then
+                    return "Close Window"
+                end
+            else
+                if row == 0 then
+                    return "New Terminal"
+                elseif row == 1 then
+                    return "New Finder Window"
+                elseif row == 3 then
+                    return "Close Window"
+                end
             end
         elseif menu_id == 3 then
-            if row == 0 then
-                return "Reload icons.toml"
-            elseif row == 1 then
-                return "Reset Icon Defaults"
-            elseif row == 3 then
-                return "Clear Terminal"
+            if ak == APP_TERMINAL then
+                if row == 0 then
+                    return "Clear Buffer"
+                elseif row == 2 then
+                    return "Select All"
+                end
+            elseif ak == APP_EDITOR then
+                if row == 0 then
+                    return "Reload icons.toml"
+                elseif row == 1 then
+                    return "Reset Icon Defaults"
+                elseif row == 3 then
+                    return "Select All"
+                end
+            elseif ak == APP_PREFS then
+                if row == 0 then
+                    return "Reset Icon Defaults"
+                elseif row == 1 then
+                    return "Edit icons.toml"
+                end
+            elseif ak == APP_NOTES then
+                if row == 0 then
+                    return "Next Note"
+                elseif row == 1 then
+                    return "Previous Note"
+                end
+            else
+                return "Select All"
             end
         elseif menu_id == 4 then
-            if row == 0 then
-                if ctx.theme == THEME_DARK then
-                    return "Light Appearance"
+            if ak == APP_FILES then
+                if row == 0 then
+                    return "as List"
+                elseif row == 1 then
+                    return "as Icons"
+                elseif row == 3 then
+                    return "Dark Appearance"
+                elseif row == 4 then
+                    return "Refresh"
                 end
-                return "Dark Appearance"
-            elseif row == 1 then
-                if ctx.icon_theme == ICON_THEME_MCMOJAVE then
-                    return "Use WhiteSur Icons"
+            elseif ak == APP_INFO then
+                if row == 0 then
+                    return "CPU"
+                elseif row == 1 then
+                    return "Memory"
+                elseif row == 3 then
+                    return "Dark Appearance"
+                elseif row == 4 then
+                    return "Update Now"
                 end
-                return "Use McMojave Icons"
-            elseif row == 3 then
-                return "Zoom Window"
-            elseif row == 4 then
-                return "Refresh Desktop"
+            elseif ak == APP_ICONS then
+                if row == 0 then
+                    return "WhiteSur Icons"
+                elseif row == 1 then
+                    return "McMojave Icons"
+                elseif row == 3 then
+                    return "Previous Page"
+                elseif row == 4 then
+                    return "Next Page"
+                elseif row == 6 then
+                    return "Dark Appearance"
+                end
+            elseif ak == APP_PREFS then
+                if row == 0 then
+                    return "Dark Appearance"
+                elseif row == 1 then
+                    return "McMojave Icons"
+                elseif row == 3 then
+                    return "Edit icons.toml"
+                end
+            else
+                if row == 0 then
+                    return "Dark Appearance"
+                elseif row == 2 then
+                    return "Zoom Window"
+                elseif row == 3 then
+                    return "Refresh Screen"
+                end
             end
         elseif menu_id == 5 then
-            if row == 0 then
-                return "Minimize"
-            elseif row == 1 then
-                return "Zoom"
-            elseif row == 3 then
-                return "Terminal"
-            elseif row == 4 then
-                return "Finder"
-            elseif row == 5 then
-                return "System Preferences"
-            elseif row == 6 then
-                return "icons.toml"
+            if ak == APP_FILES then
+                if row == 0 then
+                    return "Home"
+                elseif row == 1 then
+                    return "Applications"
+                elseif row == 2 then
+                    return "Icons"
+                elseif row == 3 then
+                    return "System"
+                elseif row == 5 then
+                    return "Enclosing Folder"
+                end
+            else
+                if row == 0 then
+                    return "Minimize"
+                elseif row == 1 then
+                    return "Zoom"
+                elseif row == 3 then
+                    return "Terminal"
+                elseif row == 4 then
+                    return "Finder"
+                elseif row == 5 then
+                    return "System Preferences"
+                end
             end
         elseif menu_id == 6 then
-            if row == 0 then
-                return "Groudon Quick Guide"
-            elseif row == 1 then
-                return "About This System"
+            if ak == APP_FILES then
+                if row == 0 then
+                    return "Minimize"
+                elseif row == 1 then
+                    return "Zoom"
+                elseif row == 3 then
+                    return "Terminal"
+                elseif row == 4 then
+                    return "Finder"
+                elseif row == 5 then
+                    return "System Preferences"
+                end
+            else
+                if row == 0 then
+                    if ak == APP_TERMINAL then
+                        return "Shell Command Guide"
+                    end
+                    return "Groudon Quick Guide"
+                elseif row == 1 then
+                    return "About This System"
+                end
             end
         end
         return ""
     end
 
-    function _menu_row_shortcut(menu_id: i32, row: i32): *const u8
+    function _menu_row_shortcut(ctx: *DeskCtx, menu_id: i32, row: i32): *const u8
+        local ak: u32 = _focused_app_kind(ctx)
         if menu_id == 0 then
             if row == 2 then
                 return "Ctrl+,"
@@ -3463,36 +3745,52 @@ region text
                 return "Ctrl+Q"
             end
         elseif menu_id == 2 then
-            if row == 0 then
-                return "Ctrl+N"
-            elseif row == 4 then
-                return "Ctrl+S"
-            elseif row == 5 then
-                return "Ctrl+W"
+            if ak == APP_TERMINAL then
+                if row == 0 then
+                    return "Ctrl+N"
+                elseif row == 1 then
+                    return "Ctrl+K"
+                elseif row == 4 then
+                    return "Ctrl+W"
+                end
+            elseif ak == APP_EDITOR then
+                if row == 0 then
+                    return "Ctrl+S"
+                elseif row == 3 then
+                    return "Ctrl+W"
+                end
+            else
+                if row == 0 then
+                    return "Ctrl+N"
+                elseif row == 3 then
+                    return "Ctrl+W"
+                end
             end
         elseif menu_id == 5 then
-            if row == 0 then
-                return "Ctrl+M"
+            if ak ~= APP_FILES then
+                if row == 0 then
+                    return "Ctrl+M"
+                end
             end
         end
         return ""
     end
 
     function _compute_menu_panel_geom(ctx: *DeskCtx, menu_id: i32)
-        local n: i32 = _menu_row_count(menu_id)
+        local n: i32 = _menu_row_count(ctx, menu_id)
         local row_h: i32 = _S(ctx, 22)
         local sep_h: i32 = _S(ctx, 9)
         local ph: i32 = _S(ctx, 10)
         local r: i32 = 0
         while r < n do
-            if _menu_row_is_sep(menu_id, r) ~= 0 then
+            if _menu_row_is_sep(ctx, menu_id, r) ~= 0 then
                 ph = ph + sep_h
             else
                 ph = ph + row_h
             end
             r = r + 1
         end
-        local pw: i32 = _S(ctx, 218)
+        local pw: i32 = _S(ctx, 214)
         local px: i32 = ctx.menu_x[menu_id as u32]
         if px + pw > ctx.scr_w - _S(ctx, 6) then
             px = ctx.scr_w - pw - _S(ctx, 6)
@@ -3556,12 +3854,12 @@ region text
             return -1
         end
         local y: i32 = ctx.menubar_h + _S(ctx, 5)
-        local n: i32 = _menu_row_count(ctx.open_menu)
+        local n: i32 = _menu_row_count(ctx, ctx.open_menu)
         local row_h: i32 = _S(ctx, 22)
         local sep_h: i32 = _S(ctx, 9)
         local r: i32 = 0
         while r < n do
-            if _menu_row_is_sep(ctx.open_menu, r) ~= 0 then
+            if _menu_row_is_sep(ctx, ctx.open_menu, r) ~= 0 then
                 y = y + sep_h
             else
                 if py >= y then
@@ -3785,7 +4083,7 @@ region text
         blit.fill_round_rect_aa(&ctx.surf, px + 1, py, _pack_wh(pw - 2, ph - 1), mr - 1, bg)
         blit.fill_rect(&ctx.surf, px + 1, py, pw - 2, mr as i32, bg)
 
-        local n: i32 = _menu_row_count(ctx.open_menu)
+        local n: i32 = _menu_row_count(ctx, ctx.open_menu)
         local row_h: i32 = _S(ctx, 22)
         local sep_h: i32 = _S(ctx, 9)
         local text_h: i32 = ctx.style_gh[STYLE_SANS_UI] as i32
@@ -3795,23 +4093,38 @@ region text
         local ry: i32 = py + _S(ctx, 5)
         local r: i32 = 0
         while r < n do
-            if _menu_row_is_sep(ctx.open_menu, r) ~= 0 then
+            if _menu_row_is_sep(ctx, ctx.open_menu, r) ~= 0 then
                 blit.fill_rect(&ctx.surf, px + 1, ry + (sep_h >> 1), pw - 2, 1, sep_col)
                 ry = ry + sep_h
             else
                 local rfg: u32 = fg
                 local sfg: u32 = sh_fg
                 if ctx.menu_hover_row == r then
-                    // Authentic Catalina full-width square-cornered #0063E1 highlight!
                     blit.fill_rect(&ctx.surf, px + 1, ry, pw - 2, row_h, 0xFF0063E1)
                     rfg = 0xFFFFFFFF
                     sfg = 0xFFDCEBFF
                 end
+                // Crisp Catalina checkmark (✓) in left 18px column for active radio/toggle items!
+                if _menu_row_checked(ctx, ctx.open_menu, r) ~= 0 then
+                    local ck_x: i32 = px + _S(ctx, 6)
+                    local ck_y: i32 = ry + (row_h >> 1)
+                    local ck_t: i32 = _S_min1(ctx, 2)
+                    local k: i32 = 0
+                    while k < _S(ctx, 3) do
+                        blit.fill_rect(&ctx.surf, ck_x + k, ck_y + k, ck_t, ck_t, rfg)
+                        k = k + 1
+                    end
+                    local k2: i32 = 0
+                    while k2 < _S(ctx, 6) do
+                        blit.fill_rect(&ctx.surf, ck_x + _S(ctx, 2) + k2, ck_y + _S(ctx, 2) - k2, ck_t, ck_t, rfg)
+                        k2 = k2 + 1
+                    end
+                end
                 local ty: i32 = ry + ((row_h - text_h) >> 1)
                 local lbl: *const u8 = _menu_row_label(ctx, ctx.open_menu, r)
-                _draw_cstr_styled(ctx, px + _S(ctx, 18), ty, lbl, STYLE_SANS_UI, rfg)
+                _draw_cstr_styled(ctx, px + _S(ctx, 20), ty, lbl, STYLE_SANS_UI, rfg)
 
-                local sc: *const u8 = _menu_row_shortcut(ctx.open_menu, r)
+                local sc: *const u8 = _menu_row_shortcut(ctx, ctx.open_menu, r)
                 if sc[0] ~= 0 then
                     local scw: i32 = _measure_cstr_styled(ctx, sc, STYLE_SANS_SMALL)
                     _draw_cstr_styled(ctx, px + pw - scw - _S(ctx, 12), ty + _S(ctx, 1), sc, STYLE_SANS_SMALL, sfg)
@@ -6885,14 +7198,80 @@ region text
         _damage_win(ctx, w)
     end
 
+    function _close_focused_win(ctx: *DeskCtx)
+        if ctx.focused_win < 0 then
+            return
+        end
+        local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+        if fw.app_kind == APP_EXTERNAL then
+            ctx.last_ev_win = ctx.focused_win
+            ctx.last_ev_kind = 105
+        end
+        desk_close_window(ctx, ctx.focused_win as u32)
+    end
+
+    function _exec_window_menu_row(ctx: *DeskCtx, row: i32)
+        if row == 0 then
+            if ctx.focused_win >= 0 then
+                local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+                _damage_win(ctx, fw)
+                fw.flags = fw.flags | WIN_F_MINIMIZED
+                _focus_top_visible(ctx)
+            end
+        elseif row == 1 then
+            _toggle_zoom_focused(ctx)
+        elseif row == 3 then
+            _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 640), _S(ctx, 440)), "Terminal")
+        elseif row == 4 then
+            _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 560), _S(ctx, 360)), "Finder")
+        elseif row == 5 then
+            _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
+        end
+    end
+
+    function _finder_open_selected(ctx: *DeskCtx)
+        if ctx.finder_tab == 0 then
+            if ctx.finder_sel == 0 then
+                ctx.finder_tab = 1
+                ctx.finder_sel = 0
+            elseif ctx.finder_sel == 1 then
+                ctx.finder_tab = 2
+                ctx.finder_sel = 0
+            elseif ctx.finder_sel == 2 then
+                _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 200), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 520), _S(ctx, 370)), "icons.toml")
+            elseif ctx.finder_sel == 4 then
+                ctx.sup_action_req = 1
+            end
+        elseif ctx.finder_tab == 1 then
+            if ctx.finder_sel == 0 then
+                ctx.sup_action_req = 1
+            elseif ctx.finder_sel == 1 then
+                _open_or_focus_builtin(ctx, APP_CLOCK, _pack_xy(_S(ctx, 560), ctx.menubar_h + _S(ctx, 220)), _pack_xy(_S(ctx, 228), _S(ctx, 232)), "Clock")
+            elseif ctx.finder_sel == 2 then
+                _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 640), _S(ctx, 440)), "Terminal")
+            elseif ctx.finder_sel == 3 then
+                _open_or_focus_builtin(ctx, APP_INFO, _pack_xy(_S(ctx, 420), ctx.menubar_h + _S(ctx, 44)), _pack_xy(_S(ctx, 500), _S(ctx, 316)), "Activity Monitor")
+            end
+        elseif ctx.finder_tab == 2 then
+            if ctx.finder_sel == 0 then
+                _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 200), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 520), _S(ctx, 370)), "icons.toml")
+            else
+                _open_or_focus_builtin(ctx, APP_ICONS, _pack_xy(_S(ctx, 120), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 540), _S(ctx, 380)), "Icon Gallery")
+            end
+        end
+        if ctx.focused_win >= 0 then
+            _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
+        end
+    end
+
     function _menu_exec_action(ctx: *DeskCtx, menu_id: i32, row: i32)
+        local ak: u32 = _focused_app_kind(ctx)
         if menu_id == 0 then
-            // Groudon Menu
             if row == 0 then
                 ctx.sup_action_req = 1
                 _log_cstr(ctx, "[screen] menu: about\n")
             elseif row == 2 then
-                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 396)), "System Preferences")
+                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
             elseif row == 3 then
                 _open_or_focus_builtin(ctx, APP_ICONS, _pack_xy(_S(ctx, 120), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 540), _S(ctx, 380)), "Icon Gallery")
             elseif row == 5 then
@@ -6900,109 +7279,225 @@ region text
                 _log_cstr(ctx, "[screen] menu: shutdown\n")
             end
         elseif menu_id == 1 then
-            // Active App Menu
             if row == 0 then
                 ctx.sup_action_req = 1
-                _log_cstr(ctx, "[screen] menu: about\n")
             elseif row == 2 then
-                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 396)), "System Preferences")
+                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
             elseif row == 4 then
-                if ctx.focused_win >= 0 then
-                    local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
-                    _damage_win(ctx, fw)
-                    fw.flags = fw.flags | WIN_F_MINIMIZED
-                    _focus_top_visible(ctx)
-                end
+                _exec_window_menu_row(ctx, 0)
             elseif row == 5 then
-                if ctx.focused_win >= 0 then
-                    local fw2: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
-                    if fw2.app_kind == APP_EXTERNAL then
-                        ctx.last_ev_win = ctx.focused_win
-                        ctx.last_ev_kind = 105
-                    end
-                    desk_close_window(ctx, ctx.focused_win as u32)
-                end
+                _close_focused_win(ctx)
             end
         elseif menu_id == 2 then
-            // File Menu
-            if row == 0 then
-                _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 640), _S(ctx, 440)), "Terminal")
-            elseif row == 1 then
-                _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 520), _S(ctx, 340)), "Finder")
-            elseif row == 2 then
-                _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 200), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 520), _S(ctx, 370)), "icons.toml")
-            elseif row == 4 then
-                _ledger_commit_live(ctx)
-            elseif row == 5 then
-                if ctx.focused_win >= 0 then
-                    local fw3: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
-                    if fw3.app_kind == APP_EXTERNAL then
-                        ctx.last_ev_win = ctx.focused_win
-                        ctx.last_ev_kind = 105
+            if ak == APP_TERMINAL then
+                if row == 0 then
+                    _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 640), _S(ctx, 440)), "Terminal")
+                elseif row == 1 then
+                    desk_term_clear(ctx)
+                    _damage_win(ctx, _win_ptr(ctx, 0))
+                elseif row == 2 then
+                    desk_term_clear(ctx)
+                    _damage_win(ctx, _win_ptr(ctx, 0))
+                elseif row == 4 then
+                    _close_focused_win(ctx)
+                end
+            elseif ak == APP_FILES then
+                if row == 0 then
+                    _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 560), _S(ctx, 360)), "Finder")
+                elseif row == 1 then
+                    _finder_open_selected(ctx)
+                elseif row == 3 then
+                    _close_focused_win(ctx)
+                end
+            elseif ak == APP_EDITOR then
+                if row == 0 then
+                    _ledger_commit_live(ctx)
+                elseif row == 1 then
+                    _ledger_serialize_toml(ctx)
+                    ctx.ledger_dirty = 0
+                    ctx.ledger_status = 0
+                    _editor_damage(ctx)
+                elseif row == 3 then
+                    _close_focused_win(ctx)
+                end
+            elseif ak == APP_NOTES then
+                if row == 0 then
+                    ctx.notes_sel = (ctx.notes_sel + 1)
+                    if ctx.notes_sel >= 3 then
+                        ctx.notes_sel = 0
                     end
-                    desk_close_window(ctx, ctx.focused_win as u32)
+                    if ctx.focused_win >= 0 then
+                        _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
+                    end
+                elseif row == 2 then
+                    _close_focused_win(ctx)
+                end
+            else
+                if row == 0 then
+                    _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 640), _S(ctx, 440)), "Terminal")
+                elseif row == 1 then
+                    _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 560), _S(ctx, 360)), "Finder")
+                elseif row == 3 then
+                    _close_focused_win(ctx)
                 end
             end
         elseif menu_id == 3 then
-            // Edit Menu
-            if row == 0 then
-                _ledger_serialize_toml(ctx)
-                ctx.ledger_dirty = 0
-                ctx.ledger_status = 0
-                _editor_damage(ctx)
-            elseif row == 1 then
-                _ledger_reset_defaults(ctx)
-                _ledger_serialize_toml(ctx)
-                ctx.ledger_dirty = 0
-                ctx.ledger_status = 1
-                ctx.ledger_save_req = 1
-                _damage_icons_no_flash(ctx)
-            elseif row == 3 then
-                desk_term_clear(ctx)
-                local tw0: *DeskWin = _win_ptr(ctx, 0)
-                if tw0.in_use ~= 0 then
-                    _damage_win(ctx, tw0)
+            if ak == APP_TERMINAL then
+                if row == 0 then
+                    desk_term_clear(ctx)
+                    _damage_win(ctx, _win_ptr(ctx, 0))
+                end
+            elseif ak == APP_EDITOR then
+                if row == 0 then
+                    _ledger_serialize_toml(ctx)
+                    ctx.ledger_dirty = 0
+                    ctx.ledger_status = 0
+                    _editor_damage(ctx)
+                elseif row == 1 then
+                    _ledger_reset_defaults(ctx)
+                    _ledger_serialize_toml(ctx)
+                    ctx.ledger_dirty = 0
+                    ctx.ledger_status = 1
+                    ctx.ledger_save_req = 1
+                    _damage_icons_no_flash(ctx)
+                end
+            elseif ak == APP_PREFS then
+                if row == 0 then
+                    _ledger_reset_defaults(ctx)
+                    _ledger_serialize_toml(ctx)
+                    ctx.ledger_dirty = 0
+                    ctx.ledger_status = 1
+                    ctx.ledger_save_req = 1
+                    _damage_icons_no_flash(ctx)
+                elseif row == 1 then
+                    _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 200), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 520), _S(ctx, 370)), "icons.toml")
+                end
+            elseif ak == APP_NOTES then
+                if row == 0 then
+                    ctx.notes_sel = ctx.notes_sel + 1
+                    if ctx.notes_sel >= 3 then
+                        ctx.notes_sel = 0
+                    end
+                elseif row == 1 then
+                    if ctx.notes_sel == 0 then
+                        ctx.notes_sel = 2
+                    else
+                        ctx.notes_sel = ctx.notes_sel - 1
+                    end
+                end
+                if ctx.focused_win >= 0 then
+                    _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
                 end
             end
         elseif menu_id == 4 then
-            // View Menu
-            if row == 0 then
-                desk_toggle_theme(ctx)
-            elseif row == 1 then
-                desk_toggle_icon_theme(ctx)
-            elseif row == 3 then
-                _toggle_zoom_focused(ctx)
-            elseif row == 4 then
-                ctx.full_dirty = 1
-                ctx.scene_dirty = 1
+            if ak == APP_FILES then
+                if row == 0 then
+                    ctx.finder_view = 0
+                    if ctx.focused_win >= 0 then
+                        _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
+                    end
+                elseif row == 1 then
+                    ctx.finder_view = 1
+                    if ctx.focused_win >= 0 then
+                        _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
+                    end
+                elseif row == 3 then
+                    desk_toggle_theme(ctx)
+                elseif row == 4 then
+                    ctx.full_dirty = 1
+                    ctx.scene_dirty = 1
+                end
+            elseif ak == APP_INFO then
+                if row == 0 then
+                    ctx.act_tab = 0
+                    if ctx.focused_win >= 0 then
+                        _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
+                    end
+                elseif row == 1 then
+                    ctx.act_tab = 1
+                    if ctx.focused_win >= 0 then
+                        _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
+                    end
+                elseif row == 3 then
+                    desk_toggle_theme(ctx)
+                elseif row == 4 then
+                    ctx.full_dirty = 1
+                    ctx.scene_dirty = 1
+                end
+            elseif ak == APP_ICONS then
+                if row == 0 then
+                    if ctx.icon_theme ~= ICON_THEME_WHITESUR then
+                        desk_toggle_icon_theme(ctx)
+                    end
+                elseif row == 1 then
+                    if ctx.icon_theme ~= ICON_THEME_MCMOJAVE then
+                        desk_toggle_icon_theme(ctx)
+                    end
+                elseif row == 3 then
+                    if ctx.gallery_page > 0 then
+                        ctx.gallery_page = ctx.gallery_page - 1
+                        ctx.icons_sel = 0
+                        if ctx.focused_win >= 0 then
+                            _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
+                        end
+                    end
+                elseif row == 4 then
+                    if 1 + ((ctx.gallery_page + 1) * 15) < ctx.gvp_num_ids then
+                        ctx.gallery_page = ctx.gallery_page + 1
+                        ctx.icons_sel = 0
+                        if ctx.focused_win >= 0 then
+                            _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
+                        end
+                    end
+                elseif row == 6 then
+                    desk_toggle_theme(ctx)
+                end
+            elseif ak == APP_PREFS then
+                if row == 0 then
+                    desk_toggle_theme(ctx)
+                elseif row == 1 then
+                    desk_toggle_icon_theme(ctx)
+                elseif row == 3 then
+                    _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 200), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 520), _S(ctx, 370)), "icons.toml")
+                end
+            else
+                if row == 0 then
+                    desk_toggle_theme(ctx)
+                elseif row == 2 then
+                    _toggle_zoom_focused(ctx)
+                elseif row == 3 then
+                    ctx.full_dirty = 1
+                    ctx.scene_dirty = 1
+                end
             end
         elseif menu_id == 5 then
-            // Window Menu
-            if row == 0 then
-                if ctx.focused_win >= 0 then
-                    local fw4: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
-                    _damage_win(ctx, fw4)
-                    fw4.flags = fw4.flags | WIN_F_MINIMIZED
-                    _focus_top_visible(ctx)
+            if ak == APP_FILES then
+                if row <= 3 then
+                    ctx.finder_tab = row as u32
+                    ctx.finder_sel = 0
+                    if ctx.focused_win >= 0 then
+                        _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
+                    end
+                elseif row == 5 then
+                    ctx.finder_tab = 0
+                    ctx.finder_sel = 0
+                    if ctx.focused_win >= 0 then
+                        _damage_win(ctx, _win_ptr(ctx, ctx.focused_win as u32))
+                    end
                 end
-            elseif row == 1 then
-                _toggle_zoom_focused(ctx)
-            elseif row == 3 then
-                _open_or_focus_builtin(ctx, APP_TERMINAL, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 640), _S(ctx, 440)), "Terminal")
-            elseif row == 4 then
-                _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 520), _S(ctx, 340)), "Finder")
-            elseif row == 5 then
-                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 396)), "System Preferences")
-            elseif row == 6 then
-                _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 200), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 520), _S(ctx, 370)), "icons.toml")
+            else
+                _exec_window_menu_row(ctx, row)
             end
         elseif menu_id == 6 then
-            // Help Menu
-            if row == 0 then
-                _open_or_focus_builtin(ctx, APP_NOTES, _pack_xy(_S(ctx, 160), ctx.menubar_h + _S(ctx, 120)), _pack_xy(_S(ctx, 520), _S(ctx, 300)), "Notes")
-            elseif row == 1 then
-                ctx.sup_action_req = 1
-                _log_cstr(ctx, "[screen] menu: about\n")
+            if ak == APP_FILES then
+                _exec_window_menu_row(ctx, row)
+            else
+                if row == 0 then
+                    ctx.notes_sel = 2
+                    _open_or_focus_builtin(ctx, APP_NOTES, _pack_xy(_S(ctx, 160), ctx.menubar_h + _S(ctx, 120)), _pack_xy(_S(ctx, 520), _S(ctx, 300)), "Notes")
+                elseif row == 1 then
+                    ctx.sup_action_req = 1
+                end
             end
         end
     end
