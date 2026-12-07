@@ -132,10 +132,12 @@ def build_gfs_image(
     total_blocks: int,
     seeds: list[tuple[str, bytes]],
     immutable_paths: set[str] | None = None,
+    immutable_dirs: set[str] | None = None,
 ) -> bytearray:
     if total_blocks < GFS_MIN_BLOCKS or total_blocks > GFS_MAX_BLOCKS:
         raise ValueError(f"total_blocks must be in [{GFS_MIN_BLOCKS}..{GFS_MAX_BLOCKS}], got {total_blocks}")
     imm_norm = {p.lstrip("/") for p in (immutable_paths or set())}
+    imm_dir_norm = {p.strip("/") for p in (immutable_dirs or set())}
 
     seen_files: set[str] = set()
     img = bytearray(total_blocks * GFS_BLOCK_SIZE)
@@ -168,12 +170,14 @@ def build_gfs_image(
                 dino = next_ino
                 next_ino += 1
                 dir_inodes[cur_prefix] = dino
+                dpath = "/".join(c.decode("utf-8") for c in cur_prefix)
+                dflags = GFS_INOF_IMMUTABLE if dpath in imm_dir_norm else 0
                 inodes.append(
                     pack_inode(
                         ino=dino,
                         parent_ino=parent_ino,
                         kind=GFS_INO_DIR,
-                        flags=0,
+                        flags=dflags,
                         version=1,
                         size_bytes=0,
                         ext_block=0,
@@ -468,6 +472,14 @@ def main() -> int:
         metavar="PATH=HOST_PATH",
         help="Seed one or more immutable (GFS_INOF_IMMUTABLE) files",
     )
+    ap.add_argument(
+        "--ro-dir",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="DIR",
+        help="Mark one or more seeded folders as immutable (GFS_INOF_IMMUTABLE)",
+    )
     args = ap.parse_args()
 
     if args.verify is not None:
@@ -509,7 +521,12 @@ def main() -> int:
                 immutable_paths.add(name.lstrip("/"))
 
     try:
-        img = build_gfs_image(total_blocks, seeds, immutable_paths=immutable_paths)
+        img = build_gfs_image(
+            total_blocks,
+            seeds,
+            immutable_paths=immutable_paths,
+            immutable_dirs=set(args.ro_dir),
+        )
         info = verify_gfs_image(img, expected_seeds=len(seeds))
     except (ValueError, AssertionError) as exc:
         print(f"[mkgfs] error: {exc}", file=sys.stderr)

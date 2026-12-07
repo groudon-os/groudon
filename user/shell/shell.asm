@@ -131,7 +131,7 @@ region rodata, alloc, align=8
     msg_prompt:     byte "groudon> ", 0
     msg_help:       byte "Files:   list [folder], read <file>, write <file> <text>, delete <path>,\n"
                     byte "         newfolder <path>, rename <path> <new-name>\n"
-                    byte "Apps:    run <clock | lua | /bin/app.gex | file.lua>, lua <code>\n"
+                    byte "Apps:    run [clock | lua | /apps/app.gex | file.lua], lua <code>\n"
                     byte "Panes:   panes [split right|down | list | focus <n> | close | peek <n> | off]\n"
                     byte "Network: network <status | lookup <host> | time [ip] [port]>\n"
                     byte "AI:      ai <question | setup <url> <model> [key] | demo | stop>\n"
@@ -154,7 +154,10 @@ region rodata, alloc, align=8
     msg_mux_closed: byte "[panes] closed pane ", 0
     msg_mux_last:   byte "[panes] cannot close the last pane\n", 0
     msg_mux_exited: byte "[panes] app exited\n", 0
-    msg_run_usage:  byte "Usage: run <clock | lua | /bin/<app>.gex | file.lua>\n", 0
+    msg_run_usage:  byte "Usage: run [clock | lua | /apps/<app>.gex | file.lua]\n", 0
+    msg_run_bltin:  byte "Built-in apps: clock, lua\n", 0
+    msg_run_disk:   byte "Disk apps (/apps/):\n", 0
+    str_apps_dir:   byte "apps", 0
     msg_run_busy:   byte "[panes] another app is already starting\n", 0
     msg_run_reqerr: byte "[panes] could not send start request\n", 0
     msg_run_sp1:    byte "[panes] starting ", 0
@@ -1192,25 +1195,29 @@ region text, exec, align=16
                     r0 = 1
                     goto .done
                 end
-                // Hard-deny "bin" or "bin/..." (executable namespace)
-                if n >=u 3 then
+                // Hard-deny "apps" or "apps/..." (executable namespace)
+                if n >=u 4 then
                     t0 = mem8[p + 0]
                     t0 |= 0x20
-                    if t0 == 'b' then
+                    if t0 == 'a' then
                         t0 = mem8[p + 1]
                         t0 |= 0x20
-                        if t0 == 'i' then
+                        if t0 == 'p' then
                             t0 = mem8[p + 2]
                             t0 |= 0x20
-                            if t0 == 'n' then
-                                if n == 3 then
-                                    r0 = 1
-                                    goto .done
-                                end
+                            if t0 == 'p' then
                                 t0 = mem8[p + 3]
-                                if t0 == '/' then
-                                    r0 = 1
-                                    goto .done
+                                t0 |= 0x20
+                                if t0 == 's' then
+                                    if n == 4 then
+                                        r0 = 1
+                                        goto .done
+                                    end
+                                    t0 = mem8[p + 4]
+                                    if t0 == '/' then
+                                        r0 = 1
+                                        goto .done
+                                    end
                                 end
                             end
                         end
@@ -5405,15 +5412,36 @@ region text, exec, align=16
                 name_p = a1
                 name_n = a2
 
-                // 1. Parse program name token (reject empty or > 64 B)
+                // 1. Parse program name token; if omitted, list built-in and /apps/ disk apps!
                 a0 := name_p
                 a1 := name_n
                 a2 = 0
                 invoke next_token
                 if r1 == 0 then
                     a0 := pid
-                    addr @a1, msg_run_usage
+                    addr @a1, msg_run_bltin
                     invoke pane_out_cstr
+                    addr @t0, has_gfs
+                    t0 = mem64[t0]
+                    if t0 ~= 0 then
+                        addr @a0, str_apps_dir
+                        a1 = 4
+                        addr @a2, fs_io_buf
+                        movi @a3, 4096
+                        invoke gfs.fs_list_dir
+                        if r1 == err.OK then
+                            if r0 ~= 0 then
+                                name_n := r0
+                                a0 := pid
+                                addr @a1, msg_run_disk
+                                invoke pane_out_cstr
+                                a0 := pid
+                                addr @a1, fs_io_buf
+                                a2 := name_n
+                                invoke pane_out_bytes
+                            end
+                        end
+                    end
                     r0 = 0
                     goto .done
                 end

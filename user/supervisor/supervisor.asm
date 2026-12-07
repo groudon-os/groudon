@@ -88,7 +88,7 @@ str_verb_askrng: byte "random", 0
 str_verb_spawn_pfx: byte "start ", 0
 str_verb_spawn_clock: byte "start clock", 0
 str_verb_spawn_kahlua: byte "start lua", 0
-str_verb_spawn_bin: byte "start /bin/", 0
+str_verb_spawn_bin: byte "start /apps/", 0
 str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "network.gex", 0
 str_init_lua:   byte "startup.lua", 0
@@ -5793,24 +5793,24 @@ _start:
                         t1 = mem64[t0]
                         mem64[stack + frame.img_h] = t1
                     else
-                        // Explicit disk-backed GEX1 path: "spawn /bin/<name>.gex" (16..38 bytes)
-                        if mlen >=u 16 then
-                            if mlen <=u 38 then
+                        // Explicit disk-backed GEX1 path: "start /apps/<name>.gex" (17..39 bytes)
+                        if mlen >=u 17 then
+                            if mlen <=u 39 then
                                 addr @a0, k_msg_buf
-                                a1 = 11
+                                a1 = 12
                                 addr @a2, str_verb_spawn_bin
                                 invoke overseer_streq
                                 if r0 ~= 0 then
-                                    // Validate single component k_msg_buf[11..mlen):
+                                    // Validate single component k_msg_buf[12..mlen):
                                     // - first char != '.' (prevents '.gex', '.', '..')
                                     // - every char in [A-Za-z0-9._-] (rejects '/', '..', NUL, spaces)
                                     // - ends with exact ".gex"
                                     addr @a0, k_msg_buf
-                                    t0 = mem8[a0 + 11]
+                                    t0 = mem8[a0 + 12]
                                     if t0 == '.' then
                                         goto .fail
                                     end
-                                    a1 = 11
+                                    a1 = 12
                                     while a1 <u mlen do
                                         t0 = mem8[a0 + a1]
                                         t1 = 0
@@ -5861,7 +5861,7 @@ _start:
                                         goto .fail
                                     end
 
-                                    // Pass relative GFS path "bin/<name>.gex" = &k_msg_buf[7], len = mlen - 7
+                                    // Pass relative GFS path "apps/<name>.gex" = &k_msg_buf[7], len = mlen - 7
                                     addr @a0, k_msg_buf
                                     a0 += 7
                                     a1 = mlen

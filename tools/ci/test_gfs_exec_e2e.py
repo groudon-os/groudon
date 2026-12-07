@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Wave 5B E2E Test: Multi-Block CoW GFS v2 & Disk-Backed `.gex` Execution (4-CPU SMP).
+"""Wave 5B/5C E2E Test: Multi-Block CoW Storage & Disk-Backed `/apps/<name>.gex` Execution (4-CPU SMP).
 
 Verifies on live 4-CPU SMP QEMU:
-  1. Disk-backed standalone `/bin/hello.gex` (NOT in initrd!) executes W^X-sealed in a 4 MiB Job
+  1. `run` with no argument lists built-in apps (`clock`, `lua`) and `/apps/` disk apps.
+  2. Disk-only `/apps/info.gex` & `/apps/hello.gex` (NOT in initrd!) execute read-only in a 4 MiB Job
      with strict handle confinement (`s3=- s4=S s5=C s6=- s7=-`).
-  2. Multi-block indirect 131 KiB `/bin/kahlua.gex` (33 pages via GfsIndirectBlock) executes from
-     GFS disk, evaluates interactive Lua (`print(6 * 7)` -> `42`), and exits cleanly.
-  3. Negative security gates: bad CRC32C `/bin/badcrc.gex`, wrong-arch `/bin/arm64.gex`,
-     path traversal `/bin/../hello.gex` & `/etc/evil.gex`, and immutable binary write/unlink deny.
-  4. Repeated 8x disk-backed execution cycle confirms zero handle/VMO/Job leaks in overseer & kernel.
-  5. Live 10,000 B multi-block CoW write persists across reboot, shrinks/unlinks cleanly, and passes
+  3. Multi-block indirect 131 KiB `/apps/lua.gex` (33 pages via GfsIndirectBlock) executes from
+     disk, evaluates interactive Lua (`print(6 * 7)` -> `42`), and exits cleanly.
+  4. Negative security gates: bad CRC32C `/apps/badcrc.gex`, wrong-arch `/apps/arm64.gex`,
+     path traversal `/apps/../hello.gex`, `/bin/hello.gex`, and immutable `apps/` folder write/delete denies.
+  5. Repeated 8x disk-backed execution cycle confirms zero handle/VMO/Job leaks in supervisor & kernel.
+  6. Live 10,000 B multi-block CoW write + rename persists across reboot, shrinks/deletes cleanly, and passes
      full offline `mkgfs.verify_gfs_image(..., allow_live_gen=True)` with ZERO leaked blocks.
 """
 
@@ -96,12 +97,14 @@ def main() -> int:
     t_start = time.monotonic()
     hello_x64 = (ROOT / "build/x64/hello.gex").read_bytes()
     hello_arm64 = (ROOT / "build/arm64/hello.gex").read_bytes()
-    kahlua_x64 = (ROOT / "build/x64/lua.gex").read_bytes()
-    init_lua = (ROOT / "user/startup.lua").read_bytes()
+    info_x64 = (ROOT / "build/x64/info.gex").read_bytes()
+    lua_x64 = (ROOT / "build/x64/lua.gex").read_bytes()
+    startup_lua = (ROOT / "user/startup.lua").read_bytes()
 
-    # Double-check hello.gex is NOT in initrd-x64.img!
+    # Double-check hello.gex and info.gex are NOT in initrd-x64.img!
     initrd_bytes = (ROOT / "build/initrd-x64.img").read_bytes()
     assert b"hello.gex" not in initrd_bytes, "hello.gex must NOT be in initrd!"
+    assert b"info.gex" not in initrd_bytes, "info.gex must NOT be in initrd!"
 
     # Build corrupted-CRC copy of hello.gex (flip 1 byte inside code payload)
     badcrc = bytearray(hello_x64)
@@ -112,34 +115,49 @@ def main() -> int:
     img = mkgfs.build_gfs_image(
         1024,
         [
-            ("startup.lua", init_lua),
-            ("bin/hello.gex", hello_x64),
-            ("bin/kahlua.gex", kahlua_x64),
-            ("bin/badcrc.gex", bytes(badcrc)),
-            ("bin/arm64.gex", hello_arm64),
+            ("startup.lua", startup_lua),
+            ("apps/hello.gex", hello_x64),
+            ("apps/info.gex", info_x64),
+            ("apps/lua.gex", lua_x64),
+            ("apps/badcrc.gex", bytes(badcrc)),
+            ("apps/arm64.gex", hello_arm64),
         ],
-        immutable_paths={"bin/hello.gex", "bin/kahlua.gex"},
+        immutable_paths={"apps/hello.gex", "apps/info.gex", "apps/lua.gex"},
+        immutable_dirs={"apps"},
     )
-    seed_info = mkgfs.verify_gfs_image(img, expected_seeds=5)
-    assert seed_info["ver"] == 2 and seed_info["indirect_files"] >= 4
+    seed_info = mkgfs.verify_gfs_image(img, expected_seeds=6)
+    assert seed_info["ver"] == 2 and seed_info["indirect_files"] >= 5
     disk.write_bytes(img)
 
-    # ---- Boot 1: Disk-backed execution, security negatives, 8x soak, live 10 KiB CoW write ----
+    # ---- Boot 1: App listing, disk-backed execution, security negatives, 8x soak, live 10 KiB CoW write ----
     q = QemuSession(disk)
     try:
         mark = q.wait_for("groudon> ", start=0, timeout=10.0)
 
-        # 1. Execute standalone /bin/hello.gex from GFS disk & verify strict confinement!
-        q.send("run /bin/hello.gex\n")
+        # 0. `run` with no arguments lists built-in apps + disk `/apps/`!
+        q.send("run\n")
+        mark = q.wait_for("Built-in apps: clock, lua", start=mark)
+        mark = q.wait_for("info.gex", start=mark)
+        mark = q.wait_for("groudon> ", start=mark)
+
+        # 1a. Execute standalone /apps/info.gex from disk!
+        q.send("run /apps/info.gex\n")
+        mark = q.wait_for("Groudon 0.1", start=mark)
+        mark = q.wait_for("Architecture: x86_64", start=mark)
+        mark = q.wait_for("Isolation: 4 MiB memory limit", start=mark)
+        mark = q.wait_for("groudon> ", start=mark)
+
+        # 1b. Execute standalone /apps/hello.gex from disk & verify strict confinement!
+        q.send("run /apps/hello.gex\n")
         mark = q.wait_for(
-            "[hello.gex] Hello from disk-backed GFS /bin/hello.gex! (arch=x86_64, W^X sealed, 4 MiB Job)",
+            "[hello.gex] Hello from /apps/hello.gex! (arch=x86_64, read-only code, 4 MiB limit)",
             start=mark,
         )
         mark = q.wait_for("[hello.gex] confinement s3=- s4=S s5=C s6=- s7=-", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
 
-        # 2. Execute 131 KiB (33-page) multi-block indirect /bin/kahlua.gex from GFS disk!
-        q.send("run /bin/kahlua.gex\n")
+        # 2. Execute 131 KiB (33-page) multi-block indirect /apps/lua.gex from disk!
+        q.send("run /apps/lua.gex\n")
         mark = q.wait_for("lua> ", start=mark)
         q.send("print(6 * 7)\n")
         mark = q.wait_for("42", start=mark)
@@ -147,39 +165,45 @@ def main() -> int:
         q.send("exit\n")
         mark = q.wait_for("groudon> ", start=mark)
 
-        # 3. Negative security gates: bad CRC, wrong arch, path traversal, non-bin path
+        # 3. Negative security gates: bad CRC, wrong arch, traversal, /bin/ rejected, missing
         for bad_cmd in (
-            "run /bin/badcrc.gex",
-            "run /bin/arm64.gex",
-            "run /bin/../hello.gex",
-            "run /etc/evil.gex",
-            "run /bin/missing.gex",
+            "run /apps/badcrc.gex",
+            "run /apps/arm64.gex",
+            "run /apps/../hello.gex",
+            "run /bin/hello.gex",
+            "run /apps/missing.gex",
         ):
             q.send(bad_cmd + "\n")
             mark = q.wait_for("[panes] could not start app", start=mark)
             mark = q.wait_for("groudon> ", start=mark)
 
-        # 4. Immutable binary protection (write & rm must fail cleanly with ERR_ACCESS!)
-        q.send('lua print("IMM_WR=" .. tostring(write_file("bin/hello.gex", "pwn")))\n')
+        # 4. Immutable `apps/` folder & binary protection (create, overwrite, delete all denied!)
+        q.send("write apps/evil.txt pwn\n")
+        mark = q.wait_for("cannot save file: not allowed", start=mark)
+        mark = q.wait_for("groudon> ", start=mark)
+        q.send('lua print("IMM_WR=" .. tostring(write_file("apps/hello.gex", "pwn")))\n')
         mark = q.wait_for("IMM_WR=false", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
-        q.send("delete bin/hello.gex\n")
+        q.send("delete apps/hello.gex\n")
         mark = q.wait_for("cannot delete: not allowed", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
 
-        # 5. Repeated 8x disk-backed execution soak (proves zero handle/VMO/Job leaks in overseer & kernel!)
+        # 5. Repeated 8x disk-backed execution soak (proves zero handle/VMO/Job leaks!)
         for _ in range(8):
-            q.send("run /bin/hello.gex\n")
+            q.send("run /apps/hello.gex\n")
             mark = q.wait_for("[hello.gex] confinement s3=- s4=S s5=C s6=- s7=-", start=mark)
             mark = q.wait_for("groudon> ", start=mark)
 
-        # 6. Live 10,000 B multi-block CoW write
+        # 6. Live 10,000 B multi-block CoW write + rename
         q.send(
             'lua local w = "0123456789"; for i=1,10 do w = w .. w end; '
             'w = string.sub(w, 1, 10000); '
             'print("WR10K=" .. tostring(write_file("cow_10k.dat", w)))\n'
         )
         mark = q.wait_for("WR10K=true", start=mark)
+        mark = q.wait_for("groudon> ", start=mark)
+        q.send("rename cow_10k.dat cow_renamed.dat\n")
+        mark = q.wait_for("renamed cow_10k.dat to cow_renamed.dat", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
 
         q.send("power off\n")
@@ -189,31 +213,31 @@ def main() -> int:
 
     # Offline structural + bitmap + CRC32C check after Boot 1
     info1 = mkgfs.verify_gfs_image(disk.read_bytes(), allow_live_gen=True)
-    assert info1["ver"] == 2 and info1["files"] == 6, f"Unexpected Boot 1 disk state: {info1}"
+    assert info1["ver"] == 2 and info1["files"] == 7, f"Unexpected Boot 1 disk state: {info1}"
 
-    # ---- Boot 2: Verify 10,000 B file persisted across reboot + clean shrink/unlink ----
+    # ---- Boot 2: Verify renamed 10,000 B file persisted across reboot + clean shrink/delete ----
     q2 = QemuSession(disk)
     try:
         mark = q2.wait_for("groudon> ", start=0, timeout=10.0)
         q2.send(
-            'lua local r = read_file("cow_10k.dat"); '
+            'lua local r = read_file("cow_renamed.dat"); '
             'print("PERSIST=" .. tostring(r and #r or -1) .. ":" .. (r and string.sub(r, 9991, 10000) or ""))\n'
         )
         mark = q2.wait_for("PERSIST=10000:0123456789", start=mark)
         mark = q2.wait_for("groudon> ", start=mark)
 
-        # Shrink 10 KiB -> 64 B, verify, then unlink!
+        # Shrink 10 KiB -> 64 B, verify, then delete!
         q2.send(
             'lua local s = "X"; for i=1,6 do s = s .. s end; '
-            'print("SHRINK=" .. tostring(write_file("cow_10k.dat", s)))\n'
+            'print("SHRINK=" .. tostring(write_file("cow_renamed.dat", s)))\n'
         )
         mark = q2.wait_for("SHRINK=true", start=mark)
         mark = q2.wait_for("groudon> ", start=mark)
-        q2.send("delete cow_10k.dat\n")
+        q2.send("delete cow_renamed.dat\n")
         mark = q2.wait_for("groudon> ", start=mark)
 
-        # Confirm /bin/hello.gex still runs cleanly after all CoW commits & unlinks!
-        q2.send("run /bin/hello.gex\n")
+        # Confirm /apps/hello.gex still runs cleanly after all CoW commits & deletes!
+        q2.send("run /apps/hello.gex\n")
         mark = q2.wait_for("[hello.gex] confinement s3=- s4=S s5=C s6=- s7=-", start=mark)
         mark = q2.wait_for("groudon> ", start=mark)
 
@@ -225,14 +249,15 @@ def main() -> int:
     # Final offline verification: free_blocks MUST return to EXACT seed free_blocks (ZERO leaks!)
     info2 = mkgfs.verify_gfs_image(disk.read_bytes(), allow_live_gen=True)
     assert info2["free_blocks"] == seed_info["free_blocks"], (
-        f"Block leak across live multi-block CoW create/shrink/unlink! "
+        f"Block leak across live multi-block CoW create/rename/shrink/delete! "
         f"seed_free={seed_info['free_blocks']} != post_free={info2['free_blocks']}"
     )
     elapsed_ms = (time.monotonic() - t_start) * 1000.0
     print(
         f"[GFS-EXEC E2E PASS] x86_64 SMP-4 ({elapsed_ms:.1f} ms): "
-        f"/bin/hello.gex (10x) + 131KiB indirect /bin/kahlua.gex + badcrc/arm64/traversal/immutable denies + "
-        f"2-boot 10KiB CoW persist/shrink/unlink (free={info2['free_blocks']} exact, 0 leaks) OK!"
+        f"run listing + /apps/info.gex + /apps/hello.gex (10x) + 131KiB indirect /apps/lua.gex + "
+        f"immutable /apps/ & badcrc/arm64/traversal denies + 2-boot 10KiB CoW rename/shrink/delete "
+        f"(free={info2['free_blocks']} exact, 0 leaks) OK!"
     )
     return 0
 

@@ -35,8 +35,11 @@ SCREEN_X64       := $(BUILD_DIR)/x64/screen.gex
 SCREEN_ARM64     := $(BUILD_DIR)/arm64/screen.gex
 HELLO_X64        := $(BUILD_DIR)/x64/hello.gex
 HELLO_ARM64      := $(BUILD_DIR)/arm64/hello.gex
+INFO_X64         := $(BUILD_DIR)/x64/info.gex
+INFO_ARM64       := $(BUILD_DIR)/arm64/info.gex
 INITRD_X64       := $(BUILD_DIR)/initrd-x64.img
 INITRD_ARM64     := $(BUILD_DIR)/initrd-arm64.img
+DISK_IMG_X64     := $(BUILD_DIR)/groudon_disk.img
 OVMF_CODE        ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS        ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 AAVMF_CODE       ?= /usr/share/AAVMF/AAVMF_CODE.fd
@@ -44,7 +47,7 @@ AAVMF_VARS       ?= /usr/share/AAVMF/AAVMF_VARS.fd
 
 .PHONY: all kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-screen test-input test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
-all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64)
+all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -92,7 +95,7 @@ $(UEFI_ARM64): boot/uefi/aarch64.asm boot/uefi/uefi_common.asm boot/common/gex_l
 		-o $@ -m $(BUILD_DIR)/BOOTAA64.map -d $(BUILD_DIR)/BOOTAA64.d $<
 
 # ---- Ring-3/EL0 PIC GEX1 Userspace Binaries & GRD1 Initrd Archives ----
-user: $(SUPERVISOR_X64) $(SUPERVISOR_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(SCREEN_X64) $(SCREEN_ARM64) $(HELLO_X64) $(HELLO_ARM64)
+user: $(SUPERVISOR_X64) $(SUPERVISOR_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(SCREEN_X64) $(SCREEN_ARM64) $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
 $(SUPERVISOR_X64): user/supervisor/supervisor.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
@@ -164,6 +167,16 @@ $(HELLO_X64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_a
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
 
 $(HELLO_ARM64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/arm64
+	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+
+$(INFO_X64): user/apps/info.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/x64
+	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+
+$(INFO_ARM64): user/apps/info.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
@@ -362,7 +375,7 @@ test-live-llm: check direct initrd
 test-gfs: check direct initrd
 	$(PYTHON) tools/ci/test_gfs_e2e.py
 
-test-gfs-exec: check direct initrd $(HELLO_X64) $(HELLO_ARM64)
+test-gfs-exec: check direct initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 	$(PYTHON) tools/ci/test_gfs_exec_e2e.py
 
 test-tls: check direct initrd
@@ -381,11 +394,15 @@ test-input: check direct uefi initrd
 test-reclaim: check direct initrd
 	$(PYTHON) tools/ci/test_reclaim_e2e.py
 
-run: direct initrd $(HELLO_X64)
-	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4 --seed-ro bin/hello.gex=$(HELLO_X64) bin/lua.gex=$(LUA_X64); fi
+$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua $(HELLO_X64) $(INFO_X64) $(LUA_X64) | $(BUILD_DIR)
+	$(PYTHON) tools/mkgfs.py -o $@ --size-mb 4 --ro-dir apps \
+		--seed startup.lua=user/startup.lua \
+		--seed-ro apps/hello.gex=$(HELLO_X64) apps/info.gex=$(INFO_X64) apps/lua.gex=$(LUA_X64)
+
+run: direct initrd $(DISK_IMG_X64)
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M \
 		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
-		-drive if=none,id=gfs0,format=raw,file=$(BUILD_DIR)/groudon_disk.img,cache=writeback \
+		-drive if=none,id=gfs0,format=raw,file=$(DISK_IMG_X64),cache=writeback \
 		-device virtio-blk-pci,drive=gfs0,disable-legacy=on \
 		-object rng-random,id=rng0,filename=/dev/urandom \
 		-device virtio-rng-pci,rng=rng0,disable-legacy=on \
@@ -394,11 +411,10 @@ run: direct initrd $(HELLO_X64)
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
 		-echr 0x1e -serial mon:stdio -display none -no-reboot
 
-run-gui: direct initrd $(HELLO_X64)
-	@if [ ! -f $(BUILD_DIR)/groudon_disk.img ]; then $(PYTHON) tools/mkgfs.py -o $(BUILD_DIR)/groudon_disk.img --size-mb 4 --seed-ro bin/hello.gex=$(HELLO_X64) bin/lua.gex=$(LUA_X64); fi
+run-gui: direct initrd $(DISK_IMG_X64)
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M -vga none \
 		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
-		-drive if=none,id=gfs0,format=raw,file=$(BUILD_DIR)/groudon_disk.img,cache=writeback \
+		-drive if=none,id=gfs0,format=raw,file=$(DISK_IMG_X64),cache=writeback \
 		-device virtio-blk-pci,drive=gfs0,disable-legacy=on \
 		-object rng-random,id=rng0,filename=/dev/urandom \
 		-device virtio-rng-pci,rng=rng0,disable-legacy=on \
