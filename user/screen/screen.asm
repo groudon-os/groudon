@@ -24,6 +24,9 @@ import "l0/ipc_types.asm" as ipc
 import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
+import "std/compress/deflate.asm" as deflate
+import "std/gfx/png.asm" as png
+import "std/gfx/ttf.asm" as ttf
 import "std/gfx/blit.asm" as blit
 import "user/lib/system_calls.asm" as usys
 import "user/lib/window_messages.asm" as wmsg
@@ -44,6 +47,7 @@ H_FB_SERIAL       = (1 << 16) | 4
 H_FB_SHELL_IO     = (1 << 16) | 5
 H_FB_INPUT        = (1 << 16) | 6
 H_FB_SUP          = (1 << 16) | 7
+H_FB_ASSETS       = (1 << 16) | 8
 
 // ---- Port User Keys ----
 KEY_SERIAL        = 1
@@ -73,6 +77,12 @@ region rodata, alloc, align=8
         byte "[screen] keyboard ready\n", 0
     str_desk_pre:
         byte "[screen] desktop ready ", 0
+    str_desk_scale:
+        byte " scale=", 0
+    str_desk_mb:
+        byte " mb=", 0
+    str_desk_dock:
+        byte " dock=", 0
     str_cli_open:
         byte "[screen] opened app: ", 0
     str_cli_bye:
@@ -110,6 +120,8 @@ region rodata, alloc, align=8
         byte 0x0d, 0x1b, 0x7f, 0x09, ' '
         byte '_', '+', '{', '}', '|', 0, ':', '"', '~', '<', '>', '?'
 
+    emit deflate.rodata
+    emit png.rodata
     emit font.rodata
     emit desk.rodata
 end
@@ -165,8 +177,14 @@ region bss, write, nobits, align=16
     isl_bot:      reserve u16[1920]
     isl_ridge:    reserve u16[1920]
     dmg_rects:    reserve u32[16 * 4]
-    ptr_save_px:  reserve u32[12 * 19]
+    ptr_save_px:  reserve u32[24 * 38]
     desk_log_buf: reserve u8[128]
+    assets_va:    reserve u64
+    assets_len:   reserve u64
+    wall_va:      reserve u64
+    gfx_cache_va: reserve u64
+    ttf_ws_va:    reserve u64
+    png_tmp_va:   reserve u64
 
     // External Graphical Client Window Table (MAX_CLIENTS = 6)
     cli_in_use:   reserve u64[MAX_CLIENTS]
@@ -1227,6 +1245,136 @@ region text, exec, align=16
                 addr @t0, backing_id
                 mem64[t0] = r0
 
+                // 6b. Map optional Slot 8 (H_FB_ASSETS = desktop.grd) read-only & allocate graphics cache VMOs!
+                movi @a0, H_FB_ASSETS
+                invoke probe_handle
+                if r0 ~= 0 then
+                    movi @a0, H_SLOT_SELF_SPACE
+                    a1 = 0
+                    movi @a2, H_FB_ASSETS
+                    a3 = 0
+                    movi @a4, typ.PAGE_SIZE
+                    a5 = mm.VM_PROT_READ
+                    invoke usys.u_sys_vm_map
+                    if r1 == err.OK then
+                        a3 := r0
+                        t0 = mem64[a3 + 0]                  // exact byte_len of desktop.grd
+                        addr @t1, assets_len
+                        mem64[t1] = t0
+                        a0 = sc.SYS_VM_UNMAP
+                        movi @a1, H_SLOT_SELF_SPACE
+                        a2 := a3
+                        movi @a3, typ.PAGE_SIZE
+                        a4 = 0
+                        a5 = 0
+                        invoke usys.u_syscall5
+                        addr @t0, assets_len
+                        a4 = mem64[t0]
+                        if a4 ~= 0 then
+                            a4 += 8
+                            a4 += 4095
+                            a4 >>= 12
+                            a4 <<= 12
+                            movi @a0, H_SLOT_SELF_SPACE
+                            a1 = 0
+                            movi @a2, H_FB_ASSETS
+                            a3 = 0
+                            a5 = mm.VM_PROT_READ
+                            invoke usys.u_sys_vm_map
+                            if r1 == err.OK then
+                                r0 += 8                     // skip u64 length prefix -> GRD1 header!
+                                addr @t0, assets_va
+                                mem64[t0] = r0
+                            end
+                        end
+                    end
+                end
+
+                // Allocate wall_va (fb_bytes), gfx_cache_va (2.5 MiB), ttf_ws_va (TTF_WORKSPACE_SZ), png_tmp_va (4.5 MiB)
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_SLOT_SELF_JOB
+                a2 := fb_bytes
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    a2 := r0
+                    movi @a0, H_SLOT_SELF_SPACE
+                    a1 = 0
+                    a3 = 0
+                    a4 := fb_bytes
+                    a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                    invoke usys.u_sys_vm_map
+                    if r1 == err.OK then
+                        addr @t0, wall_va
+                        mem64[t0] = r0
+                    end
+                end
+
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_SLOT_SELF_JOB
+                movi @a2, 2621440                           // 2.5 MiB (atlas + icons + bar_va + dock_va)
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    a2 := r0
+                    movi @a0, H_SLOT_SELF_SPACE
+                    a1 = 0
+                    a3 = 0
+                    movi @a4, 2621440
+                    a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                    invoke usys.u_sys_vm_map
+                    if r1 == err.OK then
+                        addr @t0, gfx_cache_va
+                        mem64[t0] = r0
+                    end
+                end
+
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_SLOT_SELF_JOB
+                movi @a2, 1081344                           // TTF_WORKSPACE_SZ (1,056 KiB)
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    a2 := r0
+                    movi @a0, H_SLOT_SELF_SPACE
+                    a1 = 0
+                    a3 = 0
+                    movi @a4, 1081344
+                    a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                    invoke usys.u_sys_vm_map
+                    if r1 == err.OK then
+                        addr @t0, ttf_ws_va
+                        mem64[t0] = r0
+                    end
+                end
+
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, H_SLOT_SELF_JOB
+                movi @a2, 4718592                           // 4.5 MiB transient PNG decode + blur scratch
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    a2 := r0
+                    movi @a0, H_SLOT_SELF_SPACE
+                    a1 = 0
+                    a3 = 0
+                    movi @a4, 4718592
+                    a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                    invoke usys.u_sys_vm_map
+                    if r1 == err.OK then
+                        addr @t0, png_tmp_va
+                        mem64[t0] = r0
+                    end
+                end
+
                 // 7. Wire DeskCtx pointers & initialize macOS Catalina desktop!
                 addr @t0, desk_ctx
                 addr @t1, fb_va
@@ -1258,6 +1406,43 @@ region text, exec, align=16
                 mem64[t0 + desk.DeskCtx.cursor_sprite] = t1
                 addr @t1, desk_log_buf
                 mem64[t0 + desk.DeskCtx.log_buf] = t1
+                addr @t1, assets_va
+                t1 = mem64[t1]
+                mem64[t0 + desk.DeskCtx.assets_va] = t1
+                addr @t1, assets_len
+                t1 = mem64[t1]
+                mem64[t0 + desk.DeskCtx.assets_len] = t1
+                addr @t1, wall_va
+                t1 = mem64[t1]
+                mem64[t0 + desk.DeskCtx.wall_va] = t1
+                addr @t1, gfx_cache_va
+                a0 = mem64[t1]
+                if a0 ~= 0 then
+                    mem64[t0 + desk.DeskCtx.atlas_va] = a0
+                    movi @t1, 524288
+                    t1 += a0
+                    mem64[t0 + desk.DeskCtx.icon_src_va] = t1
+                    movi @t1, 851968
+                    t1 += a0
+                    mem64[t0 + desk.DeskCtx.icon_dock_va] = t1
+                    movi @t1, 1048576
+                    t1 += a0
+                    mem64[t0 + desk.DeskCtx.icon_small_va] = t1
+                    movi @t1, 1081344
+                    t1 += a0
+                    mem64[t0 + desk.DeskCtx.bar_va] = t1
+                    movi @t1, 1572864
+                    t1 += a0
+                    mem64[t0 + desk.DeskCtx.dock_va] = t1
+                end
+                addr @t1, ttf_ws_va
+                t1 = mem64[t1]
+                mem64[t0 + desk.DeskCtx.ttf_ws_va] = t1
+                addr @t1, png_tmp_va
+                t1 = mem64[t1]
+                mem64[t0 + desk.DeskCtx.png_tmp_va] = t1
+                movi @t1, 4718592
+                mem64[t0 + desk.DeskCtx.png_tmp_cap] = t1
 
                 addr @a0, desk_ctx
                 a1 := w
@@ -1278,7 +1463,7 @@ region text, exec, align=16
                 t1 = 1
                 mem64[t0] = t1
 
-                // Log plain-English desktop readiness banner for CI & user telemetry
+                // Log plain-English desktop readiness banner + scaled layout beacon for CI & user telemetry!
                 addr @a0, str_desk_pre
                 invoke serial_write_cstr
                 a0 := w
@@ -1295,6 +1480,66 @@ region text, exec, align=16
                     invoke stream_write_all
                 end
                 a0 := h
+                invoke serial_write_u32
+                addr @a0, str_desk_scale
+                invoke serial_write_cstr
+                addr @t0, desk_ctx
+                a0:32 = mem32[t0 + desk.DeskCtx.ui_scale]
+                invoke serial_write_u32
+                addr @a0, str_desk_mb
+                invoke serial_write_cstr
+                addr @t0, desk_ctx
+                a0:32 = mem32[t0 + desk.DeskCtx.menubar_h]
+                invoke serial_write_u32
+                addr @a0, str_desk_dock
+                invoke serial_write_cstr
+                addr @t0, desk_ctx
+                a0:32 = mem32[t0 + desk.DeskCtx.dock_x]
+                invoke serial_write_u32
+                addr @t0, num_buf
+                t1 = ','
+                mem8[t0] = t1
+                addr @t0, has_serial
+                t0 = mem64[t0]
+                if t0 ~= 0 then
+                    movi @a0, H_FB_SERIAL
+                    addr @a1, num_buf
+                    a2 = 1
+                    invoke stream_write_all
+                end
+                addr @t0, desk_ctx
+                a0:32 = mem32[t0 + desk.DeskCtx.dock_h]
+                t1 := h
+                t1 -= a0
+                a0 := t1
+                invoke serial_write_u32
+                addr @t0, num_buf
+                t1 = ','
+                mem8[t0] = t1
+                addr @t0, has_serial
+                t0 = mem64[t0]
+                if t0 ~= 0 then
+                    movi @a0, H_FB_SERIAL
+                    addr @a1, num_buf
+                    a2 = 1
+                    invoke stream_write_all
+                end
+                addr @t0, desk_ctx
+                a0:32 = mem32[t0 + desk.DeskCtx.dock_w]
+                invoke serial_write_u32
+                addr @t0, num_buf
+                t1 = ','
+                mem8[t0] = t1
+                addr @t0, has_serial
+                t0 = mem64[t0]
+                if t0 ~= 0 then
+                    movi @a0, H_FB_SERIAL
+                    addr @a1, num_buf
+                    a2 = 1
+                    invoke stream_write_all
+                end
+                addr @t0, desk_ctx
+                a0:32 = mem32[t0 + desk.DeskCtx.dock_h]
                 invoke serial_write_u32
                 addr @t0, num_buf
                 t1 = 10
@@ -1575,6 +1820,16 @@ region text, exec, align=16
                     a3 += wmsg.WinOpenReq.title
                     t1 = 0
                     mem8[t0 + a3] = t1
+
+                    // Scale external client logical (w, h) by ui_scale so draw-list apps stay crisp!
+                    addr @t1, desk_ctx
+                    t1:32 = mem32[t1 + desk.DeskCtx.ui_scale]
+                    a1 *= t1
+                    a1 += 128
+                    a1 >>= 8
+                    a2 *= t1
+                    a2 += 128
+                    a2 >>= 8
 
                     // Cascade position (x = 136 + c*36, y = 76 + c*28)
                     a3 := c
@@ -2212,6 +2467,9 @@ region text, exec, align=16
         end
 
     emit usys.text
+    emit deflate.text
+    emit png.text
+    emit ttf.text
     emit blit.text
     emit desk.text
 end

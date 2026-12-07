@@ -135,23 +135,32 @@ def verify_screen(label: str, ppm_path: str) -> str:
     w, h, pixels = parse_ppm(ppm_path)
     if w < 640 or h < 480:
         raise RuntimeError(f"[{label}] screen too small: {w}x{h} (expected >= 640x480)")
-    # Compute landmarks relative to native desktop dimensions (works at 640x480, 1024x768, 1280x800, 1920x1080!)
-    # 1. Top Catalina menu bar (y=0..24)
-    hdr_bright, hdr_cols = count_bright_pixels(w, pixels, 10, 2, w - 10, 22)
-    # 2. Centered Catalina Terminal window body with shell glyphs
-    tx0 = max(8, (w - 650) // 2 + 4)
-    ty0 = max(32, 24 + (h - 80 - 478) // 2 + 26)
-    mid_bright, mid_cols = count_bright_pixels(w, pixels, tx0, ty0, min(w - 8, tx0 + 620), min(h - 60, ty0 + 220))
-    # 3. Bottom flush Catalina Dock (deep in the backing VMO: y = h-54 .. h-2!)
-    dx0 = max(0, (w - 296) // 2)
-    bot_bright, bot_cols = count_bright_pixels(w, pixels, dx0, h - 54, min(w, dx0 + 296), h - 2)
-    if hdr_bright < 500 or len(hdr_cols) < 3:
+    # Compute landmarks dynamically for arbitrary UI scale (works at 640x480..1920x1080!)
+    sx = (w << 8) // 1024
+    sy = (h << 8) // 700
+    scale = max(208, min(384, ((min(sx, sy) + 8) >> 4) << 4))
+    def S(v: int) -> int:
+        return (v * scale + 128) >> 8
+    mb_h = max(20, min(44, S(24)))
+    d_icon = max(28, min(64, S(42)))
+    d_h = min(92, d_icon + S(16))
+    d_w = min(w - 8, S(12) * 2 + d_icon * 7 + max(6, S(10)) * 5 + max(10, S(14)))
+    dx0 = max(0, (w - d_w) // 2)
+    # 1. Top frosted Catalina menu bar
+    hdr_bright, hdr_cols = count_bright_pixels(w, pixels, 8, 2, w - 8, mb_h - 2)
+    # 2. Centered Terminal window body with anti-aliased IBM Plex Mono shell glyphs
+    tx0 = max(8, w // 5)
+    ty0 = max(mb_h + 12, h // 4)
+    mid_bright, mid_cols = count_bright_pixels(w, pixels, tx0, ty0, min(w - 8, w - tx0), min(h - d_h - 8, h - ty0))
+    # 3. Bottom flush frosted Dock with 7 area-filtered Frost icons
+    bot_bright, bot_cols = count_bright_pixels(w, pixels, dx0, h - d_h + 2, min(w, dx0 + d_w), h - 2)
+    if hdr_bright < 400 or len(hdr_cols) < 3:
         raise RuntimeError(f"[{label}] top menu bar invalid (bright={hdr_bright}, cols={len(hdr_cols)})")
-    if mid_bright < 400 or len(mid_cols) < 2:
+    if mid_bright < 300 or len(mid_cols) < 2:
         raise RuntimeError(f"[{label}] Terminal window body missing glyphs (bright={mid_bright}, cols={len(mid_cols)})")
-    if bot_bright < 800 or len(bot_cols) < 8:
-        raise RuntimeError(f"[{label}] bottom Catalina Dock missing icons at y={h-54}..{h-2} (bright={bot_bright}, cols={len(bot_cols)})")
-    return f"{w}x{h} (menubar={hdr_bright}px, term={mid_bright}px, dock@y{h-54}={bot_bright}px/{len(bot_cols)}c)"
+    if bot_bright < 600 or len(bot_cols) < 8:
+        raise RuntimeError(f"[{label}] bottom Dock missing icons at y={h-d_h}..{h-2} (bright={bot_bright}, cols={len(bot_cols)})")
+    return f"{w}x{h}@{scale/256:.2f}x (menubar={hdr_bright}px, term={mid_bright}px, dock@y{h-d_h}={bot_bright}px/{len(bot_cols)}c)"
 
 
 def run_case(label: str, cmd: list[str], qmp_sock: str, out_ppm: str) -> str:

@@ -507,6 +507,9 @@ run: direct initrd $(DISK_IMG_X64)
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
 		-echr 0x1e -serial mon:stdio -display none -no-reboot
 
+XRES ?= 1280
+YRES ?= 800
+
 run-gui: direct initrd $(DISK_IMG_X64)
 	@$(PYTHON) tools/ci/host_env.py --check-gui
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M -vga none \
@@ -517,7 +520,7 @@ run-gui: direct initrd $(DISK_IMG_X64)
 		-device virtio-rng-pci,rng=rng0,disable-legacy=on \
 		-netdev user,id=net0 \
 		-device virtio-net-pci,netdev=net0,disable-legacy=on \
-		-device virtio-gpu-pci,xres=1024,yres=768,disable-legacy=on \
+		-device virtio-gpu-pci,xres=$(XRES),yres=$(YRES),disable-legacy=on \
 		-device virtio-keyboard-pci,disable-legacy=on \
 		-device virtio-tablet-pci,disable-legacy=on \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
