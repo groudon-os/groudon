@@ -281,6 +281,7 @@ region bss, nobits, align=64
     disp_gpu_att_va:   reserve u64
     disp_gpu_att_bid:  reserve u64
     disp_gpu_inited:   reserve u32
+    disp_dmg_buf:      reserve u8[16 * 256] // per-CPU (cpu_id & 15) 16-rect PresentReq damage staging buffer
     in_paused:         reserve u32
     in_epoch:          reserve u64
     in_dropped:        reserve u32
@@ -1056,14 +1057,60 @@ end
                     addr @a0, str_dev_net
                     invoke serial.write_cstr
                 elseif dkind == devt.DEV_KIND_DISPLAY then
-                    movi @t0, (640 * 480 * 4)
-                    mem64[dr + DevRec.cap_bytes] = t0
+                    // Query VirtIO-GPU native scanout mode via GET_DISPLAY_INFO (0x0100), fallback 640x480
+                    a1 = mem64[dr + DevRec.scratch_va]
+                    a2 = 0
+                    t0 = 0
+                    while a2 <u 32 do
+                        mem64[a1 + a2] = t0
+                        a2 += 8
+                    end
+                    t0 = 0x0100
+                    mem32[a1 + 0] = t0:32
+                    a0 := dr
+                    a1 = 24
+                    a2 = 408
+                    invoke virtio_gpu_cmd_locked
                     t0 = 640
+                    t1 = 480
+                    if r0 == err.OK then
+                        a1 = mem64[dr + DevRec.scratch_va]
+                        a1 += 0x200
+                        a0:32 = mem32[a1 + 0]
+                        movi @t0, 0x1101
+                        if a0:32 == t0:32 then              // VIRTIO_GPU_RESP_OK_DISPLAY_INFO
+                            t0 = 640
+                            a0:32 = mem32[a1 + 40]          // pmodes[0].enabled
+                            if a0:32 ~= 0 then
+                                a0:32 = mem32[a1 + 32]      // pmodes[0].r.width
+                                a2:32 = mem32[a1 + 36]      // pmodes[0].r.height
+                                if a0 >=u 640 then
+                                    if a2 >=u 480 then
+                                        t0 := a0
+                                        t0 *= a2
+                                        t0 <<= 2
+                                        movi @a1, devt.DISP_MAX_PAGES * typ.PAGE_SIZE
+                                        if t0 <=u a1 then
+                                            t0 := a0
+                                            t1 := a2
+                                        else
+                                            t0 = 640
+                                            t1 = 480
+                                        end
+                                    end
+                                end
+                            end
+                        else
+                            t0 = 640
+                        end
+                    end
                     mem32[dr + DevRec.block_bytes] = t0:32
-                    t0 = 480
-                    mem32[dr + DevRec.aux0] = t0:32
-                    movi @t0, 2560
-                    mem32[dr + DevRec.aux1] = t0:32
+                    mem32[dr + DevRec.aux0] = t1:32
+                    a0 := t0
+                    a0 <<= 2
+                    mem32[dr + DevRec.aux1] = a0:32
+                    a0 *= t1
+                    mem64[dr + DevRec.cap_bytes] = a0
                     t0 = 32
                     mem32[dr + DevRec.aux2] = t0:32
                     addr @a0, dev_disp_idx
@@ -3034,6 +3081,7 @@ end
                     end
                 elseif op <=u devt.DEV_OP_MODESET_COMMIT then
                     // MODESET_TEST (1) & MODESET_COMMIT (2): ca0 = (w<<32)|h, ca1 = fmt (1..2)
+                    // Supports dynamic resolution up to DISP_MAX_PAGES (1022 pages, e.g. 1024x768 or 1280x800)!
                     a0 = ca0
                     a0 >>= 32
                     a1 = ca0
@@ -3048,8 +3096,107 @@ end
                         t0 = err.ERR_INVAL
                     elseif ca1 >u 2 then
                         t0 = err.ERR_UNSUPPORTED
+                    elseif a0 >u 1920 then
+                        t0 = err.ERR_RANGE
+                    elseif a1 >u 1200 then
+                        t0 = err.ERR_RANGE
+                    else
+                        t1 = a0
+                        t1 &= 1
+                        if t1 ~= 0 then
+                            t0 = err.ERR_INVAL          // require even width for 8-byte WC copies
+                        else
+                            t1 = a0
+                            t1 *= a1
+                            t1 <<= 2                    // bytes = w * h * 4
+                            movi @a2, devt.DISP_MAX_PAGES * typ.PAGE_SIZE
+                            if t1 >u a2 then
+                                t0 = err.ERR_RANGE
+                            end
+                        end
                     end
                     mem64[stack + frame.res_e] = t0
+                    if t0 == err.OK then
+                        t0 = mem64[stack + frame.dr_s]
+                        t1 = mem64[t0 + DevRec.fb_va]
+                        if t1 ~= 0 then
+                            // UEFI GOP: firmware mode is fixed; reject dimensions larger than native GOP
+                            a2:32 = mem32[t0 + DevRec.block_bytes]
+                            if a0 >u a2 then
+                                t1 = err.ERR_UNSUPPORTED
+                                mem64[stack + frame.res_e] = t1
+                            end
+                            a2:32 = mem32[t0 + DevRec.aux0]
+                            if a1 >u a2 then
+                                t1 = err.ERR_UNSUPPORTED
+                                mem64[stack + frame.res_e] = t1
+                            end
+                        elseif op == devt.DEV_OP_MODESET_COMMIT then
+                            // VirtIO-GPU: commit new scanout geometry (tearing down old resource if size changed)
+                            a2:32 = mem32[t0 + DevRec.block_bytes]
+                            if a2:32 ~= a0:32 then
+                                goto .gpu_remode
+                            end
+                            a2:32 = mem32[t0 + DevRec.aux0]
+                            if a2:32 ~= a1:32 then
+                            .gpu_remode:
+                                mem32[t0 + DevRec.block_bytes] = a0:32
+                                mem32[t0 + DevRec.aux0] = a1:32
+                                t1 = a0
+                                t1 <<= 2
+                                mem32[t0 + DevRec.aux1] = t1:32
+                                t1 *= a1
+                                mem64[t0 + DevRec.cap_bytes] = t1
+                                // Tear down prior VirtIO-GPU resource 1 if already initialized
+                                addr @t1, disp_gpu_inited
+                                a2:32 = mem32[t1]
+                                if a2:32 ~= 0 then
+                                    addr @a2, disp_gpu_att_bid
+                                    t1 = mem64[a2]
+                                    if t1 ~= 0 then
+                                        // RESOURCE_DETACH_BACKING (0x0107)
+                                        a0 = mem64[stack + frame.dr_s]
+                                        a1 = mem64[a0 + DevRec.scratch_va]
+                                        a2 = 0
+                                        t1 = 0
+                                        while a2 <u 64 do
+                                            mem64[a1 + a2] = t1
+                                            a2 += 8
+                                        end
+                                        t1 = 0x0107
+                                        mem32[a1 + 0] = t1:32
+                                        t1 = 1
+                                        mem32[a1 + 24] = t1:32
+                                        a1 = 32
+                                        a2 = 24
+                                        invoke virtio_gpu_cmd_locked
+                                        t1 = 0
+                                        addr @a2, disp_gpu_att_bid
+                                        mem64[a2] = t1
+                                    end
+                                    // RESOURCE_UNREF (0x0102)
+                                    a0 = mem64[stack + frame.dr_s]
+                                    a1 = mem64[a0 + DevRec.scratch_va]
+                                    a2 = 0
+                                    t1 = 0
+                                    while a2 <u 64 do
+                                        mem64[a1 + a2] = t1
+                                        a2 += 8
+                                    end
+                                    t1 = 0x0102
+                                    mem32[a1 + 0] = t1:32
+                                    t1 = 1
+                                    mem32[a1 + 24] = t1:32
+                                    a1 = 32
+                                    a2 = 24
+                                    invoke virtio_gpu_cmd_locked
+                                    t1 = 0
+                                    addr @a2, disp_gpu_inited
+                                    mem32[a2] = t1:32
+                                end
+                            end
+                        end
+                    end
                 elseif op == devt.DEV_OP_FI_INPUT_SAT then
                     // B1: saturate input ring, latch HID key bit in authoritative bitmap & post IN_OVERFLOW_RESET!
                     a0 := ca0                           // hid_key_usage (0..223)
@@ -3334,7 +3481,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 1408
+        stack_max 1440
         stack_net 0
     end
     dev_sys_port_submit_batch:
@@ -7647,22 +7794,22 @@ end
             ret
         end
 
-    // disp_gop_blit_locked(arg0=dr, arg1=bk, arg2=preq_ptr)
-    // Multi-page scanline blitter from VMO backing pages into UEFI GOP WC framebuffer.
+    // disp_gop_blit_locked(arg0=dr, arg1=bk, arg2=preq_ptr, arg3=dmg_ptr, arg4=dmg_cnt)
+    // Multi-page per-rect scanline blitter from VMO backing pages into UEFI GOP WC framebuffer.
     align 4
     contract disp_gop_blit_locked
-        inputs    abi.arg0, abi.arg1, abi.arg2
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 160
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 224
         stack_net 0
     end
     disp_gop_blit_locked:
         do
-            let in_dr @ abi.arg0, in_bk @ abi.arg1, in_req @ abi.arg2
+            let in_dr @ abi.arg0, in_bk @ abi.arg1, in_req @ abi.arg2, in_dmg @ abi.arg3, in_dcnt @ abi.arg4
             let y @ abi.s0, src_off @ abi.s1, dst_va @ abi.s2, rem @ abi.s3, pages_va @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fb_va: u64, fb_cap: u64, fb_pitch: u64, req_stride: u64, req_boff: u64, row_bytes: u64, copy_h: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fb_va: u64, fb_cap: u64, fb_pitch: u64, req_stride: u64, req_boff: u64, max_w: u64, max_h: u64, dmg_p: u64, dmg_n: u64, ri: u64, rx_b: u64, rw_b: u64, y_end: u64), align 16
                 t0 = mem64[in_dr + DevRec.fb_va]
                 if t0 == 0 then
                     goto .done
@@ -7681,13 +7828,15 @@ end
                 end
 
                 pages_va = mem64[in_bk + DispBacking.pages_pa_va]
+                mem64[stack + frame.dmg_p] = in_dmg
+                mem64[stack + frame.dmg_n] = in_dcnt
 
-                // copy_h = min(req.height, fb_h)
+                // max_h = min(req.height, fb_h)
                 a3:32 = mem32[in_req + devt.PresentReq.height]
                 if a3 >u t1 then
                     a3 = t1
                 end
-                mem64[stack + frame.copy_h] = a3
+                mem64[stack + frame.max_h] = a3
 
                 // req_stride & req_boff
                 a3:32 = mem32[in_req + devt.PresentReq.stride_bytes]
@@ -7695,29 +7844,94 @@ end
                 t1 = mem64[in_req + devt.PresentReq.byte_offset]
                 mem64[stack + frame.req_boff] = t1
 
-                // row_bytes = min(req.width * 4, fb_w * 4, req.stride_bytes, fb_pitch)
+                // max_w (in pixels) = min(req.width, fb_w, req_stride>>2, fb_pitch>>2)
                 t1:32 = mem32[in_req + devt.PresentReq.width]
-                t1 <<= 2
-                if t1 >u a3 then
-                    t1 = a3
+                a2 = a3
+                a2 >>= 2
+                if t1 >u a2 then
+                    t1 = a2
                 end
-                if t1 >u t0 then
-                    t1 = t0
+                a2 = t0
+                a2 >>= 2
+                if t1 >u a2 then
+                    t1 = a2
                 end
-                a3:32 = mem32[in_dr + DevRec.block_bytes]   // fb_w
-                if a3 ~= 0 then
-                    a3 <<= 2
-                    if t1 >u a3 then
-                        t1 = a3
+                a2:32 = mem32[in_dr + DevRec.block_bytes]   // fb_w
+                if a2 ~= 0 then
+                    if t1 >u a2 then
+                        t1 = a2
                     end
                 end
                 if t1 == 0 then
                     goto .done
                 end
-                mem64[stack + frame.row_bytes] = t1
+                mem64[stack + frame.max_w] = t1
 
-                y = 0
-                t0 = mem64[stack + frame.copy_h]
+                // Loop over damage rects (or 1 full-frame rect if dmg_n == 0)
+                t0 = 0
+                mem64[stack + frame.ri] = t0
+            .rect_loop:
+                a0 = mem64[stack + frame.dmg_n]
+                if a0 == 0 then
+                    t0 = 0
+                    mem64[stack + frame.rx_b] = t0
+                    t1 = mem64[stack + frame.max_w]
+                    t1 <<= 2
+                    mem64[stack + frame.rw_b] = t1
+                    y = 0
+                    t1 = mem64[stack + frame.max_h]
+                    mem64[stack + frame.y_end] = t1
+                else
+                    t0 = mem64[stack + frame.ri]
+                    if t0 >=u a0 then
+                        goto .done_rects
+                    end
+                    t0 <<= 4                                // * RectU32.SIZE (16)
+                    t1 = mem64[stack + frame.dmg_p]
+                    t0 += t1
+                    a0:32 = mem32[t0 + devt.RectU32.x]
+                    a1:32 = mem32[t0 + devt.RectU32.y]
+                    a2:32 = mem32[t0 + devt.RectU32.w]
+                    a3:32 = mem32[t0 + devt.RectU32.h]
+                    t0 = mem64[stack + frame.max_w]
+                    if a0 >=u t0 then
+                        goto .next_rect
+                    end
+                    t1 = mem64[stack + frame.max_h]
+                    if a1 >=u t1 then
+                        goto .next_rect
+                    end
+                    if a2 == 0 then
+                        goto .next_rect
+                    end
+                    if a3 == 0 then
+                        goto .next_rect
+                    end
+                    t0 -= a0
+                    if a2 >u t0 then
+                        a2 := t0
+                    end
+                    t1 -= a1
+                    if a3 >u t1 then
+                        a3 := t1
+                    end
+                    // Align rx down to even pixel for fast 8-byte WC copies (expanding rw by 1 if needed)
+                    t0 = a0
+                    t0 &= 1
+                    if t0 ~= 0 then
+                        a0 -= 1
+                        a2 += 1
+                    end
+                    a0 <<= 2
+                    mem64[stack + frame.rx_b] = a0
+                    a2 <<= 2
+                    mem64[stack + frame.rw_b] = a2
+                    y := a1
+                    a1 += a3
+                    mem64[stack + frame.y_end] = a1
+                end
+
+                t0 = mem64[stack + frame.y_end]
                 while y <u t0 do
                     // Bounds check: (y + 1) * fb_pitch <= fb_cap
                     t0 = y
@@ -7729,21 +7943,24 @@ end
                         break
                     end
 
-                    // src_off = req.byte_offset + y * req.stride_bytes
+                    // src_off = req.byte_offset + y * req.stride_bytes + rx_b
                     src_off = y
                     t0 = mem64[stack + frame.req_stride]
                     src_off *= t0
                     t0 = mem64[stack + frame.req_boff]
                     src_off += t0
+                    t0 = mem64[stack + frame.rx_b]
+                    src_off += t0
 
-                    // dst_va = fb_va + y * fb_pitch
+                    // dst_va = fb_va + y * fb_pitch + rx_b
                     dst_va = y
-                    t0 = mem64[stack + frame.fb_pitch]
-                    dst_va *= t0
-                    t0 = mem64[stack + frame.fb_va]
+                    t1 = mem64[stack + frame.fb_pitch]
+                    dst_va *= t1
+                    t1 = mem64[stack + frame.fb_va]
+                    dst_va += t1
                     dst_va += t0
 
-                    rem = mem64[stack + frame.row_bytes]
+                    rem = mem64[stack + frame.rw_b]
                     while rem ~= 0 do
                         a0 = src_off
                         a0 >>= typ.PAGE_SHIFT               // pg = src_off >> 12
@@ -7783,9 +8000,19 @@ end
                     end
 
                     y += 1
-                    t0 = mem64[stack + frame.copy_h]
+                    t0 = mem64[stack + frame.y_end]
                 end
 
+            .next_rect:
+                t0 = mem64[stack + frame.dmg_n]
+                if t0 ~= 0 then
+                    t1 = mem64[stack + frame.ri]
+                    t1 += 1
+                    mem64[stack + frame.ri] = t1
+                    goto .rect_loop
+                end
+
+            .done_rects:
                 if_arch x86
                     sfence
                 elseif_arch aarch64
@@ -7796,45 +8023,73 @@ end
             ret
         end
 
-    // disp_gpu_present_locked(arg0=dr, arg1=bk, arg2=preq_ptr, cpu) -> ret0=err
-    // Multi-page VirtIO-GPU 2D backing attachment + TRANSFER_TO_HOST_2D + RESOURCE_FLUSH.
+    // disp_gpu_present_locked(arg0=dr, arg1=bk, arg2=preq_ptr, arg3=dmg_ptr, arg4=dmg_cnt, cpu) -> ret0=err
+    // Dynamic-mode multi-page VirtIO-GPU 2D backing attachment + per-rect TRANSFER_TO_HOST_2D + bounding-box RESOURCE_FLUSH.
     align 4
     contract disp_gpu_present_locked
-        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 256
+        stack_max 384
         stack_net 0
     end
     disp_gpu_present_locked:
         do
-            let in_dr @ abi.arg0, in_bk @ abi.arg1, in_req @ abi.arg2
+            let in_dr @ abi.arg0, in_bk @ abi.arg1, in_req @ abi.arg2, in_dmg @ abi.arg3, in_dcnt @ abi.arg4
             let dr @ abi.s0, bk @ abi.s1, req @ abi.s2, gw @ abi.s3, gh @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(dmg_p: u64, dmg_n: u64, disp_w: u64, disp_h: u64, ri: u64, bx0: u64, by0: u64, bx1: u64, by1: u64), align 16
                 dr = in_dr
                 bk = in_bk
                 req = in_req
+                mem64[stack + frame.dmg_p] = in_dmg
+                mem64[stack + frame.dmg_n] = in_dcnt
 
-                // One-time GPU 2D init: alloc 16 KiB attach DMA buffer, CREATE_2D, SET_SCANOUT
+                t0:32 = mem32[dr + DevRec.block_bytes]
+                if t0 == 0 then
+                    t0 = 640
+                end
+                mem64[stack + frame.disp_w] = t0
+                t1:32 = mem32[dr + DevRec.aux0]
+                if t1 == 0 then
+                    t1 = 480
+                end
+                mem64[stack + frame.disp_h] = t1
+
+                // Partial damage on VirtIO-GPU requires resource-matching stride (req.stride_bytes == disp_w * 4)!
+                if in_dcnt ~= 0 then
+                    a0:32 = mem32[req + devt.PresentReq.stride_bytes]
+                    a1 = t0
+                    a1 <<= 2
+                    if a0 ~= a1 then
+                        r0 = err.ERR_INVAL
+                        goto .done
+                    end
+                end
+
+                // One-time GPU 2D init (or re-init after MODESET_COMMIT): reuse 16 KiB attach DMA buffer!
                 addr @t0, disp_gpu_inited
                 t1:32 = mem32[t0]
                 if t1:32 == 0 then
-                    a0 = 2                                  // order-2 = 4 contiguous pages (16 KiB)
-                    a1 = 0
-                    invoke pmm.pmm_alloc_order
-                    if r1 ~= err.OK then
-                        r0 := r1
-                        goto .done
-                    end
                     addr @t0, disp_gpu_att_pa
-                    mem64[t0] = r0
-                    movi @t1, typ.GROUDON_HHDM_BASE
-                    r0 += t1
-                    addr @t0, disp_gpu_att_va
-                    mem64[t0] = r0
+                    t1 = mem64[t0]
+                    if t1 == 0 then
+                        a0 = 2                                  // order-2 = 4 contiguous pages (16 KiB)
+                        a1 = 0
+                        invoke pmm.pmm_alloc_order
+                        if r1 ~= err.OK then
+                            r0 := r1
+                            goto .done
+                        end
+                        addr @t0, disp_gpu_att_pa
+                        mem64[t0] = r0
+                        movi @t1, typ.GROUDON_HHDM_BASE
+                        r0 += t1
+                        addr @t0, disp_gpu_att_va
+                        mem64[t0] = r0
+                    end
 
-                    // 1. RESOURCE_CREATE_2D (0x0101, res_id=1, fmt=2 B8G8R8X8_UNORM, 640x480)
+                    // 1. RESOURCE_CREATE_2D (0x0101, res_id=1, fmt=2 B8G8R8X8_UNORM, disp_w x disp_h)
                     a1 = mem64[dr + DevRec.scratch_va]
                     a2 = 0
                     t0 = 0
@@ -7848,9 +8103,9 @@ end
                     mem32[a1 + 24] = t0:32                  // resource_id = 1
                     t0 = 2
                     mem32[a1 + 28] = t0:32                  // B8G8R8X8_UNORM
-                    t0 = 640
+                    t0 = mem64[stack + frame.disp_w]
                     mem32[a1 + 32] = t0:32
-                    t0 = 480
+                    t0 = mem64[stack + frame.disp_h]
                     mem32[a1 + 36] = t0:32
                     a0 := dr
                     a1 = 40
@@ -7895,12 +8150,13 @@ end
                         end
                     end
 
-                    // RESOURCE_ATTACH_BACKING (0x0106) with all backing pages (capped at 1000)
+                    // RESOURCE_ATTACH_BACKING (0x0106) with all backing pages (up to DISP_MAX_PAGES = 1022)
                     gw = mem64[bk + DispBacking.size_bytes]
                     gw >>= typ.PAGE_SHIFT                   // npages
-                    movi @t0, 1000
+                    movi @t0, devt.DISP_MAX_PAGES
                     if gw >u t0 then
-                        gw = t0
+                        r0 = err.ERR_RANGE
+                        goto .done
                     end
 
                     addr @t0, disp_gpu_att_va
@@ -7945,7 +8201,7 @@ end
                     addr @t1, disp_gpu_att_bid
                     mem64[t1] = t0
 
-                    // SET_SCANOUT (0x0103) AFTER RESOURCE_ATTACH_BACKING (VirtIO-GPU requires backing attached first!)
+                    // SET_SCANOUT (0x0103) AFTER RESOURCE_ATTACH_BACKING
                     a1 = mem64[dr + DevRec.scratch_va]
                     a2 = 0
                     t0 = 0
@@ -7955,9 +8211,9 @@ end
                     end
                     t0 = 0x0103
                     mem32[a1 + 0] = t0:32
-                    t0 = 640
+                    t0 = mem64[stack + frame.disp_w]
                     mem32[a1 + 32] = t0:32
-                    t0 = 480
+                    t0 = mem64[stack + frame.disp_h]
                     mem32[a1 + 36] = t0:32
                     t0 = 1
                     mem32[a1 + 44] = t0:32                  // resource_id = 1
@@ -7970,34 +8226,155 @@ end
                     end
                 end
 
-                // Compute copy_w = min(req.width, 640), copy_h = min(req.height, 480)
+                // Compute copy_w = min(req.width, disp_w), copy_h = min(req.height, disp_h)
                 gw:32 = mem32[req + devt.PresentReq.width]
-                t0 = 640
+                t0 = mem64[stack + frame.disp_w]
                 if gw >u t0 then
-                    gw = t0
+                    gw := t0
                 end
                 gh:32 = mem32[req + devt.PresentReq.height]
-                t0 = 480
+                t0 = mem64[stack + frame.disp_h]
                 if gh >u t0 then
-                    gh = t0
+                    gh := t0
                 end
 
-                // TRANSFER_TO_HOST_2D (0x0105): rect=(0,0,copy_w,copy_h), offset=req.byte_offset, res_id=1
-                a1 = mem64[dr + DevRec.scratch_va]
-                a2 = 0
-                t0 = 0
-                while a2 <u 64 do
-                    mem64[a1 + a2] = t0
-                    a2 += 8
+                t0 = mem64[stack + frame.dmg_n]
+                if t0 == 0 then
+                    // Legacy full-frame TRANSFER_TO_HOST_2D + RESOURCE_FLUSH
+                    a1 = mem64[dr + DevRec.scratch_va]
+                    a2 = 0
+                    t0 = 0
+                    while a2 <u 64 do
+                        mem64[a1 + a2] = t0
+                        a2 += 8
+                    end
+                    t0 = 0x0105
+                    mem32[a1 + 0] = t0:32
+                    mem32[a1 + 32] = gw:32
+                    mem32[a1 + 36] = gh:32
+                    t0 = mem64[req + devt.PresentReq.byte_offset]
+                    mem64[a1 + 40] = t0                     // offset
+                    t0 = 1
+                    mem32[a1 + 48] = t0:32                  // resource_id = 1
+                    a0 := dr
+                    a1 = 56
+                    a2 = 24
+                    invoke virtio_gpu_cmd_locked
+                    if r0 ~= err.OK then
+                        goto .done
+                    end
+
+                    a1 = mem64[dr + DevRec.scratch_va]
+                    a2 = 0
+                    t0 = 0
+                    while a2 <u 64 do
+                        mem64[a1 + a2] = t0
+                        a2 += 8
+                    end
+                    t0 = 0x0104
+                    mem32[a1 + 0] = t0:32
+                    mem32[a1 + 32] = gw:32
+                    mem32[a1 + 36] = gh:32
+                    t0 = 1
+                    mem32[a1 + 40] = t0:32                  // resource_id = 1
+                    a0 := dr
+                    a1 = 48
+                    a2 = 24
+                    invoke virtio_gpu_cmd_locked
+                    goto .done
                 end
+
+                // Per-rect TRANSFER_TO_HOST_2D + single bounding-box RESOURCE_FLUSH!
+                mem64[stack + frame.bx0] = gw
+                mem64[stack + frame.by0] = gh
+                t0 = 0
+                mem64[stack + frame.bx1] = t0
+                mem64[stack + frame.by1] = t0
+                mem64[stack + frame.ri] = t0
+
+            .gpu_dmg_loop:
+                t0 = mem64[stack + frame.ri]
+                t1 = mem64[stack + frame.dmg_n]
+                if t0 >=u t1 then
+                    goto .gpu_dmg_flush
+                end
+                t0 <<= 4
+                t1 = mem64[stack + frame.dmg_p]
+                t0 += t1
+                a0:32 = mem32[t0 + devt.RectU32.x]
+                a1:32 = mem32[t0 + devt.RectU32.y]
+                a2:32 = mem32[t0 + devt.RectU32.w]
+                a3:32 = mem32[t0 + devt.RectU32.h]
+                if a0 >=u gw then
+                    goto .gpu_dmg_next
+                end
+                if a1 >=u gh then
+                    goto .gpu_dmg_next
+                end
+                if a2 == 0 then
+                    goto .gpu_dmg_next
+                end
+                if a3 == 0 then
+                    goto .gpu_dmg_next
+                end
+                t0 = gw
+                t0 -= a0
+                if a2 >u t0 then
+                    a2 := t0
+                end
+                t1 = gh
+                t1 -= a1
+                if a3 >u t1 then
+                    a3 := t1
+                end
+
+                // Expand flush bounding box
+                t0 = mem64[stack + frame.bx0]
+                if a0 <u t0 then
+                    mem64[stack + frame.bx0] = a0
+                end
+                t0 = mem64[stack + frame.by0]
+                if a1 <u t0 then
+                    mem64[stack + frame.by0] = a1
+                end
+                t0 = a0
+                t0 += a2
+                t1 = mem64[stack + frame.bx1]
+                if t0 >u t1 then
+                    mem64[stack + frame.bx1] = t0
+                end
+                t0 = a1
+                t0 += a3
+                t1 = mem64[stack + frame.by1]
+                if t0 >u t1 then
+                    mem64[stack + frame.by1] = t0
+                end
+
+                // Build TRANSFER_TO_HOST_2D (0x0105): rect=(x,y,w,h), offset=boff+y*stride+x*4
+                t1 = mem64[dr + DevRec.scratch_va]
+                t0 = 0
+                mem64[t1 + 0] = t0
+                mem64[t1 + 8] = t0
+                mem64[t1 + 16] = t0
+                mem64[t1 + 24] = t0
+                mem64[t1 + 32] = t0
+                mem64[t1 + 40] = t0
+                mem64[t1 + 48] = t0
                 t0 = 0x0105
-                mem32[a1 + 0] = t0:32
-                mem32[a1 + 32] = gw:32
-                mem32[a1 + 36] = gh:32
+                mem32[t1 + 0] = t0:32
+                mem32[t1 + 24] = a0:32                      // r.x
+                mem32[t1 + 28] = a1:32                      // r.y
+                mem32[t1 + 32] = a2:32                      // r.width
+                mem32[t1 + 36] = a3:32                      // r.height
+                t0:32 = mem32[req + devt.PresentReq.stride_bytes]
+                a1 *= t0
+                a0 <<= 2
+                a1 += a0
                 t0 = mem64[req + devt.PresentReq.byte_offset]
-                mem64[a1 + 40] = t0                         // offset
+                a1 += t0
+                mem64[t1 + 40] = a1                         // offset
                 t0 = 1
-                mem32[a1 + 48] = t0:32                      // resource_id = 1
+                mem32[t1 + 48] = t0:32                      // resource_id = 1
                 a0 := dr
                 a1 = 56
                 a2 = 24
@@ -8006,20 +8383,43 @@ end
                     goto .done
                 end
 
-                // RESOURCE_FLUSH (0x0104): rect=(0,0,copy_w,copy_h), res_id=1
-                a1 = mem64[dr + DevRec.scratch_va]
-                a2 = 0
-                t0 = 0
-                while a2 <u 64 do
-                    mem64[a1 + a2] = t0
-                    a2 += 8
+            .gpu_dmg_next:
+                t0 = mem64[stack + frame.ri]
+                t0 += 1
+                mem64[stack + frame.ri] = t0
+                goto .gpu_dmg_loop
+
+            .gpu_dmg_flush:
+                a0 = mem64[stack + frame.bx0]
+                a2 = mem64[stack + frame.bx1]
+                a1 = mem64[stack + frame.by0]
+                a3 = mem64[stack + frame.by1]
+                if a2 <=u a0 then
+                    r0 = err.OK
+                    goto .done
                 end
+                if a3 <=u a1 then
+                    r0 = err.OK
+                    goto .done
+                end
+                a2 -= a0                                    // flush_w
+                a3 -= a1                                    // flush_h
+                t1 = mem64[dr + DevRec.scratch_va]
+                t0 = 0
+                mem64[t1 + 0] = t0
+                mem64[t1 + 8] = t0
+                mem64[t1 + 16] = t0
+                mem64[t1 + 24] = t0
+                mem64[t1 + 32] = t0
+                mem64[t1 + 40] = t0
                 t0 = 0x0104
-                mem32[a1 + 0] = t0:32
-                mem32[a1 + 32] = gw:32
-                mem32[a1 + 36] = gh:32
+                mem32[t1 + 0] = t0:32
+                mem32[t1 + 24] = a0:32                      // r.x
+                mem32[t1 + 28] = a1:32                      // r.y
+                mem32[t1 + 32] = a2:32                      // r.width
+                mem32[t1 + 36] = a3:32                      // r.height
                 t0 = 1
-                mem32[a1 + 40] = t0:32                      // resource_id = 1
+                mem32[t1 + 40] = t0:32                      // resource_id = 1
                 a0 := dr
                 a1 = 48
                 a2 = 24
@@ -8037,16 +8437,16 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 512
+        stack_max 640
         stack_net 0
     end
     disp_submit_present:
         do
             let in_pt @ abi.arg0, in_si @ abi.arg1, in_ep @ abi.arg2
             let pt_i @ abi.s0, sidx @ abi.s1, uk @ abi.s2, saved @ abi.s3, pid @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(preq: u8[64], ev: u8[64], io_e: u64, dr_s: u64, bk_s: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(preq: u8[64], ev: u8[64], io_e: u64, dr_s: u64, bk_s: u64, dcnt_s: u64, dmg_va_s: u64), align 16
                 pt_i = in_pt
                 sidx = in_si
                 uk = mem64[in_ep + ipc.IoSubmitEntry.user_key]
@@ -8072,6 +8472,29 @@ end
                 if t1:32 >u 16 then
                     r0 = err.ERR_INVAL
                     goto .done
+                end
+                mem64[stack + frame.dcnt_s] = t1
+                a0 = 0
+                mem64[stack + frame.dmg_va_s] = a0
+                if t1 ~= 0 then
+                    a1 = mem64[t0 + devt.PresentReq.damage_ptr]
+                    if a1 == 0 then
+                        r0 = err.ERR_INVAL
+                        goto .done
+                    end
+                    a2 = t1
+                    a2 <<= 4                            // dcnt * RectU32.SIZE (16)
+                    a0:32 = mem32[cpu + tt.CpuLocal.cpu_id]
+                    a0 &= 15
+                    a0 <<= 8                            // * 256
+                    addr @t1, disp_dmg_buf
+                    a0 += t1
+                    mem64[stack + frame.dmg_va_s] = a0
+                    invoke uacc.copy_from_user
+                    if r0 ~= err.OK then
+                        goto .done
+                    end
+                    addr_stack @t0, frame.preq
                 end
                 t1 = mem16[t0 + devt.PresentReq.format]
                 if t1 == 0 then
@@ -8167,23 +8590,27 @@ end
                     goto .rel
                 end
 
-                // Backend A: UEFI GOP linear WC framebuffer (full multi-page scanline blit!)
+                // Backend A: UEFI GOP linear WC framebuffer (per-rect multi-page scanline blit!)
                 a0 = mem64[stack + frame.dr_s]
                 a1 = mem64[a0 + DevRec.fb_va]
                 if a1 ~= 0 then
                     a1 = mem64[stack + frame.bk_s]
                     addr_stack @a2, frame.preq
+                    a3 = mem64[stack + frame.dmg_va_s]
+                    a4 = mem64[stack + frame.dcnt_s]
                     invoke disp_gop_blit_locked
                     t0 = err.OK
                     mem64[stack + frame.io_e] = t0
                     goto .rel
                 end
 
-                // Backend B: VirtIO-GPU 2D (full multi-page backing + TRANSFER_TO_HOST_2D + FLUSH!)
+                // Backend B: VirtIO-GPU 2D (dynamic mode + per-rect TRANSFER_TO_HOST_2D + FLUSH!)
                 a1 = mem64[a0 + DevRec.common_va]
                 if a1 ~= 0 then
                     a1 = mem64[stack + frame.bk_s]
                     addr_stack @a2, frame.preq
+                    a3 = mem64[stack + frame.dmg_va_s]
+                    a4 = mem64[stack + frame.dcnt_s]
                     invoke disp_gpu_present_locked
                     mem64[stack + frame.io_e] = r0
                     goto .rel

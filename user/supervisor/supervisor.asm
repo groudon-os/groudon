@@ -3166,6 +3166,29 @@ _start:
                     a0 = 'D'
                     invoke fail_step
                 end
+                // Odd width -> ERR_INVAL; > DISP_MAX_PAGES (1600x1200 = 1875 pages) -> ERR_RANGE!
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_MODESET_TEST
+                movi @a3, (641 << 32) | 480
+                a4 = devt.FMT_XRGB8888
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_MODESET_TEST
+                movi @a3, (1600 << 32) | 1200
+                a4 = devt.FMT_XRGB8888
+                invoke usys.u_syscall5
+                t1 = err.ERR_RANGE
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
 
                 // Allocate 4 KiB display backing VmObj, import into Display endpoint!
                 a0 = sc.SYS_VMOBJ_CREATE
@@ -3251,6 +3274,40 @@ _start:
                 addr @t0, m6_preq
                 t1 = 0
                 mem32[t0 + devt.PresentReq.flags] = t1:32
+
+                // Verify damage_count > 16 and (damage_count=1, damage_ptr=0) return ERR_INVAL!
+                t1 = 17
+                mem32[t0 + devt.PresentReq.damage_count] = t1:32
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := r_d
+                addr @a2, m6_io_sq
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                addr @t0, m6_preq
+                t1 = 1
+                mem32[t0 + devt.PresentReq.damage_count] = t1:32
+                t1 = 0
+                mem64[t0 + devt.PresentReq.damage_ptr] = t1
+                a0 = sc.SYS_PORT_SUBMIT_BATCH
+                a1 := r_d
+                addr @a2, m6_io_sq
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
+                    a0 = 'D'
+                    invoke fail_step
+                end
+                addr @t0, m6_preq
+                t1 = 0
+                mem32[t0 + devt.PresentReq.damage_count] = t1:32
 
                 // Fill 7 of 8 Port slots -> IO_OP_PRESENT (needs 2 credits!) MUST fail with ERR_AGAIN!
                 r_e = 0

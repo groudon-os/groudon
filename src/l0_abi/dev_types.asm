@@ -60,9 +60,13 @@ PF_DIRECT_SCANOUT            = 1 << 2
 REL_F_CACHE_SYNC             = 1 << 0
 REL_F_ENDPOINT_LOST          = 1 << 1
 IN_KEY                       = 1
+IN_TEXT                      = 2
 IN_POINTER_MOVE              = 3
 IN_POINTER_BTN               = 4
+IN_POINTER_WHEEL             = 5
 IN_OVERFLOW_RESET            = 8
+PTR_F_ABS                    = 1 << 0
+DISP_MAX_PAGES               = 1000             // max pages in 16 KiB VirtIO-GPU attach buffer (32+1000*16=16032 < 0x3F00)
 KEY_DOWN                     = 1 << 0
 KEY_UP                       = 1 << 1
 KEY_REPEAT                   = 1 << 2
@@ -175,6 +179,14 @@ struct PresentReq, layout=c
     target_time_ns: u64                     // +0x38
 end
 assert PresentReq.SIZE == 64
+
+struct RectU32, layout=c
+    x:             u32                      // +0x00
+    y:             u32                      // +0x04
+    w:             u32                      // +0x08
+    h:             u32                      // +0x0C
+end
+assert RectU32.SIZE == 16
 
 struct PresentationFeedback, layout=c
     present_id:    u64                      // +0x00

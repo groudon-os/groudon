@@ -147,6 +147,8 @@ region bss, write, nobits, align=16
     // Kernel ABI structs & I/O buffers
     dev_info:     reserve u8[devt.DevInfo.SIZE]
     preq:         reserve u8[devt.PresentReq.SIZE]
+    dmg_rects:    reserve u8[16 * devt.RectU32.SIZE]
+    dmg_cnt:      reserve u64
     io_sq:        reserve u8[ipc.IoSubmitEntry.SIZE]
     ev_buf:       reserve u8[8 * ipc.PortEvent.SIZE]
     rx_buf:       reserve u8[256]
@@ -510,6 +512,11 @@ region text, exec, align=16
                     goto .done
                 end
 
+                // Reset damage rect list (full frame when hdr_drawn == 0, else exact dirty row spans!)
+                addr @t0, dmg_cnt
+                t1 = 0
+                mem64[t0] = t1
+
                 // Draw Row 0 header bar and Row 29 bottom status bar (page #290+!)
                 addr @t0, hdr_drawn
                 t1 = mem64[t0]
@@ -528,6 +535,9 @@ region text, exec, align=16
 
                     addr @t0, hdr_drawn
                     t1 = 1
+                    mem64[t0] = t1
+                    addr @t0, dmg_cnt
+                    t1 = 99                             // sentinel: force full-frame present on first frame
                     mem64[t0] = t1
                 end
 
@@ -553,7 +563,7 @@ region text, exec, align=16
                 addr @t0, last_cur_col
                 mem64[t0] = t1
 
-                // Re-render every dirty console row 0..27
+                // Re-render every dirty console row 0..27 and coalesce contiguous rows into damage rects
                 r = 0
                 while r <u TERM_ROWS do
                     addr @t0, row_dirty
@@ -563,8 +573,51 @@ region text, exec, align=16
                         mem8[t0 + r] = t1
                         a0 := r
                         invoke render_term_row
+                        // Record row band y=(r+1)*16, h=16 into dmg_rects (merge contiguous rows!)
+                        addr @t0, dmg_cnt
+                        t1 = mem64[t0]
+                        if t1 <u 16 then
+                            a1 = r
+                            a1 += 1
+                            a1 <<= 4                    // ry = (r + 1) * 16
+                            if t1 >u 0 then
+                                a2 = t1
+                                a2 -= 1
+                                a2 <<= 4
+                                addr @a3, dmg_rects
+                                a2 += a3
+                                a0:32 = mem32[a2 + devt.RectU32.y]
+                                a3:32 = mem32[a2 + devt.RectU32.h]
+                                a0 += a3
+                                if a0 == a1 then
+                                    a3 += 16
+                                    mem32[a2 + devt.RectU32.h] = a3:32
+                                    goto .dmg_recorded
+                                end
+                            end
+                            a2 = t1
+                            a2 <<= 4
+                            addr @a3, dmg_rects
+                            a2 += a3
+                            a0 = 0
+                            mem32[a2 + devt.RectU32.x] = a0:32
+                            mem32[a2 + devt.RectU32.y] = a1:32
+                            movi @a0, FB_W
+                            mem32[a2 + devt.RectU32.w] = a0:32
+                            a0 = 16
+                            mem32[a2 + devt.RectU32.h] = a0:32
+                            t1 += 1
+                            mem64[t0] = t1
+                        .dmg_recorded:
+                        end
                     end
                     r += 1
+                end
+                addr @t0, dmg_cnt
+                t1 = mem64[t0]
+                if t1 >u 16 then
+                    t1 = 0                              // sentinel -> legacy full-frame present
+                    mem64[t0] = t1
                 end
             .done:
             end
@@ -1101,6 +1154,13 @@ region text, exec, align=16
                 t1 = devt.FMT_XRGB8888
                 mem16[t0 + devt.PresentReq.format] = t1
                 mem64[t0 + devt.PresentReq.present_id] = seq
+                addr @a0, dmg_cnt
+                t1 = mem64[a0]
+                if t1 ~= 0 then
+                    addr @a1, dmg_rects
+                    mem64[t0 + devt.PresentReq.damage_ptr] = a1
+                    mem32[t0 + devt.PresentReq.damage_count] = t1:32
+                end
 
                 // 4. Fill 64B IoSubmitEntry for IO_OP_PRESENT (buf_off = &preq)
                 addr @t0, io_sq
