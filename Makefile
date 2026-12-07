@@ -53,6 +53,7 @@ ABOUT_ARM64      := $(BUILD_DIR)/arm64/about.gex
 INITRD_X64       := $(BUILD_DIR)/initrd-x64.img
 INITRD_ARM64     := $(BUILD_DIR)/initrd-arm64.img
 DISK_IMG_X64     := $(BUILD_DIR)/groudon_disk.img
+DISK_IMG_ARM64   := $(BUILD_DIR)/groudon_disk_arm64.img
 _OVMF_CODE_DEFAULT := $(firstword $(wildcard \
 	/usr/share/OVMF/OVMF_CODE_4M.fd \
 	/usr/share/edk2/x64/OVMF_CODE.4m.fd \
@@ -421,6 +422,13 @@ test-m6: check direct uefi initrd
 	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --uefi --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) \
 		--esp $(ESP_X64) --disk $(BUILD_DIR)/m6_disk.img --rng --smp 4 --mem 256M --timeout 25 \
 		--expect "[KTEST-RESULT] PASS passed=9 failed=0"
+	@if command -v $(QEMU_ARM64) >/dev/null 2>&1; then \
+		rm -f $(BUILD_DIR)/m6_disk_arm64.img && truncate -s 4M $(BUILD_DIR)/m6_disk_arm64.img && \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --initrd $(INITRD_ARM64) --cpu max --smp 4 --mem 256M --timeout 20 \
+			--disk $(BUILD_DIR)/m6_disk_arm64.img --rng --gpu --append=--ktest=m6 --expect "[KTEST-RESULT] PASS passed=9 failed=0"; \
+	else \
+		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 M6 runtime skipped"; \
+	fi
 	$(PYTHON) tools/ci/test_m6_net.py
 
 # ---- Milestone M7: Hardened Mapped SPSC Port Rings (0x36), Hydro Pilot & 2x Microbench ----
@@ -494,45 +502,143 @@ icons:
 fonts:
 	$(PYTHON) tools/mkfonts.py -o assets/desktop/core_fonts.gfnt
 
-$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua assets/icons/icons.toml $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(ABOUT_X64) | $(BUILD_DIR)
+define MKGFS_DISK_RECIPE
 	@ICON_SEEDS=""; \
-	if [ -d build/icons/shards ]; then \
-		for f in build/icons/shards/*.gvp; do \
+	if [ -d $(BUILD_DIR)/icons/shards ]; then \
+		for f in $(BUILD_DIR)/icons/shards/*.gvp; do \
 			[ -f "$$f" ] && ICON_SEEDS="$$ICON_SEEDS icons/$$(basename $$f)=$$f"; \
 		done; \
 	fi; \
 	$(PYTHON) tools/mkgfs.py -o $@ --size-mb 16 --ro-dir apps --ro-dir icons \
 		--seed startup.lua=user/startup.lua icons.toml=assets/icons/icons.toml \
-		--seed-ro apps/hello.gex=$(HELLO_X64) apps/info.gex=$(INFO_X64) apps/lua.gex=$(LUA_X64) apps/about.gex=$(ABOUT_X64) $$ICON_SEEDS
+		--seed-ro apps/hello.gex=$(1) apps/info.gex=$(2) apps/lua.gex=$(3) apps/about.gex=$(4) $$ICON_SEEDS
+endef
 
-run: direct initrd $(DISK_IMG_X64)
-	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M \
-		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
-		-drive if=none,id=gfs0,format=raw,file=$(DISK_IMG_X64),cache=writeback \
+$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua assets/icons/icons.toml $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(ABOUT_X64) | $(BUILD_DIR)
+	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(ABOUT_X64))
+
+$(DISK_IMG_ARM64): tools/mkgfs.py user/startup.lua assets/icons/icons.toml $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(ABOUT_ARM64) | $(BUILD_DIR)
+	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(ABOUT_ARM64))
+
+_HOST_OS   := $(shell uname -s)
+_HOST_M    := $(shell uname -m)
+_HOST_ARM64_SYSCTL := $(if $(filter Darwin,$(_HOST_OS)),$(shell sysctl -n hw.optional.arm64 2>/dev/null))
+ifneq ($(filter arm64 aarch64,$(_HOST_M)),)
+_HOST_ARCH := aarch64
+else ifeq ($(_HOST_ARM64_SYSCTL),1)
+_HOST_ARCH := aarch64
+else
+_HOST_ARCH := x86_64
+endif
+
+ARCH  ?= auto
+ACCEL ?= auto
+KVM   ?= auto
+
+ifeq ($(ARCH),auto)
+RUN_ARCH := $(_HOST_ARCH)
+else ifeq ($(ARCH),arm64)
+RUN_ARCH := aarch64
+else ifeq ($(ARCH),aarch64)
+RUN_ARCH := aarch64
+else ifeq ($(ARCH),x86_64)
+RUN_ARCH := x86_64
+else ifeq ($(ARCH),x64)
+RUN_ARCH := x86_64
+else
+$(error Unsupported ARCH='$(ARCH)': expected auto, aarch64, arm64, or x86_64)
+endif
+
+ifeq ($(_HOST_OS),Darwin)
+XRES ?= 1440
+YRES ?= 900
+else
+XRES ?= 1920
+YRES ?= 1080
+endif
+
+_RUN_ACCEL := $(ACCEL)
+ifeq ($(_RUN_ACCEL),auto)
+ifeq ($(KVM),0)
+_RUN_ACCEL := tcg
+endif
+endif
+
+ifeq ($(RUN_ARCH),aarch64)
+RUN_QEMU       := $(QEMU_ARM64)
+RUN_MACHINE    := -M virt,gic-version=3
+RUN_KERNEL     := $(IMG_ARM64)
+RUN_INITRD     := $(INITRD_ARM64)
+RUN_DISK       := $(DISK_IMG_ARM64)
+RUN_EXTRA_DEVS :=
+RUN_GUI_VGA    :=
+ifeq ($(_RUN_ACCEL),tcg)
+GUI_CPU_FLAGS  := -accel tcg -cpu max
+else ifeq ($(_RUN_ACCEL),hvf)
+GUI_CPU_FLAGS  := -accel hvf -cpu host
+else ifeq ($(_RUN_ACCEL),kvm)
+GUI_CPU_FLAGS  := -accel kvm -cpu host
+else
+GUI_CPU_FLAGS  := $(shell \
+	if [ "$(_HOST_OS)" = "Darwin" ] && [ "$(_HOST_ARCH)" = "aarch64" ] && $(QEMU_ARM64) -accel help 2>/dev/null | grep -qx hvf; then \
+		echo "-accel hvf -cpu host"; \
+	elif [ "$(_HOST_ARCH)" = "aarch64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then \
+		echo "-accel kvm -cpu host"; \
+	else \
+		echo "-accel tcg -cpu max"; \
+	fi)
+endif
+else
+RUN_QEMU       := $(QEMU_X64)
+RUN_MACHINE    := -M q35
+RUN_KERNEL     := $(PVH_X64)
+RUN_INITRD     := $(INITRD_X64)
+RUN_DISK       := $(DISK_IMG_X64)
+RUN_EXTRA_DEVS := -device isa-debug-exit,iobase=0xf4,iosize=0x04
+RUN_GUI_VGA    := -vga none
+ifeq ($(_RUN_ACCEL),tcg)
+GUI_CPU_FLAGS  := -accel tcg -cpu qemu64,+smep,+smap,+nx
+else ifeq ($(_RUN_ACCEL),kvm)
+GUI_CPU_FLAGS  := -accel kvm -cpu host
+else ifeq ($(_RUN_ACCEL),hvf)
+$(error ACCEL=hvf is not supported for x86_64 guest on $(_HOST_ARCH); use ARCH=aarch64 or ACCEL=tcg)
+else
+GUI_CPU_FLAGS  := $(shell \
+	if [ "$(_HOST_ARCH)" = "x86_64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then \
+		echo "-accel kvm -cpu host"; \
+	else \
+		echo "-cpu qemu64,+smep,+smap,+nx"; \
+	fi)
+endif
+endif
+
+GUI_DISPLAY ?= $(shell \
+	if $(RUN_QEMU) -display help 2>/dev/null | grep -qx gtk; then \
+		echo "-display gtk,zoom-to-fit=off,show-menubar=off"; \
+	elif $(RUN_QEMU) -display help 2>/dev/null | grep -qx cocoa; then \
+		echo "-display cocoa,zoom-to-fit=on,show-cursor=off,left-command-key=off"; \
+	elif $(RUN_QEMU) -display help 2>/dev/null | grep -qx sdl; then \
+		echo "-display sdl"; \
+	fi)
+
+run: $(RUN_KERNEL) $(RUN_INITRD) $(RUN_DISK)
+	$(RUN_QEMU) $(RUN_MACHINE) $(GUI_CPU_FLAGS) -smp 4 -m 256M \
+		-kernel $(RUN_KERNEL) -initrd $(RUN_INITRD) \
+		-drive if=none,id=gfs0,format=raw,file=$(RUN_DISK),cache=writeback \
 		-device virtio-blk-pci,drive=gfs0,disable-legacy=on \
 		-object rng-random,id=rng0,filename=/dev/urandom \
 		-device virtio-rng-pci,rng=rng0,disable-legacy=on \
 		-netdev user,id=net0 \
 		-device virtio-net-pci,netdev=net0,disable-legacy=on \
-		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+		$(RUN_EXTRA_DEVS) \
 		-echr 0x1e -serial mon:stdio -display none -no-reboot
 
-XRES ?= 1920
-YRES ?= 1080
-KVM  ?= auto
-ifeq ($(KVM),0)
-GUI_CPU_FLAGS := -cpu qemu64,+smep,+smap,+nx
-else
-GUI_CPU_FLAGS := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-accel kvm -cpu host" || echo "-cpu qemu64,+smep,+smap,+nx")
-endif
-GUI_DISPLAY ?= $(shell $(QEMU_X64) -display help 2>/dev/null | grep -qx gtk && echo "-display gtk,zoom-to-fit=off,show-menubar=off")
-
-run-gui: direct initrd $(DISK_IMG_X64)
-	@$(PYTHON) tools/ci/host_env.py --check-gui
-	$(QEMU_X64) -name "Groudon OS" -M q35 $(GUI_CPU_FLAGS) -smp 4 -m 256M -vga none \
+run-gui: $(RUN_KERNEL) $(RUN_INITRD) $(RUN_DISK)
+	@$(PYTHON) tools/ci/host_env.py --check-gui --arch $(RUN_ARCH)
+	$(RUN_QEMU) -name "Groudon OS" $(RUN_MACHINE) $(GUI_CPU_FLAGS) -smp 4 -m 256M $(RUN_GUI_VGA) \
 		$(GUI_DISPLAY) \
-		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
-		-drive if=none,id=gfs0,format=raw,file=$(DISK_IMG_X64),cache=writeback \
+		-kernel $(RUN_KERNEL) -initrd $(RUN_INITRD) \
+		-drive if=none,id=gfs0,format=raw,file=$(RUN_DISK),cache=writeback \
 		-device virtio-blk-pci,drive=gfs0,disable-legacy=on \
 		-object rng-random,id=rng0,filename=/dev/urandom \
 		-device virtio-rng-pci,rng=rng0,disable-legacy=on \
@@ -541,7 +647,7 @@ run-gui: direct initrd $(DISK_IMG_X64)
 		-device virtio-gpu-pci,xres=$(XRES),yres=$(YRES),disable-legacy=on \
 		-device virtio-keyboard-pci,disable-legacy=on \
 		-device virtio-tablet-pci,disable-legacy=on \
-		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+		$(RUN_EXTRA_DEVS) \
 		-echr 0x1e -serial mon:stdio -no-reboot
 
 clean:
