@@ -2800,19 +2800,19 @@ region text
         if bar_r > 12 then
             bar_r = 12
         end
-        local dock_r: i32 = _S(ctx, 8)
-        if dock_r < 5 then
-            dock_r = 5
+        local dock_r: i32 = _S(ctx, 11)
+        if dock_r < 6 then
+            dock_r = 6
         end
-        if dock_r > 14 then
-            dock_r = 14
+        if dock_r > 16 then
+            dock_r = 16
         end
         if ctx.theme == THEME_DARK then
             _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (186 << 24) | 0x161820, ctx.bar_va)
-            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (144 << 24) | 0x161B26, ctx.dock_va)
+            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (122 << 24) | 0x151B28, ctx.dock_va)
         else
             _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (202 << 24) | 0xF5F6F8, ctx.bar_va)
-            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (112 << 24) | 0xE8EEF6, ctx.dock_va)
+            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (74 << 24) | 0xEBF2FA, ctx.dock_va)
         end
         ctx.vec_chunk_cid = 0xFFFFFFFF
         ctx.has_wall = 1
@@ -5447,16 +5447,16 @@ region text
         local dy: i32 = ctx.scr_h - ctx.dock_h
         local dw: i32 = ctx.dock_w
         local dh: i32 = ctx.dock_h
-        local rad: i32 = _S(ctx, 6)
-        if rad < 5 then
-            rad = 5
+        local rad: i32 = _S(ctx, 5)
+        if rad < 4 then
+            rad = 4
         end
-        if rad > 10 then
-            rad = 10
+        if rad > 8 then
+            rad = 8
         end
 
         if ctx.has_wall ~= 0 then
-            // Composite real pre-blurred frosted glass wallpaper strip with smooth 16x subpixel-AA rounded top corners!
+            // Composite pre-blurred frosted glass Dock with smooth 16x AA top corners & Catalina dual-hairline 3D glass rim!
             local stride: i32 = ctx.surf.stride_px as i32
             local cx0: i32 = dx
             local cy0: i32 = dy
@@ -5474,11 +5474,13 @@ region text
             if cy1 > ctx.surf.clip_y1 then
                 cy1 = ctx.surf.clip_y1
             end
-            local rim_a: u32 = 84
-            local hi_a: u32 = 24
+            local out_a: u32 = 38
+            local rim_a: u32 = 104
+            local hi_a: u32 = 22
             if ctx.theme == THEME_DARK then
-                rim_a = 56
-                hi_a = 16
+                out_a = 112
+                rim_a = 76
+                hi_a = 18
             end
             local rad16: i32 = rad * 16
             local py: i32 = cy0
@@ -5490,6 +5492,7 @@ region text
                 while px < cx1 do
                     local lx: i32 = px - dx
                     local cov: u32 = 255
+                    local is_out: u32 = 0
                     local ra: u32 = 0
                     if ly < rad then
                         if lx < rad then
@@ -5502,11 +5505,11 @@ region text
                             else
                                 if sd < 8 then
                                     cov = ((((sd + 8) * 255) + 8) >> 4) as u32
-                                    ra = rim_a
+                                    is_out = 1
                                 elseif sd < 24 then
-                                    ra = hi_a + ((((rim_a - hi_a) * ((24 - sd) as u32)) + 8) >> 4)
-                                elseif sd < 32 then
-                                    ra = ((hi_a * ((32 - sd) as u32)) + 4) >> 3
+                                    ra = rim_a
+                                elseif sd < 40 then
+                                    ra = hi_a + ((((rim_a - hi_a) * ((40 - sd) as u32)) + 8) >> 4)
                                 end
                             end
                         elseif lx >= dw - rad then
@@ -5519,28 +5522,40 @@ region text
                             else
                                 if sd < 8 then
                                     cov = ((((sd + 8) * 255) + 8) >> 4) as u32
-                                    ra = rim_a
+                                    is_out = 1
                                 elseif sd < 24 then
-                                    ra = hi_a + ((((rim_a - hi_a) * ((24 - sd) as u32)) + 8) >> 4)
-                                elseif sd < 32 then
-                                    ra = ((hi_a * ((32 - sd) as u32)) + 4) >> 3
+                                    ra = rim_a
+                                elseif sd < 40 then
+                                    ra = hi_a + ((((rim_a - hi_a) * ((40 - sd) as u32)) + 8) >> 4)
                                 end
                             end
                         elseif ly == 0 then
-                            ra = rim_a
+                            is_out = 1
                         elseif ly == 1 then
+                            ra = rim_a
+                        elseif ly == 2 then
                             ra = hi_a
                         end
                     else
                         if lx == 0 then
-                            ra = rim_a
+                            is_out = 1
                         elseif lx == dw - 1 then
+                            is_out = 1
+                        elseif lx == 1 then
+                            ra = rim_a
+                        elseif lx == dw - 2 then
                             ra = rim_a
                         end
                     end
                     if cov ~= 0 then
                         local gp: u32 = ctx.dock_va[srow + px]
-                        if ra ~= 0 then
+                        if is_out ~= 0 then
+                            local inv_o: u32 = 255 - out_a
+                            local rr: u32 = ((((gp >> 16) & 0xFF) * inv_o) + 128) >> 8
+                            local rg: u32 = ((((gp >> 8) & 0xFF) * inv_o) + 128) >> 8
+                            local rb: u32 = (((gp & 0xFF) * inv_o) + 128) >> 8
+                            gp = 0xFF000000 | (rr << 16) | (rg << 8) | rb
+                        elseif ra ~= 0 then
                             local inv: u32 = 255 - ra
                             local rr: u32 = ((((gp >> 16) & 0xFF) * inv) + (255 * ra) + 128) >> 8
                             local rg: u32 = ((((gp >> 8) & 0xFF) * inv) + (255 * ra) + 128) >> 8
@@ -5576,14 +5591,11 @@ region text
             end
         end
 
-        local dot_col: u32 = 0xFF282A2E
+        local dot_col: u32 = 0xE81C1F24
         if ctx.theme == THEME_DARK then
-            dot_col = 0xFFF2F4F8
+            dot_col = 0xFFF5F7FC
         end
-        local dot_r: u32 = _S(ctx, 2) as u32
-        if dot_r < 2 then
-            dot_r = 2
-        end
+        local dot_r: u32 = 2
         local base_iy: i32 = dy + _S(ctx, 4)
         local dot_y: i32 = base_iy + ctx.dock_icon + _S(ctx, 5)
         if dot_y > ctx.scr_h - (dot_r as i32) - 2 then
@@ -5618,14 +5630,14 @@ region text
             if ctx.hover_dock_idx == idx then
                 iy = iy - lift_px
             end
-            // Soft 3-layer feathered contact shadow under each Dock icon (zero hard horizontal ledge!)
-            local sh_a0: u32 = 0x0B
-            local sh_a1: u32 = 0x10
-            local sh_a2: u32 = 0x14
+            // Subtle 3-layer feathered contact shadow under each Dock icon (floats cleanly on Catalina glass!)
+            local sh_a0: u32 = 0x07
+            local sh_a1: u32 = 0x0B
+            local sh_a2: u32 = 0x0E
             if ctx.theme == THEME_DARK then
-                sh_a0 = 0x14
-                sh_a1 = 0x1C
-                sh_a2 = 0x22
+                sh_a0 = 0x10
+                sh_a1 = 0x16
+                sh_a2 = 0x1C
             end
             local sh_w: i32 = ctx.dock_icon - _S(ctx, 12)
             local sh_y: i32 = iy + ctx.dock_icon - _S(ctx, 3)
@@ -5662,11 +5674,11 @@ region text
         // Catalina Vertical Glass Separator between apps (0..4) and Gallery/Preferences/Trash (5..7)
         local sep_x: i32 = ctx.dock_x + ctx.dock_pad + (5 * ctx.dock_icon) + (4 * ctx.dock_gap) + (ctx.dock_sep_w >> 1)
         if ctx.theme == THEME_DARK then
-            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x6CFFFFFF)
-            blit.blend_straight_rect(&ctx.surf, sep_x + 1, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x28000000)
+            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x5AFFFFFF)
+            blit.blend_straight_rect(&ctx.surf, sep_x + 1, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x38000000)
         else
-            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x58000000)
-            blit.blend_straight_rect(&ctx.surf, sep_x + 1, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x55FFFFFF)
+            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x46000000)
+            blit.blend_straight_rect(&ctx.surf, sep_x + 1, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x48FFFFFF)
         end
 
         // Authentic Theme-Aware Catalina Dock Hover Tooltip Bubble with Downward Pointer Triangle!
