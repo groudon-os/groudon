@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import shlex
 import shutil
 import subprocess
@@ -157,66 +158,152 @@ def temp_dir(prefix: str) -> tempfile.TemporaryDirectory[str]:
     return tempfile.TemporaryDirectory(prefix=prefix, dir=temp_root())
 
 
-def _qemu_query(cmd_prefix: list[str], flag: str) -> str:
+def normalize_arch(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    tok = raw.strip().lower()
+    if not tok or tok == "auto":
+        return None
+    if tok in ("aarch64", "arm64"):
+        return "aarch64"
+    if tok in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    raise ValueError(f"unsupported arch: {raw}")
+
+
+def host_is_arm64() -> bool:
+    mach = platform.machine().lower()
+    if mach in ("arm64", "aarch64"):
+        return True
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "hw.optional.arm64"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if proc.returncode == 0 and proc.stdout.strip() == "1":
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def default_guest_arch() -> str:
+    env_arch = normalize_arch(os.environ.get("ARCH"))
+    if env_arch is not None:
+        return env_arch
+    return "aarch64" if host_is_arm64() else "x86_64"
+
+
+def _qemu_query(cmd_prefix: list[str], flag: str) -> tuple[str, str | None]:
     try:
         proc = subprocess.run(
-            [cmd_prefix[0], flag, "help"],
+            [*cmd_prefix, flag, "help"],
             capture_output=True,
             text=True,
             timeout=5.0,
         )
-        return (proc.stdout or "") + "\n" + (proc.stderr or "")
-    except Exception:
-        return ""
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if proc.returncode != 0 and not out.strip():
+            return "", f"{cmd_prefix[0]} {flag} help exited {proc.returncode}"
+        return out, None
+    except Exception as exc:
+        return "", str(exc)
 
 
-def probe_qemu_x64_caps() -> dict[str, object]:
-    cmd = qemu_cmd("x86_64")
+def _accel_usable(arch: str, accels: list[str]) -> str:
+    host_arch = "aarch64" if host_is_arm64() else ("x86_64" if platform.machine().lower() in ("x86_64", "amd64") else "")
+    if sys.platform == "darwin" and host_arch == arch and "hvf" in accels:
+        return "hvf"
+    if host_arch == arch and "kvm" in accels and os.access("/dev/kvm", os.R_OK | os.W_OK):
+        return "kvm"
+    return "tcg"
+
+
+def probe_qemu_caps(arch: str = "x86_64") -> dict[str, object]:
+    cmd = qemu_cmd(arch)
     exe = shutil.which(cmd[0])
     if not exe:
         return {
+            "arch": arch,
             "exe": None,
+            "probe_error": None,
             "has_virtio_gpu_pci": False,
             "has_virtio_gpu_device": False,
             "gui_displays": [],
+            "local_gui_displays": [],
+            "accels": [],
+            "accel_usable": "none",
         }
-    dev_help = _qemu_query(cmd, "-device")
-    disp_help = _qemu_query(cmd, "-display")
+    dev_help, dev_err = _qemu_query(cmd, "-device")
+    disp_help, disp_err = _qemu_query(cmd, "-display")
+    accel_help, accel_err = _qemu_query(cmd, "-accel")
     gui_backends = []
+    local_gui = []
     for line in disp_help.splitlines():
         tok = line.strip()
         if tok in ("gtk", "sdl", "cocoa", "dbus", "spice-app"):
             gui_backends.append(tok)
+        if tok in ("gtk", "sdl", "cocoa"):
+            local_gui.append(tok)
+    accels = []
+    for line in accel_help.splitlines():
+        tok = line.strip().lower()
+        if tok in ("kvm", "hvf", "tcg", "whpx", "xen", "qtest"):
+            accels.append(tok)
+    probe_err = dev_err or disp_err or accel_err
     return {
+        "arch": arch,
         "exe": exe,
+        "probe_error": probe_err,
         "has_virtio_gpu_pci": '"virtio-gpu-pci"' in dev_help,
         "has_virtio_gpu_device": '"virtio-gpu-device"' in dev_help,
         "gui_displays": gui_backends,
+        "local_gui_displays": local_gui,
+        "accels": accels,
+        "accel_usable": _accel_usable(arch, accels),
     }
 
 
-def check_gui_prereqs() -> int:
-    caps = probe_qemu_x64_caps()
+def probe_qemu_x64_caps() -> dict[str, object]:
+    return probe_qemu_caps("x86_64")
+
+
+def _install_hint(kind: str) -> str:
+    if sys.platform == "darwin":
+        return "(macOS Homebrew: `brew install qemu`)"
+    if kind == "gpu":
+        return (
+            "(Arch: `sudo pacman -S qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci` "
+            "or `qemu-desktop`)"
+        )
+    return (
+        "(Arch: `sudo pacman -S qemu-ui-gtk` or `qemu-desktop`; "
+        "Debian/Ubuntu: `sudo apt install qemu-system-gui`)"
+    )
+
+
+def check_gui_prereqs(arch: str | None = None) -> int:
+    target = normalize_arch(arch) or default_guest_arch()
+    caps = probe_qemu_caps(target)
+    binary = "qemu-system-aarch64" if target == "aarch64" else "qemu-system-x86_64"
     problems: list[str] = []
     if not caps["exe"]:
-        problems.append("qemu-system-x86_64 not found on PATH")
+        problems.append(f"{binary} not found on PATH {_install_hint('gui')}")
+    elif caps["probe_error"]:
+        problems.append(f"failed to probe {caps['exe']}: {caps['probe_error']}")
     else:
-        if not caps["has_virtio_gpu_pci"] or not caps["has_virtio_gpu_device"]:
-            missing = []
-            if not caps["has_virtio_gpu_pci"]:
-                missing.append("virtio-gpu-pci")
-            if not caps["has_virtio_gpu_device"]:
-                missing.append("virtio-gpu-device")
+        if not caps["has_virtio_gpu_pci"]:
             problems.append(
-                f"QEMU is missing VirtIO-GPU module(s): {', '.join(missing)} "
-                "(Arch: `sudo pacman -S qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci` "
-                "or `qemu-desktop`)"
+                f"{binary} is missing VirtIO-GPU PCI device (`virtio-gpu-pci`) {_install_hint('gpu')}"
             )
-        if not caps["gui_displays"]:
+        if not caps["local_gui_displays"]:
+            found = ", ".join(caps["gui_displays"]) if caps["gui_displays"] else "none"
             problems.append(
-                "QEMU has no graphical display backend installed (only `-display none`). "
-                "(Arch: `sudo pacman -S qemu-ui-gtk` or `qemu-desktop`; "
-                "Debian/Ubuntu: `sudo apt install qemu-system-gui`)"
+                f"{binary} has no local GUI display backend (cocoa/gtk/sdl; found: {found}) "
+                f"{_install_hint('gui')}"
             )
     if problems:
         for p in problems:
@@ -227,7 +314,8 @@ def check_gui_prereqs() -> int:
 
 def run_doctor() -> int:
     ok = True
-    print("[GROUDON DOCTOR] Host environment discovery:")
+    target = default_guest_arch()
+    print(f"[GROUDON DOCTOR] Host environment discovery (host={platform.system()} {platform.machine()}, default_arch={target}):")
 
     ky = _find_tool("KYOGRE", "kyogre")
     hy = _find_tool("HYDRO", "hydro")
@@ -249,31 +337,25 @@ def run_doctor() -> int:
         print("  [FAIL] submodule       = user/kahlua missing (run: git submodule update --init)")
         ok = False
 
-    caps = probe_qemu_x64_caps()
-    if caps["exe"]:
-        gpu_ok = caps["has_virtio_gpu_pci"] and caps["has_virtio_gpu_device"]
-        gui_list = ", ".join(caps["gui_displays"]) if caps["gui_displays"] else "none"
-        print(f"  [OK  ] QEMU_X64        = {caps['exe']} (gui={gui_list}, virtio-gpu={'yes' if gpu_ok else 'INCOMPLETE'})")
-        if not gpu_ok:
+    for arch, label in (("x86_64", "QEMU_X64"), ("aarch64", "QEMU_ARM64")):
+        caps = probe_qemu_caps(arch)
+        if caps["exe"]:
+            gui_list = ", ".join(caps["gui_displays"]) if caps["gui_displays"] else "none"
+            gpu_ok = bool(caps["has_virtio_gpu_pci"])
+            accel = caps["accel_usable"]
             print(
-                "  [WARN] virtio-gpu      = missing virtio-gpu-pci or virtio-gpu-device "
-                "(Arch: sudo pacman -S qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci)"
+                f"  [OK  ] {label:15s} = {caps['exe']} "
+                f"(gui={gui_list}, accel={accel}, virtio-gpu-pci={'yes' if gpu_ok else 'NO'})"
             )
-        if not caps["gui_displays"]:
-            print(
-                "  [WARN] run-gui         = no GUI display backend in QEMU "
-                "(Arch: sudo pacman -S qemu-ui-gtk; Debian/Ubuntu: qemu-system-gui)"
-            )
-    else:
-        print("  [FAIL] QEMU_X64        = qemu-system-x86_64 not found")
-        ok = False
-
-    arm_cmd = qemu_cmd("aarch64")
-    arm_exe = shutil.which(arm_cmd[0])
-    if arm_exe:
-        print(f"  [OK  ] QEMU_ARM64      = {arm_exe}")
-    else:
-        print("  [INFO] QEMU_ARM64      = not installed (aarch64 runtime tests skipped)")
+            if arch == target and not gpu_ok:
+                print(f"  [WARN] virtio-gpu-pci  = missing in {label} {_install_hint('gpu')}")
+            if arch == target and not caps["local_gui_displays"]:
+                print(f"  [WARN] run-gui         = no local GUI backend in {label} {_install_hint('gui')}")
+        elif arch == target:
+            print(f"  [FAIL] {label:15s} = not found {_install_hint('gui')}")
+            ok = False
+        else:
+            print(f"  [INFO] {label:15s} = not installed ({arch} runtime tests skipped)")
 
     ovmf_c, ovmf_v = find_ovmf()
     if ovmf_c:
@@ -302,9 +384,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Groudon cross-machine environment probe")
     ap.add_argument("--doctor", action="store_true", help="Print full host environment report")
     ap.add_argument("--check-gui", action="store_true", help="Verify QEMU GUI + VirtIO-GPU prereqs")
+    ap.add_argument("--arch", default=None, help="Target guest arch for --check-gui (auto|x86_64|aarch64)")
     args = ap.parse_args()
     if args.check_gui:
-        return check_gui_prereqs()
+        return check_gui_prereqs(args.arch)
     return run_doctor()
 
 
