@@ -6606,7 +6606,7 @@ region text
         // 2. Left Notes List Sidebar (3 selectable notes with focus-aware Catalina gold/gray active card!)
         local body_y: i32 = cy + tb_h
         local body_h: i32 = ch - tb_h
-        local side_w: i32 = _S(ctx, 152)
+        local side_w: i32 = _S(ctx, 170)
         if side_w > (cw >> 1) then
             side_w = cw >> 1
         end
@@ -6654,6 +6654,10 @@ region text
         _draw_cstr_styled(ctx, cx + side_w + (((cw - side_w) - dw_dt) >> 1), py, dt_str, STYLE_SANS_SMALL, sec)
         py = py + _S(ctx, 22)
 
+        local accent_col: u32 = 0xFF0063E1
+        if ctx.theme == THEME_DARK then
+            accent_col = 0xFF4DA8FF
+        end
         if ctx.notes_sel == 0 then
             _draw_cstr_styled(ctx, px, py, "Groudon Typography", STYLE_SERIF, fg)
             py = py + _S(ctx, 28)
@@ -6661,7 +6665,7 @@ region text
             py = py + _S(ctx, 26)
             _draw_cstr_styled(ctx, px, py, "IBM Plex Sans for authentic Catalina UI chrome.", STYLE_SANS_UI, fg)
             py = py + _S(ctx, 24)
-            _draw_cstr_styled(ctx, px, py, "IBM Plex SemiBold for titles & active menus.", STYLE_SANS_BOLD, 0xFF0063E1)
+            _draw_cstr_styled(ctx, px, py, "IBM Plex SemiBold for titles & active menus.", STYLE_SANS_BOLD, accent_col)
             py = py + _S(ctx, 26)
             _draw_cstr_styled(ctx, px, py, "IBM Plex Mono: 1920x1080 Catalina OK", STYLE_MONO, sec)
         elseif ctx.notes_sel == 1 then
@@ -6671,7 +6675,7 @@ region text
             py = py + _S(ctx, 24)
             _draw_cstr_styled(ctx, px, py, "Open System Preferences or TextEdit", STYLE_SANS_UI, fg)
             py = py + _S(ctx, 24)
-            _draw_cstr_styled(ctx, px, py, "Press Ctrl+S to update live, zero flash.", STYLE_SANS_BOLD, 0xFF0063E1)
+            _draw_cstr_styled(ctx, px, py, "Press Ctrl+S to update live, zero flash.", STYLE_SANS_BOLD, accent_col)
             py = py + _S(ctx, 26)
             _draw_cstr_styled(ctx, px, py, "theme = \"whitesur\" | \"mcmojave\"", STYLE_MONO, sec)
         else
@@ -6679,7 +6683,7 @@ region text
             py = py + _S(ctx, 28)
             _draw_cstr_styled(ctx, px, py, "Both plain-English & GNU aliases work:", STYLE_SANS_UI, fg)
             py = py + _S(ctx, 24)
-            _draw_cstr_styled(ctx, px, py, "ls -la, cat icons.toml, cp, mv, rm", STYLE_MONO, 0xFF0063E1)
+            _draw_cstr_styled(ctx, px, py, "ls -la, cat icons.toml, cp, mv, rm", STYLE_MONO, accent_col)
             py = py + _S(ctx, 24)
             _draw_cstr_styled(ctx, px, py, "ps, uname, pwd, clear, open about", STYLE_MONO, fg)
             py = py + _S(ctx, 24)
@@ -9642,7 +9646,7 @@ region text
             local cy: i32 = w.y + ctx.title_h
             local cw: i32 = w.w - 2
             local tb_h: i32 = _S(ctx, 34)
-            local side_w: i32 = _S(ctx, 152)
+            local side_w: i32 = _S(ctx, 170)
             if side_w > (cw >> 1) then
                 side_w = cw >> 1
             end

@@ -95,7 +95,7 @@ region text, exec, align=16
             addr @a0, msg_buf
             a0 += wmsg.WinMsgHeader.SIZE
             a1 := pos
-            movi @a2, (132 << 16) | 16
+            movi @a2, (127 << 16) | 16
             movi @a3, 0xFFFFFFFF
             addr @a4, str_tab0
             a5 = 1
@@ -272,7 +272,7 @@ region text, exec, align=16
             addr @a0, msg_buf
             a0 += wmsg.WinMsgHeader.SIZE
             a1 := pos
-            movi @a2, (180 << 16) | 216
+            movi @a2, (176 << 16) | 216
             a3 = wmsg.THEME_COL_LABEL
             addr @a4, str_btn1
             a5 = 0
