@@ -197,15 +197,15 @@ def run_virtio_kbd_matrix() -> str:
                 raise RuntimeError(
                     f"VirtIO-Kbd+Ptr: cursor pixels wrong at (512,384)={get_rgb(512,384)}, (513,386)={get_rgb(513,386)}"
                 )
-            # Click Dock Files icon (380, 738) -> verify "[screen] opened Files", then restore Terminal (328, 738)!
+            # Click Dock Finder icon (380, 738) -> verify "[screen] opened Finder", then restore Terminal (328, 738)!
             pos = len(out)
             qmp.pointer_abs(int(380 * 32767 / 1024), int(738 * 32767 / 768))
             time.sleep(0.06)
             qmp.pointer_btn("left", True)
             qmp.pointer_btn("left", False)
-            ok, out = read_since(fd, pos, "[screen] opened Files", out, timeout=5.0)
+            ok, out = read_since(fd, pos, "[screen] opened Finder", out, timeout=5.0)
             if not ok:
-                raise RuntimeError("VirtIO-Kbd+Ptr: Dock Files click not observed")
+                raise RuntimeError("VirtIO-Kbd+Ptr: Dock Finder click not observed")
             pos = len(out)
             qmp.pointer_abs(int(328 * 32767 / 1024), int(738 * 32767 / 768))
             time.sleep(0.06)

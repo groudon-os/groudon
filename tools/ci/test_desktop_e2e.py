@@ -144,8 +144,8 @@ def test_full_1024(td: str) -> str:
         if wall_l == wall_r:
             raise RuntimeError(f"Wallpaper looks flat: {wall_l} == {wall_r}")
 
-        # Open Finder, System Info, Clock, and Notes via scaled Catalina Dock!
-        for name, idx in [("Finder", 1), ("System Info", 2), ("Clock", 3), ("Notes", 4)]:
+        # Open Finder, Activity Monitor, Clock, and Notes via scaled Catalina Dock!
+        for name, idx in [("Finder", 1), ("Activity Monitor", 2), ("Clock", 3), ("Notes", 4)]:
             pos = len(out)
             click(b["dock_cx"](idx), b["dock_cy"])
             ok, out = read_since(fd, pos, f"[screen] opened {name}", out, timeout=5.0)

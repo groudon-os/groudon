@@ -1993,15 +1993,19 @@ region text
 
     function _blit_icon_id(ctx: *DeskCtx, dx: i32, dy: i32, icon_id: u32, size_px: i32)
         local dim: i32 = size_px
+        local ox: i32 = dx
+        local oy: i32 = dy
         if dim < 8 then
             dim = 8
         end
         if dim > 64 then
+            ox = dx + ((size_px - 64) >> 1)
+            oy = dy + ((size_px - 64) >> 1)
             dim = 64
         end
         local src: *const u32 = _get_rendered_icon(ctx, icon_id, dim)
         if (src as u64) ~= 0 then
-            _blit_premul_icon(ctx, dx, dy, src, dim)
+            _blit_premul_icon(ctx, ox, oy, src, dim)
         end
     end
 
@@ -4549,69 +4553,207 @@ region text
         _cat_status_bar(ctx, cx, cy + ch - sb_h, cw, sb_h, "5 items  -  GFS CoW Volume  (click icons.toml to edit)")
     end
 
+    // ---- Authentic macOS Catalina Activity Monitor (Unified Toolbar + Striped Process Table + Live CPU Graph!) ----
     function _paint_info_content(ctx: *DeskCtx, w: *DeskWin)
         local cx: i32 = w.x + 1
         local cy: i32 = w.y + ctx.title_h
         local cw: i32 = w.w - 2
         local ch: i32 = w.h - ctx.title_h - 1
-        local bg: u32 = _resolve_color(ctx.theme, THEME_COL_WINDOW_BG)
-        local card: u32 = _resolve_color(ctx.theme, THEME_COL_CARD_BG)
-        local fg: u32 = _resolve_color(ctx.theme, THEME_COL_LABEL)
-        local sec: u32 = _resolve_color(ctx.theme, THEME_COL_SECONDARY)
-        local acc: u32 = _resolve_color(ctx.theme, THEME_COL_ACCENT)
-
-        blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
-        // Native GVEC vector icon by canonical ICON_ID_INFO + IBM Plex Serif heading!
-        if ctx.has_icons ~= 0 then
-            _blit_dock_icon(ctx, cx + _S(ctx, 20), cy + _S(ctx, 16), ICON_ID_INFO)
-        else
-            blit.fill_disc_aa(&ctx.surf, cx + _S(ctx, 42), cy + _S(ctx, 38), (_S(ctx, 20) as u32), 0xFFE11D48)
+        local bg: u32 = 0xFFFFFFFF
+        local stripe: u32 = 0xFFF5F6F8
+        local dock_bg: u32 = 0xFFEFEFF2
+        local fg: u32 = 0xFF1E2024
+        local sec: u32 = 0xFF6B6F7A
+        local line: u32 = 0xFFD4D6DC
+        if ctx.theme == THEME_DARK then
+            bg = 0xFF1E2025
+            stripe = 0xFF25272D
+            dock_bg = 0xFF27292F
+            fg = 0xFFECEEF4
+            sec = 0xFF9498A4
+            line = 0xFF363840
         end
-        local hx: i32 = cx + _S(ctx, 24) + ctx.dock_icon + _S(ctx, 12)
-        _draw_cstr_styled(ctx, hx, cy + _S(ctx, 16), "Groudon OS", STYLE_SERIF, fg)
-        _draw_cstr_styled(ctx, hx, cy + _S(ctx, 40), "Desktop Edition (W^X SMP)", STYLE_SANS_SMALL, sec)
 
-        // Info card
-        local cy_card: i32 = cy + _S(ctx, 72)
-        local ch_card: i32 = ch - _S(ctx, 86)
-        if ch_card > 20 then
-            blit.fill_round_rect_aa(&ctx.surf, cx + _S(ctx, 16), cy_card, _pack_wh(cw - _S(ctx, 32), ch_card), (_S(ctx, 8) as u32), card)
-            local lx: i32 = cx + _S(ctx, 28)
-            local vx: i32 = cx + _S(ctx, 108)
-            local ry: i32 = cy_card + _S(ctx, 12)
-            local step: i32 = _S(ctx, 24)
+        // 1. Catalina Unified Toolbar with CPU | Memory Segmented Control + Search
+        local tb_h: i32 = _S(ctx, 34)
+        local bot_h: i32 = _S(ctx, 78)
+        _cat_toolbar_bg(ctx, cx, cy, cw, tb_h)
+        local seg_w: i32 = _S(ctx, 136)
+        local by_t: i32 = cy + _S(ctx, 6)
+        local bh_t: i32 = _S(ctx, 22)
+        _cat_seg2(ctx, _pack_xy(cx + _S(ctx, 12), by_t), _pack_wh(seg_w, bh_t), "CPU", "Memory", ctx.act_tab)
+        if cw >= _S(ctx, 320) then
+            local sw_p: i32 = _S(ctx, 124)
+            _cat_search_pill(ctx, cx + cw - sw_p - _S(ctx, 10), by_t, _pack_wh(sw_p, bh_t))
+        end
 
-            _draw_cstr_styled(ctx, lx, ry, "Display", STYLE_SANS_SMALL, sec)
-            local nx: i32 = _draw_u32_styled(ctx, vx, ry, ctx.scr_w as u32, STYLE_MONO, fg)
-            nx = _draw_cstr_styled(ctx, nx, ry, "x", STYLE_MONO, sec)
-            nx = _draw_u32_styled(ctx, nx, ry, ctx.scr_h as u32, STYLE_MONO, fg)
-            nx = _draw_cstr_styled(ctx, nx, ry, " @ ", STYLE_SANS_SMALL, sec)
-            local pct: u32 = _udiv32((ctx.ui_scale * 100) + 128, 256)
-            nx = _draw_u32_styled(ctx, nx, ry, pct, STYLE_MONO, acc)
-            _draw_cstr_styled(ctx, nx, ry, "%", STYLE_MONO, acc)
+        // 2. Catalina Striped Process Table
+        local tbl_y: i32 = cy + tb_h
+        local tbl_h: i32 = ch - tb_h - bot_h
+        if tbl_h < 24 then
+            tbl_h = 24
+        end
+        blit.fill_rect(&ctx.surf, cx, tbl_y, cw, tbl_h, bg)
+        local hdr_h: i32 = _S(ctx, 20)
+        blit.fill_rect(&ctx.surf, cx, tbl_y, cw, hdr_h, stripe)
+        blit.fill_rect(&ctx.surf, cx, tbl_y + hdr_h - 1, cw, 1, line)
 
-            ry = ry + step
-            _draw_cstr_styled(ctx, lx, ry, "Fonts", STYLE_SANS_SMALL, sec)
-            _draw_cstr_styled(ctx, vx, ry, "IBM Plex Sans / Serif / Mono", STYLE_SANS_UI, fg)
+        local c1x: i32 = cx + _S(ctx, 12)
+        local c2x: i32 = cx + cw - _S(ctx, 188)
+        local c3x: i32 = cx + cw - _S(ctx, 118)
+        local c4x: i32 = cx + cw - _S(ctx, 56)
+        _draw_cstr_styled(ctx, c1x, tbl_y + _S(ctx, 3), "Process Name", STYLE_SANS_SMALL, sec)
+        if ctx.act_tab == 0 then
+            _draw_cstr_styled(ctx, c2x, tbl_y + _S(ctx, 3), "% CPU", STYLE_SANS_SMALL, sec)
+            _draw_cstr_styled(ctx, c3x, tbl_y + _S(ctx, 3), "Threads", STYLE_SANS_SMALL, sec)
+        else
+            _draw_cstr_styled(ctx, c2x, tbl_y + _S(ctx, 3), "Memory", STYLE_SANS_SMALL, sec)
+            _draw_cstr_styled(ctx, c3x, tbl_y + _S(ctx, 3), "VMO", STYLE_SANS_SMALL, sec)
+        end
+        _draw_cstr_styled(ctx, c4x, tbl_y + _S(ctx, 3), "PID", STYLE_SANS_SMALL, sec)
 
-            ry = ry + step
-            _draw_cstr_styled(ctx, lx, ry, "Icons", STYLE_SANS_SMALL, sec)
-            local inx: i32 = vx
-            if ctx.icon_theme == ICON_THEME_MCMOJAVE then
-                inx = _draw_cstr_styled(ctx, inx, ry, "McMojave GVEC (", STYLE_SANS_BOLD, acc)
-            else
-                inx = _draw_cstr_styled(ctx, inx, ry, "WhiteSur GVEC (", STYLE_SANS_BOLD, acc)
+        local row_h: i32 = _S(ctx, 22)
+        local r0y: i32 = tbl_y + hdr_h
+        local ri: u32 = 0
+        while ri < 6 do
+            local ry: i32 = r0y + ((ri as i32) * row_h)
+            if ry + row_h > tbl_y + tbl_h then
+                break
             end
-            inx = _draw_u32_styled(ctx, inx, ry, ctx.gvp_num_ids, STYLE_MONO, fg)
-            _draw_cstr_styled(ctx, inx, ry, " IDs)", STYLE_SANS_SMALL, sec)
-
-            ry = ry + step
-            _draw_cstr_styled(ctx, lx, ry, "Theme", STYLE_SANS_SMALL, sec)
-            if ctx.theme == THEME_DARK then
-                _draw_cstr_styled(ctx, vx, ry, "Dark Catalina Glass", STYLE_SANS_UI, fg)
-            else
-                _draw_cstr_styled(ctx, vx, ry, "Light Catalina Glass", STYLE_SANS_UI, fg)
+            local rfg: u32 = fg
+            local sfg: u32 = sec
+            if ri == 1 then
+                blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, 0xFF0063E1)
+                rfg = 0xFFFFFFFF
+                sfg = 0xFFDCEBFF
+            elseif (ri & 1) ~= 0 then
+                blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, stripe)
             end
+            local pname: *const u8 = "kernel (W^X SMP)"
+            local pcpu: *const u8 = "1.4%"
+            local pmem: *const u8 = "14.2 MB"
+            local pthr: *const u8 = "4"
+            local pvmo: *const u8 = "W^X"
+            local ppid: *const u8 = "0"
+            if ri == 1 then
+                pname = "screen.gex (Catalina)"
+                pcpu = "3.2%"
+                pmem = "18.6 MB"
+                pthr = "2"
+                pvmo = "FB+GVP"
+                ppid = "4"
+            elseif ri == 2 then
+                pname = "supervisor.gex"
+                pcpu = "0.2%"
+                pmem = "2.4 MB"
+                pthr = "1"
+                pvmo = "GFS"
+                ppid = "1"
+            elseif ri == 3 then
+                pname = "shell.gex (Kahlua)"
+                pcpu = "0.1%"
+                pmem = "3.1 MB"
+                pthr = "1"
+                pvmo = "TTY"
+                ppid = "2"
+            elseif ri == 4 then
+                pname = "network.gex (TLS)"
+                pcpu = "0.0%"
+                pmem = "1.8 MB"
+                pthr = "1"
+                pvmo = "NIC"
+                ppid = "3"
+            elseif ri == 5 then
+                pname = "agent.gex (Isolated)"
+                pcpu = "0.0%"
+                pmem = "2.1 MB"
+                pthr = "1"
+                pvmo = "ZeroFS"
+                ppid = "5"
+            end
+            local ty_r: i32 = ry + _S(ctx, 4)
+            _draw_cstr_styled(ctx, c1x, ty_r, pname, STYLE_SANS_SMALL, rfg)
+            if ctx.act_tab == 0 then
+                _draw_cstr_styled(ctx, c2x, ty_r, pcpu, STYLE_MONO, rfg)
+                _draw_cstr_styled(ctx, c3x, ty_r, pthr, STYLE_MONO, sfg)
+            else
+                _draw_cstr_styled(ctx, c2x, ty_r, pmem, STYLE_MONO, rfg)
+                _draw_cstr_styled(ctx, c3x, ty_r, pvmo, STYLE_SANS_SMALL, sfg)
+            end
+            _draw_cstr_styled(ctx, c4x, ty_r, ppid, STYLE_MONO, sfg)
+            ri = ri + 1
+        end
+
+        // 3. Bottom Catalina Live CPU / Memory Telemetry Dock with Dark Load Graph!
+        local by0: i32 = cy + ch - bot_h
+        blit.fill_rect(&ctx.surf, cx, by0, cw, bot_h, dock_bg)
+        blit.fill_rect(&ctx.surf, cx, by0, cw, 1, line)
+
+        // Left stats column (all 3 rows aligned with color swatches!)
+        local lx: i32 = cx + _S(ctx, 12)
+        blit.fill_rect(&ctx.surf, lx, by0 + _S(ctx, 14), _S(ctx, 7), _S(ctx, 7), 0xFFEF4444)
+        _draw_cstr_styled(ctx, lx + _S(ctx, 12), by0 + _S(ctx, 10), "System: 1.6%", STYLE_SANS_SMALL, fg)
+        blit.fill_rect(&ctx.surf, lx, by0 + _S(ctx, 34), _S(ctx, 7), _S(ctx, 7), 0xFF22C55E)
+        _draw_cstr_styled(ctx, lx + _S(ctx, 12), by0 + _S(ctx, 30), "User:   3.3%", STYLE_SANS_SMALL, fg)
+        blit.fill_rect(&ctx.surf, lx, by0 + _S(ctx, 54), _S(ctx, 7), _S(ctx, 7), 0xFF9498A4)
+        _draw_cstr_styled(ctx, lx + _S(ctx, 12), by0 + _S(ctx, 50), "Idle:   95.1%", STYLE_SANS_SMALL, sec)
+
+        // Center dark Catalina CPU Load History Box
+        local gx: i32 = cx + _S(ctx, 134)
+        local gy: i32 = by0 + _S(ctx, 10)
+        local gw: i32 = cw - _S(ctx, 278)
+        local gh: i32 = bot_h - _S(ctx, 20)
+        if gw >= _S(ctx, 70) then
+            blit.fill_round_rect_aa(&ctx.surf, gx, gy, _pack_wh(gw, gh), 4, 0xFF0E1117)
+            blit.fill_rect(&ctx.surf, gx + 2, gy + (gh >> 1), gw - 4, 1, 0xFF1F2633)
+            local nb: i32 = 18
+            local bar_step: i32 = _udiv32((gw - 8) as u32, nb as u32) as i32
+            if bar_step < 3 then
+                bar_step = 3
+            end
+            local bi: i32 = 0
+            while bi < nb do
+                local bx: i32 = gx + 4 + (bi * bar_step)
+                if bx + bar_step - 1 > gx + gw - 3 then
+                    break
+                end
+                local phase: u32 = ((bi as u32) * 7 + ctx.uptime_sec * 3) & 15
+                local uh: i32 = _S(ctx, 8) + (((phase & 7) as i32) * _S_min1(ctx, 2))
+                local sh_b: i32 = _S(ctx, 5) + ((((phase >> 2) & 3) as i32) * _S_min1(ctx, 2))
+                if uh + sh_b > gh - 4 then
+                    uh = (gh - 4) >> 1
+                    sh_b = uh >> 1
+                end
+                blit.fill_rect(&ctx.surf, bx, gy + gh - 2 - uh, bar_step - 1, uh, 0xFF22C55E)
+                blit.fill_rect(&ctx.surf, bx, gy + gh - 2 - uh - sh_b, bar_step - 1, sh_b, 0xFFEF4444)
+                bi = bi + 1
+            end
+        end
+
+        // Right hardware summary column
+        local rx_s: i32 = cx + cw - _S(ctx, 134)
+        local nx: i32 = _draw_u32_styled(ctx, rx_s, by0 + _S(ctx, 10), ctx.scr_w as u32, STYLE_MONO, fg)
+        nx = _draw_cstr_styled(ctx, nx, by0 + _S(ctx, 10), "x", STYLE_MONO, sec)
+        _draw_u32_styled(ctx, nx, by0 + _S(ctx, 10), ctx.scr_h as u32, STYLE_MONO, fg)
+        local ix_s: i32 = _draw_u32_styled(ctx, rx_s, by0 + _S(ctx, 30), ctx.gvp_num_ids, STYLE_MONO, 0xFF0063E1)
+        _draw_cstr_styled(ctx, ix_s, by0 + _S(ctx, 30), " GVEC IDs", STYLE_SANS_SMALL, sec)
+        _draw_cstr_styled(ctx, rx_s, by0 + _S(ctx, 50), "4 CPUs  -  256 MB", STYLE_SANS_SMALL, sec)
+    end
+
+    // ---- Authentic macOS Catalina Analog + Digital Clock (12 Ticks + Orange #FF9500 Sweeping Second Hand!) ----
+    function _draw_clock_hand(ctx: *DeskCtx, p0: u64, dxy: u64, st_th: u32, col: u32)
+        local cx: i32 = (p0 >> 32) as u32 as i32
+        local cy: i32 = (p0 & 0xFFFFFFFF) as u32 as i32
+        local dx: i32 = (dxy >> 32) as u32 as i32
+        local dy: i32 = (dxy & 0xFFFFFFFF) as u32 as i32
+        local steps: i32 = (st_th & 0xFFFF) as i32
+        local thick: i32 = (st_th >> 16) as i32
+        local i: i32 = 0
+        while i <= steps do
+            local px: i32 = cx + _sdiv32(dx * i, steps)
+            local py: i32 = cy + _sdiv32(dy * i, steps)
+            blit.fill_rect(&ctx.surf, px - (thick >> 1), py - (thick >> 1), thick, thick, col)
+            i = i + 1
         end
     end
 
@@ -4620,139 +4762,311 @@ region text
         local cy: i32 = w.y + ctx.title_h
         local cw: i32 = w.w - 2
         local ch: i32 = w.h - ctx.title_h - 1
-        local bg: u32 = _resolve_color(ctx.theme, THEME_COL_WINDOW_BG)
-        local fg: u32 = _resolve_color(ctx.theme, THEME_COL_LABEL)
-        local acc: u32 = _resolve_color(ctx.theme, THEME_COL_ACCENT)
+        local bg: u32 = 0xFFF4F5F7
+        local face: u32 = 0xFFFFFFFF
+        local bezel: u32 = 0xFF282A30
+        local hand_col: u32 = 0xFF1D1F24
+        local tick_col: u32 = 0xFF3A3D46
+        local fg: u32 = 0xFF1D1F24
+        local sec: u32 = 0xFF6E727C
+        if ctx.theme == THEME_DARK then
+            bg = 0xFF1E2025
+            face = 0xFF282A32
+            bezel = 0xFF121419
+            hand_col = 0xFFF2F4F8
+            tick_col = 0xFFB0B5C2
+            fg = 0xFFF2F4F8
+            sec = 0xFF9498A4
+        end
 
         blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
         local mid_x: i32 = cx + (cw >> 1)
-        local mid_y: i32 = cy + (ch >> 1) - _S(ctx, 14)
-        local r_out: i32 = _S(ctx, 54)
-        local r_in: i32 = _S(ctx, 50)
-        blit.fill_disc_aa(&ctx.surf, mid_x, mid_y, r_out as u32, 0xFF2B2F3A)
-        blit.fill_disc_aa(&ctx.surf, mid_x, mid_y, r_in as u32, 0xFFF8FAFC)
-        // 12 / 3 / 6 / 9 ticks (scaled!)
-        local tk_o: i32 = _S(ctx, 45)
-        local tk_l: i32 = _S(ctx, 8)
-        local tk_w: i32 = _S_min1(ctx, 2)
-        blit.fill_rect(&ctx.surf, mid_x - (tk_w >> 1), mid_y - tk_o, tk_w, tk_l, 0xFF1E293B)
-        blit.fill_rect(&ctx.surf, mid_x - (tk_w >> 1), mid_y + tk_o - tk_l, tk_w, tk_l, 0xFF1E293B)
-        blit.fill_rect(&ctx.surf, mid_x - tk_o, mid_y - (tk_w >> 1), tk_l, tk_w, 0xFF1E293B)
-        blit.fill_rect(&ctx.surf, mid_x + tk_o - tk_l, mid_y - (tk_w >> 1), tk_l, tk_w, 0xFF1E293B)
-        // Hands (scaled!)
-        local h_len: i32 = _S(ctx, 28)
-        local s_len: i32 = _S(ctx, 38)
-        blit.fill_rect(&ctx.surf, mid_x - 1, mid_y - h_len, _S_min1(ctx, 3), h_len, 0xFF1E293B)
-        local q: u32 = _udiv32(ctx.uptime_sec, 15) & 3
-        if q == 0 then
-            blit.fill_rect(&ctx.surf, mid_x, mid_y - s_len, tk_w, s_len, 0xFFEF4444)
-        elseif q == 1 then
-            blit.fill_rect(&ctx.surf, mid_x, mid_y - 1, s_len, tk_w, 0xFFEF4444)
-        elseif q == 2 then
-            blit.fill_rect(&ctx.surf, mid_x, mid_y, tk_w, s_len, 0xFFEF4444)
-        else
-            blit.fill_rect(&ctx.surf, mid_x - s_len, mid_y - 1, s_len, tk_w, 0xFFEF4444)
-        end
-        blit.fill_disc_aa(&ctx.surf, mid_x, mid_y, (_S(ctx, 4) as u32), acc)
+        local mid_y: i32 = cy + _S(ctx, 74)
+        local r_out: i32 = _S(ctx, 60)
+        local r_in: i32 = _S(ctx, 56)
+        blit.fill_disc_aa(&ctx.surf, mid_x, mid_y, r_out as u32, bezel)
+        blit.fill_disc_aa(&ctx.surf, mid_x, mid_y, r_in as u32, face)
 
-        local lbl_y: i32 = cy + ch - _S(ctx, 30)
-        local nx: i32 = _draw_cstr_styled(ctx, mid_x - _S(ctx, 48), lbl_y, "Uptime ", STYLE_SANS_UI, fg)
-        nx = _draw_u32_styled(ctx, nx, lbl_y, ctx.uptime_sec, STYLE_MONO, acc)
-        _draw_cstr_styled(ctx, nx, lbl_y, "s", STYLE_SANS_UI, fg)
+        // 12 hour markers via integer 12-direction sin/cos (scale 100)
+        local sx12: [12]i32
+        local sy12: [12]i32
+        sx12[0] = 0
+        sy12[0] = -100
+        sx12[1] = 50
+        sy12[1] = -87
+        sx12[2] = 87
+        sy12[2] = -50
+        sx12[3] = 100
+        sy12[3] = 0
+        sx12[4] = 87
+        sy12[4] = 50
+        sx12[5] = 50
+        sy12[5] = 87
+        sx12[6] = 0
+        sy12[6] = 100
+        sx12[7] = -50
+        sy12[7] = 87
+        sx12[8] = -87
+        sy12[8] = 50
+        sx12[9] = -100
+        sy12[9] = 0
+        sx12[10] = -87
+        sy12[10] = -50
+        sx12[11] = -50
+        sy12[11] = -87
+
+        local r_t0: i32 = _S(ctx, 43)
+        local r_t1: i32 = _S(ctx, 51)
+        local ti: u32 = 0
+        while ti < 12 do
+            local inner_r: i32 = r_t0
+            local t_w: i32 = _S_min1(ctx, 2)
+            if (ti == 0) then
+                inner_r = _S(ctx, 40)
+                t_w = _S_min1(ctx, 3)
+            elseif (ti == 3) then
+                inner_r = _S(ctx, 40)
+                t_w = _S_min1(ctx, 3)
+            elseif (ti == 6) then
+                inner_r = _S(ctx, 40)
+                t_w = _S_min1(ctx, 3)
+            elseif (ti == 9) then
+                inner_r = _S(ctx, 40)
+                t_w = _S_min1(ctx, 3)
+            end
+            local x0: i32 = mid_x + _sdiv32(sx12[ti] * inner_r, 100)
+            local y0: i32 = mid_y + _sdiv32(sy12[ti] * inner_r, 100)
+            local x1: i32 = mid_x + _sdiv32(sx12[ti] * r_t1, 100)
+            local y1: i32 = mid_y + _sdiv32(sy12[ti] * r_t1, 100)
+            _draw_clock_hand(ctx, _pack_xy(x0, y0), _pack_xy(x1 - x0, y1 - y0), _pack_wh(8, t_w), tick_col)
+            ti = ti + 1
+        end
+
+        // Hands synchronized 1:1 with menu bar time (00:MM:SS)!
+        local tot_m: u32 = _udiv32(ctx.uptime_sec, 60)
+        local mins: u32 = tot_m - (_udiv32(tot_m, 60) * 60)
+        local secs: u32 = ctx.uptime_sec - (tot_m * 60)
+        local h_len: i32 = _S(ctx, 26)
+        local m_len: i32 = _S(ctx, 39)
+        local s_len: i32 = _S(ctx, 44)
+
+        // Hour hand at 12 (00:xx), minute hand tracks minutes, orange second hand tracks seconds!
+        local h_idx: u32 = _udiv32(tot_m, 60)
+        h_idx = h_idx - (_udiv32(h_idx, 12) * 12)
+        _draw_clock_hand(ctx, _pack_xy(mid_x, mid_y), _pack_xy(_sdiv32(sx12[h_idx] * h_len, 100), _sdiv32(sy12[h_idx] * h_len, 100)), _pack_wh(20, _S_min1(ctx, 4)), hand_col)
+        local m_idx: u32 = _udiv32(mins, 5)
+        if m_idx >= 12 then
+            m_idx = 0
+        end
+        _draw_clock_hand(ctx, _pack_xy(mid_x, mid_y), _pack_xy(_sdiv32(sx12[m_idx] * m_len, 100), _sdiv32(sy12[m_idx] * m_len, 100)), _pack_wh(28, _S_min1(ctx, 3)), hand_col)
+
+        // Classic macOS orange (#FF9500) sweeping second hand (interpolated smoothly between 12 sectors!)
+        local s_sec: u32 = _udiv32(secs, 5)
+        local s_rem: i32 = (secs - (s_sec * 5)) as i32
+        if s_sec >= 12 then
+            s_sec = 0
+        end
+        local s_nxt: u32 = s_sec + 1
+        if s_nxt >= 12 then
+            s_nxt = 0
+        end
+        local s_vx: i32 = ((sx12[s_sec] * (5 - s_rem)) + (sx12[s_nxt] * s_rem))
+        local s_vy: i32 = ((sy12[s_sec] * (5 - s_rem)) + (sy12[s_nxt] * s_rem))
+        _draw_clock_hand(ctx, _pack_xy(mid_x, mid_y), _pack_xy(_sdiv32(s_vx * s_len, 500), _sdiv32(s_vy * s_len, 500)), _pack_wh(32, _S_min1(ctx, 2)), 0xFFFF9500)
+        blit.fill_disc_aa(&ctx.surf, mid_x, mid_y, (_S(ctx, 4) as u32), 0xFFFF9500)
+
+        // Centered Digital Time + Uptime caption below dial
+        local m10: u32 = _udiv32(mins, 10)
+        local s10: u32 = _udiv32(secs, 10)
+        local dbuf: [9]u8
+        dbuf[0] = 48
+        dbuf[1] = 48
+        dbuf[2] = 58
+        dbuf[3] = (48 + m10) as u8
+        dbuf[4] = (48 + (mins - (m10 * 10))) as u8
+        dbuf[5] = 58
+        dbuf[6] = (48 + s10) as u8
+        dbuf[7] = (48 + (secs - (s10 * 10))) as u8
+        dbuf[8] = 0
+        local dw_px: i32 = _measure_str_styled(ctx, &dbuf[0], 8, STYLE_MONO)
+        _draw_str_styled(ctx, mid_x - (dw_px >> 1), cy + _S(ctx, 148), &dbuf[0], 8 | (STYLE_MONO << 16), fg)
+        local cap: *const u8 = "Local Time - Catalina"
+        local cw_c: i32 = _measure_cstr_styled(ctx, cap, STYLE_SANS_SMALL)
+        _draw_cstr_styled(ctx, mid_x - (cw_c >> 1), cy + _S(ctx, 172), cap, STYLE_SANS_SMALL, sec)
     end
 
-    // ---- Built-In Notes Window (Editorial IBM Plex Serif + Sans + Mono Typography Showcase) ----
+    // ---- Authentic macOS Catalina Notes.app (Unified Toolbar + Gold-Highlighted Notes List + Warm Editorial Canvas!) ----
     function _paint_notes_content(ctx: *DeskCtx, w: *DeskWin)
         local cx: i32 = w.x + 1
         local cy: i32 = w.y + ctx.title_h
         local cw: i32 = w.w - 2
         local ch: i32 = w.h - ctx.title_h - 1
-        local bg: u32 = _resolve_color(ctx.theme, THEME_COL_CARD_BG)
-        local fg: u32 = _resolve_color(ctx.theme, THEME_COL_LABEL)
-        local sec: u32 = _resolve_color(ctx.theme, THEME_COL_SECONDARY)
-        local acc: u32 = _resolve_color(ctx.theme, THEME_COL_ACCENT)
-        local line: u32 = _resolve_color(ctx.theme, THEME_COL_HAIRLINE)
+        local bg: u32 = 0xFFFFFEFA
+        local side_bg: u32 = 0xFFF3F3F5
+        local gold_bg: u32 = 0xFFFCE28B
+        local fg: u32 = 0xFF1D1F24
+        local sec: u32 = 0xFF727680
+        local line: u32 = 0xFFD8DAE0
+        if ctx.theme == THEME_DARK then
+            bg = 0xFF1E2025
+            side_bg = 0xFF26282E
+            gold_bg = 0xFF8C6B14
+            fg = 0xFFECEEF4
+            sec = 0xFF9498A4
+            line = 0xFF363840
+        end
 
-        blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
-        local px: i32 = cx + _S(ctx, 20)
-        local py: i32 = cy + _S(ctx, 16)
-        _draw_cstr_styled(ctx, px, py, "Groudon Typography", STYLE_SERIF, fg)
-        py = py + _S(ctx, 28)
-        blit.fill_rect(&ctx.surf, px, py, cw - _S(ctx, 40), 1, line)
-        py = py + _S(ctx, 12)
-        _draw_cstr_styled(ctx, px, py, "IBM Plex Serif for crisp editorial headings.", STYLE_SERIF, fg)
-        py = py + _S(ctx, 28)
-        _draw_cstr_styled(ctx, px, py, "IBM Plex Sans for clean UI chrome and controls.", STYLE_SANS_UI, fg)
-        py = py + _S(ctx, 24)
-        _draw_cstr_styled(ctx, px, py, "IBM Plex SemiBold for window titles and menus.", STYLE_SANS_BOLD, acc)
-        py = py + _S(ctx, 28)
-        _draw_cstr_styled(ctx, px, py, "IBM Plex Mono: 0xDEADBEEF -> 1920x1080 OK", STYLE_MONO, sec)
+        // 1. Catalina Notes Unified Toolbar
+        local tb_h: i32 = _S(ctx, 34)
+        _cat_toolbar_bg(ctx, cx, cy, cw, tb_h)
+        local by_t: i32 = cy + _S(ctx, 6)
+        local bh_t: i32 = _S(ctx, 22)
+        // Warm Catalina Notes compose pill
+        local nb_w: i32 = _S(ctx, 78)
+        blit.fill_round_rect_aa(&ctx.surf, cx + _S(ctx, 10), by_t, _pack_wh(nb_w, bh_t), (_S(ctx, 4) as u32), 0xFFE5A00D)
+        _draw_cstr_styled(ctx, cx + _S(ctx, 19), by_t + _S(ctx, 4), "New Note", STYLE_SANS_BOLD, 0xFFFFFFFF)
+        if cw >= _S(ctx, 320) then
+            local sw_p: i32 = _S(ctx, 128)
+            _cat_search_pill(ctx, cx + cw - sw_p - _S(ctx, 10), by_t, _pack_wh(sw_p, bh_t))
+        end
+
+        // 2. Left Notes List Sidebar (3 selectable notes with Catalina gold active card!)
+        local body_y: i32 = cy + tb_h
+        local body_h: i32 = ch - tb_h
+        local side_w: i32 = _S(ctx, 152)
+        if side_w > (cw >> 1) then
+            side_w = cw >> 1
+        end
+        blit.fill_rect(&ctx.surf, cx, body_y, cw, body_h, bg)
+        blit.fill_rect(&ctx.surf, cx, body_y, side_w, body_h, side_bg)
+        blit.fill_rect(&ctx.surf, cx + side_w, body_y, 1, body_h, line)
+
+        local nr_h: i32 = _S(ctx, 56)
+        local ni: u32 = 0
+        while ni < 3 do
+            local nry: i32 = body_y + _S(ctx, 6) + ((ni as i32) * (nr_h + _S(ctx, 4)))
+            if nry + nr_h <= body_y + body_h then
+                if ctx.notes_sel == ni then
+                    blit.fill_round_rect_aa(&ctx.surf, cx + _S(ctx, 6), nry, _pack_wh(side_w - _S(ctx, 12), nr_h), (_S(ctx, 5) as u32), gold_bg)
+                end
+                local nt: *const u8 = "Groudon Typography"
+                local ns: *const u8 = "IBM Plex Serif, Sans..."
+                if ni == 1 then
+                    nt = "Live Icon Ledger"
+                    ns = "Edit /icons.toml live"
+                elseif ni == 2 then
+                    nt = "Quick Shell Guide"
+                    ns = "ls, cat, cp, mv, rm..."
+                end
+                _draw_cstr_styled(ctx, cx + _S(ctx, 14), nry + _S(ctx, 8), nt, STYLE_SANS_BOLD, fg)
+                _draw_cstr_styled(ctx, cx + _S(ctx, 14), nry + _S(ctx, 28), ns, STYLE_SANS_SMALL, sec)
+                blit.fill_rect(&ctx.surf, cx + _S(ctx, 14), nry + nr_h + _S(ctx, 2), side_w - _S(ctx, 24), 1, line)
+            end
+            ni = ni + 1
+        end
+
+        // 3. Right Note Editor Canvas
+        local px: i32 = cx + side_w + _S(ctx, 20)
+        local py: i32 = body_y + _S(ctx, 10)
+        local dt_str: *const u8 = "Monday, December 7, 2026"
+        local dw_dt: i32 = _measure_cstr_styled(ctx, dt_str, STYLE_SANS_SMALL)
+        _draw_cstr_styled(ctx, cx + side_w + (((cw - side_w) - dw_dt) >> 1), py, dt_str, STYLE_SANS_SMALL, sec)
+        py = py + _S(ctx, 22)
+
+        if ctx.notes_sel == 0 then
+            _draw_cstr_styled(ctx, px, py, "Groudon Typography", STYLE_SERIF, fg)
+            py = py + _S(ctx, 28)
+            _draw_cstr_styled(ctx, px, py, "IBM Plex Serif for crisp editorial headings.", STYLE_SERIF, fg)
+            py = py + _S(ctx, 26)
+            _draw_cstr_styled(ctx, px, py, "IBM Plex Sans for authentic Catalina UI chrome.", STYLE_SANS_UI, fg)
+            py = py + _S(ctx, 24)
+            _draw_cstr_styled(ctx, px, py, "IBM Plex SemiBold for titles & active menus.", STYLE_SANS_BOLD, 0xFF0063E1)
+            py = py + _S(ctx, 26)
+            _draw_cstr_styled(ctx, px, py, "IBM Plex Mono: 1920x1080 Catalina OK", STYLE_MONO, sec)
+        elseif ctx.notes_sel == 1 then
+            _draw_cstr_styled(ctx, px, py, "Live Icon Ledger", STYLE_SERIF, fg)
+            py = py + _S(ctx, 28)
+            _draw_cstr_styled(ctx, px, py, "Icons map cleanly in /icons.toml.", STYLE_SANS_UI, fg)
+            py = py + _S(ctx, 24)
+            _draw_cstr_styled(ctx, px, py, "Open System Preferences or TextEdit", STYLE_SANS_UI, fg)
+            py = py + _S(ctx, 24)
+            _draw_cstr_styled(ctx, px, py, "Press Ctrl+S to update live, zero flash.", STYLE_SANS_BOLD, 0xFF0063E1)
+            py = py + _S(ctx, 26)
+            _draw_cstr_styled(ctx, px, py, "theme = \"whitesur\" | \"mcmojave\"", STYLE_MONO, sec)
+        else
+            _draw_cstr_styled(ctx, px, py, "Quick Shell Guide", STYLE_SERIF, fg)
+            py = py + _S(ctx, 28)
+            _draw_cstr_styled(ctx, px, py, "Both plain-English & GNU aliases work:", STYLE_SANS_UI, fg)
+            py = py + _S(ctx, 24)
+            _draw_cstr_styled(ctx, px, py, "ls -la, cat icons.toml, cp, mv, rm", STYLE_MONO, 0xFF0063E1)
+            py = py + _S(ctx, 24)
+            _draw_cstr_styled(ctx, px, py, "ps, uname, pwd, clear, open about", STYLE_MONO, fg)
+            py = py + _S(ctx, 24)
+            _draw_cstr_styled(ctx, px, py, "poweroff / shutdown / Groudon menu", STYLE_MONO, sec)
+        end
     end
 
-    // ---- Built-In Native Vector Icon Gallery (Browses all WhiteSur + McMojave Icon IDs live!) ----
+    // ---- Authentic macOS Catalina Icon Gallery (Segmented Pack Switcher + Clean Page Counter + Inspector Bar!) ----
     function _paint_icons_content(ctx: *DeskCtx, w: *DeskWin)
         local cx: i32 = w.x + 1
         local cy: i32 = w.y + ctx.title_h
         local cw: i32 = w.w - 2
         local ch: i32 = w.h - ctx.title_h - 1
-        local bg: u32 = _resolve_color(ctx.theme, THEME_COL_WINDOW_BG)
-        local card: u32 = _resolve_color(ctx.theme, THEME_COL_CARD_BG)
-        local ctl: u32 = _resolve_color(ctx.theme, THEME_COL_CONTROL_BG)
-        local fg: u32 = _resolve_color(ctx.theme, THEME_COL_LABEL)
-        local sec: u32 = _resolve_color(ctx.theme, THEME_COL_SECONDARY)
-        local acc: u32 = _resolve_color(ctx.theme, THEME_COL_ACCENT)
-        local line: u32 = _resolve_color(ctx.theme, THEME_COL_HAIRLINE)
-
-        blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
-
-        // Top toolbar: Theme Switcher + < Prev / Next > + catalog count
-        local tb_h: i32 = _S(ctx, 36)
-        blit.fill_rect(&ctx.surf, cx, cy, cw, tb_h, card)
-        blit.fill_rect(&ctx.surf, cx, cy + tb_h - 1, cw, 1, line)
-
-        local bx: i32 = cx + _S(ctx, 12)
-        local by: i32 = cy + _S(ctx, 6)
-        local bh: i32 = _S(ctx, 24)
-        local bw_t: i32 = _S(ctx, 92)
-        blit.fill_round_rect_aa(&ctx.surf, bx, by, _pack_wh(bw_t, bh), (_S(ctx, 6) as u32), acc)
-        if ctx.icon_theme == ICON_THEME_MCMOJAVE then
-            _draw_cstr_styled(ctx, bx + _S(ctx, 12), by + _S(ctx, 4), "McMojave", STYLE_SANS_BOLD, 0xFFFFFFFF)
-        else
-            _draw_cstr_styled(ctx, bx + _S(ctx, 12), by + _S(ctx, 4), "WhiteSur", STYLE_SANS_BOLD, 0xFFFFFFFF)
+        local bg: u32 = 0xFFFFFFFF
+        local sel_bg: u32 = 0xFFE6F0FF
+        local fg: u32 = 0xFF1E2024
+        local sec: u32 = 0xFF6B6F7A
+        if ctx.theme == THEME_DARK then
+            bg = 0xFF1E2025
+            sel_bg = 0xFF283A56
+            fg = 0xFFECEEF4
+            sec = 0xFF9498A4
         end
 
-        local bx_p: i32 = bx + bw_t + _S(ctx, 10)
-        local bw_n: i32 = _S(ctx, 56)
-        blit.fill_round_rect_aa(&ctx.surf, bx_p, by, _pack_wh(bw_n, bh), (_S(ctx, 6) as u32), ctl)
-        _draw_cstr_styled(ctx, bx_p + _S(ctx, 12), by + _S(ctx, 4), "Prev", STYLE_SANS_SMALL, fg)
+        // 1. Catalina Unified Toolbar: [WhiteSur | McMojave] Segmented + < / > Page Controls + Clean "Page X / Y"
+        local tb_h: i32 = _S(ctx, 34)
+        local sb_h: i32 = _S(ctx, 22)
+        _cat_toolbar_bg(ctx, cx, cy, cw, tb_h)
+        local by_t: i32 = cy + _S(ctx, 6)
+        local bh_t: i32 = _S(ctx, 22)
+        local seg_w: i32 = _S(ctx, 160)
+        _cat_seg2(ctx, _pack_xy(cx + _S(ctx, 10), by_t), _pack_wh(seg_w, bh_t), "WhiteSur", "McMojave", ctx.icon_theme)
+        local bx_p: i32 = cx + _S(ctx, 180)
+        local bw_n: i32 = _S(ctx, 48)
+        _cat_btn(ctx, bx_p, by_t, _pack_wh(bw_n, bh_t), "Prev", 0)
+        local bx_n: i32 = bx_p + bw_n + _S(ctx, 6)
+        _cat_btn(ctx, bx_n, by_t, _pack_wh(bw_n, bh_t), "Next", 0)
 
-        local bx_n: i32 = bx_p + bw_n + _S(ctx, 8)
-        blit.fill_round_rect_aa(&ctx.surf, bx_n, by, _pack_wh(bw_n, bh), (_S(ctx, 6) as u32), ctl)
-        _draw_cstr_styled(ctx, bx_n + _S(ctx, 12), by + _S(ctx, 4), "Next", STYLE_SANS_SMALL, fg)
+        local total_pages: u32 = _udiv32(ctx.gvp_num_ids + 14, 15)
+        if total_pages < 1 then
+            total_pages = 1
+        end
+        local tx: i32 = bx_n + bw_n + _S(ctx, 14)
+        tx = _draw_cstr_styled(ctx, tx, by_t + _S(ctx, 4), "Page ", STYLE_SANS_SMALL, sec)
+        tx = _draw_u32_styled(ctx, tx, by_t + _S(ctx, 4), ctx.gallery_page + 1, STYLE_MONO, fg)
+        tx = _draw_cstr_styled(ctx, tx, by_t + _S(ctx, 4), " of ", STYLE_SANS_SMALL, sec)
+        _draw_u32_styled(ctx, tx, by_t + _S(ctx, 4), total_pages, STYLE_MONO, 0xFF0063E1)
 
-        // Status: IDs start..end / total
+        // 2. Clean 5x3 Catalina Icon Grid with Selection Highlight
+        local body_y: i32 = cy + tb_h
+        local body_h: i32 = ch - tb_h - sb_h
+        blit.fill_rect(&ctx.surf, cx, body_y, cw, body_h, bg)
+
         local start_id: u32 = 1 + (ctx.gallery_page * 15)
         if start_id >= ctx.gvp_num_ids then
             start_id = 1
         end
-        local tx: i32 = bx_n + bw_n + _S(ctx, 14)
-        tx = _draw_cstr_styled(ctx, tx, by + _S(ctx, 4), "IDs ", STYLE_SANS_SMALL, sec)
-        tx = _draw_u32_styled(ctx, tx, by + _S(ctx, 4), start_id, STYLE_MONO, fg)
-        tx = _draw_cstr_styled(ctx, tx, by + _S(ctx, 4), " / ", STYLE_SANS_SMALL, sec)
-        _draw_u32_styled(ctx, tx, by + _S(ctx, 4), ctx.gvp_num_ids, STYLE_MONO, acc)
-
-        // 5x3 grid of live native GVEC vector icons!
         local cell_w: i32 = _udiv32((cw - _S(ctx, 20)) as u32, 5) as i32
-        local cell_h: i32 = _udiv32((ch - tb_h - _S(ctx, 12)) as u32, 3) as i32
+        local cell_h: i32 = _udiv32((body_h - _S(ctx, 10)) as u32, 3) as i32
         local ic_sz: i32 = ctx.dock_icon
-        if ic_sz > cell_h - _S(ctx, 22) then
-            ic_sz = cell_h - _S(ctx, 22)
+        if ic_sz > cell_h - _S(ctx, 24) then
+            ic_sz = cell_h - _S(ctx, 24)
         end
         if ic_sz < 24 then
             ic_sz = 24
         end
-        if ic_sz > 64 then
-            ic_sz = 64
+        if ic_sz > 58 then
+            ic_sz = 58
         end
 
         local idx: u32 = 0
@@ -4764,15 +5078,39 @@ region text
             local row: i32 = _udiv32(idx, 5) as i32
             local col: i32 = (idx as i32) - (row * 5)
             local gx: i32 = cx + _S(ctx, 10) + (col * cell_w)
-            local gy: i32 = cy + tb_h + _S(ctx, 6) + (row * cell_h)
+            local gy: i32 = body_y + _S(ctx, 5) + (row * cell_h)
+            local lfg: u32 = sec
+            if idx == ctx.icons_sel then
+                blit.fill_round_rect_aa(&ctx.surf, gx + _S(ctx, 4), gy + _S(ctx, 2), _pack_wh(cell_w - _S(ctx, 8), cell_h - _S(ctx, 4)), (_S(ctx, 6) as u32), sel_bg)
+                lfg = 0xFF0063E1
+            end
             local ix: i32 = gx + ((cell_w - ic_sz) >> 1)
-            local iy: i32 = gy + _S(ctx, 4)
+            local iy: i32 = gy + _S(ctx, 6)
             _blit_icon_id(ctx, ix, iy, iid, ic_sz)
             local nm: *const u8 = _gvp_icon_name(ctx, iid)
-            // Short label (#ID or first 10 chars of name)
-            _draw_str_styled(ctx, gx + _S(ctx, 6), iy + ic_sz + _S(ctx, 3), nm, 10 | (STYLE_SANS_SMALL << 16), sec)
+            _draw_str_styled(ctx, gx + _S(ctx, 8), iy + ic_sz + _S(ctx, 4), nm, 11 | (STYLE_SANS_SMALL << 16), lfg)
             idx = idx + 1
         end
+
+        // 3. Bottom Catalina Inspector Status Bar showing selected icon name & ID!
+        local sel_id: u32 = start_id + ctx.icons_sel
+        if sel_id >= ctx.gvp_num_ids then
+            sel_id = start_id
+        end
+        local sb_y: i32 = cy + ch - sb_h
+        local s_bg: u32 = 0xFFF1F2F4
+        local s_ln: u32 = 0xFFD4D6DC
+        if ctx.theme == THEME_DARK then
+            s_bg = 0xFF282A30
+            s_ln = 0xFF1A1B20
+        end
+        blit.fill_rect(&ctx.surf, cx, sb_y, cw, sb_h, s_bg)
+        blit.fill_rect(&ctx.surf, cx, sb_y, cw, 1, s_ln)
+        local sx_i: i32 = cx + _S(ctx, 12)
+        sx_i = _draw_cstr_styled(ctx, sx_i, sb_y + _S(ctx, 4), "Icon #", STYLE_SANS_SMALL, sec)
+        sx_i = _draw_u32_styled(ctx, sx_i, sb_y + _S(ctx, 4), sel_id, STYLE_MONO, 0xFF0063E1)
+        sx_i = _draw_cstr_styled(ctx, sx_i, sb_y + _S(ctx, 4), "  -  ", STYLE_SANS_SMALL, sec)
+        _draw_cstr_styled(ctx, sx_i, sb_y + _S(ctx, 4), _gvp_icon_name(ctx, sel_id), STYLE_MONO, fg)
     end
 
     // ---- Built-In System Preferences Window (Live Appearance, Theme & TOML Icon Ledger Editor!) ----
@@ -6733,10 +7071,10 @@ region text
                                     _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 520), _S(ctx, 340)), "Finder")
                                     return 1
                                 elseif di == 2 then
-                                    _open_or_focus_builtin(ctx, APP_INFO, _pack_xy(_S(ctx, 420), ctx.menubar_h + _S(ctx, 44)), _pack_xy(_S(ctx, 480), _S(ctx, 310)), "System Info")
+                                    _open_or_focus_builtin(ctx, APP_INFO, _pack_xy(_S(ctx, 420), ctx.menubar_h + _S(ctx, 44)), _pack_xy(_S(ctx, 500), _S(ctx, 316)), "Activity Monitor")
                                     return 1
                                 elseif di == 3 then
-                                    _open_or_focus_builtin(ctx, APP_CLOCK, _pack_xy(_S(ctx, 560), ctx.menubar_h + _S(ctx, 220)), _pack_xy(_S(ctx, 248), _S(ctx, 232)), "Clock")
+                                    _open_or_focus_builtin(ctx, APP_CLOCK, _pack_xy(_S(ctx, 560), ctx.menubar_h + _S(ctx, 220)), _pack_xy(_S(ctx, 228), _S(ctx, 232)), "Clock")
                                     return 1
                                 elseif di == 4 then
                                     _open_or_focus_builtin(ctx, APP_NOTES, _pack_xy(_S(ctx, 160), ctx.menubar_h + _S(ctx, 140)), _pack_xy(_S(ctx, 520), _S(ctx, 300)), "Notes")
@@ -6845,29 +7183,88 @@ region text
             return 1
         end
 
-        // Icon Gallery interactive toolbar (WhiteSur/McMojave toggle + Prev / Next page!)
-        if w.app_kind == APP_ICONS then
+        // Activity Monitor interactive toolbar (`CPU` | `Memory` segmented switcher)
+        if w.app_kind == APP_INFO then
+            local cx: i32 = w.x + 1
             local cy: i32 = w.y + ctx.title_h
-            local tb_h: i32 = _S(ctx, 36)
+            local tb_h: i32 = _S(ctx, 34)
             if py >= cy then
                 if py < cy + tb_h then
-                    local lx: i32 = px - (w.x + 1)
-                    local b0: i32 = _S(ctx, 12)
-                    local bw_t: i32 = _S(ctx, 92)
-                    local bp: i32 = b0 + bw_t + _S(ctx, 10)
-                    local bw_n: i32 = _S(ctx, 56)
-                    local bn: i32 = bp + bw_n + _S(ctx, 8)
-                    if lx >= b0 then
-                        if lx < b0 + bw_t then
-                            desk_toggle_icon_theme(ctx)
+                    local sx: i32 = cx + _S(ctx, 12)
+                    local sw_s: i32 = _S(ctx, 136)
+                    if px >= sx then
+                        if px < sx + (sw_s >> 1) then
+                            ctx.act_tab = 0
+                            _damage_win(ctx, w)
+                            return 1
+                        elseif px < sx + sw_s then
+                            ctx.act_tab = 1
+                            _damage_win(ctx, w)
                             return 1
                         end
                     end
+                end
+            end
+        end
+
+        // Catalina Notes interactive sidebar (click any of the 3 notes!)
+        if w.app_kind == APP_NOTES then
+            local cx: i32 = w.x + 1
+            local cy: i32 = w.y + ctx.title_h
+            local cw: i32 = w.w - 2
+            local tb_h: i32 = _S(ctx, 34)
+            local side_w: i32 = _S(ctx, 152)
+            if side_w > (cw >> 1) then
+                side_w = cw >> 1
+            end
+            if py >= cy + tb_h then
+                if px < cx + side_w then
+                    local ni: i32 = _udiv32((py - (cy + tb_h + _S(ctx, 6))) as u32, _S(ctx, 60) as u32) as i32
+                    if ni >= 0 then
+                        if ni < 3 then
+                            ctx.notes_sel = ni as u32
+                            _damage_win(ctx, w)
+                            return 1
+                        end
+                    end
+                end
+            end
+        end
+
+        // Catalina Icon Gallery interactive toolbar ([WhiteSur | McMojave] + Prev / Next + click icon to inspect!)
+        if w.app_kind == APP_ICONS then
+            local cx: i32 = w.x + 1
+            local cy: i32 = w.y + ctx.title_h
+            local cw: i32 = w.w - 2
+            local ch: i32 = w.h - ctx.title_h - 1
+            local tb_h: i32 = _S(ctx, 34)
+            local sb_h: i32 = _S(ctx, 22)
+            if py >= cy then
+                if py < cy + tb_h then
+                    local lx: i32 = px - cx
+                    local seg_w: i32 = _S(ctx, 160)
+                    if lx >= _S(ctx, 10) then
+                        if lx < _S(ctx, 10) + (seg_w >> 1) then
+                            if ctx.icon_theme ~= ICON_THEME_WHITESUR then
+                                desk_toggle_icon_theme(ctx)
+                            end
+                            return 1
+                        elseif lx < _S(ctx, 10) + seg_w then
+                            if ctx.icon_theme ~= ICON_THEME_MCMOJAVE then
+                                desk_toggle_icon_theme(ctx)
+                            end
+                            return 1
+                        end
+                    end
+                    local bp: i32 = _S(ctx, 180)
+                    local bw_n: i32 = _S(ctx, 48)
+                    local bn: i32 = bp + bw_n + _S(ctx, 6)
                     if lx >= bp then
                         if lx < bp + bw_n then
                             if ctx.gallery_page > 0 then
                                 ctx.gallery_page = ctx.gallery_page - 1
-                                desk_add_damage(ctx, w.x + 1, cy, w.w - 2, w.h - ctx.title_h - 1)
+                                ctx.icons_sel = 0
+                                _damage_win(ctx, w)
                             end
                             return 1
                         end
@@ -6876,9 +7273,31 @@ region text
                         if lx < bn + bw_n then
                             if 1 + ((ctx.gallery_page + 1) * 15) < ctx.gvp_num_ids then
                                 ctx.gallery_page = ctx.gallery_page + 1
-                                desk_add_damage(ctx, w.x + 1, cy, w.w - 2, w.h - ctx.title_h - 1)
+                                ctx.icons_sel = 0
+                                _damage_win(ctx, w)
                             end
                             return 1
+                        end
+                    end
+                end
+            elseif py < cy + ch - sb_h then
+                local body_h: i32 = ch - tb_h - sb_h
+                local cell_w: i32 = _udiv32((cw - _S(ctx, 20)) as u32, 5) as i32
+                local cell_h: i32 = _udiv32((body_h - _S(ctx, 10)) as u32, 3) as i32
+                if cell_w > 0 then
+                    if cell_h > 0 then
+                        local gc: i32 = _udiv32((px - (cx + _S(ctx, 10))) as u32, cell_w as u32) as i32
+                        local gr: i32 = _udiv32((py - (cy + tb_h + _S(ctx, 5))) as u32, cell_h as u32) as i32
+                        if gc >= 0 then
+                            if gc < 5 then
+                                if gr >= 0 then
+                                    if gr < 3 then
+                                        ctx.icons_sel = ((gr * 5) + gc) as u32
+                                        _damage_win(ctx, w)
+                                        return 1
+                                    end
+                                end
+                            end
                         end
                     end
                 end
