@@ -478,13 +478,11 @@ end
                 end
             end
 
-            // Synchronous kernel exception: extract fault PC & fault address
+            // Synchronous kernel exception: extract fault PC
             if_arch x86
                 mov @pc, qword [@tf + tt.TrapFrameX64.rip]
-                mov @r0, qword [@tf + tt.TrapFrameX64.cr2]
             elseif_arch aarch64
                 ldr @pc, [@tf, tt.TrapFrameArm64.elr_el1]
-                ldr @r0, [@tf, tt.TrapFrameArm64.far_el1]
             end
 
             // Binary-search static sorted ExFixupTable[0..fixup_tbl_cnt)
@@ -508,8 +506,13 @@ end
                     t1 = mem64[t0 + tt.ExFixupEntry.fixup_pc]
                     addr @lo, last_fault_pc
                     mem64[lo] = pc
+                    if_arch x86
+                        mov @hi, qword [@tf + tt.TrapFrameX64.cr2]
+                    elseif_arch aarch64
+                        ldr @hi, [@tf, tt.TrapFrameArm64.far_el1]
+                    end
                     addr @lo, last_fault_addr
-                    mem64[lo] = r0
+                    mem64[lo] = hi
                     addr @lo, fixup_hit_count
                     hi = mem64[lo]
                     hi += 1
