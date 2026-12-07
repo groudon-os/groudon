@@ -15,6 +15,8 @@ import subprocess
 import sys
 import time
 
+from host_env import qemu_cmd, temp_dir
+
 
 def read_until(fd: int, needle: str, buf: str, timeout: float = 8.0) -> tuple[bool, str]:
     deadline = time.monotonic() + timeout
@@ -49,8 +51,7 @@ def read_since(fd: int, start_pos: int, needle: str, buf: str, timeout: float = 
 
 
 def spawn_qemu(disk_path: str) -> subprocess.Popen:
-    cmd = [
-        "qemu-system-x86_64",
+    cmd = qemu_cmd("x86_64") + [
         "-M", "q35",
         "-cpu", "qemu64,+smep,+smap,+nx",
         "-smp", "4",
@@ -79,10 +80,15 @@ def sha256_file(path: str) -> str:
 
 
 def main() -> int:
+    with temp_dir(prefix="groudon_gfs_") as td:
+        return run_suite(pathlib.Path(td))
+
+
+def run_suite(tmp: pathlib.Path) -> int:
     t0 = time.monotonic()
-    blank_img = "/tmp/opencode/gfs_blank_e2e.img"
-    gfs_img = "/tmp/opencode/gfs_persist_e2e.img"
-    seed_txt = "/tmp/opencode/gfs_seed.txt"
+    blank_img = str(tmp / "gfs_blank_e2e.img")
+    gfs_img = str(tmp / "gfs_persist_e2e.img")
+    seed_txt = str(tmp / "gfs_seed.txt")
     pathlib.Path(seed_txt).write_text("seeded_from_host_mkgfs")
 
     # ---- Phase 1: Blank disk MUST NOT be auto-formatted & initrd init.lua fallback runs ----
@@ -123,7 +129,7 @@ def main() -> int:
 
     # ---- Phase 2: Format GFS v1 disk offline via tools/mkgfs.py, Boot 1 writes persistent files ----
     subprocess.run(
-        ["python3", "tools/mkgfs.py", "-o", gfs_img, "--seed", f"seed.txt={seed_txt}"],
+        [sys.executable, "tools/mkgfs.py", "-o", gfs_img, "--seed", f"seed.txt={seed_txt}"],
         check=True,
     )
 

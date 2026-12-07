@@ -121,6 +121,42 @@ emit gl.text
 emit bpt.text
 
 align 16
+contract pvh_scan_rsdp_range
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, flags
+    stack_max 0
+    stack_net 0
+end
+pvh_scan_rsdp_range:
+    do
+        let cur @ abi.arg0, endp @ abi.arg1, sig @ abi.arg2
+        let val @ abi.arg3, sum @ abi.arg4, idx @ abi.arg5
+        let res @ abi.ret0, b @ abi.t0
+        movi @sig, 0x2052545020445352
+        while cur <u endp do
+            val = mem64[cur]
+            if val == sig then
+                sum = 0
+                idx = 0
+                while idx <u 20 do
+                    b = mem8[cur + idx]
+                    sum += b
+                    idx += 1
+                end
+                sum &= 0xff
+                if sum == 0 then
+                    res := cur
+                    ret
+                end
+            end
+            cur += 16
+        end
+        res = 0
+        ret
+    end
+
+align 16
 pvh_main64:
     do
         let in_hvm @ abi.arg0
@@ -294,8 +330,29 @@ pvh_main64:
             addr.near @a3, boot_mmap
             a4 := cnt
             invoke bpt.boot_finalize_info
-            t0 = 0
             a1 = mem64[hvm + 32]
+            if a1 == 0 then
+                // Fallback when QEMU pvh.bin misses RSDP (e.g. SeaBIOS 1.17 places RSDP past 0xE0800)
+                movi @a0, 0x000e0000
+                movi @a1, 0x00100000
+                invoke pvh_scan_rsdp_range
+                if r0 == 0 then
+                    a0 = 0x40e
+                    a0 = mem16[a0]
+                    a0 <<= 4
+                    if a0 >=u 0x400 then
+                        a1 = a0
+                        a1 += 1024
+                        movi @t0, 0x000a0000
+                        if a1 <=u t0 then
+                            invoke pvh_scan_rsdp_range
+                        end
+                    end
+                end
+                a1 := r0
+                addr.near @a0, boot_info
+            end
+            t0 = 0
             if a1 ~= 0 then
                 t0 = bi.BOOT_FLAG_ACPI
             end

@@ -11,6 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from host_env import find_kyogre
+
 ROOT = Path(__file__).resolve().parents[2]
 G1_LIMIT_BYTES = 12288
 TRAPFRAME_SIZES = {"sysv_x64": 192, "aapcs64": 304}
@@ -35,13 +37,14 @@ def fail(msg: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--kyogre", required=True)
+    ap.add_argument("--kyogre", default=None)
     ap.add_argument("--spine", default="src/spine.asm")
     args = ap.parse_args()
+    kyogre = args.kyogre or str(find_kyogre())
 
     proc = subprocess.run(
         [
-            args.kyogre, "check", "--emit", "gex", "--prune", "--no-simd", "-I", "build",
+            kyogre, "check", "--emit", "gex", "--prune", "--no-simd", "-I", "build",
             "--target", "sysv_x64,aapcs64", "--contracts", args.spine,
         ],
         cwd=ROOT,

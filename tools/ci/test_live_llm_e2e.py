@@ -17,6 +17,8 @@ import sys
 import threading
 import time
 
+from host_env import qemu_cmd
+
 
 SNTP_EPOCH_DELTA = 2208988800
 TEST_UNIX_EPOCH = 1765000000
@@ -226,8 +228,7 @@ def main() -> int:
     sse_srv.start()
     sntp_srv.start()
 
-    cmd = [
-        "qemu-system-x86_64",
+    cmd = qemu_cmd("x86_64") + [
         "-M", "q35",
         "-cpu", "qemu64,+smep,+smap,+nx",
         "-smp", "4",

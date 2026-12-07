@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 
+from host_env import qemu_cmd
+
 
 def read_until(fd: int, needle: str, buf: str, timeout: float = 8.0) -> tuple[bool, str]:
     deadline = time.monotonic() + timeout
@@ -47,8 +49,7 @@ def read_since(fd: int, start_pos: int, needle: str, buf: str, timeout: float = 
 
 def main() -> int:
     t0 = time.monotonic()
-    cmd = [
-        "qemu-system-x86_64",
+    cmd = qemu_cmd("x86_64") + [
         "-M", "q35",
         "-cpu", "qemu64,+smep,+smap,+nx",
         "-smp", "4",

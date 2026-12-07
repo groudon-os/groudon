@@ -24,6 +24,8 @@ import sys
 import tempfile
 import time
 
+from host_env import find_ovmf, qemu_cmd, temp_dir
+
 
 def read_until(fd: int, needle: str, buf: str, timeout: float = 15.0) -> tuple[bool, str]:
     deadline = time.monotonic() + timeout
@@ -193,14 +195,14 @@ def run_case(label: str, cmd: list[str], qmp_sock: str, out_ppm: str) -> str:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode", prefix="groudon_fb_") as td:
+    with temp_dir(prefix="groudon_fb_") as td:
         tmp = pathlib.Path(td)
 
         # 1. Direct PVH + Modern VirtIO-GPU 2D
         qmp1 = str(tmp / "qmp_gpu.sock")
         ppm1 = str(tmp / "screen_gpu.ppm")
-        cmd_gpu = [
-            "qemu-system-x86_64", "-M", "q35", "-cpu", "qemu64,+smep,+smap,+nx",
+        cmd_gpu = qemu_cmd("x86_64") + [
+            "-M", "q35", "-cpu", "qemu64,+smep,+smap,+nx",
             "-smp", "4", "-m", "256M",
             "-vga", "none",
             "-kernel", "build/groudon-pvh.elf",
@@ -213,10 +215,9 @@ def main() -> int:
         res_gpu = run_case("VirtIO-GPU-2D", cmd_gpu, qmp1, ppm1)
 
         # 2. OVMF UEFI GOP Linear WC Framebuffer
-        ovmf_code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
-        ovmf_vars_src = "/usr/share/OVMF/OVMF_VARS_4M.fd"
+        ovmf_code, ovmf_vars_src = find_ovmf()
         res_gop = "UEFI-GOP: skipped (OVMF not installed)"
-        if os.path.exists(ovmf_code) and os.path.exists(ovmf_vars_src):
+        if ovmf_code and ovmf_vars_src:
             esp = tmp / "esp"
             (esp / "EFI" / "BOOT").mkdir(parents=True)
             shutil.copy("build/BOOTX64.EFI", esp / "EFI" / "BOOT" / "BOOTX64.EFI")
@@ -226,8 +227,8 @@ def main() -> int:
             shutil.copy(ovmf_vars_src, vars_copy)
             qmp2 = str(tmp / "qmp_gop.sock")
             ppm2 = str(tmp / "screen_gop.ppm")
-            cmd_gop = [
-                "qemu-system-x86_64", "-M", "q35", "-cpu", "qemu64,+smep,+smap,+nx",
+            cmd_gop = qemu_cmd("x86_64") + [
+                "-M", "q35", "-cpu", "qemu64,+smep,+smap,+nx",
                 "-smp", "4", "-m", "256M",
                 "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
                 "-drive", f"if=pflash,format=raw,file={vars_copy}",

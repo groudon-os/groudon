@@ -26,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import mkgfs  # noqa: E402
+from host_env import qemu_cmd, temp_dir
 
 
 class QemuSession:
@@ -34,8 +35,7 @@ class QemuSession:
         self.timeout = timeout
         self.buf = bytearray()
         self.proc = subprocess.Popen(
-            [
-                "qemu-system-x86_64",
+            qemu_cmd("x86_64") + [
                 "-M", "q35",
                 "-cpu", "qemu64,+smep,+smap,+nx",
                 "-smp", "4",
@@ -94,6 +94,11 @@ class QemuSession:
 
 
 def main() -> int:
+    with temp_dir(prefix="groudon_gfs_exec_") as td:
+        return run_suite(Path(td))
+
+
+def run_suite(tmp: Path) -> int:
     t_start = time.monotonic()
     hello_x64 = (ROOT / "build/x64/hello.gex").read_bytes()
     hello_arm64 = (ROOT / "build/arm64/hello.gex").read_bytes()
@@ -110,8 +115,7 @@ def main() -> int:
     badcrc = bytearray(hello_x64)
     badcrc[128] ^= 0x55
 
-    disk = Path("/tmp/opencode/test_gfs_exec_e2e.img")
-    disk.parent.mkdir(parents=True, exist_ok=True)
+    disk = tmp / "test_gfs_exec_e2e.img"
     img = mkgfs.build_gfs_image(
         1024,
         [

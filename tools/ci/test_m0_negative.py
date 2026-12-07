@@ -11,6 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from host_env import find_kyogre, qemu_cmd
+
 ROOT = Path(__file__).resolve().parents[2]
 
 CASES = [
@@ -29,17 +31,19 @@ def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--kyogre", required=True)
+    ap.add_argument("--kyogre", default=None)
     ap.add_argument("--build-dir", type=Path, default=Path("build"))
     args = ap.parse_args()
+    kyogre = args.kyogre or str(find_kyogre())
 
-    has_qemu_arm64 = shutil.which("qemu-system-aarch64") is not None
+    arm_cmd = qemu_cmd("aarch64")
+    has_qemu_arm64 = shutil.which(arm_cmd[0]) is not None
 
     for fid, name, code_hex in CASES:
         # 1. Build & run x86_64 PVH fault-injected image
         out_x64 = args.build_dir / f"groudon-pvh-neg{fid}.elf"
         b = run_cmd([
-            args.kyogre, "build", "--target", "sysv_x64", "--emit", "bin",
+            kyogre, "build", "--target", "sysv_x64", "--emit", "bin",
             "-I", str(args.build_dir), f"-D", f"BOOT_INJECT_FAULT={fid}",
             "-o", str(out_x64), "boot/direct/x86_64_pvh.asm",
         ])
@@ -63,7 +67,7 @@ def main() -> int:
         # 2. Build (and run if qemu-system-aarch64 installed) aarch64 Image fault-injected variant
         out_a64 = args.build_dir / f"Image-neg{fid}"
         b2 = run_cmd([
-            args.kyogre, "build", "--target", "aapcs64", "--emit", "bin",
+            kyogre, "build", "--target", "aapcs64", "--emit", "bin",
             "-I", str(args.build_dir), f"-D", f"BOOT_INJECT_FAULT={fid}",
             "-o", str(out_a64), "boot/direct/aarch64_fdt.asm",
         ])

@@ -29,8 +29,10 @@ import threading
 import time
 from pathlib import Path
 
+from host_env import find_kyogre, temp_dir
+
 ROOT = Path(__file__).resolve().parents[2]
-KYOGRE = Path(os.environ.get("KYOGRE", str(Path.home() / "projects/kyogre/kyogre")))
+KYOGRE = find_kyogre()
 
 SSE_HTTP_RESPONSE = (
     b"HTTP/1.1 200 OK\r\n"
@@ -471,7 +473,7 @@ def run_client(
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="groudon_tls_host_", dir="/tmp/opencode" if Path("/tmp/opencode").is_dir() else None) as td:
+    with temp_dir(prefix="groudon_tls_host_") as td:
         tmp = Path(td)
         check_static_and_dual_arch_gex(tmp)
         pki = generate_test_pki(tmp / "pki")

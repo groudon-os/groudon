@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 
+from host_env import find_ovmf, qemu_cmd, temp_dir
 from test_screen_e2e import read_since, read_until, verify_screen
 
 
@@ -118,11 +119,10 @@ class QmpClient:
 
 def run_virtio_kbd_matrix() -> str:
     t0 = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="groudon_vkbd_", dir="/tmp/opencode") as td:
+    with temp_dir(prefix="groudon_vkbd_") as td:
         qmp_sock = os.path.join(td, "qmp.sock")
         ppm_path = os.path.join(td, "virtio_kbd.ppm")
-        cmd = [
-            "qemu-system-x86_64",
+        cmd = qemu_cmd("x86_64") + [
             "-M", "q35,i8042=off",
             "-cpu", "qemu64,+smep,+smap,+nx",
             "-smp", "4",
@@ -235,12 +235,11 @@ def run_virtio_kbd_matrix() -> str:
 
 def run_ps2_uefi_matrix() -> str:
     t0 = time.monotonic()
-    ovmf_code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
-    ovmf_vars = "/usr/share/OVMF/OVMF_VARS_4M.fd"
-    if not (os.path.exists(ovmf_code) and os.path.exists(ovmf_vars)):
+    ovmf_code, ovmf_vars = find_ovmf()
+    if not (ovmf_code and ovmf_vars):
         return "UEFI-GOP+PS/2: skipped (OVMF not found)"
 
-    with tempfile.TemporaryDirectory(prefix="groudon_ps2_", dir="/tmp/opencode") as td:
+    with temp_dir(prefix="groudon_ps2_") as td:
         esp = pathlib.Path(td) / "esp"
         (esp / "EFI" / "BOOT").mkdir(parents=True)
         shutil.copy2("build/BOOTX64.EFI", esp / "EFI" / "BOOT" / "BOOTX64.EFI")
@@ -251,8 +250,7 @@ def run_ps2_uefi_matrix() -> str:
         qmp_sock = os.path.join(td, "qmp.sock")
         ppm_path = os.path.join(td, "ps2_gop.ppm")
 
-        cmd = [
-            "qemu-system-x86_64",
+        cmd = qemu_cmd("x86_64") + [
             "-M", "q35",
             "-cpu", "qemu64,+smep,+smap,+nx",
             "-smp", "4",
@@ -315,8 +313,7 @@ def run_ps2_uefi_matrix() -> str:
 
 def run_no_i8042_headless() -> str:
     t0 = time.monotonic()
-    cmd = [
-        "qemu-system-x86_64",
+    cmd = qemu_cmd("x86_64") + [
         "-M", "q35,i8042=off",
         "-cpu", "qemu64,+smep,+smap,+nx",
         "-smp", "4",

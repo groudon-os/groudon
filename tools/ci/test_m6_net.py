@@ -10,6 +10,8 @@ import sys
 import time
 from pathlib import Path
 
+from host_env import qemu_cmd
+
 
 def pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -30,11 +32,16 @@ def wait_port_open(port: int, timeout: float = 5.0) -> bool:
 
 
 def wait_listener_in_proc_net_tcp(port: int, timeout: float = 5.0) -> bool:
+    proc_tcp = Path("/proc/net/tcp")
+    if not proc_tcp.is_file():
+        # Non-Linux hosts (e.g. macOS) lack /proc/net/tcp; give Guest A a moment to bind.
+        time.sleep(0.5)
+        return True
     hex_port = f":{port:04X}"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            txt = Path("/proc/net/tcp").read_text()
+            txt = proc_tcp.read_text()
             for line in txt.splitlines()[1:]:
                 cols = line.split()
                 if len(cols) >= 4 and cols[1].endswith(hex_port) and cols[3] == "0A":
@@ -47,8 +54,7 @@ def wait_listener_in_proc_net_tcp(port: int, timeout: float = 5.0) -> bool:
 
 def main() -> int:
     port = pick_free_port()
-    base = [
-        "qemu-system-x86_64",
+    base = qemu_cmd("x86_64") + [
         "-M", "q35",
         "-cpu", "qemu64,+smep,+smap,+nx",
         "-smp", "2",

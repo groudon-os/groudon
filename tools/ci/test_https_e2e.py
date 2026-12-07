@@ -28,6 +28,8 @@ import tempfile
 import threading
 import time
 
+from host_env import find_kyogre, qemu_cmd, temp_dir
+
 
 def read_until(fd: int, needle: str, buf: str, timeout: float = 10.0) -> tuple[bool, str]:
     deadline = time.monotonic() + timeout
@@ -188,14 +190,15 @@ class MockHttpsSseServer:
 
 def main() -> int:
     t0 = time.monotonic()
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode", prefix="groudon_https_") as td:
+    kyogre = str(find_kyogre())
+    with temp_dir(prefix="groudon_https_") as td:
         tmp = pathlib.Path(td)
         ca_crt, srv_crt, srv_key = generate_test_pki(tmp)
 
         # Build temp test root CA module + temp agent_tls_e2e.gex + temp initrd (prod binaries untouched!)
         test_roots_asm = tmp / "tls_roots_test.asm"
         subprocess.run(
-            ["python3", "tools/mkroots.py", "--pem", str(ca_crt), "-o", str(test_roots_asm)],
+            [sys.executable, "tools/mkroots.py", "--pem", str(ca_crt), "-o", str(test_roots_asm)],
             check=True,
         )
         agent_src = pathlib.Path("user/agent/agent.asm").read_text()
@@ -205,14 +208,14 @@ def main() -> int:
         )
         agent_gex = tmp / "agent_tls_e2e.gex"
         subprocess.run([
-            "/home/skylearj/projects/kyogre/kyogre", "build", "--emit", "gex", "--target", "sysv_x64", "--prune",
+            kyogre, "build", "--emit", "gex", "--target", "sysv_x64", "--prune",
             "-o", str(agent_gex), str(agent_test_src),
         ], check=True)
-        subprocess.run(["python3", "tools/ci/check_gex_wx.py", "--arch", "x86_64", "--kind", "user", str(agent_gex)], check=True)
+        subprocess.run([sys.executable, "tools/ci/check_gex_wx.py", "--arch", "x86_64", "--kind", "user", str(agent_gex)], check=True)
 
         test_initrd = tmp / "initrd_https_e2e.img"
         subprocess.run([
-            "python3", "tools/mkinitrd.py", "-o", str(test_initrd),
+            sys.executable, "tools/mkinitrd.py", "-o", str(test_initrd),
             "supervisor.gex=build/x64/supervisor.gex",
             "m4_check.gex=build/x64/m4_check.gex",
             "network.gex=build/x64/network.gex",
@@ -226,8 +229,8 @@ def main() -> int:
         srv.start()
         try:
             # ---- Boot 1: WITH VirtIO-RNG + VirtIO-Net -> Direct TLS 1.3 HTTPS + wrong SNI + bare IP fail-closed ----
-            cmd = [
-                "qemu-system-x86_64", "-M", "q35", "-cpu", "qemu64,+smep,+smap,+nx",
+            cmd = qemu_cmd("x86_64") + [
+                "-M", "q35", "-cpu", "qemu64,+smep,+smap,+nx",
                 "-smp", "4", "-m", "256M",
                 "-kernel", "build/groudon-pvh.elf",
                 "-initrd", str(test_initrd),
@@ -313,8 +316,8 @@ def main() -> int:
                     p.wait(timeout=3.0)
 
             # ---- Boot 2: WITHOUT VirtIO-RNG -> MUST fail closed ("TLS requires hardware entropy") ----
-            cmd_norng = [
-                "qemu-system-x86_64", "-M", "q35", "-cpu", "qemu64,+smep,+smap,+nx",
+            cmd_norng = qemu_cmd("x86_64") + [
+                "-M", "q35", "-cpu", "qemu64,+smep,+smap,+nx",
                 "-smp", "4", "-m", "256M",
                 "-kernel", "build/groudon-pvh.elf",
                 "-initrd", str(test_initrd),

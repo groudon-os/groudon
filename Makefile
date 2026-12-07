@@ -1,9 +1,20 @@
 # Groudon bare-metal kernel build & verification Makefile
 # Zero external linker or bootloader dependencies — 100% Kyogre (--emit gex / --emit bin)
 
-KYOGRE      ?= $(HOME)/projects/kyogre/kyogre
-HYDRO       ?= $(HOME)/projects/kyogre/hydro
+# Auto-discover toolchain & firmware across Linux distros and macOS; all remain overridable.
+_KYOGRE_DEFAULT := $(firstword $(abspath $(wildcard \
+	../kyogre/kyogre \
+	$(HOME)/projects/kyogre/kyogre \
+	$(HOME)/Projects/kyogre/kyogre)) $(shell command -v kyogre 2>/dev/null) $(abspath ../kyogre/kyogre))
+_HYDRO_DEFAULT  := $(firstword $(abspath $(wildcard \
+	../kyogre/hydro \
+	$(HOME)/projects/kyogre/hydro \
+	$(HOME)/Projects/kyogre/hydro)) $(shell command -v hydro 2>/dev/null) $(abspath ../kyogre/hydro))
+
+KYOGRE      ?= $(_KYOGRE_DEFAULT)
+HYDRO       ?= $(_HYDRO_DEFAULT)
 PYTHON      ?= python3
+LD          ?= ld
 QEMU_X64    ?= qemu-system-x86_64
 QEMU_ARM64  ?= qemu-system-aarch64
 BUILD_DIR   ?= build
@@ -42,14 +53,59 @@ ABOUT_ARM64      := $(BUILD_DIR)/arm64/about.gex
 INITRD_X64       := $(BUILD_DIR)/initrd-x64.img
 INITRD_ARM64     := $(BUILD_DIR)/initrd-arm64.img
 DISK_IMG_X64     := $(BUILD_DIR)/groudon_disk.img
-OVMF_CODE        ?= /usr/share/OVMF/OVMF_CODE_4M.fd
-OVMF_VARS        ?= /usr/share/OVMF/OVMF_VARS_4M.fd
-AAVMF_CODE       ?= /usr/share/AAVMF/AAVMF_CODE.fd
-AAVMF_VARS       ?= /usr/share/AAVMF/AAVMF_VARS.fd
+_OVMF_CODE_DEFAULT := $(firstword $(wildcard \
+	/usr/share/OVMF/OVMF_CODE_4M.fd \
+	/usr/share/edk2/x64/OVMF_CODE.4m.fd \
+	/usr/share/OVMF/x64/OVMF_CODE.4m.fd \
+	/usr/share/OVMF/OVMF_CODE.fd \
+	/usr/share/edk2/ovmf/OVMF_CODE.fd \
+	/usr/share/qemu/edk2-x86_64-code.fd \
+	/opt/homebrew/share/qemu/edk2-x86_64-code.fd \
+	/usr/local/share/qemu/edk2-x86_64-code.fd) /usr/share/OVMF/OVMF_CODE_4M.fd)
+_OVMF_VARS_DEFAULT := $(firstword $(wildcard \
+	/usr/share/OVMF/OVMF_VARS_4M.fd \
+	/usr/share/edk2/x64/OVMF_VARS.4m.fd \
+	/usr/share/OVMF/x64/OVMF_VARS.4m.fd \
+	/usr/share/OVMF/OVMF_VARS.fd \
+	/usr/share/edk2/ovmf/OVMF_VARS.fd \
+	/usr/share/qemu/edk2-i386-vars.fd \
+	/opt/homebrew/share/qemu/edk2-i386-vars.fd \
+	/usr/local/share/qemu/edk2-i386-vars.fd) /usr/share/OVMF/OVMF_VARS_4M.fd)
+_AAVMF_CODE_DEFAULT := $(firstword $(wildcard \
+	/usr/share/AAVMF/AAVMF_CODE.fd \
+	/usr/share/edk2/aarch64/QEMU_EFI.fd \
+	/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw \
+	/usr/share/qemu-efi-aarch64/QEMU_EFI.fd \
+	/usr/share/qemu/edk2-aarch64-code.fd \
+	/opt/homebrew/share/qemu/edk2-aarch64-code.fd \
+	/usr/local/share/qemu/edk2-aarch64-code.fd) /usr/share/AAVMF/AAVMF_CODE.fd)
+_AAVMF_VARS_DEFAULT := $(firstword $(wildcard \
+	/usr/share/AAVMF/AAVMF_VARS.fd \
+	/usr/share/edk2/aarch64/QEMU_VARS.fd \
+	/usr/share/edk2/aarch64/vars-template-pflash.raw \
+	/usr/share/qemu/edk2-arm-vars.fd \
+	/opt/homebrew/share/qemu/edk2-arm-vars.fd \
+	/usr/local/share/qemu/edk2-arm-vars.fd) /usr/share/AAVMF/AAVMF_VARS.fd)
 
-.PHONY: all kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-screen test-input test-desktop test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+OVMF_CODE        ?= $(_OVMF_CODE_DEFAULT)
+OVMF_VARS        ?= $(_OVMF_VARS_DEFAULT)
+AAVMF_CODE       ?= $(_AAVMF_CODE_DEFAULT)
+AAVMF_VARS       ?= $(_AAVMF_VARS_DEFAULT)
+
+export KYOGRE HYDRO OVMF_CODE OVMF_VARS AAVMF_CODE AAVMF_VARS QEMU_X64 QEMU_ARM64
+
+KAHLUA_SENTINEL  := user/kahlua/kahlua/kahlua_lib.asm
+
+.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-screen test-input test-desktop test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
+
+doctor:
+	$(PYTHON) tools/ci/host_env.py --doctor
+
+$(KAHLUA_SENTINEL):
+	@echo "[BUILD FAIL] missing git submodule user/kahlua — run: git submodule update --init" >&2
+	@exit 1
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -123,11 +179,11 @@ $(NETWORK_ARM64): user/network/network.asm user/network/tcp_core.asm user/lib/sy
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
-$(SHELL_X64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SHELL_X64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(SHELL_ARM64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SHELL_ARM64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
@@ -147,11 +203,11 @@ $(CLOCK_ARM64): user/apps/clock.asm $(wildcard user/lib/*.asm) $(wildcard src/l0
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
-$(LUA_X64): user/apps/lua.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(LUA_X64): user/apps/lua.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(LUA_ARM64): user/apps/lua.asm $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(LUA_ARM64): user/apps/lua.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
@@ -376,13 +432,13 @@ test-kahlua: check direct initrd
 
 test-ai: check direct initrd
 	$(KYOGRE) build --target sysv_x64 --emit obj -o $(BUILD_DIR)/agent_host_test.o user/agent/host_test.asm
-	ld -o $(BUILD_DIR)/agent_host_test $(BUILD_DIR)/agent_host_test.o
+	$(LD) -o $(BUILD_DIR)/agent_host_test $(BUILD_DIR)/agent_host_test.o
 	./$(BUILD_DIR)/agent_host_test
 	$(PYTHON) tools/ci/test_ai_e2e.py
 
 test-network: check direct initrd
 	$(KYOGRE) build --target sysv_x64 --emit obj -o $(BUILD_DIR)/network_host_test.o user/network/host_test.asm
-	ld -o $(BUILD_DIR)/network_host_test $(BUILD_DIR)/network_host_test.o
+	$(LD) -o $(BUILD_DIR)/network_host_test $(BUILD_DIR)/network_host_test.o
 	./$(BUILD_DIR)/network_host_test
 	$(PYTHON) tools/ci/test_m6_net.py
 
@@ -432,6 +488,7 @@ run: direct initrd $(DISK_IMG_X64)
 		-echr 0x1e -serial mon:stdio -display none -no-reboot
 
 run-gui: direct initrd $(DISK_IMG_X64)
+	@$(PYTHON) tools/ci/host_env.py --check-gui
 	$(QEMU_X64) -M q35 -cpu qemu64,+smep,+smap,+nx -smp 4 -m 256M -vga none \
 		-kernel $(PVH_X64) -initrd $(INITRD_X64) \
 		-drive if=none,id=gfs0,format=raw,file=$(DISK_IMG_X64),cache=writeback \

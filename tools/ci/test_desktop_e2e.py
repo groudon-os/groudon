@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 
+from host_env import qemu_cmd, temp_dir
 from test_input_e2e import QmpClient
 from test_screen_e2e import parse_ppm, read_since, read_until, verify_screen
 
@@ -40,12 +41,11 @@ def click(qmp: QmpClient, x: int, y: int) -> None:
 
 def main() -> int:
     t0 = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="groudon_desktop_", dir="/tmp/opencode") as td:
+    with temp_dir(prefix="groudon_desktop_") as td:
         qmp_sock = os.path.join(td, "qmp.sock")
         ppm_light = os.path.join(td, "light.ppm")
         ppm_dark = os.path.join(td, "dark.ppm")
-        cmd = [
-            "qemu-system-x86_64",
+        cmd = qemu_cmd("x86_64") + [
             "-M", "q35,i8042=off",
             "-cpu", "qemu64,+smep,+smap,+nx",
             "-smp", "4",

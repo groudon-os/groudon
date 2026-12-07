@@ -14,6 +14,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from host_env import find_aavmf, find_ovmf, qemu_cmd
+
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
@@ -22,8 +24,8 @@ def main() -> int:
     ap.add_argument("--arch", required=True, choices=("x86_64", "aarch64"))
     ap.add_argument("--image", type=Path, default=None)
     ap.add_argument("--uefi", action="store_true")
-    ap.add_argument("--ovmf-code", type=Path, default=Path("/usr/share/OVMF/OVMF_CODE_4M.fd"))
-    ap.add_argument("--ovmf-vars", type=Path, default=Path("/usr/share/OVMF/OVMF_VARS_4M.fd"))
+    ap.add_argument("--ovmf-code", type=Path, default=None)
+    ap.add_argument("--ovmf-vars", type=Path, default=None)
     ap.add_argument("--esp", type=Path, default=None)
     ap.add_argument("--expect", required=True)
     ap.add_argument("--forbid", default=None)
@@ -51,23 +53,30 @@ def main() -> int:
             if not args.esp or not args.esp.is_dir():
                 print(f"[QEMU FAIL] --uefi requires existing --esp directory", file=sys.stderr)
                 return 1
-            if not args.ovmf_code.exists():
-                print(f"[QEMU FAIL] missing firmware code image: {args.ovmf_code}", file=sys.stderr)
+            ovmf_code = args.ovmf_code
+            ovmf_vars = args.ovmf_vars
+            if ovmf_code is None or not ovmf_code.exists():
+                auto_code, auto_vars = find_ovmf() if args.arch == "x86_64" else find_aavmf()
+                if ovmf_code is None or (auto_code is not None and not ovmf_code.exists()):
+                    ovmf_code = auto_code
+                    if ovmf_vars is None or not ovmf_vars.exists():
+                        ovmf_vars = auto_vars
+            if not ovmf_code or not ovmf_code.exists():
+                print(f"[QEMU FAIL] missing firmware code image: {ovmf_code or args.ovmf_code}", file=sys.stderr)
                 return 1
             tmp_dir = Path(tempfile.mkdtemp(prefix="groudon-uefi-"))
             vars_copy = tmp_dir / "VARS.fd"
-            if args.ovmf_vars.exists():
-                shutil.copyfile(args.ovmf_vars, vars_copy)
+            if ovmf_vars and ovmf_vars.exists():
+                shutil.copyfile(ovmf_vars, vars_copy)
 
             if args.arch == "x86_64":
                 cpu = args.cpu or "qemu64,+smep,+smap,+nx"
-                cmd = [
-                    "qemu-system-x86_64",
+                cmd = qemu_cmd("x86_64") + [
                     "-M", "q35",
                     "-cpu", cpu,
                     "-smp", str(args.smp),
                     "-m", mem,
-                    "-drive", f"if=pflash,format=raw,readonly=on,file={args.ovmf_code}",
+                    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
                 ]
                 if vars_copy.exists():
                     cmd += ["-drive", f"if=pflash,format=raw,file={vars_copy}"]
@@ -82,13 +91,12 @@ def main() -> int:
                 ]
             else:
                 cpu = args.cpu or "max"
-                cmd = [
-                    "qemu-system-aarch64",
+                cmd = qemu_cmd("aarch64") + [
                     "-M", "virt,gic-version=3",
                     "-cpu", cpu,
                     "-smp", str(args.smp),
                     "-m", mem,
-                    "-drive", f"if=pflash,format=raw,readonly=on,file={args.ovmf_code}",
+                    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
                 ]
                 if vars_copy.exists():
                     cmd += ["-drive", f"if=pflash,format=raw,file={vars_copy}"]
@@ -107,8 +115,7 @@ def main() -> int:
                 return 1
             if args.arch == "x86_64":
                 cpu = args.cpu or "qemu64,+smep,+smap,+nx"
-                cmd = [
-                    "qemu-system-x86_64",
+                cmd = qemu_cmd("x86_64") + [
                     "-M", "q35",
                     "-cpu", cpu,
                     "-smp", str(args.smp),
@@ -121,8 +128,7 @@ def main() -> int:
                 ]
             else:
                 cpu = args.cpu or "max"
-                cmd = [
-                    "qemu-system-aarch64",
+                cmd = qemu_cmd("aarch64") + [
                     "-M", "virt,gic-version=3",
                     "-cpu", cpu,
                     "-smp", str(args.smp),
