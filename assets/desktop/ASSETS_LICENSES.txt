@@ -103,31 +103,10 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ===========================================================
-2. WhiteSur Wallpapers (`wall_light.png`, `wall_dark.png`)
-   Source: https://github.com/vinceliuice/WhiteSur-wallpapers
-   (1080p/WhiteSur-light.jpg and 1080p/WhiteSur.jpg, downscaled to 960x540 PNG)
-   License: MIT License
-MIT License
-
-Copyright (c) 2022 Vince
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. Groudon Catalina Island Day & Night Wallpapers (`wall_light.png`, `wall_dark.png`)
+   Source: Original 3D raymarched procedural coastal island renders created for Groudon OS
+   (960x540 RGB PNGs — sunlit California coastal headland Day & moonlit Night scenes).
+   License: MIT License (Groudon Project)
 
 ===========================================================
 3. Frost Icon Theme (`icon_*.png`)

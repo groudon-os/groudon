@@ -344,6 +344,7 @@ struct DeskCtx
     act_tab:         u32
     notes_sel:       u32
     icons_sel:       u32
+    desk_vol_sel:    u32
 end
 
 region text
@@ -2661,24 +2662,49 @@ region text
             crop_y0 = (sh_s - crop_h) >> 1
         end
 
-        // Fast 16.16 fixed-point nearest-pixel resampling directly into ctx.wall_va (5x faster at 1080p!)
+        // Smooth 16.16 fixed-point 2D bilinear resampling into ctx.wall_va (runs once per boot/theme -> silky-smooth 1080p!)
         local step_x: u32 = _udiv32((crop_w - 1) << 16, dw - 1)
         local step_y: u32 = _udiv32((crop_h - 1) << 16, dh - 1)
         local row_bytes: u32 = sw_s << 2
+        local max_sx: u32 = sw_s - 1
+        local max_sy: u32 = sh_s - 1
         local base_x16: u32 = crop_x0 << 16
         local fy16: u32 = crop_y0 << 16
         local dy: u32 = 0
         while dy < dh do
-            local iy: u32 = fy16 >> 16
-            local r0_off: u32 = iy * row_bytes
+            local iy0: u32 = fy16 >> 16
+            local iy1: u32 = iy0 + 1
+            if iy1 > max_sy then
+                iy1 = max_sy
+            end
+            local wy: u32 = (fy16 >> 8) & 0xFF
+            local iwy: u32 = 256 - wy
+            local r0_off: u32 = iy0 * row_bytes
+            local r1_off: u32 = iy1 * row_bytes
             local dst_row: u32 = dy * dw
             local fx16: u32 = base_x16
             local dx: u32 = 0
             while dx < dw do
-                local o00: u32 = r0_off + ((fx16 >> 16) << 2)
-                local rv: u32 = raw_rgba[o00] as u32
-                local gv: u32 = raw_rgba[o00 + 1] as u32
-                local bv: u32 = raw_rgba[o00 + 2] as u32
+                local ix0: u32 = fx16 >> 16
+                local ix1: u32 = ix0 + 1
+                if ix1 > max_sx then
+                    ix1 = max_sx
+                end
+                local wx: u32 = (fx16 >> 8) & 0xFF
+                local iwx: u32 = 256 - wx
+                local o00: u32 = r0_off + (ix0 << 2)
+                local o10: u32 = r0_off + (ix1 << 2)
+                local o01: u32 = r1_off + (ix0 << 2)
+                local o11: u32 = r1_off + (ix1 << 2)
+                local r_top: u32 = ((raw_rgba[o00] as u32) * iwx) + ((raw_rgba[o10] as u32) * wx)
+                local r_bot: u32 = ((raw_rgba[o01] as u32) * iwx) + ((raw_rgba[o11] as u32) * wx)
+                local rv: u32 = ((r_top * iwy) + (r_bot * wy) + 32768) >> 16
+                local g_top: u32 = ((raw_rgba[o00 + 1] as u32) * iwx) + ((raw_rgba[o10 + 1] as u32) * wx)
+                local g_bot: u32 = ((raw_rgba[o01 + 1] as u32) * iwx) + ((raw_rgba[o11 + 1] as u32) * wx)
+                local gv: u32 = ((g_top * iwy) + (g_bot * wy) + 32768) >> 16
+                local b_top: u32 = ((raw_rgba[o00 + 2] as u32) * iwx) + ((raw_rgba[o10 + 2] as u32) * wx)
+                local b_bot: u32 = ((raw_rgba[o01 + 2] as u32) * iwx) + ((raw_rgba[o11 + 2] as u32) * wx)
+                local bv: u32 = ((b_top * iwy) + (b_bot * wy) + 32768) >> 16
                 ctx.wall_va[dst_row + dx] = 0xFF000000 | (rv << 16) | (gv << 8) | bv
                 fx16 = fx16 + step_x
                 dx = dx + 1
@@ -2696,11 +2722,11 @@ region text
             blur_r = 14
         end
         if ctx.theme == THEME_DARK then
-            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, blur_r, (196 << 24) | 0x1E1F24, ctx.bar_va)
-            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, blur_r, (184 << 24) | 0x1E2028, ctx.dock_va)
+            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, blur_r, (190 << 24) | 0x161922, ctx.bar_va)
+            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, blur_r, (148 << 24) | 0x141A26, ctx.dock_va)
         else
-            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, blur_r, (206 << 24) | 0xF6F6F7, ctx.bar_va)
-            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, blur_r, (186 << 24) | 0xF5F6F8, ctx.dock_va)
+            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, blur_r, (192 << 24) | 0xF5F7FA, ctx.bar_va)
+            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, blur_r, (124 << 24) | 0xF0F4FA, ctx.dock_va)
         end
         ctx.vec_chunk_cid = 0xFFFFFFFF
         ctx.has_wall = 1
@@ -4106,7 +4132,7 @@ region text
             if ctx.theme == THEME_DARK then
                 blit.fill_rect(&ctx.surf, 0, mb - 1, sw, 1, 0xFF0A0C10)
             else
-                blit.blend_straight_rect(&ctx.surf, 0, mb - 1, sw, 1, 0x36000000)
+                blit.blend_straight_rect(&ctx.surf, 0, mb - 1, sw, 1, 0x4C000000)
             end
         else
             if ctx.theme == THEME_DARK then
@@ -4502,12 +4528,12 @@ region text
         local dy: i32 = ctx.scr_h - ctx.dock_h
         local dw: i32 = ctx.dock_w
         local dh: i32 = ctx.dock_h
-        local rad: i32 = _S(ctx, 13)
-        if rad < 8 then
-            rad = 8
+        local rad: i32 = _S(ctx, 9)
+        if rad < 6 then
+            rad = 6
         end
-        if rad > 22 then
-            rad = 22
+        if rad > 16 then
+            rad = 16
         end
 
         if ctx.has_wall ~= 0 then
@@ -4529,10 +4555,11 @@ region text
             if cy1 > ctx.surf.clip_y1 then
                 cy1 = ctx.surf.clip_y1
             end
-            local rim_rgb: u32 = 0xFFFFFF
-            local rim_a: u32 = 135
+            local rim_a: u32 = 165
+            local hi_a: u32 = 64
             if ctx.theme == THEME_DARK then
-                rim_a = 68
+                rim_a = 92
+                hi_a = 34
             end
             local r2: i32 = rad * rad
             local r_in: i32 = (rad - 1) * (rad - 1)
@@ -4567,6 +4594,8 @@ region text
                             end
                         elseif ly == 0 then
                             on_rim = 1
+                        elseif ly == 1 then
+                            on_rim = 2
                         end
                     else
                         if lx == 0 then
@@ -4578,10 +4607,14 @@ region text
                     if inside ~= 0 then
                         local gp: u32 = ctx.dock_va[srow + px]
                         if on_rim ~= 0 then
-                            local inv: u32 = 255 - rim_a
-                            local rr: u32 = ((((gp >> 16) & 0xFF) * inv) + (255 * rim_a) + 128) >> 8
-                            local rg: u32 = ((((gp >> 8) & 0xFF) * inv) + (255 * rim_a) + 128) >> 8
-                            local rb: u32 = (((gp & 0xFF) * inv) + (255 * rim_a) + 128) >> 8
+                            local ra: u32 = rim_a
+                            if on_rim == 2 then
+                                ra = hi_a
+                            end
+                            local inv: u32 = 255 - ra
+                            local rr: u32 = ((((gp >> 16) & 0xFF) * inv) + (255 * ra) + 128) >> 8
+                            local rg: u32 = ((((gp >> 8) & 0xFF) * inv) + (255 * ra) + 128) >> 8
+                            local rb: u32 = (((gp & 0xFF) * inv) + (255 * ra) + 128) >> 8
                             gp = 0xFF000000 | (rr << 16) | (rg << 8) | rb
                         end
                         ctx.fb_va[drow + px] = gp
@@ -4676,12 +4709,14 @@ region text
         // Catalina Vertical Glass Separator between apps (0..4) and Gallery/Preferences/Trash (5..7)
         local sep_x: i32 = ctx.dock_x + ctx.dock_pad + (5 * ctx.dock_icon) + (4 * ctx.dock_gap) + (ctx.dock_sep_w >> 1)
         if ctx.theme == THEME_DARK then
-            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x55FFFFFF)
+            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x6CFFFFFF)
+            blit.blend_straight_rect(&ctx.surf, sep_x + 1, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x28000000)
         else
-            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x44000000)
+            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x58000000)
+            blit.blend_straight_rect(&ctx.surf, sep_x + 1, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x55FFFFFF)
         end
 
-        // Authentic Catalina Dock Hover Tooltip Bubble above hovered icon!
+        // Authentic Theme-Aware Catalina Dock Hover Tooltip Bubble with Downward Pointer Triangle!
         if ctx.hover_dock_idx >= 0 then
             if ctx.hover_dock_idx < 8 then
                 local tip: *const u8 = "Terminal"
@@ -4701,8 +4736,8 @@ region text
                     tip = "Trash"
                 end
                 local tw_t: i32 = _measure_cstr_styled(ctx, tip, STYLE_SANS_SMALL)
-                local bw_t: i32 = tw_t + _S(ctx, 18)
-                local bh_t: i32 = _S(ctx, 22)
+                local bw_t: i32 = tw_t + _S(ctx, 20)
+                local bh_t: i32 = _S(ctx, 23)
                 local hcx: i32 = _dock_icon_x(ctx, ctx.hover_dock_idx) + (ctx.dock_icon >> 1)
                 local bx_t: i32 = hcx - (bw_t >> 1)
                 if bx_t < 4 then
@@ -4711,22 +4746,72 @@ region text
                 if bx_t + bw_t > ctx.scr_w - 4 then
                     bx_t = ctx.scr_w - bw_t - 4
                 end
-                local by_t: i32 = dy - bh_t - _S(ctx, 8)
-                blit.fill_round_rect_aa(&ctx.surf, bx_t, by_t, _pack_wh(bw_t, bh_t), (_S(ctx, 5) as u32), blit.premul_rgb(0x282A30, 0xD8))
-                // Small downward triangle pointer under bubble
+                local by_t: i32 = dy - bh_t - _S(ctx, 11)
+                local tip_r: u32 = _S(ctx, 5) as u32
+                local t_bdr: u32 = blit.premul_rgb(0xB4B8C2, 0xE8)
+                local t_bg: u32 = blit.premul_rgb(0xF2F3F7, 0xF0)
+                local t_tri: u32 = 0xF0F2F3F7
+                local t_fg: u32 = 0xFF1A1C20
+                if ctx.theme == THEME_DARK then
+                    t_bdr = blit.premul_rgb(0x525662, 0xE8)
+                    t_bg = blit.premul_rgb(0x26282E, 0xEC)
+                    t_tri = 0xEC26282E
+                    t_fg = 0xFFFFFFFF
+                end
+                blit.fill_round_rect_aa(&ctx.surf, bx_t - 1, by_t - 1, _pack_wh(bw_t + 2, bh_t + 2), tip_r + 1, t_bdr)
+                blit.fill_round_rect_aa(&ctx.surf, bx_t, by_t, _pack_wh(bw_t, bh_t), tip_r, t_bg)
+                // Crisp downward triangle pointer under bubble
                 local tr: i32 = 0
-                local tlim: i32 = _S(ctx, 4)
+                local tlim: i32 = _S(ctx, 5)
                 while tr < tlim do
                     local rw_t: i32 = ((tlim - tr) * 2) - 1
-                    blit.blend_straight_rect(&ctx.surf, hcx - (rw_t >> 1), by_t + bh_t + tr, rw_t, 1, 0xD8282A30)
+                    blit.blend_straight_rect(&ctx.surf, hcx - (rw_t >> 1), by_t + bh_t + tr, rw_t, 1, t_tri)
                     tr = tr + 1
                 end
                 local sm_h2: i32 = ctx.style_gh[STYLE_SANS_SMALL] as i32
                 if ctx.has_assets == 0 then
                     sm_h2 = 14
                 end
-                _draw_cstr_styled(ctx, bx_t + _S(ctx, 9), by_t + ((bh_t - sm_h2) >> 1), tip, STYLE_SANS_SMALL, 0xFFFFFFFF)
+                _draw_cstr_styled(ctx, bx_t + _S(ctx, 10), by_t + ((bh_t - sm_h2) >> 1), tip, STYLE_SANS_SMALL, t_fg)
             end
+        end
+    end
+
+    // ---- Iconic macOS Catalina Desktop Mounted Volume Icon ("Groudon HD", Top-Right) ----
+    function _paint_desktop_icons(ctx: *DeskCtx)
+        if ctx.scr_w < 800 then
+            return
+        end
+        local ico_sz: i32 = _S(ctx, 44)
+        local cx: i32 = ctx.scr_w - _S(ctx, 56)
+        local iy: i32 = ctx.menubar_h + _S(ctx, 18)
+        local ix: i32 = cx - (ico_sz >> 1)
+        if ctx.desk_vol_sel ~= 0 then
+            blit.fill_round_rect_aa(&ctx.surf, ix - _S(ctx, 5), iy - _S(ctx, 4), _pack_wh(ico_sz + _S(ctx, 10), ico_sz + _S(ctx, 8)), _S(ctx, 5) as u32, blit.premul_rgb(0x000000, 0x42))
+            blit.fill_round_rect_aa(&ctx.surf, ix - _S(ctx, 4), iy - _S(ctx, 3), _pack_wh(ico_sz + _S(ctx, 8), ico_sz + _S(ctx, 6)), _S(ctx, 4) as u32, blit.premul_rgb(0xFFFFFF, 0x26))
+        end
+        if ctx.has_icons ~= 0 then
+            _blit_role_icon(ctx, ix, iy, ICON_ID_HOME, ico_sz)
+        else
+            blit.fill_round_rect_aa(&ctx.surf, ix, iy, _pack_wh(ico_sz, ico_sz), _S(ctx, 8) as u32, 0xFFD4D7DE)
+        end
+        local lbl: *const u8 = "Groudon HD"
+        local lw: i32 = _measure_cstr_styled(ctx, lbl, STYLE_SANS_BOLD)
+        local lh: i32 = ctx.style_gh[STYLE_SANS_BOLD] as i32
+        if ctx.has_assets == 0 then
+            lh = 14
+        end
+        local lx: i32 = cx - (lw >> 1)
+        local ly: i32 = iy + ico_sz + _S(ctx, 5)
+        if ctx.desk_vol_sel ~= 0 then
+            blit.fill_round_rect_aa(&ctx.surf, lx - _S(ctx, 5), ly - _S(ctx, 2), _pack_wh(lw + _S(ctx, 10), lh + _S(ctx, 4)), _S(ctx, 4) as u32, 0xFF0063E1)
+            _draw_cstr_styled(ctx, lx, ly, lbl, STYLE_SANS_BOLD, 0xFFFFFFFF)
+        else
+            // Crisp Catalina bold white desktop label with authentic dark drop shadow!
+            blit.fill_round_rect_aa(&ctx.surf, lx - _S(ctx, 4), ly - 1, _pack_wh(lw + _S(ctx, 8), lh + 2), _S(ctx, 4) as u32, blit.premul_rgb(0x0B1528, 0x3A))
+            _draw_cstr_styled(ctx, lx, ly + 1, lbl, STYLE_SANS_BOLD, 0xFF0C1424)
+            _draw_cstr_styled(ctx, lx + 1, ly + 1, lbl, STYLE_SANS_BOLD, 0xFF0C1424)
+            _draw_cstr_styled(ctx, lx, ly, lbl, STYLE_SANS_BOLD, 0xFFFFFFFF)
         end
     end
 
@@ -7529,7 +7614,7 @@ region text
             end
             if new_dock ~= ctx.hover_dock_idx then
                 ctx.hover_dock_idx = new_dock
-                desk_add_damage(ctx, ctx.dock_x - _S(ctx, 40), ctx.scr_h - ctx.dock_h - _S(ctx, 36), ctx.dock_w + _S(ctx, 80), ctx.dock_h + _S(ctx, 36))
+                desk_add_damage(ctx, ctx.dock_x - _S(ctx, 48), ctx.scr_h - ctx.dock_h - _S(ctx, 42), ctx.dock_w + _S(ctx, 96), ctx.dock_h + _S(ctx, 42))
             end
 
             // Global Menu Bar hover-scrubbing & dropdown row highlight when a menu is open!
@@ -8010,7 +8095,38 @@ region text
         // 3. Window hit-test (top-most first)
         local hi: i32 = _hit_window(ctx, px, py)
         if hi < 0 then
+            // Check top-right Desktop Volume icon ("Groudon HD"): first click selects, second opens Finder!
+            if ctx.scr_w >= 800 then
+                local vx0: i32 = ctx.scr_w - _S(ctx, 98)
+                local vy0: i32 = ctx.menubar_h + _S(ctx, 12)
+                if px >= vx0 then
+                    if px < ctx.scr_w - _S(ctx, 12) then
+                        if py >= vy0 then
+                            if py < vy0 + _S(ctx, 78) then
+                                if ctx.desk_vol_sel ~= 0 then
+                                    ctx.desk_vol_sel = 0
+                                    desk_add_damage(ctx, vx0 - _S(ctx, 12), vy0 - _S(ctx, 4), _S(ctx, 110), _S(ctx, 88))
+                                    _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 560), _S(ctx, 360)), "Finder")
+                                else
+                                    ctx.desk_vol_sel = 1
+                                    desk_add_damage(ctx, vx0 - _S(ctx, 12), vy0 - _S(ctx, 4), _S(ctx, 110), _S(ctx, 88))
+                                end
+                                return 1
+                            end
+                        end
+                    end
+                end
+            end
+            if ctx.desk_vol_sel ~= 0 then
+                ctx.desk_vol_sel = 0
+                desk_add_damage(ctx, ctx.scr_w - _S(ctx, 110), ctx.menubar_h + _S(ctx, 8), _S(ctx, 110), _S(ctx, 88))
+                return 1
+            end
             return 0
+        end
+        if ctx.desk_vol_sel ~= 0 then
+            ctx.desk_vol_sel = 0
+            desk_add_damage(ctx, ctx.scr_w - _S(ctx, 110), ctx.menubar_h + _S(ctx, 8), _S(ctx, 110), _S(ctx, 88))
         end
         local w: *DeskWin = _win_ptr(ctx, hi as u32)
         local was_focused: i32 = ctx.focused_win
@@ -8673,6 +8789,12 @@ region text
 
             if start_zi < 0 then
                 _paint_wallpaper_rect(ctx, rx0, ry0, rx1, ry1)
+                if rx1 > ctx.scr_w - _S(ctx, 112) then
+                    if ry0 < ctx.menubar_h + _S(ctx, 96) then
+                        blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
+                        _paint_desktop_icons(ctx)
+                    end
+                end
                 start_zi = 0
             end
 
@@ -8684,7 +8806,7 @@ region text
             end
 
             // Bottom Dock (only if damage intersects bottom dock_h + hover tooltip!)
-            if ry1 > ctx.scr_h - ctx.dock_h - _S(ctx, 36) then
+            if ry1 > ctx.scr_h - ctx.dock_h - _S(ctx, 42) then
                 blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
                 _paint_dock(ctx)
             end
