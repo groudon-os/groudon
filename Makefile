@@ -264,10 +264,6 @@ assets/desktop/core_fonts.gfnt: tools/mkfonts.py $(wildcard assets/desktop/*.ttf
 
 $(DESKTOP_GRD): $(DESKTOP_ASSETS) tools/mkinitrd.py | $(BUILD_DIR)
 	$(PYTHON) tools/mkinitrd.py -o $@ \
-		sans.ttf=assets/desktop/sans.ttf \
-		sans_bold.ttf=assets/desktop/sans_bold.ttf \
-		serif.ttf=assets/desktop/serif.ttf \
-		mono.ttf=assets/desktop/mono.ttf \
 		core_fonts.gfnt=assets/desktop/core_fonts.gfnt \
 		wall_light.png=assets/desktop/wall_light.png \
 		wall_dark.png=assets/desktop/wall_dark.png \

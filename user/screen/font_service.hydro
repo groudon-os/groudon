@@ -45,8 +45,8 @@ const FS_MAX_RAST_ROWS:   i32 = 144      // max raster rows
 const FS_MAX_PTS:         u32 = 512      // max points per glyph outline
 const FS_MSDF_THRESHOLD:  u32 = 28 * 64  // >= 28 ppem uses MTSDF evaluator automatically!
 
-// Exact mirror of std/gfx/blit.asm BlitSurface (40 bytes)
-struct BlitSurface
+// Exact mirror of std/gfx/blit.asm BlitSurface (40 bytes) — distinct name avoids struct collision
+struct FsSurface
     pixels:    *u32
     width:     u32
     height:    u32
@@ -57,7 +57,7 @@ struct BlitSurface
     clip_x1:   i32
     clip_y1:   i32
 end
-const assert(sizeof(BlitSurface) == 40)
+const assert(sizeof(FsSurface) == 40)
 
 // Public line metrics output (24 bytes)
 struct FsLineMetrics
@@ -168,8 +168,8 @@ const assert(sizeof(FontServiceCtx) == 112)
 // export: function fs_resolve_face(fs: *const FontServiceCtx, family: u32, weight: u32, style_flags: u32): u32
 // export: function fs_face_metrics(fs: *const FontServiceCtx, face: u32, ppem_q6: u32, out_m: *FsLineMetrics)
 // export: function fs_measure_utf8(fs: *FontServiceCtx, s: *const u8, len: u32, p: *const FsDrawParams): i32
-// export: function fs_draw_utf8(fs: *FontServiceCtx, surf: *BlitSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
-// export: function fs_draw_shadow_utf8(fs: *FontServiceCtx, surf: *BlitSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
+// export: function fs_draw_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
+// export: function fs_draw_shadow_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
 // export: function fs_get_stats(fs: *const FontServiceCtx, out_s: *FsStats)
 
 region text
@@ -1319,7 +1319,7 @@ region text
 
     // ---- True 12-Bit Gamma-Correct Linear-Light Blitter (Grayscale & 3x RGB ClearType LCD!) ----
     function _blit_glyph_linear(
-        fs: *const FontServiceCtx, surf: *BlitSurface, gx: i32, gy: i32, sl: *const FsCacheSlot, fg_argb: u32
+        fs: *const FontServiceCtx, surf: *FsSurface, gx: i32, gy: i32, sl: *const FsCacheSlot, fg_argb: u32
     )
         local gw: i32 = sl.w as i32
         local gh: i32 = sl.h as i32
@@ -1691,7 +1691,7 @@ region text
         return ((pen_q6 + 32) >> 6) as i32
     end
 
-    function fs_draw_utf8(fs: *FontServiceCtx, surf: *BlitSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
+    function fs_draw_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
         if fs.valid == 0 then
             return (p.x_q6 + 32) >> 6
         end
@@ -1800,7 +1800,7 @@ region text
     end
 
     // Soft feathered boxless drop shadow (grayscale linear-light multi-offset) + crisp foreground!
-    function fs_draw_shadow_utf8(fs: *FontServiceCtx, surf: *BlitSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
+    function fs_draw_shadow_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
         local sp: FsDrawParams
         sp.face = p.face
         sp.ppem_q6 = p.ppem_q6

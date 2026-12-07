@@ -26,11 +26,11 @@ import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "std/compress/deflate.asm" as deflate
 import "std/gfx/png.asm" as png
-import "std/gfx/ttf.asm" as ttf
 import "std/gfx/blit.asm" as blit
 import "user/lib/system_calls.asm" as usys
 import "user/lib/window_messages.asm" as wmsg
 import "user/screen/font8x16.asm" as font
+import "user/screen/font_service.asm" as fsvc
 import "user/screen/desktop_core.asm" as desk
 
 if_arch x86
@@ -186,11 +186,11 @@ region bss, write, nobits, align=16
     assets_len:   reserve u64
     full_gvp_va:  reserve u64
     full_gvp_len: reserve u64
-    wall_va:      reserve u64
-    gfx_cache_va: reserve u64
-    ttf_ws_va:    reserve u64
-    png_tmp_va:   reserve u64
-    png_rgba_va:  reserve u64
+    wall_va:       reserve u64
+    gfx_cache_va:  reserve u64
+    font_cache_va: reserve u64
+    png_tmp_va:    reserve u64
+    png_rgba_va:   reserve u64
 
     // External Graphical Client Window Table (MAX_CLIENTS = 6)
     cli_in_use:   reserve u64[MAX_CLIENTS]
@@ -1418,7 +1418,7 @@ region text, exec, align=16
 
                 a0 = sc.SYS_VMOBJ_CREATE
                 movi @a1, H_SLOT_SELF_JOB
-                movi @a2, 1081344                           // TTF_WORKSPACE_SZ (1,056 KiB)
+                movi @a2, 2097152                           // 2.0 MiB unified FontService LRU coverage cache + MTSDF scratch
                 a3 = 0
                 a4 = 0
                 a5 = 0
@@ -1428,11 +1428,11 @@ region text, exec, align=16
                     movi @a0, H_SLOT_SELF_SPACE
                     a1 = 0
                     a3 = 0
-                    movi @a4, 1081344
+                    movi @a4, 2097152
                     a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
                     invoke usys.u_sys_vm_map
                     if r1 == err.OK then
-                        addr @t0, ttf_ws_va
+                        addr @t0, font_cache_va
                         mem64[t0] = r0
                     end
                 end
@@ -1541,9 +1541,11 @@ region text, exec, align=16
                     t1 += a0
                     mem64[t0 + desk.DeskCtx.dock_va] = t1
                 end
-                addr @t1, ttf_ws_va
+                addr @t1, font_cache_va
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.ttf_ws_va] = t1
+                mem64[t0 + desk.DeskCtx.font_cache_va] = t1
+                movi @t1, 2097152
+                mem64[t0 + desk.DeskCtx.font_cache_cap] = t1
                 addr @t1, png_tmp_va
                 t1 = mem64[t1]
                 mem64[t0 + desk.DeskCtx.png_tmp_va] = t1
@@ -2709,7 +2711,7 @@ region text, exec, align=16
     emit usys.text
     emit deflate.text
     emit png.text
-    emit ttf.text
+    emit fsvc.text
     emit blit.text
     emit desk.text
 end

@@ -24,7 +24,7 @@ FS_MAX_RAST_COLS = 384
 FS_MAX_RAST_ROWS = 144
 FS_MAX_PTS = 512
 FS_MSDF_THRESHOLD = 1792
-struct BlitSurface, layout=c
+struct FsSurface, layout=c
     pixels: u64
     width: u32
     height: u32
@@ -35,16 +35,16 @@ struct BlitSurface, layout=c
     clip_x1: u32
     clip_y1: u32
 end
-assert BlitSurface.SIZE == 40
-assert BlitSurface.pixels == 0
-assert BlitSurface.width == 8
-assert BlitSurface.height == 12
-assert BlitSurface.stride_px == 16
-assert BlitSurface._pad == 20
-assert BlitSurface.clip_x0 == 24
-assert BlitSurface.clip_y0 == 28
-assert BlitSurface.clip_x1 == 32
-assert BlitSurface.clip_y1 == 36
+assert FsSurface.SIZE == 40
+assert FsSurface.pixels == 0
+assert FsSurface.width == 8
+assert FsSurface.height == 12
+assert FsSurface.stride_px == 16
+assert FsSurface._pad == 20
+assert FsSurface.clip_x0 == 24
+assert FsSurface.clip_y0 == 28
+assert FsSurface.clip_x1 == 32
+assert FsSurface.clip_y1 == 36
 
 struct FsLineMetrics, layout=c
     ascent_px: u32
@@ -398,14 +398,14 @@ contract fs_measure_utf8
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
-// hydro: function fs_draw_utf8(fs: *FontServiceCtx, surf: *BlitSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
+// hydro: function fs_draw_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
 contract fs_draw_utf8
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
-// hydro: function fs_draw_shadow_utf8(fs: *FontServiceCtx, surf: *BlitSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
+// hydro: function fs_draw_shadow_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
 contract fs_draw_shadow_utf8
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
