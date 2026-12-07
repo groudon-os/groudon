@@ -48,6 +48,7 @@ const ICON_ID_TEXT_FILE: u32 = 11
 const ICON_ID_SCRIPT: u32 = 12
 const ICON_ID_HOME: u32 = 13
 const ICON_ID_ICONS: u32 = 25
+const ICON_ID_DISK: u32 = 31
 
 // GVEC v1 Binary Vector Opcodes
 const VEC_OP_SOLID_PATH: u8 = 1
@@ -921,6 +922,29 @@ region text
             i = i + 1
         end
         return cur_x
+    end
+
+    function _draw_cstr_shadow_pass(ctx: *DeskCtx, x: i32, y: i32, s: *const u8, style: u32, alpha: u32)
+        if ctx.has_assets == 0 then
+            return
+        end
+        local gw: u32 = ctx.style_gw[style]
+        local gh: u32 = ctx.style_gh[style]
+        local dims: u32 = (gh << 16) | gw
+        local pcol: u32 = blit.premul_rgb(0x000000, alpha)
+        local cur_x: i32 = x
+        local i: u32 = 0
+        while s[i] ~= 0 do
+            local ch: u8 = s[i]
+            local slot: u32 = _ensure_glyph(ctx, style, ch)
+            local adv: i32 = ctx.atlas_adv[slot] as i32
+            if ch > 32 then
+                local mask: *const u8 = ((ctx.atlas_va as u64) + ((slot as u64) * 1024)) as *const u8
+                blit.blit_alpha_mask(&ctx.surf, cur_x, y, mask, dims, pcol)
+            end
+            cur_x = cur_x + adv
+            i = i + 1
+        end
     end
 
     function _draw_cstr_styled(ctx: *DeskCtx, x: i32, y: i32, s: *const u8, style: u32, fg: u32): i32
@@ -5517,7 +5541,7 @@ region text
         if ctx.scr_w < 800 then
             return
         end
-        local ico_sz: i32 = _S(ctx, 44)
+        local ico_sz: i32 = _S(ctx, 48)
         local cx: i32 = ctx.scr_w - _S(ctx, 56)
         local iy: i32 = ctx.menubar_h + _S(ctx, 18)
         local ix: i32 = cx - (ico_sz >> 1)
@@ -5526,7 +5550,7 @@ region text
             blit.fill_round_rect_aa(&ctx.surf, ix - _S(ctx, 4), iy - _S(ctx, 3), _pack_wh(ico_sz + _S(ctx, 8), ico_sz + _S(ctx, 6)), _S(ctx, 4) as u32, blit.premul_rgb(0xFFFFFF, 0x26))
         end
         if ctx.has_icons ~= 0 then
-            _blit_role_icon(ctx, ix, iy, ICON_ID_HOME, ico_sz)
+            _blit_role_icon(ctx, ix, iy, ICON_ID_DISK, ico_sz)
         else
             blit.fill_round_rect_aa(&ctx.surf, ix, iy, _pack_wh(ico_sz, ico_sz), _S(ctx, 8) as u32, 0xFFD4D7DE)
         end
@@ -5542,10 +5566,11 @@ region text
             blit.fill_round_rect_aa(&ctx.surf, lx - _S(ctx, 5), ly - _S(ctx, 2), _pack_wh(lw + _S(ctx, 10), lh + _S(ctx, 4)), _S(ctx, 4) as u32, 0xFF0063E1)
             _draw_cstr_styled(ctx, lx, ly, lbl, STYLE_SANS_BOLD, 0xFFFFFFFF)
         else
-            // Crisp Catalina bold white desktop label with authentic dark drop shadow!
-            blit.fill_round_rect_aa(&ctx.surf, lx - _S(ctx, 4), ly - 1, _pack_wh(lw + _S(ctx, 8), lh + 2), _S(ctx, 4) as u32, blit.premul_rgb(0x0B1528, 0x3A))
-            _draw_cstr_styled(ctx, lx, ly + 1, lbl, STYLE_SANS_BOLD, 0xFF0C1424)
-            _draw_cstr_styled(ctx, lx + 1, ly + 1, lbl, STYLE_SANS_BOLD, 0xFF0C1424)
+            // Authentic boxless Catalina bold white desktop label with soft feathered drop shadow!
+            _draw_cstr_shadow_pass(ctx, lx - 1, ly + 1, lbl, STYLE_SANS_BOLD, 0x30)
+            _draw_cstr_shadow_pass(ctx, lx + 1, ly + 1, lbl, STYLE_SANS_BOLD, 0x30)
+            _draw_cstr_shadow_pass(ctx, lx, ly + 2, lbl, STYLE_SANS_BOLD, 0x38)
+            _draw_cstr_shadow_pass(ctx, lx, ly + 1, lbl, STYLE_SANS_BOLD, 0x72)
             _draw_cstr_styled(ctx, lx, ly, lbl, STYLE_SANS_BOLD, 0xFFFFFFFF)
         end
     end
@@ -9412,14 +9437,14 @@ region text
                 if px >= vx0 then
                     if px < ctx.scr_w - _S(ctx, 12) then
                         if py >= vy0 then
-                            if py < vy0 + _S(ctx, 78) then
+                            if py < vy0 + _S(ctx, 84) then
                                 if ctx.desk_vol_sel ~= 0 then
                                     ctx.desk_vol_sel = 0
-                                    desk_add_damage(ctx, vx0 - _S(ctx, 12), vy0 - _S(ctx, 4), _S(ctx, 110), _S(ctx, 88))
+                                    desk_add_damage(ctx, vx0 - _S(ctx, 12), vy0 - _S(ctx, 4), _S(ctx, 110), _S(ctx, 96))
                                     _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 560), _S(ctx, 360)), "Finder")
                                 else
                                     ctx.desk_vol_sel = 1
-                                    desk_add_damage(ctx, vx0 - _S(ctx, 12), vy0 - _S(ctx, 4), _S(ctx, 110), _S(ctx, 88))
+                                    desk_add_damage(ctx, vx0 - _S(ctx, 12), vy0 - _S(ctx, 4), _S(ctx, 110), _S(ctx, 96))
                                 end
                                 return 1
                             end
@@ -9429,14 +9454,14 @@ region text
             end
             if ctx.desk_vol_sel ~= 0 then
                 ctx.desk_vol_sel = 0
-                desk_add_damage(ctx, ctx.scr_w - _S(ctx, 110), ctx.menubar_h + _S(ctx, 8), _S(ctx, 110), _S(ctx, 88))
+                desk_add_damage(ctx, ctx.scr_w - _S(ctx, 110), ctx.menubar_h + _S(ctx, 8), _S(ctx, 110), _S(ctx, 96))
                 return 1
             end
             return 0
         end
         if ctx.desk_vol_sel ~= 0 then
             ctx.desk_vol_sel = 0
-            desk_add_damage(ctx, ctx.scr_w - _S(ctx, 110), ctx.menubar_h + _S(ctx, 8), _S(ctx, 110), _S(ctx, 88))
+            desk_add_damage(ctx, ctx.scr_w - _S(ctx, 110), ctx.menubar_h + _S(ctx, 8), _S(ctx, 110), _S(ctx, 96))
         end
         local w: *DeskWin = _win_ptr(ctx, hi as u32)
         local was_focused: i32 = ctx.focused_win
@@ -10123,7 +10148,7 @@ region text
             if start_zi < 0 then
                 _paint_wallpaper_rect(ctx, rx0, ry0, rx1, ry1)
                 if rx1 > ctx.scr_w - _S(ctx, 112) then
-                    if ry0 < ctx.menubar_h + _S(ctx, 96) then
+                    if ry0 < ctx.menubar_h + _S(ctx, 108) then
                         blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
                         _paint_desktop_icons(ctx)
                     end
