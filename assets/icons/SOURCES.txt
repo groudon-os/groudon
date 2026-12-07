@@ -1,0 +1,18 @@
+Groudon External Vector Icon Packs (GPL-3.0 Artwork — Separate Data Packs)
+===========================================================================
+
+These compiled GVEC v1 / GVP1 icon packs are strictly external data archives
+(never linked into or embedded inside any Groudon MIT .gex binary).
+
+1. WhiteSur Icon Theme
+   Repository : https://github.com/vinceliuice/WhiteSur-icon-theme
+   Commit SHA : 73d8040da51a9ed74e47c7366e7e9ff437601a5c
+   License    : GNU General Public License v3.0 (see COPYING-WHITESUR)
+
+2. McMojave-circle Icon Theme
+   Repository : https://github.com/vinceliuice/McMojave-circle
+   Commit SHA : a9e4b9b59d39970516f1bca182934fd727be4e1d
+   License    : GNU General Public License v3.0 (see COPYING-MCMOJAVE)
+
+Reproducible Build Command:
+   python3 tools/mkicons.py --whitesur <whitesur>/src --mcmojave <mcmojave>/src
