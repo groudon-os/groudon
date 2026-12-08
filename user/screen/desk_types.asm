@@ -369,8 +369,16 @@ struct DeskCtx, layout=c
     dock_size_pt: u32 // hydro: i32
     dock_show_ind: u32
     show_desk_icons: u32
+    wall_light_va: u64 // hydro: *u32
+    wall_dark_va: u64 // hydro: *u32
+    wall_light_ok: u32
+    wall_dark_ok: u32
+    wp_thumb_light_va: u64 // hydro: *u32
+    wp_thumb_dark_va: u64 // hydro: *u32
+    wp_thumb_ok: u32
+    dock_cache_y0: u32 // hydro: i32
 end
-assert DeskCtx.SIZE == 3296
+assert DeskCtx.SIZE == 3344
 assert DeskCtx.surf == 0
 assert DeskCtx.fb_va == 40
 assert DeskCtx.font_va == 48
@@ -612,6 +620,14 @@ assert DeskCtx.prefs_q == 3216
 assert DeskCtx.dock_size_pt == 3280
 assert DeskCtx.dock_show_ind == 3284
 assert DeskCtx.show_desk_icons == 3288
+assert DeskCtx.wall_light_va == 3296
+assert DeskCtx.wall_dark_va == 3304
+assert DeskCtx.wall_light_ok == 3312
+assert DeskCtx.wall_dark_ok == 3316
+assert DeskCtx.wp_thumb_light_va == 3320
+assert DeskCtx.wp_thumb_dark_va == 3328
+assert DeskCtx.wp_thumb_ok == 3336
+assert DeskCtx.dock_cache_y0 == 3340
 
 // hydro: function DeskCtx.win_ptr(self: *DeskCtx, idx: u32): *DeskWin
 contract DeskCtx__win_ptr

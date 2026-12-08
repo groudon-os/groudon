@@ -1973,7 +1973,14 @@ region text
             while py < cy1 do
                 local ly: i32 = py - dy
                 local drow: i32 = py * stride
-                local srow: i32 = ly * ctx.scr_w
+                local sy: i32 = py - ctx.dock_cache_y0
+                if sy < 0 then
+                    sy = 0
+                end
+                if (ctx.dock_cache_h > 0) and (sy >= ctx.dock_cache_h) then
+                    sy = ctx.dock_cache_h - 1
+                end
+                local srow: i32 = sy * ctx.scr_w
                 local px: i32 = cx0
                 while px < cx1 do
                     local lx: i32 = px - dx
@@ -2135,7 +2142,11 @@ region text
             blit.fill_round_rect_aa(_surf(ctx), ix + dth.S(ctx, 6), sh_y, smath.pack_wh(sh_w, 5), 2, blit.premul_rgb(0x000000, sh_a1))
             blit.fill_round_rect_aa(_surf(ctx), ix + dth.S(ctx, 8), sh_y + 1, smath.pack_wh(sh_w - dth.S(ctx, 4), 3), 1, blit.premul_rgb(0x000000, sh_a2))
             if ctx.has_icons ~= 0 then
-                da.blit_dock_icon(ctx, ix, iy, icon_ids[idx as u32])
+                if ctx.drag_mode == dt.DRAG_SLIDER then
+                    da.blit_role_icon_fast(ctx, ix, iy, icon_ids[idx as u32], ctx.dock_icon)
+                else
+                    da.blit_dock_icon(ctx, ix, iy, icon_ids[idx as u32])
+                end
             else
                 local fb_col: u32 = 0xFF3A3F4B
                 if idx == 1 then

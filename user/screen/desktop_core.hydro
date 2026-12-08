@@ -1084,9 +1084,20 @@ region text
             ctx:log_reset()
             ctx:log_cstr("[screen] appearance: light\n")
         end
-        da.build_wallpaper_and_glass(ctx)
-        if ctx.has_wall == 0 then
-            da.build_wallpaper_luts(ctx)
+        if (ctx.wall_light_ok ~= 0) and (ctx.wall_dark_ok ~= 0) then
+            if ctx.theme == wmsg.THEME_DARK then
+                ctx.wall_va = ctx.wall_dark_va
+            else
+                ctx.wall_va = ctx.wall_light_va
+            end
+            ctx.has_wall = 1
+            ctx.wall_decoded = 1
+            da.rebuild_glass_strips(ctx)
+        else
+            da.build_wallpaper_and_glass(ctx)
+            if ctx.has_wall == 0 then
+                da.build_wallpaper_luts(ctx)
+            end
         end
         ctx.full_dirty = 1
         ctx.scene_dirty = 1
@@ -1110,6 +1121,42 @@ region text
         da.damage_icons_no_flash(ctx)
     end
 
+    function _apply_dock_size_change(ctx: *DeskCtx, pref_w: *DeskWin)
+        local pad_x: i32 = dth.S(ctx, 20)
+        local pad_y: i32 = dth.S(ctx, 36)
+        local old_x0: i32 = ctx.dock_x - pad_x
+        local old_x1: i32 = ctx.dock_x + ctx.dock_w + pad_x
+        local old_y0: i32 = ctx.scr_h - ctx.dock_h - pad_y
+
+        dth.recompute_dock_metrics(ctx)
+
+        local new_x0: i32 = ctx.dock_x - pad_x
+        local new_x1: i32 = ctx.dock_x + ctx.dock_w + pad_x
+        local new_y0: i32 = ctx.scr_h - ctx.dock_h - pad_y
+
+        local ux0: i32 = old_x0
+        if new_x0 < ux0 then
+            ux0 = new_x0
+        end
+        local ux1: i32 = old_x1
+        if new_x1 > ux1 then
+            ux1 = new_x1
+        end
+        local uy0: i32 = old_y0
+        if new_y0 < uy0 then
+            uy0 = new_y0
+        end
+        if uy0 < 0 then
+            uy0 = 0
+        end
+        da.add_damage(ctx, ux0, uy0, ux1 - ux0, ctx.scr_h - uy0)
+        if (pref_w as u64) ~= 0 then
+            if pref_w.in_use ~= 0 then
+                da.add_damage(ctx, pref_w.x + dth.S(ctx, 190), pref_w.y + dth.S(ctx, 54), dth.S(ctx, 320), dth.S(ctx, 196))
+            end
+        end
+    end
+
     // ---- Milestone 2: Live Arbitrary Modifiable Q16.16 Retina Scaling ----
     export function desk_set_scale(ctx: *DeskCtx, new_scale_q16: u32)
         // Restore software cursor BEFORE changing cursor_scale so old footprint is cleanly erased!
@@ -1120,9 +1167,19 @@ region text
             ctx.popup_open = 0
             ctx.popup_hover = -1
         end
+        local prev_eff_scale: u32 = ctx.scale_q16
         ctx.user_scale_q16 = new_scale_q16
-        ctx.scale_gen = ctx.scale_gen + 1
         dth.compute_metrics(ctx, ctx.scr_w, ctx.scr_h)
+        if ctx.scale_q16 == prev_eff_scale then
+            if ctx.focused_win >= 0 then
+                local fw_s: *DeskWin = ctx:win_ptr(ctx.focused_win as u32)
+                if (fw_s.in_use ~= 0) and (fw_s.app_kind == dt.APP_PREFS) then
+                    da.damage_win(ctx, fw_s)
+                end
+            end
+            return
+        end
+        ctx.scale_gen = ctx.scale_gen + 1
 
         // Edge-snap re-project every open window from authoritative logical (log_x, log_y, log_w, log_h)!
         local work_y0: i32 = ctx.menubar_h
@@ -1186,7 +1243,6 @@ region text
             i = i + 1
         end
 
-        da.icon_cache_clear(ctx)
         if ctx.wall_decoded ~= 0 then
             da.rebuild_glass_strips(ctx)
         elseif ctx.has_wall == 0 then
@@ -1723,9 +1779,11 @@ region text
             end
         elseif ctx.drag_mode == dt.DRAG_SLIDER then
             if dp.prefs_on_drag_slider(ctx, px) ~= 0 then
-                dth.compute_metrics(ctx, ctx.scr_w, ctx.scr_h)
-                da.rebuild_glass_strips(ctx)
-                da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                local pw_d: *DeskWin = 0 as *DeskWin
+                if ctx.drag_win >= 0 then
+                    pw_d = ctx:win_ptr(ctx.drag_win as u32)
+                end
+                _apply_dock_size_change(ctx, pw_d)
             end
         elseif ctx.press_tl_win >= 0 then
             // Track press-and-hold on a traffic-light button: dragging off cancels pressed darkening!
@@ -2972,6 +3030,40 @@ region text
                     ctx:log_u32(w.h as u32)
                     ctx:log_byte(10)
                 end
+            elseif ctx.drag_mode == dt.DRAG_SLIDER then
+                local was_dock: u32 = 0
+                local was_frost: u32 = 0
+                if ctx.pressed_ctrl == dt.CTRL_PREFS_DOCK_SLIDER then
+                    was_dock = 1
+                elseif ctx.pressed_ctrl == dt.CTRL_PREFS_SLIDER then
+                    was_frost = 1
+                end
+                local sl_win: i32 = ctx.drag_win
+                ctx.drag_mode = dt.DRAG_NONE
+                ctx.drag_win = -1
+                ctx.drag_edges = 0
+                ctx.pressed_ctrl = dt.CTRL_NONE
+                if was_dock ~= 0 then
+                    local dy_d: i32 = ctx.scr_h - ctx.dock_h - dth.S(ctx, 36)
+                    if dy_d < 0 then
+                        dy_d = 0
+                    end
+                    da.add_damage(ctx, ctx.dock_x - dth.S(ctx, 20), dy_d, ctx.dock_w + dth.S(ctx, 40), ctx.scr_h - dy_d)
+                    if sl_win >= 0 then
+                        local sw_p: *DeskWin = ctx:win_ptr(sl_win as u32)
+                        if sw_p.in_use ~= 0 then
+                            da.add_damage(ctx, sw_p.x + dth.S(ctx, 190), sw_p.y + dth.S(ctx, 54), dth.S(ctx, 320), dth.S(ctx, 196))
+                        end
+                    end
+                elseif was_frost ~= 0 then
+                    if sl_win >= 0 then
+                        local sw_f: *DeskWin = ctx:win_ptr(sl_win as u32)
+                        if sw_f.in_use ~= 0 then
+                            da.add_damage(ctx, sw_f.x + dth.S(ctx, 196), sw_f.y + dth.S(ctx, 262), dth.S(ctx, 280), dth.S(ctx, 32))
+                        end
+                    end
+                end
+                return 1
             end
             ctx.drag_mode = dt.DRAG_NONE
             ctx.drag_win = -1
@@ -3603,9 +3695,7 @@ region text
             elseif act == dp.PREFS_ACT_OPEN_ICONS then
                 _open_or_focus_builtin(ctx, dt.APP_ICONS, smath.pack_xy(dth.S(ctx, 120), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 380)), "Icon Gallery")
             elseif act == dp.PREFS_ACT_DOCK_CHANGED then
-                dth.compute_metrics(ctx, ctx.scr_w, ctx.scr_h)
-                da.rebuild_glass_strips(ctx)
-                da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                _apply_dock_size_change(ctx, w)
             elseif act == dp.PREFS_ACT_SET_SCALE then
                 desk_set_scale(ctx, ctx.last_ev_a)
             end

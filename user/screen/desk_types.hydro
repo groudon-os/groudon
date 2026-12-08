@@ -363,6 +363,15 @@ export struct DeskCtx
     dock_size_pt:        i32
     dock_show_ind:       u32
     show_desk_icons:     u32
+    // Wave 1: Pre-decoded Day/Night wallpapers, 160x100 thumbnails & oversized Dock glass origin
+    wall_light_va:       *u32
+    wall_dark_va:        *u32
+    wall_light_ok:       u32
+    wall_dark_ok:        u32
+    wp_thumb_light_va:   *u32
+    wp_thumb_dark_va:    *u32
+    wp_thumb_ok:         u32
+    dock_cache_y0:       i32
 end
 
 region text

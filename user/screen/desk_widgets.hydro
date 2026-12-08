@@ -809,9 +809,10 @@ region text
         local base_s: u32 = style & 0xFF
         local is_hov: u32 = style & dt.UI_ST_HOVER
         local is_prs: u32 = style & dt.UI_ST_PRESSED
-        local is_ina: u32 = style & (dt.UI_ST_INACTIVE | dt.UI_ST_DISABLED)
+        local is_ina: u32 = style & dt.UI_ST_INACTIVE
+        local is_dis: u32 = style & dt.UI_ST_DISABLED
         // Inactive or Disabled Catalina buttons drop accent color on default buttons!
-        if (base_s == 1) and (is_ina ~= 0) then
+        if (base_s == 1) and ((is_ina ~= 0) or (is_dis ~= 0)) then
             base_s = 0
         end
         local rad: i32 = dth.S(ctx, 4)
@@ -825,10 +826,10 @@ region text
         local st: u32 = dt.STYLE_SANS_UI
         local bz: AgfxBezelStyle
 
-        if (style & dt.UI_ST_DISABLED) ~= 0 then
-            // Authentic 512pixels Catalina Disabled Push Button (#F6F6F6 Light / #494A4B Dark)
+        if is_dis ~= 0 then
+            // Authentic 512pixels Catalina Disabled Push Button (~30% label opacity; #F6F6F6 Light / #494A4B Dark)
             if ctx.theme == wmsg.THEME_DARK then
-                fg = 0xFF777778
+                fg = _blend255(0xFF494A4B, 0xFFEAEAEA, 76)
                 bz.fill_top = 0xFF494A4B
                 bz.fill_bot = 0xFF494A4B
                 bz.bdr_top = 0x28000000
@@ -836,7 +837,7 @@ region text
                 bz.spec_col = 0x18FFFFFF
                 bz.shad_col = 0x20000000
             else
-                fg = 0xFFB8B8B8
+                fg = _blend255(0xFFF6F6F6, 0xFF1D1D1F, 76)
                 bz.fill_top = 0xFFF6F6F6
                 bz.fill_bot = 0xFFF6F6F6
                 bz.bdr_top = 0x1A000000
@@ -850,8 +851,14 @@ region text
             bz.fill_top = dth.accent_top(ctx)
             bz.fill_bot = dth.accent_bot(ctx)
             if is_prs ~= 0 then
-                bz.fill_top = _blend255(bz.fill_top, 0x000000, 44)
-                bz.fill_bot = _blend255(bz.fill_bot, 0x000000, 44)
+                if ctx.theme == wmsg.THEME_DARK then
+                    // Authentic Catalina Dark Mode: pressed lifts lighter!
+                    bz.fill_top = _blend255(bz.fill_top, 0xFFFFFF, 42)
+                    bz.fill_bot = _blend255(bz.fill_bot, 0xFFFFFF, 42)
+                else
+                    bz.fill_top = _blend255(bz.fill_top, 0x000000, 48)
+                    bz.fill_bot = _blend255(bz.fill_bot, 0x000000, 48)
+                end
             elseif is_hov ~= 0 then
                 bz.fill_top = _blend255(bz.fill_top, 0xFFFFFF, 16)
             end
@@ -869,8 +876,8 @@ region text
                 bz.fill_top = 0xFF68696B
                 bz.fill_bot = 0xFF656668
                 if is_prs ~= 0 then
-                    bz.fill_top = 0xFF515255
-                    bz.fill_bot = 0xFF4D4E51
+                    bz.fill_top = 0xFF78797C
+                    bz.fill_bot = 0xFF6E6F72
                 elseif is_hov ~= 0 then
                     bz.fill_top = 0xFF727375
                     bz.fill_bot = 0xFF6E6F71
@@ -884,8 +891,8 @@ region text
                 bz.fill_top = 0xFFFBFBFB
                 bz.fill_bot = 0xFFF3F3F3
                 if is_prs ~= 0 then
-                    bz.fill_top = 0xFFE2E2E4
-                    bz.fill_bot = 0xFFDCDCDF
+                    bz.fill_top = 0xFFE5E5E5
+                    bz.fill_bot = 0xFFD8D8D8
                 elseif is_hov ~= 0 then
                     bz.fill_top = 0xFFFFFFFF
                     bz.fill_bot = 0xFFF7F7F7
@@ -902,8 +909,8 @@ region text
                 bz.fill_top = 0xFF646465
                 bz.fill_bot = 0xFF626263
                 if is_prs ~= 0 then
-                    bz.fill_top = 0xFF7B7B7D
-                    bz.fill_bot = 0xFF78787A
+                    bz.fill_top = 0xFF78797C
+                    bz.fill_bot = 0xFF6E6F72
                 elseif is_hov ~= 0 then
                     bz.fill_top = 0xFF6E6E70
                     bz.fill_bot = 0xFF6A6A6C
@@ -916,12 +923,14 @@ region text
                 fg = 0xFF1D1D1F
                 bz.fill_top = 0xFFFFFFFF
                 bz.fill_bot = 0xFFFFFFFF
-                if is_prs ~= 0 then
-                    bz.fill_top = 0xFFEAEAEA
-                    bz.fill_bot = 0xFFE4E4E4
-                end
                 bz.bdr_top = 0x26000000
                 bz.bdr_bot = 0x3E000000
+                if is_prs ~= 0 then
+                    bz.fill_top = 0xFFE5E5E5
+                    bz.fill_bot = 0xFFD8D8D8
+                    bz.bdr_top = 0x3A000000
+                    bz.bdr_bot = 0x54000000
+                end
                 bz.spec_col = 0x00000000
                 bz.shad_col = 0x1C000000
             end
@@ -1013,6 +1022,7 @@ region text
         end
         local base_s: u32 = style & 0xFF
         local is_ina: u32 = style & dt.UI_ST_INACTIVE
+        local is_prs: u32 = style & dt.UI_ST_PRESSED
         local rad: i32 = dth.S(ctx, 4)
         if rad < 3 then
             rad = 3
@@ -1026,31 +1036,60 @@ region text
 
         if base_s == 1 then
             if is_ina ~= 0 then
-                bz.fill_top = 0xFFDCDCDC
-                bz.fill_bot = 0xFFD4D4D4
+                bz.fill_top = 0xFFE2E2E4
+                bz.fill_bot = 0xFFDCDCE0
                 bz.bdr_top = 0x30000000
                 bz.bdr_bot = 0x48000000
                 bz.spec_col = 0x00000000
                 if ctx.theme == wmsg.THEME_DARK then
                     fg = 0xFFEAECEF
-                    bz.fill_top = 0xFF727376
-                    bz.fill_bot = 0xFF6C6D70
+                    bz.fill_top = 0xFF767779
+                    bz.fill_bot = 0xFF707173
                     bz.spec_col = 0x24FFFFFF
                 end
             else
                 fg = 0xFFFFFFFF
                 bz.fill_top = dth.accent_top(ctx)
                 bz.fill_bot = dth.accent_bot(ctx)
+                if is_prs ~= 0 then
+                    if ctx.theme == wmsg.THEME_DARK then
+                        bz.fill_top = _blend255(bz.fill_top, 0xFFFFFF, 42)
+                        bz.fill_bot = _blend255(bz.fill_bot, 0xFFFFFF, 42)
+                    else
+                        bz.fill_top = _blend255(bz.fill_top, 0x000000, 48)
+                        bz.fill_bot = _blend255(bz.fill_bot, 0x000000, 48)
+                    end
+                end
                 bz.bdr_top = 0x40000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
                 bz.bdr_bot = 0x70000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
                 bz.spec_col = dth.accent_spec(ctx)
             end
         else
             // Authentic 512-Pixels Catalina Toolbar Active Tab/Segment (About This Mac & Finder!)
-            if ctx.theme == wmsg.THEME_DARK then
+            if is_ina ~= 0 then
+                if ctx.theme == wmsg.THEME_DARK then
+                    fg = 0xFFEAECEF
+                    bz.fill_top = 0xFF767779
+                    bz.fill_bot = 0xFF707173
+                    bz.bdr_top = 0x30000000
+                    bz.bdr_bot = 0x55000000
+                    bz.spec_col = 0x24FFFFFF
+                else
+                    fg = 0xFF262626
+                    bz.fill_top = 0xFFE2E2E4
+                    bz.fill_bot = 0xFFDCDCE0
+                    bz.bdr_top = 0x30000000
+                    bz.bdr_bot = 0x48000000
+                    bz.spec_col = 0x00000000
+                end
+            elseif ctx.theme == wmsg.THEME_DARK then
                 fg = 0xFF3C3D3E
                 bz.fill_top = 0xFFCACACB
                 bz.fill_bot = 0xFFC4C5C6
+                if is_prs ~= 0 then
+                    bz.fill_top = 0xFFD8D8DA
+                    bz.fill_bot = 0xFFD2D3D5
+                end
                 bz.bdr_top = 0x30000000
                 bz.bdr_bot = 0x55000000
                 bz.spec_col = 0x58FFFFFF
@@ -1058,6 +1097,10 @@ region text
                 fg = 0xFFFFFFFF
                 bz.fill_top = 0xFF6F6F6F
                 bz.fill_bot = 0xFF666666
+                if is_prs ~= 0 then
+                    bz.fill_top = 0xFF5A5A5A
+                    bz.fill_bot = 0xFF505050
+                end
                 bz.bdr_top = 0x48000000
                 bz.bdr_bot = 0x5C000000
                 bz.spec_col = 0x18000000
@@ -1199,26 +1242,49 @@ region text
         end
         local is_on: u32 = checked & 3
         local is_prs: u32 = checked & dt.UI_ST_PRESSED
+        local is_ina: u32 = checked & dt.UI_ST_INACTIVE
+        local is_dis: u32 = checked & dt.UI_ST_DISABLED
         local bz: AgfxBezelStyle
-        if (is_on ~= 0) and ((checked & dt.UI_ST_DISABLED) == 0) then
-            if ctx.theme == wmsg.THEME_DARK then
-                bz.fill_top = dth.accent_top(ctx)
-                bz.fill_bot = dth.accent_bot(ctx)
+        if (is_on ~= 0) and (is_dis == 0) then
+            if is_ina ~= 0 then
+                if ctx.theme == wmsg.THEME_DARK then
+                    bz.fill_top = 0xFF636365
+                    bz.fill_bot = 0xFF636365
+                    bz.bdr_top = 0x48000000
+                    bz.bdr_bot = 0x70000000
+                    bz.spec_col = 0x24FFFFFF
+                else
+                    bz.fill_top = 0xFFA6A6A6
+                    bz.fill_bot = 0xFFA6A6A6
+                    bz.bdr_top = 0x40000000
+                    bz.bdr_bot = 0x58000000
+                    bz.spec_col = 0x00000000
+                end
             else
-                bz.fill_top = dth.accent_sel(ctx)
-                bz.fill_bot = dth.accent_sel(ctx)
+                if ctx.theme == wmsg.THEME_DARK then
+                    bz.fill_top = dth.accent_top(ctx)
+                    bz.fill_bot = dth.accent_bot(ctx)
+                else
+                    bz.fill_top = dth.accent_sel(ctx)
+                    bz.fill_bot = dth.accent_sel(ctx)
+                end
+                if is_prs ~= 0 then
+                    if ctx.theme == wmsg.THEME_DARK then
+                        bz.fill_top = _blend255(bz.fill_top, 0xFFFFFF, 42)
+                        bz.fill_bot = _blend255(bz.fill_bot, 0xFFFFFF, 42)
+                    else
+                        bz.fill_top = _blend255(bz.fill_top, 0x000000, 48)
+                        bz.fill_bot = _blend255(bz.fill_bot, 0x000000, 48)
+                    end
+                end
+                bz.bdr_top = 0x48000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+                bz.bdr_bot = 0x70000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+                bz.spec_col = dth.accent_spec(ctx)
             end
-            if is_prs ~= 0 then
-                bz.fill_top = _blend255(bz.fill_top, 0x000000, 40)
-                bz.fill_bot = _blend255(bz.fill_bot, 0x000000, 40)
-            end
-            bz.bdr_top = 0x48000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
-            bz.bdr_bot = 0x70000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
-            bz.spec_col = dth.accent_spec(ctx)
             bz.shad_col = 0x16000000
             _ui_bezel_sdf(ctx, smath.pack_xy(x, y), smath.pack_wh(sz, sz), rad, &bz as *const AgfxBezelStyle)
             local gcol: u32 = 0xFFFFFFFF
-            if ctx.theme == wmsg.THEME_DARK then
+            if (ctx.theme == wmsg.THEME_DARK) and (is_ina == 0) then
                 gcol = 0xFFDEE8F8
             end
             if is_on == 2 then
@@ -1233,12 +1299,12 @@ region text
             if ctx.theme == wmsg.THEME_DARK then
                 bz.fill_top = 0xFF505051
                 bz.fill_bot = 0xFF68696A
-                if (checked & dt.UI_ST_DISABLED) ~= 0 then
+                if is_dis ~= 0 then
                     bz.fill_top = 0xFF424344
                     bz.fill_bot = 0xFF48494A
                 elseif is_prs ~= 0 then
-                    bz.fill_top = 0xFF666769
-                    bz.fill_bot = 0xFF727375
+                    bz.fill_top = 0xFF727275
+                    bz.fill_bot = 0xFF727275
                 end
                 bz.bdr_top = 0x60000000
                 bz.bdr_bot = 0x80000000
@@ -1247,12 +1313,12 @@ region text
             else
                 bz.fill_top = 0xFFFBFBFB
                 bz.fill_bot = 0xFFFFFFFF
-                if (checked & dt.UI_ST_DISABLED) ~= 0 then
+                if is_dis ~= 0 then
                     bz.fill_top = 0xFFF2F2F2
                     bz.fill_bot = 0xFFF4F4F4
                 elseif is_prs ~= 0 then
-                    bz.fill_top = 0xFFE6E6E8
-                    bz.fill_bot = 0xFFEAEAEF
+                    bz.fill_top = 0xFFDCDCDC
+                    bz.fill_bot = 0xFFDCDCDC
                 end
                 bz.bdr_top = 0x52000000
                 bz.bdr_bot = 0x40000000
@@ -1288,22 +1354,47 @@ region text
             sz = 14
         end
         local r: i32 = sz >> 1
+        local is_on: u32 = selected & 1
+        local is_prs: u32 = selected & dt.UI_ST_PRESSED
+        local is_ina: u32 = selected & dt.UI_ST_INACTIVE
+        local is_dis: u32 = selected & dt.UI_ST_DISABLED
         local bz: AgfxBezelStyle
-        if ((selected & 1) ~= 0) and ((selected & dt.UI_ST_DISABLED) == 0) then
-            if ctx.theme == wmsg.THEME_DARK then
-                bz.fill_top = dth.accent_top(ctx)
-                bz.fill_bot = dth.accent_bot(ctx)
+        if (is_on ~= 0) and (is_dis == 0) then
+            if is_ina ~= 0 then
+                if ctx.theme == wmsg.THEME_DARK then
+                    bz.fill_top = 0xFF636365
+                    bz.fill_bot = 0xFF636365
+                    bz.bdr_top = 0x40000000
+                    bz.bdr_bot = 0x70000000
+                    bz.spec_col = 0x24FFFFFF
+                else
+                    bz.fill_top = 0xFFA6A6A6
+                    bz.fill_bot = 0xFFA6A6A6
+                    bz.bdr_top = 0x40000000
+                    bz.bdr_bot = 0x58000000
+                    bz.spec_col = 0x00000000
+                end
             else
-                bz.fill_top = dth.accent_sel(ctx)
-                bz.fill_bot = dth.accent_sel(ctx)
+                if ctx.theme == wmsg.THEME_DARK then
+                    bz.fill_top = dth.accent_top(ctx)
+                    bz.fill_bot = dth.accent_bot(ctx)
+                else
+                    bz.fill_top = dth.accent_sel(ctx)
+                    bz.fill_bot = dth.accent_sel(ctx)
+                end
+                if is_prs ~= 0 then
+                    if ctx.theme == wmsg.THEME_DARK then
+                        bz.fill_top = _blend255(bz.fill_top, 0xFFFFFF, 42)
+                        bz.fill_bot = _blend255(bz.fill_bot, 0xFFFFFF, 42)
+                    else
+                        bz.fill_top = _blend255(bz.fill_top, 0x000000, 48)
+                        bz.fill_bot = _blend255(bz.fill_bot, 0x000000, 48)
+                    end
+                end
+                bz.bdr_top = 0x40000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+                bz.bdr_bot = 0x70000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+                bz.spec_col = dth.accent_spec(ctx)
             end
-            if (selected & dt.UI_ST_PRESSED) ~= 0 then
-                bz.fill_top = _blend255(bz.fill_top, 0x000000, 40)
-                bz.fill_bot = _blend255(bz.fill_bot, 0x000000, 40)
-            end
-            bz.bdr_top = 0x40000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
-            bz.bdr_bot = 0x70000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
-            bz.spec_col = dth.accent_spec(ctx)
             bz.shad_col = 0x18000000
             _ui_bezel_sdf(ctx, smath.pack_xy(x, y), smath.pack_wh(sz, sz), r, &bz as *const AgfxBezelStyle)
             local dr: u32 = dth.S(ctx, 3) as u32
@@ -1311,7 +1402,7 @@ region text
                 dr = 2
             end
             blit.fill_disc_aa(_surf(ctx), x + r, y + r + 1, dr, blit.premul_rgb(0x000000, 0x26))
-            if ctx.theme == wmsg.THEME_DARK then
+            if (ctx.theme == wmsg.THEME_DARK) and (is_ina == 0) then
                 blit.fill_disc_aa(_surf(ctx), x + r, y + r, dr, 0xFFDEE8F8)
             else
                 blit.fill_disc_aa(_surf(ctx), x + r, y + r, dr, 0xFFFFFFFF)
@@ -1320,12 +1411,12 @@ region text
             if ctx.theme == wmsg.THEME_DARK then
                 bz.fill_top = 0xFF4E4F50
                 bz.fill_bot = 0xFF6A6A6B
-                if (selected & dt.UI_ST_DISABLED) ~= 0 then
+                if is_dis ~= 0 then
                     bz.fill_top = 0xFF424344
                     bz.fill_bot = 0xFF48494A
-                elseif (selected & dt.UI_ST_PRESSED) ~= 0 then
-                    bz.fill_top = 0xFF666769
-                    bz.fill_bot = 0xFF727375
+                elseif is_prs ~= 0 then
+                    bz.fill_top = 0xFF727275
+                    bz.fill_bot = 0xFF727275
                 end
                 bz.bdr_top = 0x58000000
                 bz.bdr_bot = 0x80000000
@@ -1334,12 +1425,12 @@ region text
             else
                 bz.fill_top = 0xFFFAFAFA
                 bz.fill_bot = 0xFFFFFFFF
-                if (selected & dt.UI_ST_DISABLED) ~= 0 then
+                if is_dis ~= 0 then
                     bz.fill_top = 0xFFF2F2F2
                     bz.fill_bot = 0xFFF4F4F4
-                elseif (selected & dt.UI_ST_PRESSED) ~= 0 then
-                    bz.fill_top = 0xFFE6E6E8
-                    bz.fill_bot = 0xFFEAEAEF
+                elseif is_prs ~= 0 then
+                    bz.fill_top = 0xFFDCDCDC
+                    bz.fill_bot = 0xFFDCDCDC
                 end
                 bz.bdr_top = 0x54000000
                 bz.bdr_bot = 0x40000000
@@ -1407,11 +1498,17 @@ region text
         blit.blit_set_clip(_surf(ctx), sx0, sy0, sx1, sy1)
 
         local chev_c: u32 = 0xFFFFFFFF
-        if (state & (dt.UI_ST_INACTIVE | dt.UI_ST_DISABLED)) ~= 0 then
+        if (state & dt.UI_ST_DISABLED) ~= 0 then
             if ctx.theme == wmsg.THEME_DARK then
-                chev_c = 0xFFA0A0A4
+                chev_c = 0xFF8A8A8E
             else
-                chev_c = 0xFF666668
+                chev_c = 0xFFB0B0B4
+            end
+        elseif (state & dt.UI_ST_INACTIVE) ~= 0 then
+            if ctx.theme == wmsg.THEME_DARK then
+                chev_c = 0xFFD4D4D8
+            else
+                chev_c = 0xFF5A5A5E
             end
         end
         draw_chevrons(ctx, cx_p + (cap_w >> 1), py + (ph >> 1), chev_c)
@@ -1451,9 +1548,27 @@ region text
         blit.fill_round_rect_aa(_surf(ctx), x, y + thumb_y_off, smath.pack_wh(sw_b, thumb_h), (sw_b >> 1) as u32, col)
     end
 
+    function _pentagon_sdf16(ax16: i32, ry16: i32, hw16: i32, bh16: i32, rc16: i32): i32
+        local sd_body: i32 = ry16
+        local sd_side: i32 = hw16 - ax16
+        if sd_side < sd_body then
+            sd_body = sd_side
+        end
+        if (ry16 < rc16) and (ax16 > (hw16 - rc16)) then
+            local dx_c: i32 = ax16 - (hw16 - rc16)
+            local dy_c: i32 = rc16 - ry16
+            sd_body = rc16 - (smath.isqrt32(((dx_c * dx_c) + (dy_c * dy_c)) as u32) as i32)
+        end
+        local sd_tip: i32 = ((hw16 - ax16 - (ry16 - bh16)) * 181) >> 8
+        if sd_tip < sd_body then
+            return sd_tip
+        end
+        return sd_body
+    end
+
     // Authentic 1:1 macOS Catalina Aqua Linear Slider (512 Pixels calibrated!):
     //   - 3pt flat track (#B8B8B8 Light / #4D4D4E Dark); continuous slider tints left of knob, tick-marked stays uniform grey!
-    //   - 16pt round Aqua knob (using single-pass SDF bezel with drop shadow!) OR 16x17.5pt directional pentagon thumb + 1x4pt ticks!
+    //   - 16pt round Aqua knob (using single-pass SDF bezel with drop shadow!) OR 16x17.5pt 16x-AA directional pentagon thumb + 1x4pt ticks!
     export function slider(ctx: *DeskCtx, xy: u64, width_px: i32, val_pct: u32, show_ticks: u32)
         local px: i32 = (xy >> 32) as u32 as i32
         local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
@@ -1465,6 +1580,7 @@ region text
             v = 100
         end
         local is_prs: u32 = val_pct & dt.UI_ST_PRESSED
+        local is_ina: u32 = val_pct & dt.UI_ST_INACTIVE
         local th: i32 = dth.S(ctx, 3)
         if th < 3 then
             th = 3
@@ -1487,15 +1603,23 @@ region text
         if show_ticks == 0 then
             local fill_w: i32 = kx - px
             if fill_w > th then
-                blit.fill_round_rect_aa(_surf(ctx), px, track_y, smath.pack_wh(fill_w, th), tr, dth.accent_sel(ctx))
+                local fill_col: u32 = dth.accent_sel(ctx)
+                if is_ina ~= 0 then
+                    if ctx.theme == wmsg.THEME_DARK then
+                        fill_col = 0xFF636365
+                    else
+                        fill_col = 0xFFA6A6A6
+                    end
+                end
+                blit.fill_round_rect_aa(_surf(ctx), px, track_y, smath.pack_wh(fill_w, th), tr, fill_col)
             end
             local kb: AgfxBezelStyle
             if ctx.theme == wmsg.THEME_DARK then
                 kb.fill_top = 0xFFCBCBCB
                 kb.fill_bot = 0xFFCBCBCB
                 if is_prs ~= 0 then
-                    kb.fill_top = 0xFFAFAFB2
-                    kb.fill_bot = 0xFFA6A6AA
+                    kb.fill_top = 0xFFE4E4E6
+                    kb.fill_bot = 0xFFE4E4E6
                 end
                 kb.bdr_top = 0x38000000
                 kb.bdr_bot = 0x66000000
@@ -1505,8 +1629,8 @@ region text
                 kb.fill_top = 0xFFFFFFFF
                 kb.fill_bot = 0xFFFFFFFF
                 if is_prs ~= 0 then
-                    kb.fill_top = 0xFFEAEAEF
-                    kb.fill_bot = 0xFFE2E2E6
+                    kb.fill_top = 0xFFEAEAEA
+                    kb.fill_bot = 0xFFEAEAEA
                 end
                 kb.bdr_top = 0x2A000000
                 kb.bdr_bot = 0x44000000
@@ -1518,13 +1642,19 @@ region text
             local tick_c: u32 = 0xFF939393
             local kfill: u32 = 0xFFFFFFFF
             local kbdr: u32 = 0xFFB5B5B6
+            local sh_a: u32 = 34
             if ctx.theme == wmsg.THEME_DARK then
                 tick_c = 0xFF686869
                 kfill = 0xFFCCCCCC
                 kbdr = 0xFF303132
-            end
-            if is_prs ~= 0 then
-                kfill = _blend255(kfill, 0x000000, 36)
+                sh_a = 68
+                if is_prs ~= 0 then
+                    kfill = 0xFFE4E4E6
+                end
+            else
+                if is_prs ~= 0 then
+                    kfill = 0xFFEAEAEA
+                end
             end
             local ti: i32 = 0
             while ti < 5 do
@@ -1532,28 +1662,80 @@ region text
                 blit.fill_rect(_surf(ctx), tx_t, track_y + th + dth.S(ctx, 8), 1, dth.S_min1(ctx, 4), tick_c)
                 ti = ti + 1
             end
-            // Authentic 512pixels Catalina 16x17pt downward-pointing pentagon slider thumb!
+            // Authentic 512pixels Catalina 16x17pt downward-pointing pentagon thumb with 16x subpixel AA diagonals!
             local top_y: i32 = cy_s - dth.S(ctx, 6)
             local body_h: i32 = dth.S(ctx, 9)
             local tip_h: i32 = kr
-            local row_i: i32 = 0
-            while row_i <= body_h + tip_h do
-                local hw_r: i32 = kr
-                if row_i == 0 then
-                    hw_r = kr - 2
-                elseif row_i == 1 then
-                    hw_r = kr - 1
-                elseif row_i > body_h then
-                    hw_r = kr - (row_i - body_h)
-                end
-                if hw_r >= 0 then
-                    blit.blend_straight_rect(_surf(ctx), kx - hw_r, top_y + row_i + 1, (hw_r * 2) + 1, 1, 0x22000000)
-                    blit.fill_rect(_surf(ctx), kx - hw_r, top_y + row_i, (hw_r * 2) + 1, 1, kbdr)
-                    if (row_i > 0) and (hw_r >= 1) and (row_i < body_h + tip_h) then
-                        blit.fill_rect(_surf(ctx), kx - hw_r + 1, top_y + row_i, (hw_r * 2) - 1, 1, kfill)
+            local hw16: i32 = kr * 16
+            local bh16: i32 = body_h * 16
+            local rc16: i32 = dth.S(ctx, 32)
+            if rc16 < 24 then
+                rc16 = 24
+            elseif rc16 > 48 then
+                rc16 = 48
+            end
+            local x0: i32 = kx - kr - 1
+            local y0: i32 = top_y - 1
+            local x1: i32 = kx + kr + 2
+            local y1: i32 = top_y + body_h + tip_h + 3
+            if x0 < ctx.surf.clip_x0 then
+                x0 = ctx.surf.clip_x0
+            end
+            if y0 < ctx.surf.clip_y0 then
+                y0 = ctx.surf.clip_y0
+            end
+            if x1 > ctx.surf.clip_x1 then
+                x1 = ctx.surf.clip_x1
+            end
+            if y1 > ctx.surf.clip_y1 then
+                y1 = ctx.surf.clip_y1
+            end
+            local stride: i32 = ctx.surf.stride_px as i32
+            local py_t: i32 = y0
+            while py_t < y1 do
+                local ry16: i32 = (py_t - top_y) * 16
+                local drow: i32 = py_t * stride
+                local px_t: i32 = x0
+                while px_t < x1 do
+                    local ax16: i32 = (px_t - kx) * 16
+                    if ax16 < 0 then
+                        ax16 = -ax16
                     end
+                    local sd: i32 = _pentagon_sdf16(ax16, ry16, hw16, bh16, rc16)
+                    if sd > -8 then
+                        local cov: u32 = 255
+                        if sd < 8 then
+                            cov = ((((sd + 8) * 255) + 8) >> 4) as u32
+                        end
+                        local col: u32 = kfill
+                        if sd <= 8 then
+                            col = kbdr
+                        elseif sd < 24 then
+                            local tb: u32 = ((((sd - 8) * 255) + 8) >> 4) as u32
+                            col = _blend255(kbdr, kfill, tb)
+                        end
+                        if cov >= 255 then
+                            ctx.fb_va[drow + px_t] = col
+                        else
+                            ctx.fb_va[drow + px_t] = _blend255(ctx.fb_va[drow + px_t], col, cov)
+                        end
+                    else
+                        // Soft 1px drop shadow beneath diagonal tip & body
+                        local sd_sh: i32 = _pentagon_sdf16(ax16, ry16 - 16, hw16, bh16, rc16)
+                        if sd_sh > -8 then
+                            local scov: u32 = sh_a
+                            if sd_sh < 8 then
+                                local sa_t: u32 = ((((sd_sh + 8) * 255) + 8) >> 4) as u32
+                                scov = (sh_a * sa_t) >> 8
+                            end
+                            if scov > 0 then
+                                ctx.fb_va[drow + px_t] = _blend255(ctx.fb_va[drow + px_t], 0xFF000000, scov)
+                            end
+                        end
+                    end
+                    px_t = px_t + 1
                 end
-                row_i = row_i + 1
+                py_t = py_t + 1
             end
         end
     end
@@ -2006,7 +2188,8 @@ region text
     // Authentic 1:1 macOS Catalina 2-segment control (Regular text — NEVER Bold!):
     //   active low 8 bits: 0 or 1 = active segment, >=2 = raised toolbar nav pair (< | >)
     //   active & 0x100:    1 = In-Window Select-One Accent Tab (SysPrefs WhiteSur|McMojave), 0 = Catalina Toolbar View Switcher!
-    //   active & dt.UI_ST_INACTIVE (0x400): dims accent selection when window is unfocused!
+    //   active & dt.UI_ST_PRESSED (0x200): pressed state (bit 13 = 0x2000 selects pressed segment 1 vs 0; defaults to active segment, or act_i-2 for nav pair!)
+    //   active & dt.UI_ST_INACTIVE (0x400): dims accent selection to neutral raised gray when window is unfocused!
     export function cat_seg2(ctx: *DeskCtx, xy: u64, wh: u32, lbl0: *const u8, lbl1: *const u8, active: u32)
         local x: i32 = (xy >> 32) as u32 as i32
         local y: i32 = (xy & 0xFFFFFFFF) as u32 as i32
@@ -2015,34 +2198,65 @@ region text
         local hw: i32 = bw >> 1
         local act_i: u32 = active & 0xFF
         local in_win: u32 = (active >> 8) & 1
+        local prs_fl: u32 = active & dt.UI_ST_PRESSED
         local ina_fl: u32 = active & dt.UI_ST_INACTIVE
+        local prs_seg: u32 = act_i & 1
+        if (active & 0x2000) ~= 0 then
+            prs_seg = 1
+        elseif act_i == 2 then
+            prs_seg = 0
+        elseif act_i == 3 then
+            prs_seg = 1
+        end
         local fg: u32 = 0xFF262626
         local act_fg: u32 = 0xFFFFFFFF
         local div_c: u32 = 0x22000000
         if ctx.theme == wmsg.THEME_DARK then
             fg = 0xFFEAECEF
             div_c = 0x44000000
-            if in_win == 0 then
+            if ina_fl ~= 0 then
+                act_fg = 0xFFEAECEF
+            elseif in_win == 0 then
                 act_fg = 0xFF1E1E20
             end
         else
-            if (in_win ~= 0) and (ina_fl ~= 0) then
+            if ina_fl ~= 0 then
                 act_fg = 0xFF262626
             end
         end
+        local prs_tint: u32 = 0x1A000000
+        if ctx.theme == wmsg.THEME_DARK then
+            prs_tint = 0x22FFFFFF
+        end
         if act_i >= 2 then
             push_button(ctx, xy, wh, 2, 0 as *const u8)
+            if prs_fl ~= 0 then
+                if prs_seg == 0 then
+                    blit.blend_straight_rect(_surf(ctx), x + 1, y + 1, hw - 1, bh - 2, prs_tint)
+                else
+                    blit.blend_straight_rect(_surf(ctx), x + hw + 1, y + 1, bw - hw - 2, bh - 2, prs_tint)
+                end
+            end
             blit.blend_straight_rect(_surf(ctx), x + hw, y + 1, 1, bh - 2, div_c)
         else
             seg_track(ctx, xy, wh, 2 | (in_win << 8))
-            local pill_s: u32 = 2
+            local pill_s: u32 = 2 | ina_fl
             if in_win ~= 0 then
                 pill_s = 1 | ina_fl
             end
+            if (prs_fl ~= 0) and (prs_seg == act_i) then
+                pill_s = pill_s | dt.UI_ST_PRESSED
+            end
             if act_i == 0 then
                 seg_pill(ctx, smath.pack_xy(x, y), smath.pack_wh(hw + 1, bh), pill_s, 0 as *const u8)
+                if (prs_fl ~= 0) and (prs_seg == 1) then
+                    blit.blend_straight_rect(_surf(ctx), x + hw + 1, y + 1, bw - hw - 2, bh - 2, prs_tint)
+                end
             else
                 seg_pill(ctx, smath.pack_xy(x + hw, y), smath.pack_wh(bw - hw, bh), pill_s, 0 as *const u8)
+                if (prs_fl ~= 0) and (prs_seg == 0) then
+                    blit.blend_straight_rect(_surf(ctx), x + 1, y + 1, hw - 1, bh - 2, prs_tint)
+                end
             end
         end
         local c0: u32 = fg

@@ -462,16 +462,15 @@ region text
         end
         if is_dark ~= 0 then
             blit.fill_round_rect_aa(_surf(ctx), x, y, smath.pack_wh(tw, th), r, 0xFF101C36)
-            blit.vgrad_rect(_surf(ctx), x + 2, y + 2, smath.pack_wh(tw - 4, th - 4), 0xFF1A2D54, 0xFF0A162E)
-            blit.fill_round_rect_aa(_surf(ctx), x + dth.S(ctx, 6), y + (th >> 1), smath.pack_wh(tw >> 1, th >> 2), 4, 0xFF283A5E)
+        else
+            blit.fill_round_rect_aa(_surf(ctx), x, y, smath.pack_wh(tw, th), r, 0xFF5FA5E8)
+        end
+        da.paint_wallpaper_thumb(ctx, smath.pack_xy(x + 2, y + 2), smath.pack_wh(tw - 4, th - 4), is_dark)
+        if is_dark ~= 0 then
             blit.fill_rect(_surf(ctx), x + 2, y + 2, tw - 4, dth.S(ctx, 5), 0xFF1C1E26)
             blit.fill_round_rect_aa(_surf(ctx), x + (tw >> 2), y + (th >> 2), smath.pack_wh(tw - (tw >> 1), th - (th >> 2) - 4), 3, 0xFF2B2D34)
             blit.fill_rect(_surf(ctx), x + (tw >> 2), y + (th >> 2), tw - (tw >> 1), dth.S(ctx, 6), 0xFF3E4048)
         else
-            blit.fill_round_rect_aa(_surf(ctx), x, y, smath.pack_wh(tw, th), r, 0xFF5FA5E8)
-            blit.vgrad_rect(_surf(ctx), x + 2, y + 2, smath.pack_wh(tw - 4, th >> 1), 0xFF4A94E2, 0xFFB8DCF6)
-            blit.vgrad_rect(_surf(ctx), x + 2, y + (th >> 1), smath.pack_wh(tw - 4, th - (th >> 1) - 2), 0xFF2474A8, 0xFF0D3E72)
-            blit.fill_round_rect_aa(_surf(ctx), x + dth.S(ctx, 6), y + (th >> 1), smath.pack_wh(tw >> 1, th >> 2), 4, 0xFF9C8458)
             blit.fill_rect(_surf(ctx), x + 2, y + 2, tw - 4, dth.S(ctx, 5), 0xFFF2F4F8)
             blit.fill_round_rect_aa(_surf(ctx), x + (tw >> 2), y + (th >> 2), smath.pack_wh(tw - (tw >> 1), th - (th >> 2) - 4), 3, 0xFFFFFFFF)
             blit.fill_rect(_surf(ctx), x + (tw >> 2), y + (th >> 2), tw - (tw >> 1), dth.S(ctx, 6), 0xFFE4E6EA)
@@ -482,6 +481,31 @@ region text
         blit.fill_rect(_surf(ctx), lx0, ly, dp, dp, 0xFFED6A5E)
         blit.fill_rect(_surf(ctx), lx0 + dth.S(ctx, 4), ly, dp, dp, 0xFFF6BE4F)
         blit.fill_rect(_surf(ctx), lx0 + dth.S(ctx, 8), ly, dp, dp, 0xFF62C454)
+    end
+
+    // Clean full-bleed Catalina Wallpaper Preview Card (Desktop & Icons -> Wallpaper tab)
+    function _paint_wallpaper_card(ctx: *DeskCtx, xy: u64, wh: u32, mode: u32, selected: u32)
+        local x: i32 = (xy >> 32) as u32 as i32
+        local y: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local tw: i32 = (wh & 0xFFFF) as i32
+        local th: i32 = (wh >> 16) as i32
+        local r: u32 = dth.S(ctx, 5) as u32
+        if selected ~= 0 then
+            local ring: i32 = dth.S_min1(ctx, 3)
+            blit.fill_round_rect_aa(_surf(ctx), x - ring, y - ring, smath.pack_wh(tw + (ring * 2), th + (ring * 2)), r + (ring as u32), dth.accent_swatch(ctx.theme, ctx.accent_id))
+        else
+            local bdr: u32 = 0xFFC0C0C0
+            if ctx.theme == wmsg.THEME_DARK then
+                bdr = 0xFF242526
+            end
+            blit.fill_round_rect_aa(_surf(ctx), x - 1, y - 1, smath.pack_wh(tw + 2, th + 2), r + 1, bdr)
+        end
+        if mode == 1 then
+            blit.fill_round_rect_aa(_surf(ctx), x, y, smath.pack_wh(tw, th), r, 0xFF101C36)
+        else
+            blit.fill_round_rect_aa(_surf(ctx), x, y, smath.pack_wh(tw, th), r, 0xFF5FA5E8)
+        end
+        da.paint_wallpaper_thumb(ctx, smath.pack_xy(x + 2, y + 2), smath.pack_wh(tw - 4, th - 4), mode)
     end
 
     // Helper: draw right-aligned label at x_right
@@ -502,6 +526,18 @@ region text
         local cy: i32 = w.y + 1
         local cw: i32 = w.w - 2
         local tb_h: i32 = dth.S(ctx, PREFS_TB_H_PT)
+        local cx0: i32 = ctx.surf.clip_x0
+        local cy0: i32 = ctx.surf.clip_y0
+        local cx1: i32 = ctx.surf.clip_x1
+        local cy1: i32 = ctx.surf.clip_y1
+        local tb_y1: i32 = w.y + tb_h
+        if tb_y1 > cy1 then
+            tb_y1 = cy1
+        end
+        if tb_y1 <= cy0 then
+            return
+        end
+        blit.blit_set_clip(_surf(ctx), cx0, cy0, cx1, tb_y1)
         local wr: u32 = ctx.win_rad
         if wr < 4 then
             wr = 4
@@ -615,6 +651,7 @@ region text
             sf_foc = 1
         end
         dw.search_field_live(ctx, smath.pack_xy(sf_x, by), smath.pack_wh(sf_w, bh), &ctx.prefs_q[0], ctx.prefs_qlen | (sf_foc << 16))
+        blit.blit_set_clip(_surf(ctx), cx0, cy0, cx1, cy1)
     end
 
     // ---- 2. Pane 0: Main Grid + Search Spotlight Overlay ----
@@ -838,12 +875,16 @@ region text
         dw.popup_button(ctx, smath.pack_xy(xc, w.y + dth.S(ctx, 200)), smath.pack_wh(dth.S(ctx, 168), dth.S(ctx, 22)), ina_p, pop_lbl)
 
         // Vibrant sidebars checkbox
-        dw.checkbox(ctx, xc, w.y + dth.S(ctx, 236), ctx.vibrant_sidebar, "Vibrant sidebars")
+        dw.checkbox(ctx, xc, w.y + dth.S(ctx, 236), ctx.vibrant_sidebar | ina_p, "Vibrant sidebars")
 
         // Glass frost slider (200pt wide, 0..100%)
         _draw_label_r(ctx, xr, w.y + dth.S(ctx, 270), "Glass frost:", fg)
         local sl_w: i32 = dth.S(ctx, 200)
-        dw.slider(ctx, smath.pack_xy(xc, w.y + dth.S(ctx, 268)), sl_w, ctx.glass_frost, 0)
+        local sl_st: u32 = ctx.glass_frost | ina_p
+        if (ctx.drag_mode == dt.DRAG_SLIDER) and (ctx.pressed_ctrl == dt.CTRL_PREFS_SLIDER) then
+            sl_st = sl_st | dt.UI_ST_PRESSED
+        end
+        dw.slider(ctx, smath.pack_xy(xc, w.y + dth.S(ctx, 268)), sl_w, sl_st, 0)
         local ex_f: i32 = dth.draw_u32_styled(ctx, xc + sl_w + dth.S(ctx, 12), w.y + dth.S(ctx, 271), ctx.glass_frost, dt.STYLE_SANS_SMALL, sec)
         dth.draw_cstr_styled(ctx, ex_f, w.y + dth.S(ctx, 271), "%", dt.STYLE_SANS_SMALL, sec)
 
@@ -933,7 +974,7 @@ region text
                 is_dk = 1
             end
             // Large 192x120pt live preview card
-            _paint_appearance_thumb(ctx, smath.pack_xy(w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 96)), smath.pack_wh(dth.S(ctx, 192), dth.S(ctx, 120)), is_dk, 0)
+            _paint_wallpaper_card(ctx, smath.pack_xy(w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 96)), smath.pack_wh(dth.S(ctx, 192), dth.S(ctx, 120)), is_dk, 0)
 
             dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 256), w.y + dth.S(ctx, 102), "Catalina", dt.STYLE_SANS_BOLD, fg)
             if is_dk ~= 0 then
@@ -950,15 +991,15 @@ region text
             local ty_w: i32 = w.y + dth.S(ctx, 252)
             local tx_l: i32 = w.x + dth.S(ctx, 44)
             local tx_d: i32 = w.x + dth.S(ctx, 210)
-            _paint_appearance_thumb(ctx, smath.pack_xy(tx_l, ty_w), smath.pack_wh(tw_w, th_w), 0, 1 - is_dk)
-            _paint_appearance_thumb(ctx, smath.pack_xy(tx_d, ty_w), smath.pack_wh(tw_w, th_w), 1, is_dk)
+            _paint_wallpaper_card(ctx, smath.pack_xy(tx_l, ty_w), smath.pack_wh(tw_w, th_w), 0, 1 - is_dk)
+            _paint_wallpaper_card(ctx, smath.pack_xy(tx_d, ty_w), smath.pack_wh(tw_w, th_w), 1, is_dk)
             _draw_small_c(ctx, tx_l, tw_w, ty_w + th_w + dth.S(ctx, 8), "Catalina Day (Light)", fg)
             _draw_small_c(ctx, tx_d, tw_w, ty_w + th_w + dth.S(ctx, 8), "Catalina Night (Dark)", fg)
         end
     end
 
     // ---- 5. Pane 3: Dock ----
-    function _paint_pane_dock(ctx: *DeskCtx, w: *DeskWin)
+    function _paint_pane_dock(ctx: *DeskCtx, w: *DeskWin, ina_p: u32)
         local fg: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_LABEL)
         local sec: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_SECONDARY)
         local line_c: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_HAIRLINE)
@@ -978,13 +1019,17 @@ region text
 
         _draw_label_r(ctx, xr, w.y + dth.S(ctx, 68), "Size:", fg)
         local sl_w: i32 = dth.S(ctx, 220)
-        dw.slider(ctx, smath.pack_xy(xc, w.y + dth.S(ctx, 66)), sl_w, pct, 1)
+        local dsl_st: u32 = pct | ina_p
+        if (ctx.drag_mode == dt.DRAG_SLIDER) and (ctx.pressed_ctrl == dt.CTRL_PREFS_DOCK_SLIDER) then
+            dsl_st = dsl_st | dt.UI_ST_PRESSED
+        end
+        dw.slider(ctx, smath.pack_xy(xc, w.y + dth.S(ctx, 66)), sl_w, dsl_st, 1)
         dth.draw_cstr_styled(ctx, xc, w.y + dth.S(ctx, 90), "Small", dt.STYLE_SANS_SMALL, sec)
         local lw_l: i32 = dth.measure_cstr_styled(ctx, "Large", dt.STYLE_SANS_SMALL)
         dth.draw_cstr_styled(ctx, xc + sl_w - lw_l, w.y + dth.S(ctx, 90), "Large", dt.STYLE_SANS_SMALL, sec)
 
-        dw.checkbox(ctx, xc, w.y + dth.S(ctx, 130), ctx.dock_show_ind, "Show indicators for open applications")
-        dw.checkbox(ctx, xc, w.y + dth.S(ctx, 162), ctx.show_desk_icons, "Show desktop icons")
+        dw.checkbox(ctx, xc, w.y + dth.S(ctx, 130), ctx.dock_show_ind | ina_p, "Show indicators for open applications")
+        dw.checkbox(ctx, xc, w.y + dth.S(ctx, 162), ctx.show_desk_icons | ina_p, "Show desktop icons")
 
         blit.fill_rect(_surf(ctx), w.x + dth.S(ctx, 24), w.y + dth.S(ctx, 204), w.w - dth.S(ctx, 48), 1, line_c)
 
@@ -1034,8 +1079,13 @@ region text
         end
         local pad: i32 = dth.S(ctx, 6)
         local scr_h: i32 = dh_m - dth.S(ctx, 18)
-        _paint_appearance_thumb(ctx, smath.pack_xy(x + pad, y + pad), smath.pack_wh(dw_m - (pad * 2), scr_h), is_dk, 0)
-        // Mini Dock pill at bottom of screen
+        da.paint_wallpaper_thumb(ctx, smath.pack_xy(x + pad, y + pad), smath.pack_wh(dw_m - (pad * 2), scr_h), is_dk)
+        // Mini menubar + mini Dock pill on screen
+        if is_dk ~= 0 then
+            blit.fill_rect(_surf(ctx), x + pad, y + pad, dw_m - (pad * 2), dth.S(ctx, 4), 0xFF1C1E26)
+        else
+            blit.fill_rect(_surf(ctx), x + pad, y + pad, dw_m - (pad * 2), dth.S(ctx, 4), 0xFFF2F4F8)
+        end
         local md_w: i32 = dth.S(ctx, 48)
         local md_h: i32 = dth.S(ctx, 7)
         blit.fill_round_rect_aa(_surf(ctx), x + ((dw_m - md_w) >> 1), y + pad + scr_h - md_h - 2, smath.pack_wh(md_w, md_h), 3, 0xCCDFE2E8)
@@ -1082,8 +1132,8 @@ region text
             else
                 is_scl = 1
             end
-            dw.radio(ctx, w.x + dth.S(ctx, 304), w.y + dth.S(ctx, 98), is_def, "Default for display")
-            dw.radio(ctx, w.x + dth.S(ctx, 304), w.y + dth.S(ctx, 124), is_scl, "Scaled")
+            dw.radio(ctx, w.x + dth.S(ctx, 304), w.y + dth.S(ctx, 98), is_def | ina_p, "Default for display")
+            dw.radio(ctx, w.x + dth.S(ctx, 304), w.y + dth.S(ctx, 124), is_scl | ina_p, "Scaled")
 
             // 5 clickable Catalina scale preset cards (100%, 125%, 150%, 200%, 250%)
             local cx0: i32 = w.x + dth.S(ctx, 216)
@@ -1241,7 +1291,7 @@ region text
         elseif ctx.prefs_pane == 2 then
             _paint_pane_desktop(ctx, w, ina_p)
         elseif ctx.prefs_pane == 3 then
-            _paint_pane_dock(ctx, w)
+            _paint_pane_dock(ctx, w, ina_p)
         elseif ctx.prefs_pane == 4 then
             _paint_pane_displays(ctx, w, ina_p)
         else
@@ -1408,7 +1458,7 @@ region text
                 ctx.pressed_ctrl = dt.CTRL_PREFS_SLIDER
                 ctx.slider_x = xc
                 ctx.slider_w = sl_w
-                da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                da.add_damage(ctx, w.x + dth.S(ctx, 196), w.y + dth.S(ctx, 262), dth.S(ctx, 280), dth.S(ctx, 32))
                 return PREFS_ACT_HANDLED
             end
             // Icon pack segmented control (196x22pt at y=322)
@@ -1719,7 +1769,12 @@ region text
         end
         if (pct as u32) ~= ctx.glass_frost then
             ctx.glass_frost = pct as u32
-            da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+            if ctx.drag_win >= 0 then
+                local pw_s: *DeskWin = ctx:win_ptr(ctx.drag_win as u32)
+                if pw_s.in_use ~= 0 then
+                    da.add_damage(ctx, pw_s.x + dth.S(ctx, 196), pw_s.y + dth.S(ctx, 262), dth.S(ctx, 280), dth.S(ctx, 32))
+                end
+            end
         end
         return 0
     end

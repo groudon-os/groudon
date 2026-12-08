@@ -8,6 +8,7 @@ import "user/lib/window_messages.asm" as wmsg
 import "user/screen/screen_math.hydro" as smath
 import "user/screen/font_service.hydro" as fsvc
 import "user/screen/gvec.hydro" as gvec
+import "user/screen/aqua_gfx.hydro" as agfx
 import "user/screen/desk_types.hydro" as dt
 import "user/screen/desk_theme.hydro" as dth
 import "user/screen/desk_widgets.hydro" as dw
@@ -468,6 +469,9 @@ region text
     end
 
     export function blit_icon_id(ctx: *DeskCtx, dx: i32, dy: i32, icon_id: u32, size_px: i32)
+        if (size_px <= 0) or (dx + size_px <= ctx.surf.clip_x0) or (dx >= ctx.surf.clip_x1) or (dy + size_px <= ctx.surf.clip_y0) or (dy >= ctx.surf.clip_y1) then
+            return
+        end
         local dim: i32 = _clamp_icon_dim(ctx, size_px)
         if dim < 8 then
             return
@@ -496,6 +500,68 @@ region text
 
     export function blit_role_icon(ctx: *DeskCtx, dx: i32, dy: i32, role_id: u32, size_px: i32)
         local real_id: u32 = resolve_role_icon(ctx, role_id)
+        blit_icon_id(ctx, dx, dy, real_id, size_px)
+    end
+
+    // Zero-GVEC interactive icon scaler: uses exact cache hit if present, else bilinearly scales any resident cached
+    // bitmap for `(id, theme)` via agfx_blit_surface (zero GVEC inflate/rasterize, zero arena allocation during drag!).
+    export function blit_role_icon_fast(ctx: *DeskCtx, dx: i32, dy: i32, role_id: u32, size_px: i32)
+        if (size_px <= 0) or (dx + size_px <= ctx.surf.clip_x0) or (dx >= ctx.surf.clip_x1) or (dy + size_px <= ctx.surf.clip_y0) or (dy >= ctx.surf.clip_y1) then
+            return
+        end
+        local real_id: u32 = resolve_role_icon(ctx, role_id)
+        if (ctx.has_icons == 0) or ((ctx.icon_cache_va as u64) == 0) then
+            return
+        end
+        local dim: i32 = _clamp_icon_dim(ctx, size_px)
+        if dim < 8 then
+            return
+        end
+        local iid: u32 = real_id
+        if iid >= ctx.gvp_num_ids then
+            iid = 0
+        end
+        local key: u32 = ((ctx.icon_theme & 1) << 30) | (iid & 0x3FFFFFFF)
+        local best_slot: u32 = dt.ICON_CACHE_SLOTS
+        local best_dim: u32 = 0
+        local i: u32 = 0
+        while i < dt.ICON_CACHE_SLOTS do
+            if ctx.ic_key[i] == key then
+                local sdim: u32 = ctx.ic_dim[i]
+                if sdim == (dim as u32) then
+                    ctx.ic_tick = ctx.ic_tick + 1
+                    ctx.ic_age[i] = ctx.ic_tick
+                    local ox: i32 = dx
+                    local oy: i32 = dy
+                    if dim < size_px then
+                        ox = dx + ((size_px - dim) >> 1)
+                        oy = dy + ((size_px - dim) >> 1)
+                    end
+                    local src_ex: *const u32 = ((ctx.icon_cache_va as u64) + (ctx.ic_off[i] as u64)) as *const u32
+                    _blit_premul_icon(ctx, ox, oy, src_ex, dim)
+                    return
+                elseif sdim > best_dim then
+                    best_dim = sdim
+                    best_slot = i
+                end
+            end
+            i = i + 1
+        end
+        if (best_slot < dt.ICON_CACHE_SLOTS) and (best_dim >= 8) then
+            local sp: agfx.AgfxBlitSpec
+            sp.src_pixels = ((ctx.icon_cache_va as u64) + (ctx.ic_off[best_slot] as u64)) as *const u32
+            sp.src_w = best_dim
+            sp.src_h = best_dim
+            sp.src_stride_px = best_dim
+            sp.dst_x = dx
+            sp.dst_y = dy
+            sp.dst_w = size_px
+            sp.dst_h = size_px
+            sp.corner_rad = 0
+            sp.flags = agfx.AGFX_BLIT_PREMUL | agfx.AGFX_BLIT_BILINEAR
+            agfx.agfx_blit_surface(&ctx.surf as *blit.BlitSurface, &sp as *const agfx.AgfxBlitSpec)
+            return
+        end
         blit_icon_id(ctx, dx, dy, real_id, size_px)
     end
 
@@ -1010,13 +1076,17 @@ region text
         if bar_h > ctx.scr_h then
             bar_h = ctx.scr_h
         end
-        local dock_h: i32 = ctx.dock_h
-        if (ctx.dock_cache_h > 0) and (dock_h > ctx.dock_cache_h) then
-            dock_h = ctx.dock_cache_h
+        local dock_strip_h: i32 = dth.S(ctx, 96)
+        if dock_strip_h < ctx.dock_h then
+            dock_strip_h = ctx.dock_h
         end
-        if dock_h > ctx.scr_h then
-            dock_h = ctx.scr_h
+        if (ctx.dock_cache_h > 0) and (dock_strip_h > ctx.dock_cache_h) then
+            dock_strip_h = ctx.dock_cache_h
         end
+        if dock_strip_h > ctx.scr_h then
+            dock_strip_h = ctx.scr_h
+        end
+        ctx.dock_cache_y0 = ctx.scr_h - dock_strip_h
         local bar_r: i32 = dth.S(ctx, 10)
         if bar_r < 6 then
             bar_r = 6
@@ -1033,15 +1103,109 @@ region text
         end
         if ctx.theme == wmsg.THEME_DARK then
             dw.blur_vibrancy_strip(ctx, 0, bar_h, bar_r, (140 << 24) | 0x121620, ctx.bar_va)
-            dw.blur_vibrancy_strip(ctx, ctx.scr_h - dock_h, dock_h, dock_r, (162 << 24) | 0x141923, ctx.dock_va)
+            dw.blur_vibrancy_strip(ctx, ctx.dock_cache_y0, dock_strip_h, dock_r, (162 << 24) | 0x141923, ctx.dock_va)
         else
             dw.blur_vibrancy_strip(ctx, 0, bar_h, bar_r, (148 << 24) | 0xF2F6FA, ctx.bar_va)
-            dw.blur_vibrancy_strip(ctx, ctx.scr_h - dock_h, dock_h, dock_r, (84 << 24) | 0xEDF3FA, ctx.dock_va)
+            dw.blur_vibrancy_strip(ctx, ctx.dock_cache_y0, dock_strip_h, dock_r, (84 << 24) | 0xEDF3FA, ctx.dock_va)
         end
         ctx.vec_chunk_cid = 0xFFFFFFFF
     end
 
-    // ---- Real PNG Wallpaper Decode + Aspect-Cover 16.16 Bilinear Resample + Glass Strips ----
+    // Reusable RGBA -> opaque XRGB8888 aspect-cover 16.16 bilinear resampler (zero stretch across any aspect ratio!)
+    function _resample_rgba_cover(raw_rgba: *const u8, sw: u32, sh: u32, dst: *u32, dw: u32, dh: u32)
+        if (sw < 2) or (sh < 2) or (dw < 2) or (dh < 2) then
+            return
+        end
+        if (sw == dw) and (sh == dh) then
+            // Native 1:1 pixel-exact copy (zero resampling blur at native wallpaper size!)
+            local npix: u32 = dw * dh
+            local pi: u32 = 0
+            while pi < npix do
+                local off4: u32 = pi << 2
+                local rv: u32 = raw_rgba[off4] as u32
+                local gv: u32 = raw_rgba[off4 + 1] as u32
+                local bv: u32 = raw_rgba[off4 + 2] as u32
+                dst[pi] = 0xFF000000 | (rv << 16) | (gv << 8) | bv
+                pi = pi + 1
+            end
+            return
+        end
+        local crop_w: u32 = sw
+        local crop_h: u32 = sh
+        local crop_x0: u32 = 0
+        local crop_y0: u32 = 0
+        if (sw * dh) > (dw * sh) then
+            crop_w = smath.udiv32(sh * dw, dh)
+            if crop_w < 2 then
+                crop_w = 2
+            end
+            if crop_w > sw then
+                crop_w = sw
+            end
+            crop_x0 = (sw - crop_w) >> 1
+        elseif (sh * dw) > (dh * sw) then
+            crop_h = smath.udiv32(sw * dh, dw)
+            if crop_h < 2 then
+                crop_h = 2
+            end
+            if crop_h > sh then
+                crop_h = sh
+            end
+            crop_y0 = (sh - crop_h) >> 1
+        end
+
+        local step_x: u32 = smath.udiv32((crop_w - 1) << 16, dw - 1)
+        local step_y: u32 = smath.udiv32((crop_h - 1) << 16, dh - 1)
+        local row_bytes: u32 = sw << 2
+        local max_sx: u32 = sw - 1
+        local max_sy: u32 = sh - 1
+        local base_x16: u32 = crop_x0 << 16
+        local fy16: u32 = crop_y0 << 16
+        local dy: u32 = 0
+        while dy < dh do
+            local iy0: u32 = fy16 >> 16
+            local iy1: u32 = iy0 + 1
+            if iy1 > max_sy then
+                iy1 = max_sy
+            end
+            local wy: u32 = (fy16 >> 8) & 0xFF
+            local iwy: u32 = 256 - wy
+            local r0_off: u32 = iy0 * row_bytes
+            local r1_off: u32 = iy1 * row_bytes
+            local dst_row: u32 = dy * dw
+            local fx16: u32 = base_x16
+            local dx: u32 = 0
+            while dx < dw do
+                local ix0: u32 = fx16 >> 16
+                local ix1: u32 = ix0 + 1
+                if ix1 > max_sx then
+                    ix1 = max_sx
+                end
+                local wx: u32 = (fx16 >> 8) & 0xFF
+                local iwx: u32 = 256 - wx
+                local o00: u32 = r0_off + (ix0 << 2)
+                local o10: u32 = r0_off + (ix1 << 2)
+                local o01: u32 = r1_off + (ix0 << 2)
+                local o11: u32 = r1_off + (ix1 << 2)
+                local r_top: u32 = ((raw_rgba[o00] as u32) * iwx) + ((raw_rgba[o10] as u32) * wx)
+                local r_bot: u32 = ((raw_rgba[o01] as u32) * iwx) + ((raw_rgba[o11] as u32) * wx)
+                local rv: u32 = ((r_top * iwy) + (r_bot * wy) + 32768) >> 16
+                local g_top: u32 = ((raw_rgba[o00 + 1] as u32) * iwx) + ((raw_rgba[o10 + 1] as u32) * wx)
+                local g_bot: u32 = ((raw_rgba[o01 + 1] as u32) * iwx) + ((raw_rgba[o11 + 1] as u32) * wx)
+                local gv: u32 = ((g_top * iwy) + (g_bot * wy) + 32768) >> 16
+                local b_top: u32 = ((raw_rgba[o00 + 2] as u32) * iwx) + ((raw_rgba[o10 + 2] as u32) * wx)
+                local b_bot: u32 = ((raw_rgba[o01 + 2] as u32) * iwx) + ((raw_rgba[o11 + 2] as u32) * wx)
+                local bv: u32 = ((b_top * iwy) + (b_bot * wy) + 32768) >> 16
+                dst[dst_row + dx] = 0xFF000000 | (rv << 16) | (gv << 8) | bv
+                fx16 = fx16 + step_x
+                dx = dx + 1
+            end
+            fy16 = fy16 + step_y
+            dy = dy + 1
+        end
+    end
+
+    // ---- Real PNG Wallpaper Decode + Pre-Cached Day/Night Wallpapers & 160x100 Thumbnails + Glass Strips ----
     export function build_wallpaper_and_glass(ctx: *DeskCtx)
         ctx.has_wall = 0
         ctx.wall_decoded = 0
@@ -1054,137 +1218,199 @@ region text
         if (ctx.png_rgba_va as u64) == 0 then
             return
         end
-        local pptr: *const u8 = ctx.wall_light_ptr
-        local plen: u64 = ctx.wall_light_len
-        if ctx.theme == wmsg.THEME_DARK then
-            pptr = ctx.wall_dark_ptr
-            plen = ctx.wall_dark_len
+        if (ctx.atlas_va as u64) ~= 0 then
+            ctx.wp_thumb_light_va = ctx.atlas_va as *u32
+            ctx.wp_thumb_dark_va = ((ctx.atlas_va as u64) + 64000) as *u32
         end
-        if (pptr as u64) == 0 then
-            return
+        local base_wall_va: *u32 = ctx.wall_light_va
+        if (base_wall_va as u64) == 0 then
+            base_wall_va = ctx.wall_va
         end
+        local dst_w: u32 = ctx.scr_w as u32
+        local dst_h: u32 = ctx.scr_h as u32
+        local fb_bytes: u64 = ((dst_w as u64) * (dst_h as u64)) << 2
 
         local info: PngInfo
         local sc: PngScratch
-        ctx.vec_chunk_cid = 0xFFFFFFFF
-        local raw_rgba: *u8 = ctx.png_rgba_va
-        local rgba_cap: u64 = ctx.png_rgba_cap
         sc.buf = ctx.png_tmp_va as u64
         sc.cap = ctx.png_tmp_cap
-        local ok: bool = png.png_decode(pptr, plen as usize, raw_rgba, rgba_cap as usize, &info, &sc as *const PngScratch)
-        if not ok then
-            return
-        end
-        if info.width < 2 then
-            return
-        end
-        if info.height < 2 then
-            return
-        end
 
-        // Aspect-cover crop so 16:9 wallpaper fills ANY aspect ratio (4:3, 16:10, 16:9) with zero stretch!
-        local sw_s: u32 = info.width
-        local sh_s: u32 = info.height
-        local dst_w: u32 = ctx.scr_w as u32
-        local dh: u32 = ctx.scr_h as u32
-        if sw_s == dst_w then
-            if sh_s == dh then
-                // Native 1:1 pixel-exact copy (zero resampling blur at 1920x1080!)
-                local npix: u32 = dst_w * dh
-                local pi: u32 = 0
-                while pi < npix do
-                    local off4: u32 = pi << 2
-                    local rv: u32 = raw_rgba[off4] as u32
-                    local gv: u32 = raw_rgba[off4 + 1] as u32
-                    local bv: u32 = raw_rgba[off4 + 2] as u32
-                    ctx.wall_va[pi] = 0xFF000000 | (rv << 16) | (gv << 8) | bv
-                    pi = pi + 1
+        // 1. Pre-decode Catalina Day (Light) wallpaper + 160x100 thumbnail once!
+        if (ctx.wall_light_ok == 0) and ((ctx.wall_light_ptr as u64) ~= 0) then
+            ctx.vec_chunk_cid = 0xFFFFFFFF
+            local ok_l: bool = png.png_decode(ctx.wall_light_ptr, ctx.wall_light_len as usize, ctx.png_rgba_va, ctx.png_rgba_cap as usize, &info, &sc as *const PngScratch)
+            if ok_l and (info.width >= 2) and (info.height >= 2) then
+                if (ctx.wp_thumb_light_va as u64) ~= 0 then
+                    _resample_rgba_cover(ctx.png_rgba_va as *const u8, info.width, info.height, ctx.wp_thumb_light_va, 160, 100)
+                    ctx.wp_thumb_ok = ctx.wp_thumb_ok | 1
                 end
+                _resample_rgba_cover(ctx.png_rgba_va as *const u8, info.width, info.height, base_wall_va, dst_w, dst_h)
+                ctx.wall_light_va = base_wall_va
+                ctx.wall_light_ok = 1
             end
         end
-        if (sw_s ~= dst_w) or (sh_s ~= dh) then
-            local crop_w: u32 = sw_s
-            local crop_h: u32 = sh_s
-            local crop_x0: u32 = 0
-            local crop_y0: u32 = 0
-            if (sw_s * dh) > (dst_w * sh_s) then
-                // Source is wider than screen -> center-crop horizontally
-                crop_w = smath.udiv32(sh_s * dst_w, dh)
-                if crop_w < 2 then
-                    crop_w = 2
-                end
-                if crop_w > sw_s then
-                    crop_w = sw_s
-                end
-                crop_x0 = (sw_s - crop_w) >> 1
-            elseif (sh_s * dst_w) > (dh * sw_s) then
-                // Source is taller than screen -> center-crop vertically
-                crop_h = smath.udiv32(sw_s * dh, dst_w)
-                if crop_h < 2 then
-                    crop_h = 2
-                end
-                if crop_h > sh_s then
-                    crop_h = sh_s
-                end
-                crop_y0 = (sh_s - crop_h) >> 1
-            end
 
-            // Smooth 16.16 fixed-point 2D bilinear resampling into ctx.wall_va
-            local step_x: u32 = smath.udiv32((crop_w - 1) << 16, dst_w - 1)
-            local step_y: u32 = smath.udiv32((crop_h - 1) << 16, dh - 1)
-            local row_bytes: u32 = sw_s << 2
-            local max_sx: u32 = sw_s - 1
-            local max_sy: u32 = sh_s - 1
-            local base_x16: u32 = crop_x0 << 16
-            local fy16: u32 = crop_y0 << 16
-            local dy: u32 = 0
-            while dy < dh do
-                local iy0: u32 = fy16 >> 16
-                local iy1: u32 = iy0 + 1
-                if iy1 > max_sy then
-                    iy1 = max_sy
+        // 2. Pre-decode Catalina Night (Dark) wallpaper + 160x100 thumbnail once!
+        if (ctx.wall_dark_ok == 0) and ((ctx.wall_dark_ptr as u64) ~= 0) then
+            ctx.vec_chunk_cid = 0xFFFFFFFF
+            local ok_d: bool = png.png_decode(ctx.wall_dark_ptr, ctx.wall_dark_len as usize, ctx.png_rgba_va, ctx.png_rgba_cap as usize, &info, &sc as *const PngScratch)
+            if ok_d and (info.width >= 2) and (info.height >= 2) then
+                if (ctx.wp_thumb_dark_va as u64) ~= 0 then
+                    _resample_rgba_cover(ctx.png_rgba_va as *const u8, info.width, info.height, ctx.wp_thumb_dark_va, 160, 100)
+                    ctx.wp_thumb_ok = ctx.wp_thumb_ok | 2
                 end
-                local wy: u32 = (fy16 >> 8) & 0xFF
-                local iwy: u32 = 256 - wy
-                local r0_off: u32 = iy0 * row_bytes
-                local r1_off: u32 = iy1 * row_bytes
-                local dst_row: u32 = dy * dst_w
-                local fx16: u32 = base_x16
-                local dx: u32 = 0
-                while dx < dst_w do
-                    local ix0: u32 = fx16 >> 16
-                    local ix1: u32 = ix0 + 1
-                    if ix1 > max_sx then
-                        ix1 = max_sx
+                if (ctx.png_tmp_cap >= fb_bytes) and (ctx.png_rgba_cap >= fb_bytes) then
+                    local tmp_u32: *u32 = ctx.png_tmp_va as *u32
+                    local dst_u32: *u32 = ctx.png_rgba_va as *u32
+                    _resample_rgba_cover(ctx.png_rgba_va as *const u8, info.width, info.height, tmp_u32, dst_w, dst_h)
+                    local npix: u32 = dst_w * dst_h
+                    local pi: u32 = 0
+                    while pi < npix do
+                        dst_u32[pi] = tmp_u32[pi]
+                        pi = pi + 1
                     end
-                    local wx: u32 = (fx16 >> 8) & 0xFF
-                    local iwx: u32 = 256 - wx
-                    local o00: u32 = r0_off + (ix0 << 2)
-                    local o10: u32 = r0_off + (ix1 << 2)
-                    local o01: u32 = r1_off + (ix0 << 2)
-                    local o11: u32 = r1_off + (ix1 << 2)
-                    local r_top: u32 = ((raw_rgba[o00] as u32) * iwx) + ((raw_rgba[o10] as u32) * wx)
-                    local r_bot: u32 = ((raw_rgba[o01] as u32) * iwx) + ((raw_rgba[o11] as u32) * wx)
-                    local rv: u32 = ((r_top * iwy) + (r_bot * wy) + 32768) >> 16
-                    local g_top: u32 = ((raw_rgba[o00 + 1] as u32) * iwx) + ((raw_rgba[o10 + 1] as u32) * wx)
-                    local g_bot: u32 = ((raw_rgba[o01 + 1] as u32) * iwx) + ((raw_rgba[o11 + 1] as u32) * wx)
-                    local gv: u32 = ((g_top * iwy) + (g_bot * wy) + 32768) >> 16
-                    local b_top: u32 = ((raw_rgba[o00 + 2] as u32) * iwx) + ((raw_rgba[o10 + 2] as u32) * wx)
-                    local b_bot: u32 = ((raw_rgba[o01 + 2] as u32) * iwx) + ((raw_rgba[o11 + 2] as u32) * wx)
-                    local bv: u32 = ((b_top * iwy) + (b_bot * wy) + 32768) >> 16
-                    ctx.wall_va[dst_row + dx] = 0xFF000000 | (rv << 16) | (gv << 8) | bv
-                    fx16 = fx16 + step_x
-                    dx = dx + 1
+                    ctx.wall_dark_va = dst_u32
+                    ctx.wall_dark_ok = 1
+                elseif ctx.theme == wmsg.THEME_DARK then
+                    // Graceful fallback when png_tmp_cap < fb_bytes: resample Dark directly into base_wall_va on demand!
+                    _resample_rgba_cover(ctx.png_rgba_va as *const u8, info.width, info.height, base_wall_va, dst_w, dst_h)
+                    ctx.wall_va = base_wall_va
+                    ctx.wall_light_ok = 0
+                    ctx.wall_decoded = 1
+                    rebuild_glass_strips(ctx)
+                    ctx.has_wall = 1
+                    return
                 end
-                fy16 = fy16 + step_y
-                dy = dy + 1
             end
         end
 
-        // Pre-build frosted glass blurred strips for Menu Bar & Dock (zero per-frame blur!)
-        ctx.wall_decoded = 1
-        rebuild_glass_strips(ctx)
-        ctx.has_wall = 1
+        // 3. Point ctx.wall_va to the active theme's pre-resampled buffer & build oversized glass strips!
+        if (ctx.theme == wmsg.THEME_DARK) and (ctx.wall_dark_ok ~= 0) then
+            ctx.wall_va = ctx.wall_dark_va
+            ctx.wall_decoded = 1
+        elseif ctx.wall_light_ok ~= 0 then
+            ctx.wall_va = ctx.wall_light_va
+            ctx.wall_decoded = 1
+        end
+        if ctx.wall_decoded ~= 0 then
+            rebuild_glass_strips(ctx)
+            ctx.has_wall = 1
+        end
+    end
+
+    // Fast zero-decode bilinear blit of pre-cached 160x100 Catalina Day/Night/Dynamic wallpaper thumbnail!
+    // mode: 0 = Light, 1 = Dark, 2 = Catalina Dynamic split (left Light, right Dark)
+    export function paint_wallpaper_thumb(ctx: *DeskCtx, xy: u64, wh: u32, mode: u32)
+        local x: i32 = (xy >> 32) as u32 as i32
+        local y: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local tw: i32 = (wh & 0xFFFF) as i32
+        local th: i32 = (wh >> 16) as i32
+        if (tw <= 0) or (th <= 0) then
+            return
+        end
+        local sx0: i32 = ctx.surf.clip_x0
+        local sy0: i32 = ctx.surf.clip_y0
+        local sx1: i32 = ctx.surf.clip_x1
+        local sy1: i32 = ctx.surf.clip_y1
+        local cx0: i32 = x
+        local cy0: i32 = y
+        local cx1: i32 = x + tw
+        local cy1: i32 = y + th
+        if cx0 < sx0 then
+            cx0 = sx0
+        end
+        if cy0 < sy0 then
+            cy0 = sy0
+        end
+        if cx1 > sx1 then
+            cx1 = sx1
+        end
+        if cy1 > sy1 then
+            cy1 = sy1
+        end
+        if (cx0 >= cx1) or (cy0 >= cy1) then
+            return
+        end
+
+        if (mode == 0) and ((ctx.wp_thumb_ok & 1) ~= 0) and ((ctx.wp_thumb_light_va as u64) ~= 0) then
+            local sp: agfx.AgfxBlitSpec
+            sp.src_pixels = ctx.wp_thumb_light_va as *const u32
+            sp.src_w = 160
+            sp.src_h = 100
+            sp.src_stride_px = 160
+            sp.dst_x = x
+            sp.dst_y = y
+            sp.dst_w = tw
+            sp.dst_h = th
+            sp.corner_rad = 0
+            sp.flags = agfx.AGFX_BLIT_BILINEAR
+            blit.blit_set_clip(&ctx.surf as *blit.BlitSurface, cx0, cy0, cx1, cy1)
+            agfx.agfx_blit_surface(&ctx.surf as *blit.BlitSurface, &sp as *const agfx.AgfxBlitSpec)
+            blit.blit_set_clip(&ctx.surf as *blit.BlitSurface, sx0, sy0, sx1, sy1)
+            return
+        elseif (mode == 1) and ((ctx.wp_thumb_ok & 2) ~= 0) and ((ctx.wp_thumb_dark_va as u64) ~= 0) then
+            local sp: agfx.AgfxBlitSpec
+            sp.src_pixels = ctx.wp_thumb_dark_va as *const u32
+            sp.src_w = 160
+            sp.src_h = 100
+            sp.src_stride_px = 160
+            sp.dst_x = x
+            sp.dst_y = y
+            sp.dst_w = tw
+            sp.dst_h = th
+            sp.corner_rad = 0
+            sp.flags = agfx.AGFX_BLIT_BILINEAR
+            blit.blit_set_clip(&ctx.surf as *blit.BlitSurface, cx0, cy0, cx1, cy1)
+            agfx.agfx_blit_surface(&ctx.surf as *blit.BlitSurface, &sp as *const agfx.AgfxBlitSpec)
+            blit.blit_set_clip(&ctx.surf as *blit.BlitSurface, sx0, sy0, sx1, sy1)
+            return
+        elseif (mode == 2) and ((ctx.wp_thumb_ok & 3) == 3) and ((ctx.wp_thumb_light_va as u64) ~= 0) and ((ctx.wp_thumb_dark_va as u64) ~= 0) then
+            local mid_x: i32 = x + (tw >> 1)
+            local sp: agfx.AgfxBlitSpec
+            sp.src_w = 160
+            sp.src_h = 100
+            sp.src_stride_px = 160
+            sp.dst_x = x
+            sp.dst_y = y
+            sp.dst_w = tw
+            sp.dst_h = th
+            sp.corner_rad = 0
+            sp.flags = agfx.AGFX_BLIT_BILINEAR
+            local lx1: i32 = mid_x
+            if lx1 > cx1 then
+                lx1 = cx1
+            end
+            if lx1 > cx0 then
+                sp.src_pixels = ctx.wp_thumb_light_va as *const u32
+                blit.blit_set_clip(&ctx.surf as *blit.BlitSurface, cx0, cy0, lx1, cy1)
+                agfx.agfx_blit_surface(&ctx.surf as *blit.BlitSurface, &sp as *const agfx.AgfxBlitSpec)
+            end
+            local rx0: i32 = mid_x
+            if rx0 < cx0 then
+                rx0 = cx0
+            end
+            if cx1 > rx0 then
+                sp.src_pixels = ctx.wp_thumb_dark_va as *const u32
+                blit.blit_set_clip(&ctx.surf as *blit.BlitSurface, rx0, cy0, cx1, cy1)
+                agfx.agfx_blit_surface(&ctx.surf as *blit.BlitSurface, &sp as *const agfx.AgfxBlitSpec)
+            end
+            blit.blit_set_clip(&ctx.surf as *blit.BlitSurface, sx0, sy0, sx1, sy1)
+            return
+        end
+
+        // Graceful fallback: Catalina sky/ocean gradient when thumbnails are not decoded yet
+        local hh: i32 = th >> 1
+        if mode == 1 then
+            blit.vgrad_rect(&ctx.surf as *blit.BlitSurface, x, y, smath.pack_wh(tw, th), 0xFF1A2D54, 0xFF0A162E)
+        elseif mode == 2 then
+            local hw: i32 = tw >> 1
+            blit.vgrad_rect(&ctx.surf as *blit.BlitSurface, x, y, smath.pack_wh(hw, hh), 0xFF4A94E2, 0xFFB8DCF6)
+            blit.vgrad_rect(&ctx.surf as *blit.BlitSurface, x, y + hh, smath.pack_wh(hw, th - hh), 0xFF2474A8, 0xFF0D3E72)
+            blit.vgrad_rect(&ctx.surf as *blit.BlitSurface, x + hw, y, smath.pack_wh(tw - hw, th), 0xFF1A2D54, 0xFF0A162E)
+        else
+            blit.vgrad_rect(&ctx.surf as *blit.BlitSurface, x, y, smath.pack_wh(tw, hh), 0xFF4A94E2, 0xFFB8DCF6)
+            blit.vgrad_rect(&ctx.surf as *blit.BlitSurface, x, y + hh, smath.pack_wh(tw, th - hh), 0xFF2474A8, 0xFF0D3E72)
+        end
     end
 
     export function init_assets(ctx: *DeskCtx)
@@ -1194,6 +1420,14 @@ region text
         ctx.has_icons = 0
         ctx.wall_light_ptr = 0 as *const u8
         ctx.wall_dark_ptr = 0 as *const u8
+        ctx.wall_light_va = 0 as *u32
+        ctx.wall_dark_va = 0 as *u32
+        ctx.wall_light_ok = 0
+        ctx.wall_dark_ok = 0
+        ctx.wp_thumb_light_va = 0 as *u32
+        ctx.wp_thumb_dark_va = 0 as *u32
+        ctx.wp_thumb_ok = 0
+        ctx.dock_cache_y0 = 0
         icon_cache_clear(ctx)
         ledger_reset_defaults(ctx)
         if (ctx.assets_va as u64) == 0 then

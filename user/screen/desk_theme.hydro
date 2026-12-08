@@ -307,66 +307,9 @@ region text
         return r
     end
 
-    export function compute_metrics(ctx: *DeskCtx, sw: i32, sh: i32)
-        // Canonical Q16.16 UI scale:
-        //   user_scale_q16 == 0 -> Auto calibration from display size (1/16 steps, preserved bit-for-bit):
-        //     640x480/800x600 -> 208<<8 (0.8125x), 1024x768 -> 256<<8 (1.00x),
-        //     1280x800/1440x900 -> 272<<8 (1.0625x), 1920x1080 -> 288<<8 (1.125x),
-        //     2560x1440 -> 320<<8 (1.25x), 3840x2160 -> 384<<8 (1.50x), 7680x4320 -> 592<<8 (2.3125x)
-        //   user_scale_q16 > 0  -> Explicit arbitrary Q16.16 scale clamped safely to [0.5x .. 8.0x]!
-        local sq: u32 = ctx.user_scale_q16
-        if sq == 0 then
-            local sx: u32 = smath.udiv32((sw as u32) << 8, 1024)
-            local sy: u32 = smath.udiv32((sh as u32) << 8, 700)
-            local s: u32 = sx
-            if sy < s then
-                s = sy
-            end
-            if s > 256 then
-                s = 256 + ((s - 256) >> 2)
-            end
-            // Round to clean 1/16 step (multiple of 16)
-            s = ((s + 8) >> 4) << 4
-            if s < 208 then
-                s = 208
-            end
-            if s > 2048 then
-                s = 2048
-            end
-            sq = s << 8
-        else
-            if sq < 32768 then
-                sq = 32768
-            end
-            if sq > 524288 then
-                sq = 524288
-            end
-        end
-        ctx.scale_q16 = sq
-        ctx.ui_scale = sq >> 8
-
-        local max_mb: i32 = smath.udiv32(sh as u32, 6) as i32
-        if max_mb < 24 then
-            max_mb = 24
-        end
-        if ctx.bar_cache_h > 0 then
-            if max_mb > ctx.bar_cache_h then
-                max_mb = ctx.bar_cache_h
-            end
-        end
-        ctx.menubar_h = S(ctx, 22)
-        if ctx.menubar_h < 16 then
-            ctx.menubar_h = 16
-        end
-        if ctx.menubar_h > max_mb then
-            ctx.menubar_h = max_mb
-        end
-
-        ctx.title_h = S(ctx, 26)
-        if ctx.title_h < 22 then
-            ctx.title_h = 22
-        end
-
+    export function recompute_dock_metrics(ctx: *DeskCtx)
+        local sw: i32 = ctx.scr_w
+        local sh: i32 = ctx.scr_h
         local dsz_pt: i32 = ctx.dock_size_pt
         if dsz_pt < 32 then
             dsz_pt = 48
@@ -450,6 +393,69 @@ region text
             ctx.dock_w = sw - 8
         end
         ctx.dock_x = (sw - ctx.dock_w) >> 1
+    end
+
+    export function compute_metrics(ctx: *DeskCtx, sw: i32, sh: i32)
+        // Canonical Q16.16 UI scale:
+        //   user_scale_q16 == 0 -> Auto calibration from display size (1/16 steps, preserved bit-for-bit):
+        //     640x480/800x600 -> 208<<8 (0.8125x), 1024x768 -> 256<<8 (1.00x),
+        //     1280x800/1440x900 -> 272<<8 (1.0625x), 1920x1080 -> 288<<8 (1.125x),
+        //     2560x1440 -> 320<<8 (1.25x), 3840x2160 -> 384<<8 (1.50x), 7680x4320 -> 592<<8 (2.3125x)
+        //   user_scale_q16 > 0  -> Explicit arbitrary Q16.16 scale clamped safely to [0.5x .. 8.0x]!
+        local sq: u32 = ctx.user_scale_q16
+        if sq == 0 then
+            local sx: u32 = smath.udiv32((sw as u32) << 8, 1024)
+            local sy: u32 = smath.udiv32((sh as u32) << 8, 700)
+            local s: u32 = sx
+            if sy < s then
+                s = sy
+            end
+            if s > 256 then
+                s = 256 + ((s - 256) >> 2)
+            end
+            // Round to clean 1/16 step (multiple of 16)
+            s = ((s + 8) >> 4) << 4
+            if s < 208 then
+                s = 208
+            end
+            if s > 2048 then
+                s = 2048
+            end
+            sq = s << 8
+        else
+            if sq < 32768 then
+                sq = 32768
+            end
+            if sq > 524288 then
+                sq = 524288
+            end
+        end
+        ctx.scale_q16 = sq
+        ctx.ui_scale = sq >> 8
+
+        local max_mb: i32 = smath.udiv32(sh as u32, 6) as i32
+        if max_mb < 24 then
+            max_mb = 24
+        end
+        if ctx.bar_cache_h > 0 then
+            if max_mb > ctx.bar_cache_h then
+                max_mb = ctx.bar_cache_h
+            end
+        end
+        ctx.menubar_h = S(ctx, 22)
+        if ctx.menubar_h < 16 then
+            ctx.menubar_h = 16
+        end
+        if ctx.menubar_h > max_mb then
+            ctx.menubar_h = max_mb
+        end
+
+        ctx.title_h = S(ctx, 26)
+        if ctx.title_h < 22 then
+            ctx.title_h = 22
+        end
+
+        recompute_dock_metrics(ctx)
 
         ctx.small_icon = S(ctx, 18)
         if ctx.small_icon < 12 then
