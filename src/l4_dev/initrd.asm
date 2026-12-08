@@ -65,11 +65,7 @@ region text
                 r0 = err.ERR_INVAL
                 ret
             end
-            if cnt >u 64 then
-                r0 = err.ERR_INVAL
-                ret
-            end
-            // Ensure entry table fits inside archive
+            // Ensure entry table fits inside archive (guards cnt * Grd1Entry.SIZE)
             t0 = cnt
             movi @t1, st.Grd1Entry.SIZE
             t0 *= t1

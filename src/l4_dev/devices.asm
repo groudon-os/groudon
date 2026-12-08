@@ -56,10 +56,10 @@ ABS_Y                     = 1
 BTN_LEFT                  = 0x110
 BTN_RIGHT                 = 0x111
 BTN_MIDDLE                = 0x112
-IN_RING_CAP               = 64
-IN_RING_MASK              = 63
-IN_READ_MAX               = 8
-MAX_VIN_DEVS              = 4
+IN_RING_CAP               = 256
+IN_RING_MASK              = 255
+IN_READ_MAX               = 16
+MAX_VIN_DEVS              = 8
 
 VIRTIO_CAP_COMMON_CFG    = 1
 VIRTIO_CAP_NOTIFY_CFG    = 2
@@ -86,9 +86,9 @@ VIRTIO_BLK_T_OUT         = 1
 VIRTIO_BLK_T_FLUSH       = 4
 VIRTIO_BLK_T_DISCARD     = 11
 
-MAX_DEV_SLOTS            = 12               // 1..11 (idx 0 unused)
-MAX_DMABUFS              = 32
-MAX_DEV_SESSIONS         = 32               // per-open handle session recording lease_epoch!
+MAX_DEV_SLOTS            = 32               // 1..31 (idx 0 unused)
+MAX_DMABUFS              = 128
+MAX_DEV_SESSIONS         = 128              // per-open handle session recording lease_epoch!
 
 // ---- Internal Device Record (192 bytes) ----
 struct DevRec, layout=c
@@ -159,8 +159,9 @@ assert DmaBufRec.SIZE == 64
 
 // ---- GFS On-Disk Inode (64 bytes; 63 entries fit in 4096 B GfsRootBlock after 64 B hdr) ----
 GFS_MAX_INODES           = 63
-MAX_GFS_TX               = 2
-MAX_GFS_HANDLES          = 128
+MAX_GFS_TX               = 8
+MAX_GFS_HANDLES          = 256
+GFS_MAX_PATH             = 512
 
 struct GfsInode, layout=c
     ino:          u32                       // +0x00 (0 = unused, 1 = root DIR)
@@ -196,7 +197,7 @@ struct GfsHandleRec, layout=c
 end
 assert GfsHandleRec.SIZE == 16
 
-MAX_DISP_BACKINGS        = 16
+MAX_DISP_BACKINGS        = 64
 struct DispBacking, layout=c
     in_use:       u32                       // +0x00
     vmo_idx:      u32                       // +0x04
@@ -206,7 +207,7 @@ struct DispBacking, layout=c
 end
 assert DispBacking.SIZE == 32
 
-MAX_NET_RX_SLOTS         = 16
+MAX_NET_RX_SLOTS         = 32               // max 2-desc RX slots in 64-entry VirtIO RX ring
 struct NetRxSlot, layout=c
     in_use:       u32                       // +0x00
     owner_proc:   u32                       // +0x04
@@ -304,15 +305,14 @@ region bss, nobits, align=64
     gfs_ind_va:        reserve u64
     gfs_tx_pool:       reserve u8[MAX_GFS_TX * GfsTxRec.SIZE]
     gfs_handles:       reserve u8[MAX_GFS_HANDLES * GfsHandleRec.SIZE]
-    gfs_path1:         reserve u8[128]
-    gfs_path2:         reserve u8[128]
+    gfs_path1:         reserve u8[GFS_MAX_PATH]
+    gfs_path2:         reserve u8[GFS_MAX_PATH]
     // Display backing & Input overflow state
     disp_next_bid:     reserve u64
     disp_gpu_att_pa:   reserve u64
     disp_gpu_att_va:   reserve u64
     disp_gpu_att_bid:  reserve u64
     disp_gpu_inited:   reserve u32
-    disp_dmg_buf:      reserve u8[16 * 256] // per-CPU (cpu_id & 15) 16-rect PresentReq damage staging buffer
     in_paused:         reserve u32
     in_epoch:          reserve u64
     in_dropped:        reserve u32
@@ -2065,10 +2065,12 @@ end
             let pidx @ abi.s0, saved @ abi.s1, i @ abi.s2, rec @ abi.s3, pi @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(dr_s: u64, np_s: u64, ndrop: u64, vdrop: u16[48]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(dr_s: u64, np_s: u64, ndrop: u64, more_s: u64, vdrop: u16[32]), align 16
                 pidx = in_p
+            .teardown_pass:
                 t0 = 0
                 mem64[stack + frame.ndrop] = t0
+                mem64[stack + frame.more_s] = t0
                 addr @a0, dev_lock
                 a1 = lt.LOCK_RANK_PROC
                 invoke lck.lock_take
@@ -2134,6 +2136,13 @@ end
                                 i += 1
                                 continue
                             end
+                            // Stop this batch before mutating if vdrop[32] is full; outer pass will drain the rest!
+                            a0 = mem64[stack + frame.ndrop]
+                            if a0 >=u 32 then
+                                t0 = 1
+                                mem64[stack + frame.more_s] = t0
+                                break
+                            end
 
                             t0:32 = mem32[rec + DmaBufRec.pinned]
                             if t0:32 ~= 0 then
@@ -2191,26 +2200,22 @@ end
                                     mem32[rec + DmaBufRec.in_use] = t0:32
                                     // Queue VmObj ref drop outside dev_lock!
                                     a0 = mem64[stack + frame.ndrop]
-                                    if a0 <u 48 then
-                                        t1:32 = mem32[rec + DmaBufRec.vmo_idx]
-                                        addr_stack @a1, frame.vdrop
-                                        mem16[a1 + a0 * 2] = t1
-                                        a0 += 1
-                                        mem64[stack + frame.ndrop] = a0
-                                    end
-                                end
-                            else
-                                t0 = 0
-                                mem32[rec + DmaBufRec.owner_proc] = t0:32
-                                mem32[rec + DmaBufRec.in_use] = t0:32
-                                a0 = mem64[stack + frame.ndrop]
-                                if a0 <u 48 then
                                     t1:32 = mem32[rec + DmaBufRec.vmo_idx]
                                     addr_stack @a1, frame.vdrop
                                     mem16[a1 + a0 * 2] = t1
                                     a0 += 1
                                     mem64[stack + frame.ndrop] = a0
                                 end
+                            else
+                                t0 = 0
+                                mem32[rec + DmaBufRec.owner_proc] = t0:32
+                                mem32[rec + DmaBufRec.in_use] = t0:32
+                                a0 = mem64[stack + frame.ndrop]
+                                t1:32 = mem32[rec + DmaBufRec.vmo_idx]
+                                addr_stack @a1, frame.vdrop
+                                mem16[a1 + a0 * 2] = t1
+                                a0 += 1
+                                mem64[stack + frame.ndrop] = a0
                             end
                         end
                     end
@@ -2229,6 +2234,12 @@ end
                         addr @t1, disp_backing_own
                         t1:32 = mem32[t1 + i * 4]
                         if t1:32 == pidx:32 then
+                            a0 = mem64[stack + frame.ndrop]
+                            if a0 >=u 32 then
+                                t0 = 1
+                                mem64[stack + frame.more_s] = t0
+                                break
+                            end
                             // If VirtIO-GPU currently has this backing attached, clear cached bid (next present detaches)
                             a0 = mem64[rec + DispBacking.backing_id]
                             addr @t1, disp_gpu_att_bid
@@ -2269,13 +2280,11 @@ end
                             addr @t1, disp_backing_own
                             mem32[t1 + i * 4] = t0:32
                             a0 = mem64[stack + frame.ndrop]
-                            if a0 <u 48 then
-                                t1:32 = mem32[rec + DispBacking.vmo_idx]
-                                addr_stack @a1, frame.vdrop
-                                mem16[a1 + a0 * 2] = t1
-                                a0 += 1
-                                mem64[stack + frame.ndrop] = a0
-                            end
+                            t1:32 = mem32[rec + DispBacking.vmo_idx]
+                            addr_stack @a1, frame.vdrop
+                            mem16[a1 + a0 * 2] = t1
+                            a0 += 1
+                            mem64[stack + frame.ndrop] = a0
                         end
                     end
                     i += 1
@@ -2321,6 +2330,10 @@ end
                     a0 = mem16[a1 + i * 2]
                     invoke core.core_vmo_ref_dec
                     i += 1
+                end
+                t0 = mem64[stack + frame.more_s]
+                if t0 ~= 0 then
+                    goto .teardown_pass
                 end
             end
             ret
@@ -3111,7 +3124,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 1024
+        stack_max 1440
         stack_net 0
     end
     dev_sys_control:
@@ -3120,7 +3133,7 @@ end
             let op @ abi.s0, ca0 @ abi.s1, ca1 @ abi.s2, sidx @ abi.s3, saved @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(res_v: u64, res_e: u64, dr_s: u64, aux_s: u64, tmp: u8[384]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(res_v: u64, res_e: u64, dr_s: u64, aux_s: u64, tmp: u8[768]), align 16
                 op = in_op
                 ca0 = in_a0
                 ca1 = in_a1
@@ -3705,7 +3718,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 1440
+        stack_max 1760
         stack_net 0
     end
     dev_sys_port_submit_batch:
@@ -4413,14 +4426,14 @@ end
     end
     gfs_ensure_pages_locked:
         do
-            let a0 @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1, ti @ abi.s0
             addr @t0, gfs_io_va
             t0 = mem64[t0]
             if t0 ~= 0 then
                 r0 = err.OK
                 ret
             end
-            frame save abi.lr, align 16
+            frame save abi.lr, abi.s0, align 16
                 a0 = 0
                 invoke pmm.pmm_alloc_zero_page
                 if r1 ~= err.OK then
@@ -4493,52 +4506,40 @@ end
                 addr @t0, gfs_ind_va
                 mem64[t0] = r0
 
-                // Allocate 2 pairs of working (root_va, alloc_va) for MAX_GFS_TX=2!
-                a0 = 0
-                invoke pmm.pmm_alloc_zero_page
-                if r1 ~= err.OK then
-                    r0 := r1
-                    goto .done
-                end
-                movi @t1, typ.GROUDON_HHDM_BASE
-                r0 += t1
-                addr @t0, gfs_tx_pool
-                mem64[t0 + GfsTxRec.root_va] = r0
+                // Allocate working (root_va, alloc_va) page pairs for all MAX_GFS_TX slots
+                ti = 0
+                while ti <u MAX_GFS_TX do
+                    a0 = 0
+                    invoke pmm.pmm_alloc_zero_page
+                    if r1 ~= err.OK then
+                        r0 := r1
+                        goto .done
+                    end
+                    movi @t1, typ.GROUDON_HHDM_BASE
+                    r0 += t1
+                    t0 = ti
+                    movi @t1, GfsTxRec.SIZE
+                    t0 *= t1
+                    addr @t1, gfs_tx_pool
+                    t0 += t1
+                    mem64[t0 + GfsTxRec.root_va] = r0
 
-                a0 = 0
-                invoke pmm.pmm_alloc_zero_page
-                if r1 ~= err.OK then
-                    r0 := r1
-                    goto .done
+                    a0 = 0
+                    invoke pmm.pmm_alloc_zero_page
+                    if r1 ~= err.OK then
+                        r0 := r1
+                        goto .done
+                    end
+                    movi @t1, typ.GROUDON_HHDM_BASE
+                    r0 += t1
+                    t0 = ti
+                    movi @t1, GfsTxRec.SIZE
+                    t0 *= t1
+                    addr @t1, gfs_tx_pool
+                    t0 += t1
+                    mem64[t0 + GfsTxRec.alloc_va] = r0
+                    ti += 1
                 end
-                movi @t1, typ.GROUDON_HHDM_BASE
-                r0 += t1
-                addr @t0, gfs_tx_pool
-                mem64[t0 + GfsTxRec.alloc_va] = r0
-
-                a0 = 0
-                invoke pmm.pmm_alloc_zero_page
-                if r1 ~= err.OK then
-                    r0 := r1
-                    goto .done
-                end
-                movi @t1, typ.GROUDON_HHDM_BASE
-                r0 += t1
-                addr @t0, gfs_tx_pool
-                t0 += GfsTxRec.SIZE
-                mem64[t0 + GfsTxRec.root_va] = r0
-
-                a0 = 0
-                invoke pmm.pmm_alloc_zero_page
-                if r1 ~= err.OK then
-                    r0 := r1
-                    goto .done
-                end
-                movi @t1, typ.GROUDON_HHDM_BASE
-                r0 += t1
-                addr @t0, gfs_tx_pool
-                t0 += GfsTxRec.SIZE
-                mem64[t0 + GfsTxRec.alloc_va] = r0
                 r0 = err.OK
             .done:
             end
@@ -6196,7 +6197,7 @@ end
                 r1 = err.ERR_ACCESS
                 ret
             end
-            if in_l >=u 128 then
+            if in_l >=u GFS_MAX_PATH then
                 r0 = 0
                 r1 = err.ERR_ACCESS
                 ret
@@ -6429,7 +6430,7 @@ end
                 r1 = err.ERR_ACCESS
                 ret
             end
-            if in_l >=u 128 then
+            if in_l >=u GFS_MAX_PATH then
                 r0 = 0
                 r1 = err.ERR_ACCESS
                 ret
@@ -6805,7 +6806,7 @@ end
                     mem64[stack + frame.res_e] = t1
                     goto .rel
                 end
-                if a2 >=u 128 then
+                if a2 >=u GFS_MAX_PATH then
                     t1 = err.ERR_ACCESS
                     mem64[stack + frame.res_e] = t1
                     goto .rel
@@ -7084,7 +7085,7 @@ end
                     mem64[stack + frame.res_e] = t1
                     goto .rel
                 end
-                if a2 >=u 128 then
+                if a2 >=u GFS_MAX_PATH then
                     t1 = err.ERR_ACCESS
                     mem64[stack + frame.res_e] = t1
                     goto .rel
@@ -8662,7 +8663,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 640
+        stack_max 928
         stack_net 0
     end
     disp_submit_present:
@@ -8671,7 +8672,7 @@ end
             let pt_i @ abi.s0, sidx @ abi.s1, uk @ abi.s2, saved @ abi.s3, pid @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(preq: u8[64], ev: u8[64], io_e: u64, dr_s: u64, bk_s: u64, dcnt_s: u64, dmg_va_s: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(preq: u8[64], ev: u8[64], dmg_rects: u8[256], io_e: u64, dr_s: u64, bk_s: u64, dcnt_s: u64, dmg_va_s: u64), align 16
                 pt_i = in_pt
                 sidx = in_si
                 uk = mem64[in_ep + ipc.IoSubmitEntry.user_key]
@@ -8709,11 +8710,7 @@ end
                     end
                     a2 = t1
                     a2 <<= 4                            // dcnt * RectU32.SIZE (16)
-                    a0:32 = mem32[cpu + tt.CpuLocal.cpu_id]
-                    a0 &= 15
-                    a0 <<= 8                            // * 256
-                    addr @t1, disp_dmg_buf
-                    a0 += t1
+                    addr_stack @a0, frame.dmg_rects
                     mem64[stack + frame.dmg_va_s] = a0
                     invoke uacc.copy_from_user
                     if r0 ~= err.OK then
