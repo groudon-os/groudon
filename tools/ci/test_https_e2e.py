@@ -16,9 +16,11 @@ Verifies:
   4. Missing VirtIO-RNG (no hardware entropy) fails closed (`TLS requires hardware entropy`).
 """
 
+from datetime import datetime, timezone
 import json
 import os
 import pathlib
+import re
 import select
 import socket
 import ssl
@@ -67,7 +69,32 @@ def make_chunk(data: bytes) -> bytes:
     return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
 
 
-def generate_test_pki(tmpdir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+def read_guest_unix_epoch(agent_src: str) -> int | None:
+    m = re.search(r"^\s*BUILD_UNIX_EPOCH\s*=\s*(\d+)", agent_src, flags=re.MULTILINE)
+    return int(m.group(1)) if m else None
+
+
+def cert_validity_window(
+    guest_epoch: int | None = None,
+    now_epoch: int | None = None,
+) -> tuple[str, str]:
+    """Return (not_before, not_after) in ASN.1/OpenSSL YYYYMMDDHHMMSSZ spanning
+    both host wall-clock and guest BUILD_UNIX_EPOCH:
+      [min(now, guest_epoch) - 1 year .. max(now, guest_epoch) + 5 years].
+    """
+    now = int(time.time()) if now_epoch is None else int(now_epoch)
+    lo = min(now, guest_epoch) if guest_epoch is not None else now
+    hi = max(now, guest_epoch) if guest_epoch is not None else now
+    not_before = datetime.fromtimestamp(lo - 365 * 86400, tz=timezone.utc).strftime("%Y%m%d%H%M%SZ")
+    not_after = datetime.fromtimestamp(hi + 5 * 365 * 86400, tz=timezone.utc).strftime("%Y%m%d%H%M%SZ")
+    return not_before, not_after
+
+
+def generate_test_pki(
+    tmpdir: pathlib.Path,
+    guest_epoch: int | None = None,
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    not_before, not_after = cert_validity_window(guest_epoch=guest_epoch)
     ca_key = tmpdir / "ca.key"
     ca_crt = tmpdir / "ca.pem"
     srv_key = tmpdir / "srv.key"
@@ -89,7 +116,7 @@ def generate_test_pki(tmpdir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path,
     ], check=True, stderr=subprocess.DEVNULL)
     subprocess.run([
         "openssl", "x509", "-req", "-in", str(ca_csr), "-signkey", str(ca_key), "-sha256",
-        "-not_before", "20260101000000Z", "-not_after", "20280101000000Z",
+        "-not_before", not_before, "-not_after", not_after,
         "-extfile", str(ca_ext), "-out", str(ca_crt),
     ], check=True, stderr=subprocess.DEVNULL)
     subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(srv_key)], check=True, stderr=subprocess.DEVNULL)
@@ -99,7 +126,7 @@ def generate_test_pki(tmpdir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path,
     subprocess.run([
         "openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
         "-CAcreateserial", "-out", str(srv_crt), "-sha256",
-        "-not_before", "20260101000000Z", "-not_after", "20280101000000Z",
+        "-not_before", not_before, "-not_after", not_after,
         "-extfile", str(ext_cfg),
     ], check=True, stderr=subprocess.DEVNULL)
     return ca_crt, srv_crt, srv_key
@@ -193,7 +220,8 @@ def main() -> int:
     kyogre = str(find_kyogre())
     with temp_dir(prefix="groudon_https_") as td:
         tmp = pathlib.Path(td)
-        ca_crt, srv_crt, srv_key = generate_test_pki(tmp)
+        agent_src = pathlib.Path("user/agent/agent.asm").read_text()
+        ca_crt, srv_crt, srv_key = generate_test_pki(tmp, guest_epoch=read_guest_unix_epoch(agent_src))
 
         # Build temp test root CA module + temp agent_tls_e2e.gex + temp initrd (prod binaries untouched!)
         test_roots_asm = tmp / "tls_roots_test.asm"
@@ -201,7 +229,6 @@ def main() -> int:
             [sys.executable, "tools/mkroots.py", "--pem", str(ca_crt), "-o", str(test_roots_asm)],
             check=True,
         )
-        agent_src = pathlib.Path("user/agent/agent.asm").read_text()
         agent_test_src = tmp / "agent_tls_e2e.asm"
         agent_test_src.write_text(
             agent_src.replace('import "user/lib/tls_roots.asm" as tlsr', f'import "{test_roots_asm}" as tlsr')

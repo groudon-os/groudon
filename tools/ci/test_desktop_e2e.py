@@ -10,6 +10,7 @@ IBM Plex Sans/Serif/Mono typography, and arbitrary display scaling across multip
      - `open about` launches isolated graphical About Groudon IPC app
      - Clicking top-right Appearance pill toggles Light <-> Dark (WhiteSur Dark + dark glass!)
      - Red close button cleanly disconnects & exits isolated About Groudon app
+     - `open uikit` launches isolated graphical UI Kit (`uikit.gex`), verifies non-empty rendered pixels, and closes cleanly
      - Refocusing Terminal restores keyboard focus and powers off cleanly (rc=33)
   2. Multi-resolution scaling checks at 640x480 (0.81x) and 1920x1080 (1.50x):
      - Verifies exact QMP screendump dimensions, scaled layout beacon, Light/Dark frosted toggle,
@@ -26,9 +27,52 @@ from test_input_e2e import QmpClient
 from test_screen_e2e import parse_ppm, read_since, read_until, verify_screen
 
 
+def build_path(*parts: str) -> str:
+    return os.path.join(os.environ.get("BUILD_DIR") or "build", *parts)
+
+
 def px(w: int, pixels: bytes, x: int, y: int) -> tuple[int, int, int]:
     o = (y * w + x) * 3
     return (pixels[o], pixels[o + 1], pixels[o + 2])
+
+
+def verify_window_rendered(
+    label: str,
+    ppm_path: str,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    step: int = 4,
+) -> str:
+    w, h, pixels = parse_ppm(ppm_path)
+    rx0, ry0 = max(0, x0), max(0, y0)
+    rx1, ry1 = min(w, x1), min(h, y1)
+    if rx1 <= rx0 or ry1 <= ry0:
+        raise RuntimeError(f"{label}: empty sample rect ({rx0},{ry0})..({rx1},{ry1}) in {w}x{h}")
+    non_empty = 0
+    colors: set[tuple[int, int, int]] = set()
+    min_luma = 255
+    max_luma = 0
+    for y in range(ry0, ry1, step):
+        row_off = y * w * 3
+        for x in range(rx0, rx1, step):
+            o = row_off + x * 3
+            r, g, b = pixels[o], pixels[o + 1], pixels[o + 2]
+            if r + g + b > 24:
+                non_empty += 1
+            colors.add((r >> 4, g >> 4, b >> 4))
+            luma = (r * 77 + g * 150 + b * 29) >> 8
+            if luma < min_luma:
+                min_luma = luma
+            if luma > max_luma:
+                max_luma = luma
+    if non_empty < 100 or len(colors) < 12 or (max_luma - min_luma) < 80:
+        raise RuntimeError(
+            f"{label} content appears empty or flat: non_empty={non_empty} "
+            f"colors={len(colors)} luma={min_luma}..{max_luma}"
+        )
+    return f"colors={len(colors)},luma={min_luma}..{max_luma}"
 
 
 def parse_beacon(out: str) -> dict:
@@ -98,8 +142,8 @@ def launch_guest(td: str, xres: int, yres: int):
         "-smp", "4",
         "-m", "256M",
         "-vga", "none",
-        "-kernel", "build/groudon-pvh.elf",
-        "-initrd", "build/initrd-x64.img",
+        "-kernel", build_path("groudon-pvh.elf"),
+        "-initrd", build_path("initrd-x64.img"),
         "-device", f"virtio-gpu-pci,xres={xres},yres={yres},disable-legacy=on",
         "-device", "virtio-tablet-pci,disable-legacy=on",
         "-device", "virtio-keyboard-pci,disable-legacy=on",
@@ -116,6 +160,7 @@ def launch_guest(td: str, xres: int, yres: int):
 def test_full_1024(td: str) -> str:
     ppm_light = os.path.join(td, "light_1024.ppm")
     ppm_dark = os.path.join(td, "dark_1024.ppm")
+    ppm_uikit = os.path.join(td, "uikit_1024.ppm")
     p, qmp_sock = launch_guest(td, 1024, 768)
     fd = p.stdout.fileno()
     out = ""
@@ -257,8 +302,38 @@ def test_full_1024(td: str) -> str:
         if not ok:
             raise RuntimeError("Groudon Menu -> About This System did not open About Groudon")
         time.sleep(0.15)
+        pos = len(out)
         click(136 + b["tl_x0"], 76 + b["title_h"] // 2)
-        time.sleep(0.15)
+        ok, out = read_since(fd, pos, "[screen] closed app", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("Red close on menu-launched About Groudon did not cleanly exit app")
+
+        # Launch isolated UI Kit showcase app (`uikit.gex`) via `open uikit`, verify rendered pixels, and close cleanly!
+        pos = len(out)
+        click(b["dock_cx"](0), b["dock_cy"])
+        ok, out = read_since(fd, pos, "[screen] restored Terminal", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("Dock Terminal restore before `open uikit` failed")
+        pos = len(out)
+        qmp.type_text("open uikit\n")
+        ok, out = read_since(fd, pos, "[screen] opened app: UI Kit", out, timeout=6.0)
+        if not ok:
+            raise RuntimeError("`open uikit` did not open isolated graphical UI Kit window")
+        time.sleep(0.25)
+        qmp.screendump(ppm_uikit)
+        uikit_summary = verify_window_rendered(
+            "UI Kit",
+            ppm_uikit,
+            136 + 16,
+            76 + b["title_h"] + 16,
+            136 + 668 - 16,
+            76 + b["title_h"] + 468 - 16,
+        )
+        pos = len(out)
+        click(136 + b["tl_x0"], 76 + b["title_h"] // 2)
+        ok, out = read_since(fd, pos, "[screen] closed app", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("Red close on UI Kit did not cleanly exit app")
 
         # Wave 8F: Test Right-Click Desktop Context Menu on empty desktop wallpaper + Spotlight Search!
         pos = len(out)
@@ -293,7 +368,7 @@ def test_full_1024(td: str) -> str:
         rc = p.wait(timeout=8.0)
         if rc != 33:
             raise RuntimeError(f"expected rc=33, got {rc}")
-        return f"{light_summary} light_bar={light_bar} dark_bar={dark_bar}"
+        return f"{light_summary} light_bar={light_bar} dark_bar={dark_bar} uikit=({uikit_summary})"
     except Exception:
         p.kill(); p.wait()
         print("--- Desktop 1024x768 serial ---", file=sys.stderr)
@@ -370,7 +445,7 @@ def test_ledger_prefs_editor_persistence(td: str) -> str:
     """Proves System Preferences + Built-In TOML Editor + live zero-flash apply + 2-boot GFS /icons.toml persistence!"""
     import shutil
     disk_copy = os.path.join(td, "ledger_disk.img")
-    shutil.copy("build/groudon_disk.img", disk_copy)
+    shutil.copy(build_path("groudon_disk.img"), disk_copy)
     qmp_sock = os.path.join(td, "qmp_ledger.sock")
 
     def spawn_with_disk():
@@ -378,8 +453,8 @@ def test_ledger_prefs_editor_persistence(td: str) -> str:
             "-M", "q35,i8042=off",
             "-cpu", "qemu64,+smep,+smap,+nx",
             "-smp", "4", "-m", "256M", "-vga", "none",
-            "-kernel", "build/groudon-pvh.elf",
-            "-initrd", "build/initrd-x64.img",
+            "-kernel", build_path("groudon-pvh.elf"),
+            "-initrd", build_path("initrd-x64.img"),
             "-drive", f"if=none,id=gfs0,format=raw,file={disk_copy}",
             "-device", "virtio-blk-pci,drive=gfs0,disable-legacy=on",
             "-device", "virtio-gpu-pci,xres=1280,yres=800,disable-legacy=on",

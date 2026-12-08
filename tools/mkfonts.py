@@ -22,6 +22,7 @@ if available to accelerate MTSDF generation, with pure-Python fallback).
 from __future__ import annotations
 
 import argparse
+import atexit
 import ctypes
 import math
 import os
@@ -849,10 +850,13 @@ def load_mtsdf_lib() -> ctypes.CDLL | None:
     cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
     if not cc:
         return None
-    tmp = Path("/tmp/opencode") if Path("/tmp/opencode").is_dir() else Path(tempfile.gettempdir())
+    opencode_tmp = Path("/tmp/opencode")
+    base_tmp = str(opencode_tmp) if opencode_tmp.is_dir() and os.access(opencode_tmp, os.W_OK) else tempfile.gettempdir()
+    td = tempfile.TemporaryDirectory(prefix="gfnt_mtsdf_", dir=base_tmp)
+    tmp = Path(td.name)
     c_path = tmp / "gfnt_mtsdf_v2.c"
     so_path = tmp / "libgfnt_mtsdf_v2.so"
-    if not so_path.exists() or c_path.read_text() != MTSDF_C_SRC if c_path.exists() else True:
+    try:
         c_path.write_text(MTSDF_C_SRC)
         flags = ["-O3", "-shared", "-fPIC", "-fopenmp", str(c_path), "-o", str(so_path), "-lm"]
         res = subprocess.run([cc, *flags], capture_output=True, text=True)
@@ -862,8 +866,13 @@ def load_mtsdf_lib() -> ctypes.CDLL | None:
             res = subprocess.run([cc, *flags], capture_output=True, text=True)
             if res.returncode != 0:
                 print(f"[mkfonts WARN] C MTSDF compile failed: {res.stderr}", file=sys.stderr)
+                td.cleanup()
                 return None
-    lib = ctypes.CDLL(str(so_path))
+        lib = ctypes.CDLL(str(so_path))
+    except Exception:
+        td.cleanup()
+        raise
+    atexit.register(td.cleanup)
     lib.gen_mtsdf_tile.argtypes = [
         ctypes.POINTER(CSeg), ctypes.c_int,
         ctypes.c_int, ctypes.c_int,
