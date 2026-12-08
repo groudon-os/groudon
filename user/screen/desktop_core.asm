@@ -23585,14 +23585,19 @@ desk_set_pixels:
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l4: u64, l5: u64, e0: u64), align 16
             r_s1 := a0
-            r_s3 := a1
+            r_s2 := a1
             r_s4 := a2
-            r_s2 := a3
+            r_s3 := a3
             mem64[stack + frame.l4] = a4
             mem64[stack + frame.l5] = a5
+            t0 := r_s2
+            t1 = 32
+            if t0 >=u t1 then
+            goto .ret
+            end
             t0 := r_s1
             a0 := t0
-            t0 := r_s3
+            t0 := r_s2
             a1 := t0
             invoke dt.DeskCtx__win_ptr
             t0 := r0
@@ -23612,7 +23617,7 @@ desk_set_pixels:
             t0 := r_s0
             t0 += 80
             mem64[stack + frame.e0] = t0
-            t0 := r_s2
+            t0 := r_s3
             t0 >>= 32
             t0:32 := t0:32
             t1 = mem64[stack + frame.e0]
@@ -23620,7 +23625,7 @@ desk_set_pixels:
             t0 := r_s0
             t0 += 84
             mem64[stack + frame.e0] = t0
-            t0 := r_s2
+            t0 := r_s3
             movi @t1, 4294967295
             t0 &= t1
             t0:32 := t0:32
@@ -23701,6 +23706,11 @@ desk_show_pixel_slot:
             r_s1 := a0
             r_s2 := a1
             r_s3 := a2
+            t0 := r_s2
+            t1 = 32
+            if t0 >=u t1 then
+            goto .ret
+            end
             t0 := r_s1
             a0 := t0
             t0 := r_s2

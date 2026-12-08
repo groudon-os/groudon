@@ -1468,17 +1468,18 @@ region text, exec, align=16
         do
             let jp @ abi.s0, jn @ abi.s1
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
-            let r0 @ abi.ret0, r1 @ abi.ret1
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
             frame save abi.lr, abi.s0, abi.s1, align 16
                 jp = a0
                 jn = a1
                 addr @a2, str_key_pane
                 invoke json_find_value
                 if r1 ~= 0 then
+                    t0 := r0
                     a0 := jp
-                    a0 += r0
+                    a0 += t0
                     a1 := jn
-                    a1 -= r0
+                    a1 -= t0
                     invoke parse_u32
                     if r1 ~= 0 then
                         if r0 <u mux.MAX_PANES then

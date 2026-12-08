@@ -114,7 +114,7 @@ $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
 # ---- Hydro Pilot Module (compiled to portable Kyogre .asm) ----
-src/l2_mm/port_ring_math.asm: src/l2_mm/port_ring_math.hydro
+src/l2_mm/port_ring_math.asm: src/l2_mm/port_ring_math.hydro src/l0_abi/ipc_types.asm src/l0_abi/errors.asm
 	$(HYDRO) compile -t portable $< -o $@
 
 # ---- Kernel Higher-Half W^X GEX1 Images (L0..L5 via src/spine.asm) ----

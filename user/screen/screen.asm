@@ -2265,6 +2265,18 @@ region text, exec, align=16
                         invoke client_send_simple
                     end
                 elseif a0 == wmsg.WIN_MSG_USE_PIXELS then
+                    addr @t1, cli_win_idx
+                    a1 = mem64[t1 + c * 8]
+                    if a1 >=u dt.MAX_WINS then
+                        if nh ~= 0 then
+                            a0 = 0
+                            a1 := nh
+                            invoke close_rx_handles
+                        end
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
                     if blen <u wmsg.WinPixelsReq.SIZE then
                         if nh ~= 0 then
                             a0 = 0
@@ -2389,12 +2401,19 @@ region text, exec, align=16
                         invoke client_disconnect
                         goto .finish
                     end
+                    t1 := a2
+                    t1 &= 3                                 // stride_bytes must be 4-byte aligned for u32 pixels
+                    if t1 ~= 0 then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
 
                     // frame_bytes = stride_bytes * height (<= 64 MiB, zero overflow)
                     a5 := a2
                     a5 *= a3
                     if a4 >u 1 then
-                        // Validate slot_stride >= frame_bytes and <= 16 MiB so (buffers-1)*slot_stride + frame_bytes cannot overflow
+                        // Validate slot_stride >= frame_bytes, 4-byte aligned, and <= 16 MiB
                         t1 = mem64[t0 + wmsg.WinPixelsReq.slot_stride]
                         if t1 <u a5 then
                             a0 := c
@@ -2403,6 +2422,13 @@ region text, exec, align=16
                         end
                         movi @a1, 0x01000000                // 16 MiB max per-slot stride
                         if t1 >u a1 then
+                            a0 := c
+                            invoke client_disconnect
+                            goto .finish
+                        end
+                        a1 := t1
+                        a1 &= 3
+                        if a1 ~= 0 then
                             a0 := c
                             invoke client_disconnect
                             goto .finish

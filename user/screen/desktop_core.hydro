@@ -3445,6 +3445,9 @@ region text
 
     // External IPC helper: attach shared-memory VMO pixel surface to a window (wh = (pw<<32)|ph)
     export function desk_set_pixels(ctx: *DeskCtx, win_idx: u32, va: u64, wh: u64, stride: u32, slot_off: u64)
+        if win_idx >= dt.MAX_WINS then
+            return
+        end
         local w: *DeskWin = ctx:win_ptr(win_idx)
         if w.in_use == 0 then
             return
@@ -3459,6 +3462,9 @@ region text
     end
 
     export function desk_show_pixel_slot(ctx: *DeskCtx, win_idx: u32, slot: u32)
+        if win_idx >= dt.MAX_WINS then
+            return
+        end
         local w: *DeskWin = ctx:win_ptr(win_idx)
         if w.in_use == 0 then
             return

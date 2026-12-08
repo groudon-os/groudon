@@ -43,7 +43,9 @@ export const SSE_DATA_CAP: u32 = 16384
 export const SSE_OUT_CAP: u32  = pag.AGENT_MAX_PAYLOAD
 export const SSE_ID_CAP: u32   = 64
 export const SSE_NAME_CAP: u32 = 64
-export const SSE_ARGS_CAP: u32 = pag.AGENT_MAX_PAYLOAD
+// Reserve exact worst-case JSON envelope overhead (27B literals + max id + max name = 155B)
+// so emit_tool_json can NEVER truncate arguments or drop the closing '}'.
+export const SSE_ARGS_CAP: u32 = SSE_OUT_CAP - (27 + SSE_ID_CAP + SSE_NAME_CAP)
 
 export struct SseParser
     http_state:       HttpState
@@ -238,11 +240,21 @@ region text
                 p.tool_name_len = new_nm_n as u32
             end
 
-            // Extract "arguments" fragment if present
-            local ar_n: i64 = jutil.extract_json_str(tc_ptr, tc_len, "arguments", p.out_buf_ptr as *u8, SSE_ARGS_CAP as u64, false)
-            if ar_n > 0 then
-                local new_ar_n: u64 = jutil.buf_push_slice(p.tool_args_ptr as *u8, p.tool_args_len as u64, SSE_ARGS_CAP as u64, p.out_buf_ptr as *const u8, ar_n as u64)
-                p.tool_args_len = new_ar_n as u32
+            // Extract "arguments" string fragment if present (fail closed on overflow instead of truncating JSON)
+            local ar_off: i64 = jutil.find_json_key(tc_ptr, tc_len, "arguments", 9)
+            if ar_off >= 0 and (ar_off as u64) < tc_len and tc_ptr[ar_off as u64] == 34 then
+                local ar_n: i64 = jutil.decode_json_str(tc_ptr, tc_len, ar_off as u64, p.out_buf_ptr as *u8, SSE_ARGS_CAP as u64, true)
+                if ar_n < 0 or ((p.tool_args_len as u64) + (ar_n as u64) > (SSE_ARGS_CAP as u64)) then
+                    p.tool_active = 0
+                    p.tool_id_len = 0
+                    p.tool_name_len = 0
+                    p.tool_args_len = 0
+                    return .Err
+                end
+                if ar_n > 0 then
+                    local new_ar_n: u64 = jutil.buf_push_slice(p.tool_args_ptr as *u8, p.tool_args_len as u64, SSE_ARGS_CAP as u64, p.out_buf_ptr as *const u8, ar_n as u64)
+                    p.tool_args_len = new_ar_n as u32
+                end
             end
         end
 
