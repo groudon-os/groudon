@@ -14,7 +14,7 @@ elseif_arch aarch64
     GEX_HOST_ARCH = gex.GEX_ARCH_ARM64
 end
 
-BOOT_MMAP_CAP = 256
+BOOT_MMAP_CAP = 1024
 // Direct-Mappable RAM kinds: USABLE(1), ACPI_RECLAIM(3), BOOT_RECLAIM(6), KERNEL_IMAGE(7)
 DIRECT_RAM_MASK = (1 << 1) | (1 << 3) | (1 << 6) | (1 << 7)
 

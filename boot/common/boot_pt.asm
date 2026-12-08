@@ -97,12 +97,12 @@ region text
             ret
         end
 
-    // pt_map_range(arg0=pool, arg1=root_pa, arg2=va, arg3=pa, arg4=len, arg5=page_flags)
+    // pt_map_range(arg0=pool, arg1=root_pa, arg2=va, arg3=pa, arg4=len, arg5=page_flags) -> ret0=0 (OK) or 1 (OOM)
     // Maps 2 MiB leaves when va/pa/rem are 2 MiB aligned and slot is empty, else 4 KiB leaves.
     align 4
     contract pt_map_range
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
-        outputs   none
+        outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
         stack_max 144
         stack_net 0
@@ -130,6 +130,7 @@ region text
                     a2 &= 0x1ff
                     invoke pt_ensure_table
                     if r0 == 0 then
+                        r0 = 1
                         goto .done
                     end
                     a1 := r0
@@ -139,6 +140,7 @@ region text
                     a2 &= 0x1ff
                     invoke pt_ensure_table
                     if r0 == 0 then
+                        r0 = 1
                         goto .done
                     end
                     a1 := r0
@@ -173,6 +175,7 @@ region text
                     a0 := pool
                     invoke pt_ensure_table
                     if r0 == 0 then
+                        r0 = 1
                         goto .done
                     end
                     a2 = va
@@ -193,6 +196,7 @@ region text
                         rem -= m
                     end
                 end
+                r0 = 0
             .done:
             end
             ret
@@ -271,6 +275,9 @@ region text
                     a2 += hhdm
                     movi @a5, PT_RW_NX_LEAF
                     invoke pt_map_range
+                    if r0 ~= 0 then
+                        goto .oom
+                    end
                 .next_ram:
                     cur += bi.GroudonMemRegion.SIZE
                     rem -= 1
@@ -304,6 +311,9 @@ region text
                     a0 := pool
                     a1 := root_hi
                     invoke pt_map_range
+                    if r0 ~= 0 then
+                        goto .oom
+                    end
                     a0 := pool
                     a1 := root_hi
                     a3 = mem64[stack + frame.seg_pa]
@@ -312,6 +322,9 @@ region text
                     a4 = mem64[stack + frame.seg_len]
                     a5 = mem64[stack + frame.hflg]
                     invoke pt_map_range
+                    if r0 ~= 0 then
+                        goto .oom
+                    end
                     cur += gex.GexSegment.SIZE
                     rem -= 1
                 end
@@ -324,9 +337,16 @@ region text
                 a4 = typ.PAGE_SIZE
                 movi @a5, PT_TRAMP_LEAF
                 invoke pt_map_range
+                if r0 ~= 0 then
+                    goto .oom
+                end
 
                 r0 := root_hi
                 r1 = mem64[stack + frame.root_lo]
+                goto .done
+            .oom:
+                r0 = 0
+                r1 = 0
             .done:
             end
             ret

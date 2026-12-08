@@ -17,7 +17,7 @@ org 0x100000
 XEN_ELFNOTE_PHYS32_ENTRY = 18
 HVM_START_MAGIC          = 0x336ec578
 BOOT_MMAP_CAP            = gl.BOOT_MMAP_CAP
-PT_POOL_PAGES            = 128
+PT_POOL_PAGES            = 256
 
 // ---- Outer PVH ELF64 Header (1 PT_LOAD + 1 PT_NOTE) ----
 ehdr:
@@ -271,7 +271,7 @@ pvh_main64:
             if a0 ~= 0 then
                 addr.near @a1, boot_cmdline
                 a2 = 0
-                while a2 <u 511 do
+                while a2 <u 2047 do
                     t0 = mem8[a0 + a2]
                     mem8[a1 + a2] = t0
                     if t0:32 == 0 then
@@ -433,7 +433,7 @@ region pvh_bss, nobits, align=4096
     boot_info:       reserve u8[192]
     gex_info:        reserve u8[128]
     boot_mmap:       reserve u8[BOOT_MMAP_CAP * 24]
-    boot_cmdline:    reserve u8[512]
+    boot_cmdline:    reserve u8[2048]
     pvh_mem_end:     reserve u8[0]
 end
 emit pvh_bss

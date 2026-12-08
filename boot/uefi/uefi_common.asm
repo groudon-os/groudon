@@ -39,17 +39,18 @@ EFI_LOAD_ERROR          = 0x8000000000000001
 EFI_HHDM_MAX_PA         = 0x00003ffffffff000
 EFI_PL011_PA            = 0x09000000
 
-// Single contiguous pre-EBS scratch allocation (144 pages = 576 KiB, < 64 TiB)
-SCRATCH_TOTAL_PAGES     = 144
-SCRATCH_PT_END_OFF      = 128 * 4096
-SCRATCH_KSTACK_TOP_OFF  = 132 * 4096
-SCRATCH_BOOT_INFO_OFF   = 132 * 4096        // +0 boot_info, +256 gex_info, +384 pt_pool_desc, +1024 cmdline
-SCRATCH_GEX_INFO_OFF    = 132 * 4096 + 256
-SCRATCH_PT_DESC_OFF     = 132 * 4096 + 384
-SCRATCH_CMDLINE_OFF     = 132 * 4096 + 1024
-SCRATCH_MMAP_OFF        = 133 * 4096        // 8 KiB (>= 256 * 24 B)
-SCRATCH_EFI_MMAP_OFF    = 135 * 4096        // 32 KiB raw EFI descriptors
-SCRATCH_EFI_MMAP_BYTES  = 8 * 4096
+// Single contiguous pre-EBS scratch allocation (< 64 TiB); raw EFI mmap is dynamically probed & allocated
+SCRATCH_PT_PAGES        = 256
+SCRATCH_PT_END_OFF      = SCRATCH_PT_PAGES * 4096
+SCRATCH_KSTACK_TOP_OFF  = (SCRATCH_PT_PAGES + 4) * 4096
+SCRATCH_BOOT_INFO_OFF   = (SCRATCH_PT_PAGES + 4) * 4096    // +0 boot_info, +256 gex_info, +384 pt_pool_desc, +1024 cmdline (3072 B)
+SCRATCH_GEX_INFO_OFF    = SCRATCH_BOOT_INFO_OFF + 256
+SCRATCH_PT_DESC_OFF     = SCRATCH_BOOT_INFO_OFF + 384
+SCRATCH_CMDLINE_OFF     = SCRATCH_BOOT_INFO_OFF + 1024
+SCRATCH_CMDLINE_MAX     = 3071
+SCRATCH_MMAP_OFF        = (SCRATCH_PT_PAGES + 5) * 4096    // 24 KiB == 1024 * 24 B (gl.BOOT_MMAP_CAP)
+SCRATCH_TOTAL_PAGES     = SCRATCH_PT_PAGES + 11            // 267 pages = 1068 KiB
+EFI_MMAP_SLACK_BYTES    = 16384                            // +4 pages slack for allocation & EBS retries
 
 region rdata, align=8
     guid_loaded_img: qword 0x11d295625b1b31a1, 0x3b7269c9a0003f8e
@@ -315,7 +316,7 @@ region text
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(img: u64, st: u64, tramp: u64, hout: u64, out_ptr: u64, root: u64, ksize: u64, entry_va: u64, msz: u64, mkey: u64, dsz: u64, dver: u64, mcnt: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(img: u64, st: u64, tramp: u64, hout: u64, out_ptr: u64, root: u64, ksize: u64, entry_va: u64, msz: u64, mkey: u64, dsz: u64, dver: u64, mcnt: u64, efi_mmap: u64, efi_mmap_cap: u64), align 16
                 mem64[stack + frame.img] = in_img
                 mem64[stack + frame.st] = in_st
                 mem64[stack + frame.tramp] = in_tramp
@@ -597,8 +598,8 @@ region text
                 invoke efi_read_file
                 if r0 ~= 0 then
                     t1 := r1
-                    if t1 >u 511 then
-                        t1 = 511
+                    if t1 >u SCRATCH_CMDLINE_MAX then
+                        t1 = SCRATCH_CMDLINE_MAX
                     end
                     movi @a2, SCRATCH_CMDLINE_OFF
                     a2 += scratch
@@ -626,17 +627,44 @@ region text
                 a0 = mem64[a1 + EFI_FILE_CLOSE]
                 invoke efi_call
 
-                // 6. GetMemoryMap -> ExitBootServices retry loop (ZERO allocations/prints inside!)
+                // 6. Probe required GetMemoryMap buffer size dynamically, allocate with slack, then EBS loop
+                a0 = 0
+                mem64[stack + frame.msz] = a0
+                a0 = mem64[bs + EFI_BS_GET_MMAP]
+                addr_stack @a1, frame.msz
+                a2 = 0
+                addr_stack @a3, frame.mkey
+                addr_stack @a4, frame.dsz
+                addr_stack @a5, frame.dver
+                invoke efi_call
+                a1 = mem64[stack + frame.msz]
+                if a1 == 0 then
+                    movi @a1, 32768
+                end
+                movi @t0, EFI_MMAP_SLACK_BYTES
+                a1 += t0
+                a1 += typ.PAGE_OFFSET_MASK
+                a1 >>= typ.PAGE_SHIFT
+                t1 := a1
+                t1 <<= typ.PAGE_SHIFT
+                mem64[stack + frame.efi_mmap_cap] = t1
+                a0 := bs
+                invoke efi_alloc_pages
+                if r0 == 0 then
+                    goto .err
+                end
+                mem64[stack + frame.efi_mmap] = r0
+
+                // GetMemoryMap -> ExitBootServices retry loop (ZERO allocations/prints inside!)
                 a5 = 8
                 while a5 ~= 0 do
                     a5 -= 1
                     mem64[stack + frame.mcnt] = a5
-                    movi @a0, SCRATCH_EFI_MMAP_BYTES
+                    a0 = mem64[stack + frame.efi_mmap_cap]
                     mem64[stack + frame.msz] = a0
                     a0 = mem64[bs + EFI_BS_GET_MMAP]
                     addr_stack @a1, frame.msz
-                    movi @a2, SCRATCH_EFI_MMAP_OFF
-                    a2 += scratch
+                    a2 = mem64[stack + frame.efi_mmap]
                     addr_stack @a3, frame.mkey
                     addr_stack @a4, frame.dsz
                     addr_stack @a5, frame.dver
@@ -657,8 +685,7 @@ region text
 
             .ebs_ok:
                 // ---- POST-ExitBootServices: ZERO UEFI calls permitted below! ----
-                movi @a0, SCRATCH_EFI_MMAP_OFF
-                a0 += scratch
+                a0 = mem64[stack + frame.efi_mmap]
                 a1 = mem64[stack + frame.msz]
                 a2 = mem64[stack + frame.dsz]
                 movi @a3, SCRATCH_MMAP_OFF
@@ -744,6 +771,9 @@ region text
                     a4 = typ.PAGE_SIZE
                     movi @a5, bpt.PT_DEV_LEAF
                     invoke bpt.pt_map_range
+                    if r0 ~= 0 then
+                        goto .err
+                    end
                 end
 
                 // 8. Finalize GroudonBootInfo v1 & return handoff descriptors to arch entry

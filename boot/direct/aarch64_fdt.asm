@@ -18,7 +18,7 @@ FDT_PROP        = 3
 FDT_NOP         = 4
 FDT_END         = 9
 BOOT_MMAP_CAP   = gl.BOOT_MMAP_CAP
-PT_POOL_PAGES   = 96
+PT_POOL_PAGES   = 256
 DEFAULT_PL011   = 0x09000000
 
 // ---- 64-byte Standard Linux ARM64 Image Header (100% PIC) ----
@@ -64,7 +64,8 @@ a64_entry:
     msr cpacr_el1, xzr
     isb
     adr x1, img_file_end
-    adr x2, img_mem_end
+    adrp x2, img_mem_end
+    add x2, x2, (img_mem_end & 0xfff)
 .zero_bss:
     cmp x1, x2
     b.hs .bss_done
@@ -220,7 +221,7 @@ fdt_scan:
 .cp_cmd:
     cmp x1, x10
     b.hs .cp_end
-    cmp x1, 511
+    cmp x1, 2047
     b.hs .cp_end
     ldrb w2, [x13, x1]
     strb w2, [x0, x1]
@@ -313,7 +314,7 @@ a64_main:
             addr.near @a0, pt_pool_desc
             addr.near @a1, pt_pool
             mem64[a0 + bpt.PtPool.cur] = a1
-            addr.near @a1, pt_pool_end
+            addr @a1, pt_pool_end
             mem64[a0 + bpt.PtPool.endp] = a1
 
             addr.near @a0, boot_info
@@ -341,7 +342,7 @@ a64_main:
             a1 := cnt
             a2 = BOOT_MMAP_CAP
             addr.near @a3, img_start
-            addr.near @a4, img_mem_end
+            addr @a4, img_mem_end
             a4 -= a3
             a5 = bi.MEM_REGION_BOOT_RECLAIM
             invoke gl.mmap_carve
@@ -375,7 +376,7 @@ a64_main:
             addr.near @a2, boot_mmap
             a3 := cnt
             addr.near @a4, gex_info
-            addr.near @a5, img_mem_end
+            addr @a5, img_mem_end
             a5 += typ.PAGE_OFFSET_MASK
             movi @t0, typ.PAGE_MASK
             a5 &= t0
@@ -503,16 +504,16 @@ region a64_bss, nobits, align=4096
     boot_info:       reserve u8[bi.GroudonBootInfo.SIZE]
     gex_info:        reserve u8[sgex.GexInfo.SIZE]
     boot_mmap:       reserve u8[BOOT_MMAP_CAP * bi.GroudonMemRegion.SIZE]
-    boot_cmdline:    reserve u8[512]
+    boot_cmdline:    reserve u8[2048]
     pt_pool_desc:    reserve u8[bpt.PtPool.SIZE]
-    align 4096
-    pt_pool:         reserve u8[PT_POOL_PAGES * typ.PAGE_SIZE]
-    pt_pool_end:
     align 4096
     boot_stack:      reserve u8[16384]
     boot_stack_top:
     high_kstack:     reserve u8[16384]
     high_kstack_top:
+    align 4096
+    pt_pool:         reserve u8[PT_POOL_PAGES * typ.PAGE_SIZE]
+    pt_pool_end:
     img_mem_end:
 end
 emit a64_bss
