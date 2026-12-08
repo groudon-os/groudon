@@ -52,8 +52,9 @@ REAP_MAX_VMOS      = 64
 
 USER_PIC_BASE      = 0x0000000000400000
 USER_STACK_TOP     = 0x0000000020000000
-USER_DEFAULT_STACK = 65536
+USER_DEFAULT_STACK = 262144
 USER_NEXT_VA_INIT  = 0x0000000040000000
+GEX_MAX_IMAGE_BYTES = 4194304               // 4 MiB (PMM order 10) max user GEX1 image size
 CORE_MAX_CPUS      = 32
 CONSOLE_STREAM_IDX = 1
 
@@ -4338,7 +4339,7 @@ end
                     mem64[stack + frame.err_s] = a0
                     goto .unlock_fail
                 end
-                movi @t1, 524288                        // 512 KiB (order 7) hard cap on GEX1 image size!
+                movi @t1, GEX_MAX_IMAGE_BYTES           // 4 MiB (order 10) cap on contiguous GEX1 image buffer
                 if a2 >u t1 then
                     a0 = err.ERR_RANGE
                     mem64[stack + frame.err_s] = a0
@@ -4351,7 +4352,7 @@ end
                 end
                 mem64[stack + frame.gbuf_len] = a2
 
-                // Pick smallest buddy order holding size_bytes (order 0..7 -> 4 KiB..512 KiB; never dip into recovery reserve!)
+                // Pick smallest buddy order holding size_bytes (order 0..10 -> 4 KiB..4 MiB; never dip into recovery reserve!)
                 a0 = 0
                 a1 = typ.PAGE_SIZE
                 while a1 <u a2 do
