@@ -1,0 +1,90 @@
+gvec 1
+canvas 24 24
+
+linear g0 8.8729 0.3578 8.873 16.074
+    stop 0 #CD9EF7
+    stop 1 #A56DE2
+end
+linear g1 10.3354 2.8527 10.3354 13.7228
+    stop 0 #FFFFFF94
+    stop 0.356036 #FFFFFF23
+    stop 1 #FFFFFF17
+    stop 1 #FFFFFF3A
+end
+radial g2 12.4993 20.0005 5.6069
+    stop 0 #000000
+    stop 1 #00000000
+end
+linear g3 16.4309 4.5071 16.4309 23.107
+    stop 0 #CD9EF7
+    stop 1 #A56DE2
+end
+linear g4 15.9171 6.1885 15.9171 21.4519
+    stop 0 #FFFFFF94
+    stop 0.511539 #FFFFFF23
+    stop 0.585221 #FFFFFF17
+    stop 1 #FFFFFF3A
+end
+
+fill @g0
+stroke #7239B380
+join round
+winding evenodd
+path
+    move 14.4168 15.5
+    line 5.0486 15.5
+    line 2.372 6.6308
+    line 9.7327 0.9292
+    line 17.0935 6.6308
+    close
+end
+fill none
+stroke @g1
+join miter
+opacity 0.5
+path
+    move 13.6188 14.4696
+    line 5.8475 14.4696
+    line 3.6271 6.9201
+    line 9.7331 2.0668
+    line 15.8392 6.9201
+    close
+end
+fill @g2
+stroke none
+opacity 0.1833
+ellipse 12.4993 20.0005 10.4773 3.0005
+fill @g3
+stroke #7239B380
+join round
+opacity 1
+path
+    move 18.771 22.5
+    line 13.6674 18.753
+    line 7.7338 21.108
+    line 9.7285 15.1171
+    line 5.6418 10.2199
+    line 11.9783 10.2643
+    line 15.3862 4.8827
+    line 17.3075 10.901
+    line 23.5004 12.4722
+    line 18.3514 16.1473
+    close
+end
+fill none
+stroke @g4
+join miter
+opacity 0.5
+path
+    move 17.4839 20.3506
+    line 13.786 17.5841
+    line 9.4991 19.41
+    line 10.9157 15.0358
+    line 7.9448 11.421
+    line 12.5134 11.3664
+    line 15.0415 7.422
+    line 16.5135 11.8547
+    line 20.9481 12.9863
+    line 17.1309 15.7928
+    close
+end

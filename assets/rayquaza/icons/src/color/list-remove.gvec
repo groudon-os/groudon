@@ -1,0 +1,54 @@
+gvec 1
+canvas 48 48
+
+linear g0 18 19 18 29
+    stop 0 #ED5353
+    stop 1 #C6262E
+end
+linear g1 25.7794 21 25.7794 27
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+radial g2 24.0369 38.002 9.5286
+    stop 0 #000000
+    stop 1 #00000000
+end
+
+fill @g0
+stroke #7A000080
+cap round
+join round
+path
+    move 9.3867 19.5
+    cubic 8.8956 19.5 8.5 19.8953 8.5 20.3867
+    line 8.5 27.6133
+    cubic 8.5 28.1047 8.8956 28.5 9.3867 28.5
+    line 38.6133 28.5
+    cubic 39.1044 28.5 39.5 28.1047 39.5 27.6133
+    line 39.5 20.3867
+    cubic 39.5 19.8953 39.1044 19.5 38.6133 19.5
+    close
+end
+fill none
+stroke @g1
+cap butt
+opacity 0.4
+path
+    move 9.5 27.4745
+    line 9.5 20.5
+    line 38.5 20.5
+    line 38.5 27.4745
+    close
+end
+fill @g2
+stroke none
+winding evenodd
+opacity 0.1
+path
+    move 43.0109 38.002
+    arc 18.974 4.7852 0 1 0 5.0629 38.002
+    arc 18.974 4.7852 0 0 0 43.0109 38.002
+    close
+end

@@ -1,0 +1,1501 @@
+gvec 1
+canvas 48 48
+
+radial g0 37.993 43.5 4.1873
+    stop 0 #181818
+    stop 1 #18181800
+end
+radial g1 -10.007 -43.5 4.1873
+    stop 0 #181818
+    stop 1 #18181800
+end
+linear g2 25.0581 47.0277 25.0581 39.9994
+    stop 0 #18181800
+    stop 0.5 #181818
+    stop 1 #18181800
+end
+radial g3 24.0001 48.0781 52.5626
+    stop 0 #005FB1
+    stop 0.704952 #00336E
+    stop 1 #001746
+end
+linear g4 7.7971 45.2932 7.7971 5.2405
+    stop 0 #00142E
+    stop 1 #1C4E82
+end
+linear g5 14.4373 6.2585 16.4054 26.8284
+    stop 0 #487EB2
+    stop 1 #144579
+end
+linear g6 24 6 24 44
+    stop 0 #FFFFFF
+    stop 0.063165 #FFFFFF3C
+    stop 0.950563 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+radial g7 24 37.3978 8.5247
+    stop 0 #000000
+    stop 0.635671 #000000
+    stop 1 #00000000
+end
+linear g8 93.9429 232.5 97.3757 232.5
+    stop 0 #B4B4B496
+    stop 1 #E4E4E496
+end
+linear g9 22.4738 31.266 31.0568 31.266
+    stop 0 #87DF08
+    stop 1 #62A805
+end
+linear g10 22.9253 28.5385 22.9253 23.0155
+    stop 0 #B5EC90
+    stop 0.26238 #ADEC55
+    stop 0.704952 #3A9501
+    stop 1 #49A02B
+end
+linear g11 28.6934 27.5931 28.6934 24.8503
+    stop 0 #C0F0A4
+    stop 0.26238 #79E72F
+    stop 0.704952 #62E52B
+    stop 1 #49A02B
+end
+linear g12 20.6115 18.1236 23.1368 28.4179
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF00
+end
+linear g13 26.5545 37.2048 25.9517 34.9549
+    stop 0 #3689E600
+    stop 1 #2B63A0
+end
+
+push
+matrix 1.157895 0 0 0.571429 -3.7895 19.1429
+fill @g0
+opacity 0.4
+rect 38 40 5 7
+push
+scale -1 -1
+fill @g1
+rect -10 -47 5 7
+pop
+fill @g2
+rect 10 40 28 7
+pop
+fill @g3
+stroke @g4
+cap round
+join round
+roundrect 4.5 5.5 39 39 2
+fill @g5
+stroke none
+winding evenodd
+path
+    move 6.2169 6
+    cubic 5.5377 6 5 6.9125 5 7.8
+    line 5.0126 30
+    cubic 6.1058 29.9758 42.1703 21.1531 43 20.7287
+    line 43 7.8
+    cubic 43 7.1216 42.4688 6 41.8807 6
+    line 6.2169 6
+    close
+end
+push
+translate 3.5 -4
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 27 -3
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 28 0
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 29 -2
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 30 4.5
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate -4 10.5
+push
+translate 27 -3
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 28 0
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 29 -2
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 13.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 16.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 14.1376 14.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -20 5.0172
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 13.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 16.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 14.1376 14.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 18 -1
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate -6 2.5
+push
+translate 27 -3
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 28 0
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 29 -2
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate -2 4.0172
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 13.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 16.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 14.1376 14.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate -1 -4
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 7 -5
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate -19 -2
+push
+translate 27 -3
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 28 0
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 29 -2
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate -13 0.0172
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 13.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 16.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 14.1376 14.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+matrix -1 0 0 1 19 13
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+matrix -1 0 0 -1.25 45.5 42
+push
+translate 27 -3
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 28 0
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 29 -2
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+matrix -1 0 0 1 19 2.5
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 5 7
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate -19.5 3
+push
+translate 27 -3
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 28 0
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 29 -2
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 2 20
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 13.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 16.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 14.1376 14.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 1.5 -6
+push
+translate 27 -3
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 28 0
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 29 -2
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 25.5 7
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 0.5 10
+push
+translate 27 -3
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 28 0
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 29 -2
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 9 15
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 13.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 16.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 14.1376 14.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+matrix 1 0 0 -1 24 49
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+matrix 1 0 0 -1 -27 49
+push
+translate 27 -3
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 28 0
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 29 -2
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+matrix 1 0 0 -1 -21 46.9828
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 13.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 16.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 14.1376 14.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+matrix 1 0 0 -1 6 57
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate -7 24.9828
+push
+translate 27 -3
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 28 0
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 29 -2
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate -1 27
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 13.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 16.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 14.1376 14.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 30 23.5
+fill #FFFFFF
+winding nonzero
+opacity 0.2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+push
+translate 1 -4
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate -2 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 0 -2
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 0 19.9828
+push
+translate 27 -3
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 28 0
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+translate 29 -2
+fill #FFFFFF
+winding nonzero
+opacity 0.3
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+push
+translate 6 22
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 13.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 16.1376 15.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+push
+matrix 0.258819 -0.965926 0.965926 0.258819 14.1376 14.1468
+fill #FFFFFF
+winding nonzero
+opacity 0.08
+path
+    move 10 17.5
+    arc 0.5 0.5 0 1 1 9 17.5
+    arc 0.5 0.5 0 1 1 10 17.5
+    close
+end
+pop
+pop
+fill #003C7B
+winding nonzero
+opacity 0.1
+path
+    move 24 7.75
+    cubic 22.3032 7.75 20.7649 7.9278 19.4688 8.2812
+    cubic 18.8207 8.458 18.2401 8.6346 17.625 9.0312
+    cubic 17.0099 9.4279 16.0938 10.2528 16.0938 11.6562
+    cubic 16.0938 12.7019 16.5972 13.3346 17.0938 13.7812
+    line 17.0938 21.25
+    cubic 16.9292 21.6217 15.9285 23.8903 14.75 26.8438
+    cubic 14.1145 28.4364 13.4944 30.1011 13 31.5938
+    cubic 12.5056 33.0864 12.0938 34.1679 12.0938 35.5938
+    line 12.0938 36.6875
+    cubic 12.0938 38.0549 12.8462 39.1689 13.6562 39.875
+    cubic 14.4663 40.5811 15.3906 41.0524 16.4375 41.4375
+    cubic 18.5312 42.2077 21.1374 42.5938 24 42.5938
+    cubic 26.8626 42.5938 29.4688 42.2077 31.5625 41.4375
+    cubic 32.6094 41.0524 33.5337 40.5811 34.3438 39.875
+    cubic 35.1538 39.1689 35.9062 38.0549 35.9062 36.6875
+    line 35.9062 35.5938
+    cubic 35.9062 34.1679 35.4944 33.0865 35 31.5938
+    cubic 34.5056 30.101 33.8855 28.4363 33.25 26.8438
+    cubic 32.0715 23.8904 31.0708 21.6216 30.9062 21.25
+    line 30.9062 13.7812
+    cubic 31.4028 13.3346 31.9062 12.7019 31.9062 11.6562
+    cubic 31.9062 10.2528 30.9901 9.4279 30.375 9.0312
+    cubic 29.7599 8.6346 29.1793 8.458 28.5312 8.2812
+    cubic 27.2351 7.9278 25.6968 7.75 24 7.75
+    close
+end
+opacity 0.25
+path
+    move 24 8.6875
+    cubic 22.3733 8.6875 20.8965 8.8663 19.7188 9.1875
+    cubic 19.1299 9.3481 18.6076 9.5326 18.125 9.8438
+    cubic 17.6424 10.1549 17.0312 10.7234 17.0312 11.6562
+    cubic 17.0312 12.5291 17.601 13.0745 18.0312 13.375
+    line 18.0312 21.4688
+    cubic 17.9205 21.7185 16.8281 24.1725 15.625 27.1875
+    cubic 14.9936 28.7698 14.3906 30.4441 13.9062 31.9062
+    cubic 13.4219 33.3684 13.0312 34.4766 13.0312 35.5938
+    line 13.0312 36.6875
+    cubic 13.0312 37.7078 13.6008 38.563 14.2812 39.1562
+    cubic 14.9617 39.7495 15.8081 40.1732 16.7812 40.5312
+    cubic 18.7276 41.2473 21.2315 41.6562 24 41.6562
+    cubic 26.7685 41.6562 29.2724 41.2473 31.2188 40.5312
+    cubic 32.1919 40.1732 33.0383 39.7495 33.7188 39.1562
+    cubic 34.3992 38.563 34.9688 37.7078 34.9688 36.6875
+    line 34.9688 35.5938
+    cubic 34.9688 34.4765 34.5781 33.3685 34.0938 31.9062
+    cubic 33.6094 30.444 33.0064 28.7697 32.375 27.1875
+    cubic 31.1719 24.1726 30.0795 21.7184 29.9688 21.4688
+    line 29.9688 13.375
+    cubic 30.399 13.0745 30.9688 12.5291 30.9688 11.6562
+    cubic 30.9688 10.7234 30.3576 10.1549 29.875 9.8438
+    cubic 29.3924 9.5326 28.8701 9.3481 28.2812 9.1875
+    cubic 27.1035 8.8663 25.6267 8.6875 24 8.6875
+    close
+end
+fill none
+stroke @g6
+opacity 0.5
+roundrect 5.5 6.5 37 37 1
+fill @g7
+stroke none
+opacity 0.1
+path
+    move 37.4562 37.3978
+    cubic 37.4562 40.3805 31.4317 42.7984 24 42.7984
+    cubic 16.5683 42.7984 10.5438 40.3805 10.5438 37.3978
+    cubic 10.5438 34.4152 16.5683 31.9973 24 31.9973
+    cubic 31.4317 31.9973 37.4562 34.4152 37.4562 37.3978
+    close
+end
+fill @g8
+stroke #FFFFFF
+miter 10
+opacity 0.6
+path
+    move 29.5 11.6559
+    cubic 29.5 12.4843 27.0376 13.1559 24 13.1559
+    cubic 20.9624 13.1559 18.5 12.4843 18.5 11.6559
+    cubic 18.5 10.8275 20.9624 10.1559 24 10.1559
+    cubic 27.0376 10.1559 29.5 10.8275 29.5 11.6559
+    close
+    move 19.5 12.6216
+    line 19.5 21.7939
+    cubic 19.5 21.7939 14.5 33.0303 14.5 35.5946
+    line 14.5 36.6757
+    cubic 14.5 38.6161 18.7533 40.1892 24 40.1892
+    cubic 29.2467 40.1892 33.5 38.6161 33.5 36.6757
+    line 33.5 35.5946
+    cubic 33.5 33.0291 28.5 21.7939 28.5 21.7939
+    line 28.5 12.6216
+end
+fill @g9
+stroke #2DB406
+cap butt
+join miter
+miter 4
+opacity 1
+path
+    move 18.3078 27.2574
+    cubic 18.178 27.5749 18.0675 27.7946 17.9365 28.1222
+    cubic 17.3219 29.6602 16.7201 31.2941 16.266 32.6628
+    cubic 15.8119 34.0315 15.5235 35.2365 15.5235 35.5662
+    line 15.5235 36.6473
+    cubic 15.5235 36.7851 15.6085 36.9929 15.9566 37.296
+    cubic 16.3048 37.599 16.8798 37.9367 17.6581 38.2226
+    cubic 19.2147 38.7943 21.4958 39.1801 24 39.1801
+    cubic 26.5042 39.1801 28.7853 38.7943 30.3419 38.2226
+    cubic 31.1202 37.9367 31.6952 37.599 32.0434 37.296
+    cubic 32.3916 36.9929 32.4765 36.7851 32.4765 36.6473
+    line 32.4765 35.5662
+    cubic 32.4765 35.2361 32.1881 34.0315 31.734 32.6628
+    cubic 31.2799 31.294 30.6781 29.6601 30.0635 28.1222
+    cubic 29.9325 27.7947 29.822 27.5749 29.6922 27.2574
+    line 18.3078 27.2574
+    close
+end
+fill @g10
+stroke @g11
+width 0.978
+join round
+miter 10
+path
+    move 29.5942 26.9921
+    cubic 29.5942 27.9114 27.1082 28.6567 24.0416 28.6567
+    cubic 20.975 28.6567 18.489 27.9114 18.489 26.9921
+    cubic 18.489 26.0729 20.975 25.3276 24.0416 25.3276
+    cubic 27.1082 25.3276 29.5942 26.0729 29.5942 26.9921
+    line 29.5942 26.9921
+    close
+end
+fill @g12
+stroke none
+opacity 0.6
+path
+    move 21 14.5305
+    line 23.59 15
+    line 23.59 32.9504
+    line 21 32.3505
+    line 21 14.5305
+    line 21 14.5305
+    close
+end
+fill none
+stroke @g13
+opacity 0.05
+path
+    move 32.7845 37.3334
+    cubic 32.7845 38.7504 28.7745 39.8991 23.828 39.8991
+    cubic 18.8814 39.8991 14.8714 38.7504 14.8714 37.3334
+    cubic 14.8714 35.9164 18.8814 34.7676 23.828 34.7676
+    cubic 28.7745 34.7676 32.7845 35.9164 32.7845 37.3334
+    line 32.7845 37.3334
+    close
+end

@@ -1,0 +1,20 @@
+gvec 1
+canvas 16 16
+
+fill current
+path
+    move 16 2.828
+    line 0 6.172
+    line 3 8.516
+    line 3 13.172
+    line 6.5 11.172
+    line 5.5 10.078
+    line 9.532 12.984
+    close
+    move 14.563 3.797
+    line 5.719 9.422
+    line 4.844 10.734
+    line 4 11.266
+    line 4 8.922
+    close
+end

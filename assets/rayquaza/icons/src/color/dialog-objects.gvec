@@ -1,0 +1,155 @@
+gvec 1
+canvas 24 24
+
+linear g0 12 13.2143 12 21.7859
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g1 12 13.5 12 22
+    stop 0 #FFFFFF
+    stop 0.334656 #FFFFFF3C
+    stop 0.75 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g2 12 7.7142 12 16.2858
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g3 12 7.9999 12 16.4999
+    stop 0 #FFFFFF
+    stop 0.334656 #FFFFFF3C
+    stop 0.75 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g4 12 2.2143 12 10.7859
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g5 12 2.5 12 11
+    stop 0 #FFFFFF
+    stop 0.334656 #FFFFFF3C
+    stop 0.75 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+stroke #000000
+cap square
+join round
+opacity 0.1
+path
+    move 2.5 18.5
+    line 12 13.5
+    line 21.5001 18.5
+    line 12 23.5
+    close
+end
+fill @g0
+stroke #55576180
+opacity 1
+path
+    move 2.4999 17.5001
+    line 12 12.5
+    line 21.5 17.5001
+    line 12 22.5002
+    close
+end
+fill none
+stroke @g1
+path
+    move 12 13.6309
+    line 4.6465 17.5
+    line 12 21.3711
+    line 19.3535 17.5
+    line 12 13.6309
+    close
+end
+fill #000000
+stroke none
+opacity 0.05
+path
+    move 11.9648 12
+    arc 0.5 0.5 0 0 0 11.7676 12.0566
+    line 4.752 15.75
+    line 11.7676 19.4434
+    arc 0.5 0.5 0 0 0 12.2324 19.4434
+    line 19.248 15.75
+    line 12.2324 12.0566
+    arc 0.5 0.5 0 0 0 11.9648 12
+    close
+end
+opacity 0.1
+path
+    move 11.9648 12
+    arc 0.5 0.5 0 0 0 11.7676 12.0566
+    line 5.7012 15.25
+    line 11.7676 18.4434
+    arc 0.5 0.5 0 0 0 12.2324 18.4434
+    line 18.2988 15.25
+    line 12.2324 12.0566
+    arc 0.5 0.5 0 0 0 11.9648 12
+    close
+end
+fill @g2
+stroke #55576180
+opacity 1
+path
+    move 2.4999 12
+    line 12 6.9999
+    line 21.5 12
+    line 12 17.0001
+    close
+end
+fill none
+stroke @g3
+path
+    move 12 8.1308
+    line 4.6465 11.9999
+    line 12 15.871
+    line 19.3535 11.9999
+    close
+end
+fill #000000
+stroke none
+opacity 0.05
+path
+    move 11.9648 6.4999
+    arc 0.5 0.5 0 0 0 11.7676 6.5565
+    line 4.752 10.2499
+    line 11.7676 13.9433
+    arc 0.5 0.5 0 0 0 12.2324 13.9433
+    line 19.248 10.2499
+    line 12.2324 6.5565
+    arc 0.5 0.5 0 0 0 11.9648 6.4999
+    close
+end
+opacity 0.1
+path
+    move 11.9648 6.4999
+    arc 0.5 0.5 0 0 0 11.7676 6.5565
+    line 5.7012 9.7499
+    line 11.7676 12.9433
+    arc 0.5 0.5 0 0 0 12.2324 12.9433
+    line 18.2988 9.7499
+    line 12.2324 6.5565
+    arc 0.5 0.5 0 0 0 11.9648 6.4999
+    close
+end
+fill @g4
+stroke #55576180
+opacity 1
+path
+    move 2.5 6.5001
+    line 12 1.5
+    line 21.5001 6.5001
+    line 12 11.5002
+    close
+end
+fill none
+stroke @g5
+path
+    move 12 2.6309
+    line 4.6465 6.5
+    line 12 10.3711
+    line 19.3536 6.5
+    close
+end

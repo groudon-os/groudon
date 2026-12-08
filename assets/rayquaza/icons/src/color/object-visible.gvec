@@ -1,0 +1,70 @@
+gvec 1
+canvas 16 16
+
+linear g0 15 5 15 13
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g1 9 6 9 12
+    stop 0 #FFFFFF
+    stop 0.5 #FFFFFF3C
+    stop 0.83 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g2 8 7 8 11
+    stop 0 #667885
+    stop 1 #485A6C
+end
+linear g3 8 8 8 10
+    stop 0 #FFFFFF
+    stop 0.5 #FFFFFF3C
+    stop 0.83 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+fill @g0
+stroke #55576180
+cap square
+join round
+path
+    move 8 4.5
+    cubic 3 4.5 0.5 9 0.5 9
+    cubic 0.5 9 3 13.5 8 13.5
+    cubic 12.9996 13.5 15.4996 9.0007 15.5 9
+    cubic 15.4996 8.9993 12.9996 4.5 8 4.5
+    close
+end
+fill none
+stroke @g1
+path
+    move 8 5.5
+    cubic 4.137 5.5 2.2576 8.2501 1.7812 9
+    cubic 2.2576 9.7499 4.137 12.5 8 12.5
+    cubic 11.8627 12.5 13.7422 9.7502 14.2188 9
+    cubic 13.7422 8.2498 11.8627 5.5 8 5.5
+    close
+end
+fill @g2
+stroke #27344580
+join bevel
+circle 8 9 2.5
+fill none
+stroke @g3
+cap round
+join round
+opacity 0.2
+circle 8 9 1.5
+stroke #7E8087
+opacity 1
+path
+    move 5 5
+    line 4.316 3.1206
+    move 2.5 6.5
+    line 1.2144 4.9679
+    move 11 5
+    line 11.684 3.1206
+    move 13.5 6.5
+    line 14.7856 4.9679
+    move 8 4.5
+    line 8 2.5
+end

@@ -1,0 +1,217 @@
+gvec 1
+canvas 16 16
+
+linear g0 187.8155 489.5469 187.1716 489.5469
+    stop 0 #FCAF3E
+    stop 1 #FCAF3E00
+end
+linear g1 187.6094 489.3594 186.9373 489.3594
+    stop 0 #CE5C00
+    stop 1 #CE5C0000
+end
+linear g2 -208.1844 -491.4531 -208.8283 -491.4531
+    stop 0 #FCAF3E
+    stop 1 #FCAF3E00
+end
+linear g3 -208.3905 -491.6406 -209.0626 -491.6406
+    stop 0 #CE5C00
+    stop 1 #CE5C0000
+end
+linear g4 775.4688 493.5312 772.0625 494.3438
+    stop 0 #555753
+    stop 1 #55575300
+end
+linear g5 773.25 493.1875 772.1875 493.1562
+    stop 0 #D3D7CF
+    stop 1 #D3D7CF00
+end
+linear g6 2.4132 12.9082 1.9583 16.1894
+    stop 0 #555753
+    stop 1 #55575300
+end
+linear g7 2.9965 14.7519 2.7604 16.1269
+    stop 0 #D3D7CF
+    stop 1 #D3D7CF00
+end
+
+push
+matrix 0 1 -1 0 611 -253.9981
+push
+translate 65.9981 111.9852
+fill @g0
+stroke @g1
+join round
+miter 1
+path
+    move 198.5 491.5
+    line 186.4999 491.5
+    line 186.4999 489.5
+    line 198.5 489.5
+end
+pop
+push
+matrix -1 0 0 -1 65.9981 111.9852
+fill @g2
+stroke @g3
+join round
+miter 1
+path
+    move -197.4999 -489.5
+    line -209.5 -489.5
+    line -209.5 -491.5
+    line -197.4999 -491.5
+end
+pop
+pop
+push
+matrix 0 1 -1 0 496 -771.9981
+fill none
+stroke @g4
+width 3
+cap square
+path
+    move 776.5 489
+    cubic 776.5 491.484 774.484 493.5 772 493.5
+end
+stroke @g5
+width 1
+path
+    move 776.5 489
+    cubic 776.5 491.484 774.484 493.5 772 493.5
+end
+pop
+fill none
+stroke #555753
+width 3
+cap square
+path
+    move 8 4.5
+    cubic 11.036 4.5 13.5 6.292 13.5 8.5
+    cubic 13.5 10.708 11.036 12.5 8 12.5
+end
+stroke #D3D7CF
+width 1
+path
+    move 9 4.5
+    cubic 11.484 4.5 13.5 6.2929 13.5 8.5019
+    cubic 13.5 10.711 11.484 12.5039 9 12.5039
+end
+push
+translate 1 0
+stroke @g6
+width 3
+path
+    move 6 12.5019
+    cubic 4.068 12.5019 2.5 14.5179 2.5 17.0019
+end
+stroke @g7
+width 1
+path
+    move 6 12.5019
+    cubic 4.068 12.5019 2.5 14.5179 2.5 17.0019
+end
+pop
+fill #FFFFFF
+stroke #FFFFFF
+opacity 0.5
+path
+    move 7.5 1.5312
+    line 7.5 3.5
+    line 7 3.5
+    cubic 6.4737 3.5 5.9776 3.3615 5.5312 3.1562
+    line 5.5312 5.2812
+    cubic 6.0024 5.4137 6.488 5.5 7 5.5
+    line 7.5 5.5
+    line 7.5 7.4688
+    line 9.5 7.4688
+    line 9.5 5.5312
+    cubic 10.2622 5.6247 10.9255 5.9445 11.4375 6.375
+    cubic 11.4605 6.2743 11.4688 6.17 11.4688 6.0625
+    line 11.4688 4.0625
+    cubic 10.8606 3.7838 10.2024 3.5886 9.5 3.5312
+    line 9.5 1.5312
+    line 7.5 1.5312
+    close
+    move 7.5 9.5312
+    line 7.5 10.5
+    line 7.5 11.5
+    line 7 11.5
+    cubic 6.4817 11.5 5.9865 11.6168 5.5312 11.8125
+    line 5.5312 14.0625
+    cubic 5.5312 14.105 5.5275 14.1459 5.5312 14.1875
+    cubic 5.9664 13.7381 6.4747 13.5 7 13.5
+    line 7.5 13.5
+    line 7.5 15.4688
+    line 9.5 15.4688
+    line 9.5 13.4688
+    cubic 10.2024 13.4114 10.8606 13.2162 11.4688 12.9375
+    line 11.4688 10.9375
+    cubic 11.4688 10.83 11.4605 10.7257 11.4375 10.625
+    cubic 10.9255 11.0555 10.2622 11.3753 9.5 11.4688
+    line 9.5 10.5
+    line 9.5 9.5312
+    line 7.5 9.5312
+    close
+end
+push
+translate 4.9936 6.0139
+fill #BABDB6
+stroke #888A85
+cap round
+join round
+opacity 1
+path
+    move 1.9386 4.499
+    line 5.0678 4.499
+    arc 0.4322 0.433 0 0 1 5.5 4.932
+    line 5.5 8.067
+    arc 0.4322 0.433 0 0 1 5.0678 8.5
+    line 1.9386 8.5
+    arc 0.4322 0.433 0 0 1 1.5064 8.067
+    line 1.5064 4.932
+    arc 0.4322 0.433 0 0 1 1.9386 4.499
+    close
+end
+fill none
+stroke #FFFFFF
+join miter
+path
+    move 2.5064 5.499
+    line 4.5 5.499
+    line 4.5 7.5
+    line 2.5064 7.5
+    line 2.5064 5.499
+    close
+end
+pop
+push
+translate 4.9936 -1.9861
+fill #BABDB6
+stroke #888A85
+cap round
+join round
+opacity 1
+path
+    move 1.9386 4.499
+    line 5.0678 4.499
+    arc 0.4322 0.433 0 0 1 5.5 4.932
+    line 5.5 8.067
+    arc 0.4322 0.433 0 0 1 5.0678 8.5
+    line 1.9386 8.5
+    arc 0.4322 0.433 0 0 1 1.5064 8.067
+    line 1.5064 4.932
+    arc 0.4322 0.433 0 0 1 1.9386 4.499
+    close
+end
+fill none
+stroke #FFFFFF
+join miter
+path
+    move 2.5064 5.499
+    line 4.5 5.499
+    line 4.5 7.5
+    line 2.5064 7.5
+    line 2.5064 5.499
+    close
+end
+pop

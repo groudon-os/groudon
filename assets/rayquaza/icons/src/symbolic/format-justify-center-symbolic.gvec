@@ -1,0 +1,9 @@
+gvec 1
+canvas 16 16
+
+fill current
+rect 1 1 14 1
+rect 3 4 10 1
+rect 3 10 10 1
+rect 1 13 14 1
+rect 1 7 14 1

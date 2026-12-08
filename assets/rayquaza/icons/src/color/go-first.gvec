@@ -1,0 +1,101 @@
+gvec 1
+canvas 48 48
+
+linear g0 25.4291 8.0377 25.4291 40.2749
+    stop 0 #9BDB4D
+    stop 1 #68B723
+end
+radial g1 24 39 7.9369
+    stop 0 #000000
+    stop 1 #00000000
+end
+linear g2 35.7619 21 35.7619 27
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g3 21.6084 12.445 21.6084 38.1784
+    stop 0 #FFFFFF
+    stop 0.52 #FFFFFF3C
+    stop 0.52 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g4 5 10 5 38
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+fill @g0
+stroke #206B0080
+cap round
+join round
+path
+    move 2.5 8.5
+    cubic 1.946 8.5 1.5 8.946 1.5 9.5
+    line 1.5 38.5
+    cubic 1.5 39.054 1.946 39.5 2.5 39.5
+    line 5.5 39.5
+    cubic 6.054 39.5 6.5 39.054 6.5 38.5
+    line 6.5 9.5
+    cubic 6.5 8.946 6.054 8.5 5.5 8.5
+    line 2.5 8.5
+    close
+    move 23.4316 9.0273
+    line 23.4316 9.0352
+    cubic 23.1069 9.0352 22.837 9.164 22.6426 9.3711
+    cubic 22.6292 9.3859 22.6138 9.4001 22.5996 9.4141
+    line 6.8164 23.3125
+    cubic 6.6346 23.4945 6.5273 23.7407 6.5273 24.0117
+    cubic 6.5273 24.2808 6.6346 24.5135 6.8164 24.707
+    line 22.5996 38.6055
+    cubic 22.6138 38.6195 22.6293 38.6337 22.6426 38.6484
+    cubic 22.837 38.8556 23.1069 38.9844 23.4316 38.9844
+    cubic 24.0351 38.9844 24.4863 38.5534 24.4863 37.9727
+    line 24.4863 29.498
+    cubic 24.4859 28.956 24.9618 28.502 25.5449 28.502
+    line 41.5 28.502
+    cubic 42.0717 28.502 42.5 28.0737 42.5 27.502
+    line 42.5 20.4961
+    cubic 42.5 19.9244 42.0717 19.4961 41.5 19.4961
+    line 25.4473 19.4961
+    cubic 24.912 19.4461 24.486 19.014 24.4863 18.5039
+    line 24.4863 10.0273
+    cubic 24.4863 9.4466 24.0351 9.0273 23.4316 9.0273
+    close
+end
+fill @g1
+stroke none
+opacity 0.1629
+path
+    move 3 39
+    arc 21 2.9997 0 1 0 45 39
+    arc 21 2.9997 0 1 0 3 39
+    close
+end
+fill none
+stroke @g2
+cap butt
+opacity 0.6
+path
+    move 26 27.5
+    line 41.5 27.5
+    line 41.5 20.5
+    line 26 20.5
+end
+stroke @g3
+opacity 0.5
+path
+    move 26 27.5
+    cubic 24.3455 27.5005 23.5 28 23.5 29.9841
+    line 23.5 38
+    line 7.5 24
+    line 23.5 10
+    line 23.5 18.0039
+    cubic 23.5 20 24.3455 20.4995 26 20.5
+end
+stroke @g4
+opacity 0.6
+rect 2.5 9.5 3 29

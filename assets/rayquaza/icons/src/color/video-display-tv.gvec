@@ -1,0 +1,203 @@
+gvec 1
+canvas 64 64
+
+radial g0 32 60 10.9545
+    stop 0 #000000
+    stop 1 #00000000
+end
+radial g1 6 57.5 2.4495
+    stop 0 #000000
+    stop 1 #00000000
+end
+radial g2 18.499 54.9968 1.8654
+    stop 0 #000000
+    stop 1 #00000000
+end
+linear g3 13.5 51.5 18 56
+    stop 0 #7E8087
+    stop 1 #D4D4D4
+end
+linear g4 12 48.5 6 56
+    stop 0 #7E8087
+    stop 0.466667 #FAFAFA
+    stop 0.733333 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g5 23.6 64.5553 23.6 29.1522
+    stop 0 #261E2B
+    stop 1 #352F39
+end
+linear g6 32 10.7874 32 52.0698
+    stop 0 #FFFFFF
+    stop 0.015968 #FFFFFF3C
+    stop 0.992576 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g7 14.95 17.7778 30.45 41.1111
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF00
+end
+
+fill @g0
+opacity 0.2
+roundrect 2 56 60 8 4
+push
+matrix -1 0 0 1 65.9901 2
+fill @g1
+opacity 0.4
+ellipse 6 57.5 4 1.5
+fill @g2
+ellipse 18.499 54.9968 3.4911 0.9968
+fill @g3
+opacity 1
+path
+    move 12.5 52.5
+    line 17.5 54.5
+    line 19.5 54.5
+    line 16.5 51.5
+    line 12.5 51.5
+    close
+end
+fill none
+stroke #555761
+join round
+opacity 0.5
+path
+    move 12.5 52.5
+    line 17.5 54.5
+    line 19.5 54.5
+    line 16.5 51.5
+    line 12.5 51.5
+    close
+end
+push
+translate 0 3
+fill @g4
+stroke none
+opacity 1
+path
+    move 9.5 48.5
+    line 4.5 54.5
+    line 6.5 54.5
+    line 15.5 48.5
+    close
+end
+fill none
+stroke #555761
+opacity 0.5
+path
+    move 9.5 48.5
+    line 4.5 54.5
+    line 6.5 54.5
+    line 15.5 48.5
+    close
+end
+pop
+pop
+push
+translate -2 2
+fill @g1
+opacity 0.4
+ellipse 6 57.5 4 1.5
+fill @g2
+ellipse 18.499 54.9968 3.4911 0.9968
+fill @g3
+opacity 1
+path
+    move 12.5 52.5
+    line 17.5 54.5
+    line 19.5 54.5
+    line 16.5 51.5
+    line 12.5 51.5
+    close
+end
+fill none
+stroke #555761
+join round
+opacity 0.5
+path
+    move 12.5 52.5
+    line 17.5 54.5
+    line 19.5 54.5
+    line 16.5 51.5
+    line 12.5 51.5
+    close
+end
+push
+translate 0 3
+fill @g4
+stroke none
+opacity 1
+path
+    move 9.5 48.5
+    line 4.5 54.5
+    line 6.5 54.5
+    line 15.5 48.5
+    close
+end
+fill none
+stroke #555761
+opacity 0.5
+path
+    move 9.5 48.5
+    line 4.5 54.5
+    line 6.5 54.5
+    line 15.5 48.5
+    close
+end
+pop
+pop
+fill #1A1A1A
+stroke #000000
+width 1.0002
+cap round
+join round
+opacity 1
+path
+    move 1.9001 9.5002
+    line 62.0999 9.5002
+    arc 1.4 1.3333 0 0 1 63.4999 10.8335
+    line 63.4999 52.1665
+    arc 1.4 1.3333 0 0 1 62.0999 53.4999
+    line 1.9001 53.4999
+    arc 1.4 1.3333 0 0 1 0.5001 52.1665
+    line 0.5001 10.8335
+    arc 1.4 1.3333 0 0 1 1.9001 9.5002
+    close
+end
+fill @g5
+stroke none
+path
+    move 3 12
+    line 61 12
+    line 61 51
+    line 3 51
+    close
+end
+fill #000000
+opacity 0.2
+path
+    move 3 12
+    line 3 51
+    line 61 51
+    line 61 12
+    close
+    move 4 13
+    line 60 13
+    line 60 50
+    line 4 50
+    close
+end
+fill none
+stroke @g6
+width 1
+rect 1.5 10.5 61 42
+fill @g7
+stroke none
+path
+    move 1 10
+    line 1 38
+    line 63 17.5833
+    line 63 10
+    close
+end

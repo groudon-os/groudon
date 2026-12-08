@@ -1,0 +1,137 @@
+gvec 1
+canvas 24 24
+
+radial g0 16.8208 14.7719 3.7072
+    stop 0 #000000
+    stop 1 #00000000
+end
+linear g1 17.7964 6.5008 17.7964 19.5047
+    stop 0 #90DBEC
+    stop 0.26238 #55C1EC
+    stop 0.704952 #3689E6
+    stop 1 #2B63A0
+end
+linear g2 15.458 9.8094 15.458 13
+    stop 0 #FFFFFF
+    stop 0.37316 #FFFFFF3C
+    stop 0.68658 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+fill #4D4D4D
+opacity 0.4
+path
+    move 9.9995 3
+    line 9.9995 4
+    line 7.9995 4
+    line 7.9995 3
+    line 9.9995 3
+    close
+    move 19.9995 5
+    line 19.9995 6
+    line 11.9995 6
+    line 11.9995 5
+    line 19.9995 5
+    close
+    move 9.9995 5
+    line 9.9995 6
+    line 0.9995 6
+    line 0.9995 5
+    line 9.9995 5
+    close
+    move 19.9995 16
+    line 19.9995 17
+    line 11.9995 17
+    line 11.9995 16
+    line 19.9995 16
+    close
+    move 9.9995 16
+    line 9.9995 17
+    line 0.9995 17
+    line 0.9995 16
+    line 9.9995 16
+    close
+    move 19.9995 18
+    line 19.9995 19
+    line 11.9995 19
+    line 11.9995 18
+    line 19.9995 18
+    close
+    move 9.9995 18
+    line 9.9995 19
+    line 6.9995 19
+    line 6.9995 18
+    line 9.9995 18
+    close
+    move 9.9995 20
+    line 9.9995 21
+    line 7.9995 21
+    line 7.9995 20
+    line 9.9995 20
+    close
+end
+fill @g0
+winding evenodd
+opacity 0.2
+path
+    move 22.3172 14.7719
+    arc 5.4964 2.5005 0 1 0 11.3244 14.7719
+    arc 5.4964 2.5005 0 0 0 22.3172 14.7719
+    close
+end
+fill #4D4D4D
+winding nonzero
+opacity 1
+path
+    move 9.9995 8
+    line 9.9995 10
+    line 0.9995 10
+    line 0.9995 8
+    line 9.9995 8
+    close
+    move 9.9995 12
+    line 9.9995 14
+    line 2.9995 14
+    line 2.9995 12
+    line 9.9995 12
+    close
+end
+fill @g1
+path
+    move 17.4995 16.5
+    line 11.4995 11.5
+    line 17.4995 6.5
+    line 17.4995 9.5
+    line 22.4995 9.5
+    line 22.4995 13.5
+    line 17.4995 13.5
+    close
+end
+fill none
+stroke #004372
+join round
+miter 7
+opacity 0.5
+path
+    move 17.4993 16.5
+    line 11.4995 11.5
+    line 17.4993 6.4999
+    line 17.4993 9.5
+    line 22.4995 9.5
+    line 22.5 13.5
+    line 17.4998 13.5
+    close
+end
+stroke @g2
+join miter
+opacity 0.401
+path
+    move 16.4995 14.3442
+    line 13.0445 11.5
+    line 16.4995 8.667
+    line 16.4995 10.5
+    line 21.4995 10.5
+    line 21.4995 12.5
+    line 16.4995 12.5
+    close
+end

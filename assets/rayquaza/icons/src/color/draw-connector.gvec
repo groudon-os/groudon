@@ -1,0 +1,102 @@
+gvec 1
+canvas 24 24
+
+linear g0 13.1771 9.512 13.1771 14.5085
+    stop 0 #FFE16B
+    stop 1 #F9C440
+end
+linear g1 12.5004 11 12.5004 13
+    stop 0 #FFFFFF
+    stop 0.0001 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g2 10.1771 1.5144 10.1771 7.5103
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g3 9.5 3 9.5 6
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g4 5.1759 16.5144 5.1759 22.5103
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g5 4.4988 18 4.4988 21
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g6 20.1771 16.5144 20.1771 22.5103
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g7 19.5 18 19.5 21
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+fill none
+stroke #0D52BF96
+cap round
+join round
+path
+    move 13.5 4.5
+    line 19.5 9.5
+    line 19.5 16.5
+    move 4.5 16.5
+    line 7.5 7.5
+end
+fill @g0
+stroke none
+rect 8.5 9.5 8 5
+fill none
+stroke @g1
+join miter
+opacity 0.5
+rect 9.5013 10.4987 6 3
+stroke #AD5F00
+join round
+rect 8.5 9.5 8 5
+fill @g2
+stroke none
+opacity 1
+rect 5.5 1.5 8 6
+fill none
+stroke @g3
+join miter
+opacity 0.5
+rect 6.5012 2.5 6 3.9988
+stroke #555761
+join round
+rect 5.5 1.5 8 6
+fill @g4
+stroke none
+opacity 1
+rect 0.4987 16.5 8 6
+fill none
+stroke @g5
+join miter
+opacity 0.5
+rect 1.5 17.5 6 3.9988
+stroke #555761
+join round
+rect 0.4988 16.5 8 6
+fill @g6
+stroke none
+opacity 1
+rect 15.5 16.5 8 6
+fill none
+stroke @g7
+join miter
+opacity 0.5
+rect 16.5013 17.5 6 3.9988
+stroke #555761
+join round
+rect 15.5 16.5 8 6

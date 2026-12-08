@@ -1,0 +1,157 @@
+gvec 1
+canvas 48 48
+
+radial g0 39.993 44 3.3573
+    stop 0 #181818
+    stop 1 #18181800
+end
+radial g1 -8.007 -44 3.3573
+    stop 0 #181818
+    stop 1 #18181800
+end
+linear g2 25.2093 46.2678 25.2093 41.7496
+    stop 0 #18181800
+    stop 0.5 #181818
+    stop 1 #18181800
+end
+linear g3 26.0045 5.3775 26.0045 44.5291
+    stop 0 #9BDB4D
+    stop 1 #68B723
+end
+linear g4 39 7 39 42.9454
+    stop 0 #FFFFFF
+    stop 0.067816 #FFFFFF3C
+    stop 0.946944 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+fill @g0
+opacity 0.6
+rect 40 41.75 5 4.5
+push
+scale -1 -1
+fill @g1
+rect -8 -46.25 5 4.5
+pop
+fill @g2
+rect 8 41.75 32 4.5
+fill @g3
+stroke #206B0080
+cap round
+join round
+opacity 1
+roundrect 4.5 5.5 39 39 4
+fill none
+stroke @g4
+opacity 0.5
+roundrect 5.5 6.5 37 37 3
+fill #206B0080
+stroke none
+opacity 0.15
+path
+    move 15.5 14.002
+    arc 0.9983 0.9983 0 0 0 14.6074 14.5527
+    line 13.1074 17.5527
+    arc 0.9983 0.9983 0 0 0 13.2949 18.7051
+    line 22.002 27.4141
+    line 22.002 37
+    arc 0.9983 0.9983 0 0 0 23 37.998
+    line 25 37.998
+    arc 0.9983 0.9983 0 0 0 25.998 37
+    line 25.998 27.4141
+    line 34.7051 18.7051
+    arc 0.9983 0.9983 0 0 0 34.8926 17.5527
+    line 33.3926 14.5527
+    arc 0.9983 0.9983 0 0 0 32.5 14.002
+    close
+    move 18.4102 17.998
+    line 22.002 17.998
+    line 22.002 21.5918
+    close
+    move 25.998 17.998
+    line 29.5898 17.998
+    line 25.998 21.5918
+    close
+end
+opacity 0.3
+path
+    move 15.5 15
+    line 14 18
+    line 23 27
+    line 23 37
+    line 25 37
+    line 25 27
+    line 34 18
+    line 32.5 15
+    close
+    move 16.502 17
+    line 23 17
+    line 23 24
+    line 16.3359 17.3359
+    close
+    move 25 17
+    line 31.4961 17
+    line 31.6641 17.3359
+    line 25 24
+    close
+end
+fill #FFFFFF
+winding evenodd
+opacity 1
+path
+    move 15.5 14
+    line 14 17
+    line 23 26
+    line 23 36
+    line 25 36
+    line 25 26
+    line 34 17
+    line 32.5 14
+    close
+    move 16.502 16
+    line 23 16
+    line 23 23
+    line 16.3359 16.3359
+    close
+    move 25 16
+    line 31.4961 16
+    line 31.6641 16.3359
+    line 25 23
+    close
+end
+fill #206B0080
+opacity 0.15
+path
+    move 16.502 15
+    line 16.3359 15.3359
+    line 17 16
+    line 23 16
+    line 23 15
+    line 16.502 15
+    close
+    move 25 15
+    line 25 16
+    line 31 16
+    line 31.6641 15.3359
+    line 31.4961 15
+    line 25 15
+    close
+    move 14.334 16.334
+    line 14 17
+    line 23 26
+    line 23 25
+    line 14.334 16.334
+    close
+    move 33.666 16.334
+    line 25 25
+    line 25 26
+    line 34 17
+    line 33.666 16.334
+    close
+    move 23 35
+    line 23 36
+    line 25 36
+    line 25 35
+    line 23 35
+    close
+end

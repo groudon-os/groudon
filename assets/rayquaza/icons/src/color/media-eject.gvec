@@ -1,0 +1,68 @@
+gvec 1
+canvas 48 48
+
+linear g0 24.0291 9.045 24.0291 40.0557
+    stop 0 #95A3AB
+    stop 1 #667885
+end
+linear g1 24 11.9727 24 26.014
+    stop 0 #FFFFFF
+    stop 0.928782 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g2 25.7794 35 25.7794 38
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+fill @g0
+stroke #27344580
+cap round
+join round
+path
+    move 23.9941 9.5
+    cubic 23.7251 9.5 23.4924 9.6073 23.2988 9.7891
+    line 9.4004 25.5723
+    cubic 9.3864 25.5865 9.3721 25.6019 9.3574 25.6152
+    cubic 9.1503 25.8096 9.0215 26.0795 9.0215 26.4043
+    cubic 9.0215 27.0077 9.4525 27.459 10.0332 27.459
+    line 37.9785 27.459
+    cubic 38.5592 27.459 38.9785 27.0077 38.9785 26.4043
+    line 38.9707 26.4043
+    cubic 38.9707 26.0795 38.8419 25.8096 38.6348 25.6152
+    cubic 38.62 25.6018 38.6057 25.5864 38.5918 25.5723
+    line 24.6934 9.7891
+    cubic 24.5114 9.6073 24.2651 9.5 23.9941 9.5
+    close
+    move 9.3867 33.5
+    cubic 8.8956 33.5 8.5 33.8953 8.5 34.3867
+    line 8.5 38.6133
+    cubic 8.5 39.1047 8.8956 39.5 9.3867 39.5
+    line 38.6133 39.5
+    cubic 39.1044 39.5 39.5 39.1047 39.5 38.6133
+    line 39.5 34.3867
+    cubic 39.5 33.8953 39.1044 33.5 38.6133 33.5
+    line 9.3867 33.5
+    close
+end
+fill none
+stroke @g1
+cap butt
+opacity 0.3
+path
+    move 24 10.4727
+    line 10 26.4727
+    cubic 10 26.4727 10.002 26.4727 38 26.4727
+    close
+end
+stroke @g2
+path
+    move 9.5 38.5
+    line 9.5 34.5
+    line 38.5 34.5
+    line 38.5 38.5
+    close
+end

@@ -1,0 +1,103 @@
+gvec 1
+canvas 24 24
+
+linear g0 19.8686 1.457 19.8686 12.5106
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g1 17.5112 3 17.5112 10.9985
+    stop 0 #FFFFFF
+    stop 0.497714 #FFFFFF3C
+    stop 0.75 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g2 9.8686 11.4569 9.8686 22.5105
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g3 7.5112 12.9999 7.5112 20.9984
+    stop 0 #FFFFFF
+    stop 0.497714 #FFFFFF3C
+    stop 0.75 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+opacity 0.05
+path
+    move 23.5 7.4985
+    arc 6.5 6.4993 0 1 1 10.5 7.4985
+    arc 6.5 6.4993 0 1 1 23.5 7.4985
+    close
+end
+opacity 0.07
+path
+    move 23 7.4986
+    arc 6 5.9986 0 1 1 11 7.4986
+    arc 6 5.9986 0 1 1 23 7.4986
+    close
+end
+opacity 0.05
+path
+    move 13.5 17.4985
+    arc 6.5 6.4993 0 1 1 0.5 17.4985
+    arc 6.5 6.4993 0 1 1 13.5 17.4985
+    close
+end
+opacity 0.07
+path
+    move 13 17.4986
+    arc 6 5.9986 0 1 1 1 17.4986
+    arc 6 5.9986 0 1 1 13 17.4986
+    close
+end
+fill @g0
+opacity 1
+path
+    move 22.5 7
+    arc 5.4999 5.4999 0 1 1 11.5002 7
+    arc 5.4999 5.4999 0 1 1 22.5 7
+    close
+end
+fill none
+stroke @g1
+cap round
+join round
+path
+    move 21.5 6.9992
+    arc 4.4991 4.4992 0 1 1 12.5017 6.9992
+    arc 4.4991 4.4992 0 1 1 21.5 6.9992
+    close
+end
+stroke #555761
+opacity 0.5
+path
+    move 22.5 7.0004
+    arc 5.5 5.5 0 1 1 11.5 7.0004
+    arc 5.5 5.5 0 1 1 22.5 7.0004
+    close
+end
+fill @g2
+stroke none
+opacity 1
+path
+    move 12.5 16.9999
+    arc 5.4999 5.4999 0 1 1 1.5002 16.9999
+    arc 5.4999 5.4999 0 1 1 12.5 16.9999
+    close
+end
+fill none
+stroke @g3
+path
+    move 11.5 16.9992
+    arc 4.4991 4.4992 0 1 1 2.5017 16.9992
+    arc 4.4991 4.4992 0 1 1 11.5 16.9992
+    close
+end
+stroke #555761
+opacity 0.5
+path
+    move 12.5 17.0003
+    arc 5.5 5.5 0 1 1 1.5 17.0003
+    arc 5.5 5.5 0 1 1 12.5 17.0003
+    close
+end

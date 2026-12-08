@@ -1,0 +1,139 @@
+gvec 1
+canvas 48 48
+
+linear g0 20.0487 42.43 20.0487 46
+    stop 0 #00000000
+    stop 0.5 #000000
+    stop 1 #00000000
+end
+radial g1 7.6675 44.194 2.1558
+    stop 0 #000000
+    stop 1 #00000000
+end
+radial g2 40.3165 44.194 2.1558
+    stop 0 #000000
+    stop 1 #00000000
+end
+linear g3 25.1323 -0.97 25.1323 43.0352
+    stop 0 #F4F4F4
+    stop 1 #DBDBDB
+end
+linear g4 17.5929 42.4623 17.5929 -0.3771
+    stop 0 #A0A0A0
+    stop 1 #BEBEBE
+end
+linear g5 24 1.5728 24 44.0676
+    stop 0 #FFFFFF
+    stop 0.036262 #FFFFFF3C
+    stop 0.950563 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+radial g6 24.8371 36.4211 11.4616
+    stop 0 #000000
+    stop 1 #00000000
+end
+linear g7 16.6226 6.7211 16.6226 35.5423
+    stop 0 #FFF3CB
+    stop 0.26238 #FDDE76
+    stop 0.66094 #F9C440
+    stop 1 #E48B20
+end
+linear g8 6.5301 31.711 6.5301 6.4046
+    stop 0 #B67926
+    stop 1 #EAB41A
+end
+linear g9 19.2625 9.8223 19.2625 26.309
+    stop 0 #FFFFFF
+    stop 0.511539 #FFFFFF3C
+    stop 0.585221 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+push
+matrix -1 0 0 1 48.1146 0
+fill @g0
+opacity 0.3
+rect 7.7378 42.4299 32.5083 3.5701
+fill @g1
+path
+    move 7.7378 42.4301
+    cubic 7.7378 42.4301 7.7378 46 7.7378 46
+    cubic 6.5513 46.0067 4.8695 45.2001 4.8695 44.2148
+    cubic 4.8695 43.2295 6.1935 42.4301 7.7378 42.4301
+    close
+end
+fill @g2
+path
+    move 40.2461 42.4301
+    cubic 40.2461 42.4301 40.2461 46 40.2461 46
+    cubic 41.4326 46.0067 43.1145 45.2001 43.1145 44.2148
+    cubic 43.1145 43.2295 41.7905 42.4301 40.2461 42.4301
+    close
+end
+fill @g3
+stroke @g4
+width 0.9999
+join round
+opacity 1
+path
+    move 6.5 0.5
+    cubic 14.5203 0.5 41.5 0.5028 41.5 0.5028
+    line 41.5 44.5
+    cubic 41.5 44.5 18.1667 44.5 6.5 44.5
+    cubic 6.5 29.8333 6.5 15.1667 6.5 0.5
+    close
+end
+fill none
+stroke @g5
+width 1
+cap round
+path
+    move 40.5 43.5
+    line 7.5 43.5
+    line 7.5 1.5
+    line 40.5 1.5
+    close
+end
+push
+matrix 0.767031 0 0 -1.131371 0.9311 68.7058
+fill @g6
+stroke none
+winding evenodd
+opacity 0.1412
+path
+    move 40.4819 36.4211
+    arc 15.6447 8.3969 0 1 1 9.1924 36.4211
+    arc 15.6447 8.3969 0 1 1 40.4819 36.4211
+    close
+end
+pop
+fill @g7
+stroke @g8
+width 0.9639
+cap butt
+miter 7
+path
+    move 23.5531 32.9761
+    cubic 34.0005 25.9214 29.982 13 16.482 13.5
+    line 16.482 7.1424
+    line 2.482 17.5
+    line 16.482 27.5
+    line 16.482 21.5
+    cubic 25.982 20 27.8735 28.0535 22.5043 32.9761
+    close
+end
+fill none
+stroke @g9
+join miter
+opacity 0.8
+path
+    move 25.3647 30.3034
+    cubic 32.0013 23.9217 27.8797 13.3505 15.5466 14.6067
+    line 15.4173 9.2213
+    line 4.166 17.5
+    line 15.4173 25.5372
+    line 15.4173 20.6355
+    cubic 29.0304 18.8206 26.4656 28.5596 25.3647 30.3034
+    close
+end
+pop

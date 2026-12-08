@@ -8,9 +8,11 @@ Python 3 stdlib only (zero external dependencies).
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
 import math
 import re
+import struct
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -29,6 +31,9 @@ MAX_NESTING = 32
 MAX_DEFS = 4096
 MAX_STOPS = 256
 MAX_DASHES = 32
+MAX_BLUR_RADIUS = 128.0
+MAX_RASTER_PIXELS = 16_777_216
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 # Elementary / GTK symbolic foreground colors mapped to GVEC `current` in symbolic mode
 SYMBOLIC_MONO_RGB: set[tuple[int, int, int]] = {
@@ -42,28 +47,75 @@ SYMBOLIC_MONO_RGB: set[tuple[int, int, int]] = {
 }
 
 NAMED_COLORS: dict[str, str] = {
-    "black": "#000000",
-    "white": "#FFFFFF",
-    "red": "#FF0000",
-    "green": "#008000",
-    "blue": "#0000FF",
-    "yellow": "#FFFF00",
-    "cyan": "#00FFFF",
-    "aqua": "#00FFFF",
-    "magenta": "#FF00FF",
-    "fuchsia": "#FF00FF",
-    "gray": "#808080",
-    "grey": "#808080",
-    "silver": "#C0C0C0",
-    "maroon": "#800000",
-    "olive": "#808000",
-    "lime": "#00FF00",
-    "teal": "#008080",
-    "navy": "#000080",
-    "purple": "#800080",
-    "orange": "#FFA500",
-    "transparent": "#00000000",
+    "aliceblue": "#F0F8FF", "antiquewhite": "#FAEBD7", "aqua": "#00FFFF", "aquamarine": "#7FFFD4",
+    "azure": "#F0FFFF", "beige": "#F5F5DC", "bisque": "#FFE4C4", "black": "#000000",
+    "blanchedalmond": "#FFEBCD", "blue": "#0000FF", "blueviolet": "#8A2BE2", "brown": "#A52A2A",
+    "burlywood": "#DEB887", "cadetblue": "#5F9EA0", "chartreuse": "#7FFF00", "chocolate": "#D2691E",
+    "coral": "#FF7F50", "cornflowerblue": "#6495ED", "cornsilk": "#FFF8DC", "crimson": "#DC143C",
+    "cyan": "#00FFFF", "darkblue": "#00008B", "darkcyan": "#008B8B", "darkgoldenrod": "#B8860B",
+    "darkgray": "#A9A9A9", "darkgreen": "#006400", "darkgrey": "#A9A9A9", "darkkhaki": "#BDB76B",
+    "darkmagenta": "#8B008B", "darkolivegreen": "#556B2F", "darkorange": "#FF8C00", "darkorchid": "#9932CC",
+    "darkred": "#8B0000", "darksalmon": "#E9967A", "darkseagreen": "#8FBC8F", "darkslateblue": "#483D8B",
+    "darkslategray": "#2F4F4F", "darkslategrey": "#2F4F4F", "darkturquoise": "#00CED1", "darkviolet": "#9400D3",
+    "deeppink": "#FF1493", "deepskyblue": "#00BFFF", "dimgray": "#696969", "dimgrey": "#696969",
+    "dodgerblue": "#1E90FF", "firebrick": "#B22222", "floralwhite": "#FFFAF0", "forestgreen": "#228B22",
+    "fuchsia": "#FF00FF", "gainsboro": "#DCDCDC", "ghostwhite": "#F8F8FF", "gold": "#FFD700",
+    "goldenrod": "#DAA520", "gray": "#808080", "green": "#008000", "greenyellow": "#ADFF2F",
+    "grey": "#808080", "honeydew": "#F0FFF0", "hotpink": "#FF69B4", "indianred": "#CD5C5C",
+    "indigo": "#4B0082", "ivory": "#FFFFF0", "khaki": "#F0E68C", "lavender": "#E6E6FA",
+    "lavenderblush": "#FFF0F5", "lawngreen": "#7CFC00", "lemonchiffon": "#FFFACD", "lightblue": "#ADD8E6",
+    "lightcoral": "#F08080", "lightcyan": "#E0FFFF", "lightgoldenrodyellow": "#FAFAD2", "lightgray": "#D3D3D3",
+    "lightgreen": "#90EE90", "lightgrey": "#D3D3D3", "lightpink": "#FFB6C1", "lightsalmon": "#FFA07A",
+    "lightseagreen": "#20B2AA", "lightskyblue": "#87CEFA", "lightslategray": "#778899", "lightslategrey": "#778899",
+    "lightsteelblue": "#B0C4DE", "lightyellow": "#FFFFE0", "lime": "#00FF00", "limegreen": "#32CD32",
+    "linen": "#FAF0E6", "magenta": "#FF00FF", "maroon": "#800000", "mediumaquamarine": "#66CDAA",
+    "mediumblue": "#0000CD", "mediumorchid": "#BA55D3", "mediumpurple": "#9370DB", "mediumseagreen": "#3CB371",
+    "mediumslateblue": "#7B68EE", "mediumspringgreen": "#00FA9A", "mediumturquoise": "#48D1CC", "mediumvioletred": "#C71585",
+    "midnightblue": "#191970", "mintcream": "#F5FFFA", "mistyrose": "#FFE4E1", "moccasin": "#FFE4B5",
+    "navajowhite": "#FFDEAD", "navy": "#000080", "oldlace": "#FDF5E6", "olive": "#808000",
+    "olivedrab": "#6B8E23", "orange": "#FFA500", "orangered": "#FF4500", "orchid": "#DA70D6",
+    "palegoldenrod": "#EEE8AA", "palegreen": "#98FB98", "paleturquoise": "#AFEEEE", "palevioletred": "#DB7093",
+    "papayawhip": "#FFEFD5", "peachpuff": "#FFDAB9", "peru": "#CD853F", "pink": "#FFC0CB",
+    "plum": "#DDA0DD", "powderblue": "#B0E0E6", "purple": "#800080", "rebeccapurple": "#663399",
+    "red": "#FF0000", "rosybrown": "#BC8F8F", "royalblue": "#4169E1", "saddlebrown": "#8B4513",
+    "salmon": "#FA8072", "sandybrown": "#F4A460", "seagreen": "#2E8B57", "seashell": "#FFF5EE",
+    "sienna": "#A0522D", "silver": "#C0C0C0", "skyblue": "#87CEEB", "slateblue": "#6A5ACD",
+    "slategray": "#708090", "slategrey": "#708090", "snow": "#FFFAFA", "springgreen": "#00FF7F",
+    "steelblue": "#4682B4", "tan": "#D2B48C", "teal": "#008080", "thistle": "#D8BFD8",
+    "tomato": "#FF6347", "transparent": "#00000000", "turquoise": "#40E0D0", "violet": "#EE82EE",
+    "wheat": "#F5DEB3", "white": "#FFFFFF", "whitesmoke": "#F5F5F5", "yellow": "#FFFF00",
+    "yellowgreen": "#9ACD32",
 }
+
+
+def validate_png_bytes(data: bytes) -> tuple[int, int]:
+    """Validate static PNG header + IHDR chunk and return (width, height)."""
+    if len(data) < 24 or not data.startswith(PNG_SIGNATURE):
+        raise ValueError("embedded raster is not a valid PNG (bad signature)")
+    ihdr_len = struct.unpack_from(">I", data, 8)[0]
+    ihdr_type = data[12:16]
+    if ihdr_type != b"IHDR" or ihdr_len < 13 or len(data) < 29:
+        raise ValueError("embedded PNG missing valid IHDR chunk")
+    w, h = struct.unpack_from(">II", data, 16)
+    if w == 0 or h == 0 or w > 8192 or h > 8192:
+        raise ValueError(f"embedded PNG dimensions out of range: {w}x{h}")
+    return w, h
+
+
+def parse_css_stylesheet(css_text: str) -> dict[str, dict[str, str]]:
+    """Parse simple `.class { prop: value; }` CSS rules from SVG <style> elements."""
+    cleaned = re.sub(r"/\*.*?\*/", "", css_text, flags=re.S)
+    rules: dict[str, dict[str, str]] = {}
+    for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", cleaned):
+        selectors = [s.strip() for s in m.group(1).split(",") if s.strip()]
+        decls = parse_inline_style(m.group(2))
+        if not decls:
+            continue
+        for sel in selectors:
+            if sel.startswith(".") and " " not in sel and ">" not in sel and ":" not in sel:
+                cls = sel[1:]
+                rules.setdefault(cls, {}).update(decls)
+    return rules
 
 
 # ---- Numeric Formatting ----
@@ -188,13 +240,26 @@ def emit_transform_cmd(m: Matrix) -> str | None:
     a, b, c, d, e, f = m
     eps = 1e-5
     if abs(a - 1.0) < eps and abs(b) < eps and abs(c) < eps and abs(d - 1.0) < eps:
-        return f"translate {fmt_num(e)} {fmt_num(f)}"
+        es, fs = fmt_num(e), fmt_num(f)
+        if es == "0" and fs == "0":
+            return None
+        return f"translate {es} {fs}"
     if abs(b) < eps and abs(c) < eps and abs(e) < eps and abs(f) < eps:
-        return f"scale {fmt_num(a)} {fmt_num(d)}"
+        as_, ds_ = fmt_num(a), fmt_num(d)
+        if float(as_) != 0.0 and float(ds_) != 0.0:
+            if as_ == "1" and ds_ == "1":
+                return None
+            return f"scale {as_} {ds_}"
     if abs(e) < eps and abs(f) < eps and abs(a - d) < eps and abs(b + c) < eps and abs(a * a + b * b - 1.0) < eps:
         deg = math.degrees(math.atan2(b, a))
-        return f"rotate {fmt_num(deg)}"
-    return f"matrix {fmt_num(a, 6)} {fmt_num(b, 6)} {fmt_num(c, 6)} {fmt_num(d, 6)} {fmt_num(e)} {fmt_num(f)}"
+        ds = fmt_num(deg)
+        if ds == "0":
+            return None
+        return f"rotate {ds}"
+    a_s, b_s, c_s, d_s = fmt_num(a, 6), fmt_num(b, 6), fmt_num(c, 6), fmt_num(d, 6)
+    if abs(float(a_s) * float(d_s) - float(b_s) * float(c_s)) < 1e-12:
+        return None
+    return f"matrix {a_s} {b_s} {c_s} {d_s} {fmt_num(e)} {fmt_num(f)}"
 
 
 # ---- Color & Style Helpers ----
@@ -555,6 +620,8 @@ class DrawState:
     dash: str = "none"
     winding: str = "nonzero"
     opacity: str = "1"
+    blur: str = "0"
+    blend: str = "source-over"
 
 
 @dataclasses.dataclass
@@ -579,12 +646,21 @@ class SvgToGvecConverter:
         self.symbolic = symbolic
         self.warnings: list[str] = []
         self.svg_grads: dict[str, SvgGradient] = {}
+        self.svg_meshes: dict[str, list[tuple[int, int, int, float]]] = {}
+        self.svg_filters: dict[str, float | None] = {}
+        self.svg_masks: dict[str, ET.Element] = {}
+        self.css_rules: dict[str, dict[str, str]] = {}
         self.clip_paths: dict[str, ET.Element] = {}
         self.id_map: dict[str, ET.Element] = {}
         self.emitted_grads: dict[tuple, str] = {}
         self.grad_defs: list[str] = []
+        self.emitted_rasters: dict[bytes, str] = {}
+        self.raster_defs: list[str] = []
         self.body_lines: list[str] = []
         self.state_stack: list[DrawState] = [DrawState()]
+        self._block_depth = 0
+        self._mask_luminance_mode = False
+        self._active_masks: set[str] = set()
         self.canvas_w = 16.0
         self.canvas_h = 16.0
 
@@ -598,7 +674,10 @@ class SvgToGvecConverter:
             if eid:
                 self.id_map[eid] = el
             tag = local_tag(el)
-            if tag in ("linearGradient", "radialGradient") and eid:
+            if tag == "style" and el.text:
+                for cls, decls in parse_css_stylesheet(el.text).items():
+                    self.css_rules.setdefault(cls, {}).update(decls)
+            elif tag in ("linearGradient", "radialGradient") and eid:
                 stops: list[tuple[float, tuple[int, int, int, float]]] = []
                 for child in el:
                     if local_tag(child) != "stop":
@@ -625,6 +704,29 @@ class SvgToGvecConverter:
                     attrs=attrs,
                     stops=stops,
                 )
+            elif tag == "meshgradient" and eid:
+                m_stops: list[tuple[int, int, int, float]] = []
+                for desc in el.iter():
+                    if local_tag(desc) == "stop":
+                        st = parse_inline_style(desc.attrib.get("style"))
+                        sc = st.get("stop-color", desc.attrib.get("stop-color", "#000000"))
+                        so = float(st.get("stop-opacity", desc.attrib.get("stop-opacity", "1")))
+                        rgba = parse_color_rgba(sc) or (0, 0, 0, 1.0)
+                        col = (rgba[0], rgba[1], rgba[2], clamp(rgba[3] * so, 0.0, 1.0))
+                        if not m_stops or m_stops[-1] != col:
+                            m_stops.append(col)
+                if m_stops:
+                    self.svg_meshes[eid] = m_stops
+            elif tag == "filter" and eid:
+                prims = [c for c in el if local_tag(c).startswith("fe")]
+                if len(prims) == 1 and local_tag(prims[0]) == "feGaussianBlur":
+                    sd_vals = parse_number_list(prims[0].attrib.get("stdDeviation", "0"))
+                    r_blur = (sum(sd_vals) / len(sd_vals)) if sd_vals else 0.0
+                    self.svg_filters[eid] = clamp(r_blur, 0.0, MAX_BLUR_RADIUS)
+                else:
+                    self.svg_filters[eid] = None
+            elif tag == "mask" and eid:
+                self.svg_masks[eid] = el
             elif tag == "clipPath" and eid:
                 self.clip_paths[eid] = el
 
@@ -666,12 +768,55 @@ class SvgToGvecConverter:
         mat = parse_transform(transform_str)
         return (kind, units, mat, attrs, stops)
 
+    def _map_rgba(self, r: int, g: int, b: int, a: float) -> tuple[int, int, int, float]:
+        """In SVG mask luminance mode, map sRGB luminance * alpha to white alpha mask."""
+        if not self._mask_luminance_mode:
+            return (r, g, b, a)
+        lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+        return (255, 255, 255, clamp(lum * a, 0.0, 1.0))
+
+    def _materialize_meshgradient(
+        self,
+        gid: str,
+        alpha_mul: float,
+        bbox: tuple[float, float, float, float] | None,
+    ) -> str | None:
+        m_stops = self.svg_meshes.get(gid)
+        if not m_stops:
+            return None
+        self.warn(f"meshgradient '#{gid}' approximated as linear gradient")
+        mapped = [self._map_rgba(r, g, b, clamp(a * alpha_mul, 0.0, 1.0)) for r, g, b, a in m_stops]
+        hex_cols = [rgba_to_hex(r, g, b, a) for r, g, b, a in mapped]
+        if len(hex_cols) == 1 or len(set(hex_cols)) == 1:
+            return hex_cols[0]
+        if len(hex_cols) > MAX_STOPS:
+            step = (len(hex_cols) - 1) / (MAX_STOPS - 1)
+            hex_cols = [hex_cols[int(round(i * step))] for i in range(MAX_STOPS)]
+        bx0, by0, bx1, by1 = bbox if bbox is not None else (0.0, 0.0, self.canvas_w, self.canvas_h)
+        if math.hypot(bx1 - bx0, by1 - by0) < 1e-5:
+            return hex_cols[0]
+        n_s = len(hex_cols)
+        stops_t = tuple((fmt_num(i / (n_s - 1), 6), hex_cols[i]) for i in range(n_s))
+        key = ("linear", fmt_num(bx0), fmt_num(by0), fmt_num(bx1), fmt_num(by1), stops_t)
+        if key in self.emitted_grads:
+            return f"@{self.emitted_grads[key]}"
+        name = f"g{len(self.emitted_grads)}"
+        self.emitted_grads[key] = name
+        lines = [f"linear {name} {key[1]} {key[2]} {key[3]} {key[4]}"]
+        for o_s, col in key[5]:
+            lines.append(f"    stop {o_s} {col}")
+        lines.append("end")
+        self.grad_defs.extend(lines)
+        return f"@{name}"
+
     def _materialize_gradient(
         self,
         gid: str,
         alpha_mul: float,
         bbox: tuple[float, float, float, float] | None,
     ) -> str | None:
+        if gid in self.svg_meshes and gid not in self.svg_grads:
+            return self._materialize_meshgradient(gid, alpha_mul, bbox)
         resolved = self._resolve_gradient(gid)
         if not resolved:
             self.warn(f"unresolved gradient reference '#{gid}'")
@@ -684,7 +829,8 @@ class SvgToGvecConverter:
         for off, (r, g, b, a) in raw_stops:
             off_c = clamp(off, prev_off, 1.0)
             prev_off = off_c
-            norm_stops.append((off_c, rgba_to_hex(r, g, b, a * alpha_mul)))
+            mr, mg, mb, ma = self._map_rgba(r, g, b, a * alpha_mul)
+            norm_stops.append((off_c, rgba_to_hex(mr, mg, mb, ma)))
 
         if len(norm_stops) == 1:
             return norm_stops[0][1]
@@ -812,10 +958,10 @@ class SvgToGvecConverter:
             return "none"
 
         r, g, b, a = rgba
-        eff_a = clamp(a * paint_opacity, 0.0, 1.0)
+        r, g, b, eff_a = self._map_rgba(r, g, b, clamp(a * paint_opacity, 0.0, 1.0))
         if eff_a <= 0.0:
             return "none"
-        if self.symbolic and (r, g, b) in SYMBOLIC_MONO_RGB:
+        if not self._mask_luminance_mode and self.symbolic and (r, g, b) in SYMBOLIC_MONO_RGB:
             return "current"
         return rgba_to_hex(r, g, b, eff_a)
 
@@ -844,6 +990,8 @@ class SvgToGvecConverter:
         dash: str | None = None,
         winding: str | None = None,
         opacity: str | None = None,
+        blur: str | None = None,
+        blend: str | None = None,
     ) -> None:
         st = self._st()
         if fill is not None and fill != st.fill:
@@ -873,10 +1021,26 @@ class SvgToGvecConverter:
         if opacity is not None and opacity != st.opacity:
             self.body_lines.append(f"opacity {opacity}")
             st.opacity = opacity
+        if blur is not None and blur != st.blur:
+            self.body_lines.append(f"blur {blur}")
+            st.blur = blur
+        if blend is not None and blend != st.blend:
+            self.body_lines.append(f"blend {blend}")
+            st.blend = blend
+
+    def _merged_css(self, el: ET.Element) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        cls_attr = el.attrib.get("class")
+        if cls_attr and self.css_rules:
+            for cls in cls_attr.split():
+                if cls in self.css_rules:
+                    merged.update(self.css_rules[cls])
+        merged.update(parse_inline_style(el.attrib.get("style")))
+        return merged
 
     def _inherit_style(self, el: ET.Element, parent: SvgStyle) -> tuple[SvgStyle, float, bool]:
         st = dataclasses.replace(parent)
-        css = parse_inline_style(el.attrib.get("style"))
+        css = self._merged_css(el)
 
         def prop(name: str) -> str | None:
             if name in css:
@@ -935,11 +1099,9 @@ class SvgToGvecConverter:
         op_s = prop("opacity")
         elem_opacity = clamp(float(op_s), 0.0, 1.0) if (op_s is not None and op_s.lower() != "inherit") else 1.0
 
-        # Report unsupported filter/mask/blend if visibly used
-        if prop("filter") and prop("filter") != "none":
-            self.warn(f"element uses SVG filter={prop('filter')!r} (not translated)")
-        if prop("mask") and prop("mask") != "none":
-            self.warn(f"element uses SVG mask={prop('mask')!r} (not translated)")
+        ve = prop("vector-effect")
+        if ve and ve.strip().lower() not in ("none", "inherit"):
+            self.warn(f"element uses SVG vector-effect={ve!r} (not translated)")
 
         return st, elem_opacity, True
 
@@ -947,7 +1109,7 @@ class SvgToGvecConverter:
         s = raw_array.strip().lower()
         if not s or s == "none":
             return "none"
-        vals = [v for v in parse_number_list(s) if v > 1e-6]
+        vals = [v for v in parse_number_list(s) if float(fmt_num(v)) > 0.0]
         if not vals:
             return "none"
         if len(vals) % 2 == 1:
@@ -956,25 +1118,23 @@ class SvgToGvecConverter:
             vals = vals[:MAX_DASHES]
         return f"{fmt_num(offset)} " + " ".join(fmt_num(v) for v in vals)
 
-    def _emit_clip_open(self, clip_id: str) -> bool:
-        clip_el = self.clip_paths.get(clip_id)
-        if clip_el is None:
-            self.warn(f"unresolved clip-path '#{clip_id}'")
-            return False
-        path_lines: list[str] = []
-        for child in clip_el:
+    def _collect_clip_geometry(self, el: ET.Element, out: list[str], depth: int = 0) -> None:
+        if depth > 8:
+            return
+        for child in el:
             ctag = local_tag(child)
             if ctag == "path":
                 d = child.attrib.get("d", "")
-                cmds, _ = convert_svg_path(d)
-                path_lines.extend(cmds)
+                if d.strip():
+                    cmds, _ = convert_svg_path(d)
+                    out.extend(cmds)
             elif ctag == "rect":
                 x = parse_length(child.attrib.get("x"), self.canvas_w)
                 y = parse_length(child.attrib.get("y"), self.canvas_h)
                 w = parse_length(child.attrib.get("width"), self.canvas_w)
                 h = parse_length(child.attrib.get("height"), self.canvas_h)
-                if w > 0 and h > 0:
-                    path_lines.extend([
+                if w > 1e-5 and h > 1e-5:
+                    out.extend([
                         f"move {fmt_num(x)} {fmt_num(y)}",
                         f"line {fmt_num(x + w)} {fmt_num(y)}",
                         f"line {fmt_num(x + w)} {fmt_num(y + h)}",
@@ -985,13 +1145,47 @@ class SvgToGvecConverter:
                 cx = parse_length(child.attrib.get("cx"), self.canvas_w)
                 cy = parse_length(child.attrib.get("cy"), self.canvas_h)
                 r = parse_length(child.attrib.get("r"), self.canvas_w)
-                if r > 0:
-                    path_lines.extend([
+                if r > 1e-5:
+                    out.extend([
                         f"move {fmt_num(cx + r)} {fmt_num(cy)}",
                         f"arc {fmt_num(r)} {fmt_num(r)} 0 1 0 {fmt_num(cx - r)} {fmt_num(cy)}",
                         f"arc {fmt_num(r)} {fmt_num(r)} 0 1 0 {fmt_num(cx + r)} {fmt_num(cy)}",
                         "close",
                     ])
+            elif ctag == "ellipse":
+                cx = parse_length(child.attrib.get("cx"), self.canvas_w)
+                cy = parse_length(child.attrib.get("cy"), self.canvas_h)
+                rx = parse_length(child.attrib.get("rx"), self.canvas_w)
+                ry = parse_length(child.attrib.get("ry"), self.canvas_h)
+                if rx > 1e-5 and ry > 1e-5:
+                    out.extend([
+                        f"move {fmt_num(cx + rx)} {fmt_num(cy)}",
+                        f"arc {fmt_num(rx)} {fmt_num(ry)} 0 1 0 {fmt_num(cx - rx)} {fmt_num(cy)}",
+                        f"arc {fmt_num(rx)} {fmt_num(ry)} 0 1 0 {fmt_num(cx + rx)} {fmt_num(cy)}",
+                        "close",
+                    ])
+            elif ctag in ("polygon", "polyline"):
+                nums = parse_number_list(child.attrib.get("points", ""))
+                pts = [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
+                if len(pts) >= 2:
+                    out.append(f"move {fmt_num(pts[0][0])} {fmt_num(pts[0][1])}")
+                    for px, py in pts[1:]:
+                        out.append(f"line {fmt_num(px)} {fmt_num(py)}")
+                    out.append("close")
+            elif ctag == "use":
+                href = get_href(child)
+                if href and href.startswith("#") and href[1:] in self.id_map:
+                    wrapper = ET.Element("g")
+                    wrapper.append(self.id_map[href[1:]])
+                    self._collect_clip_geometry(wrapper, out, depth + 1)
+
+    def _emit_clip_open(self, clip_id: str) -> bool:
+        clip_el = self.clip_paths.get(clip_id)
+        if clip_el is None:
+            self.warn(f"unresolved clip-path '#{clip_id}'")
+            return False
+        path_lines: list[str] = []
+        self._collect_clip_geometry(clip_el, path_lines)
         if not path_lines:
             self.warn(f"clip-path '#{clip_id}' has no supported path geometry")
             return False
@@ -1012,7 +1206,8 @@ class SvgToGvecConverter:
             return
         fill_paint = self._resolve_paint(style.fill, style.fill_opacity, style.color, bbox)
         stroke_paint = "none"
-        if style.stroke_width > 1e-6:
+        stroke_w_str = fmt_num(style.stroke_width) if style.stroke_width > 1e-6 else "0"
+        if float(stroke_w_str) > 0.0:
             stroke_paint = self._resolve_paint(style.stroke, style.stroke_opacity, style.color, bbox)
         if fill_paint == "none" and stroke_paint == "none":
             return
@@ -1041,7 +1236,7 @@ class SvgToGvecConverter:
             self._set_state(
                 fill="none",
                 stroke=stroke_paint,
-                width=fmt_num(style.stroke_width),
+                width=stroke_w_str,
                 cap=style.stroke_linecap,
                 join=style.stroke_linejoin,
                 miter=fmt_num(style.stroke_miterlimit),
@@ -1059,7 +1254,7 @@ class SvgToGvecConverter:
         if fill_paint != "none":
             kwargs["winding"] = style.fill_rule
         if stroke_paint != "none":
-            kwargs["width"] = fmt_num(style.stroke_width)
+            kwargs["width"] = stroke_w_str
             kwargs["cap"] = style.stroke_linecap
             kwargs["join"] = style.stroke_linejoin
             kwargs["miter"] = fmt_num(style.stroke_miterlimit)
@@ -1067,11 +1262,56 @@ class SvgToGvecConverter:
         self._set_state(**kwargs)
         emit_geom_fn()
 
-    def _visit(self, el: ET.Element, parent_style: SvgStyle, group_opacity: float, depth: int) -> None:
+    def _emit_embedded_image(self, el: ET.Element, elem_opacity: float) -> None:
+        href = get_href(el) or ""
+        m = re.match(r"^data:image/png;base64,(.+)$", href.strip(), flags=re.S | re.I)
+        if not m:
+            self.warn("unsupported SVG <image> (not an embedded base64 PNG) skipped")
+            return
+        b64_clean = re.sub(r"\s+", "", m.group(1))
+        try:
+            png_bytes = base64.b64decode(b64_clean, validate=True)
+            validate_png_bytes(png_bytes)
+        except Exception as exc:
+            self.warn(f"invalid embedded PNG in <image> skipped ({exc})")
+            return
+
+        x = parse_length(el.attrib.get("x"), self.canvas_w)
+        y = parse_length(el.attrib.get("y"), self.canvas_h)
+        w = parse_length(el.attrib.get("width"), self.canvas_w)
+        h = parse_length(el.attrib.get("height"), self.canvas_h)
+        if w <= 1e-5 or h <= 1e-5:
+            return
+
+        rname = self.emitted_rasters.get(png_bytes)
+        if rname is None:
+            rname = f"r{len(self.emitted_rasters)}"
+            self.emitted_rasters[png_bytes] = rname
+            encoded = base64.b64encode(png_bytes).decode("ascii")
+            self.raster_defs.append(f"raster {rname} png")
+            for pos in range(0, len(encoded), 76):
+                self.raster_defs.append(f"    {encoded[pos : pos + 76]}")
+            self.raster_defs.append("end")
+
+        self._set_state(opacity=fmt_num(elem_opacity))
+        self.body_lines.append(f"image @{rname} {fmt_num(x)} {fmt_num(y)} {fmt_num(w)} {fmt_num(h)}")
+
+    def _visit(
+        self,
+        el: ET.Element,
+        parent_style: SvgStyle,
+        group_opacity: float,
+        depth: int,
+        *,
+        allow_symbol: bool = False,
+        skip_mask: bool = False,
+    ) -> None:
         tag = local_tag(el)
         if tag in ("defs", "metadata", "title", "desc", "namedview", "style", "script", "filter", "clipPath", "mask", "linearGradient", "radialGradient", "meshgradient", "path-effect"):
             return
-        if tag in ("text", "image"):
+        if tag == "symbol" and not allow_symbol:
+            return
+        if tag in ("text", "flowRoot"):
             self.warn(f"unsupported SVG element <{tag}> skipped")
             return
 
@@ -1082,50 +1322,125 @@ class SvgToGvecConverter:
         if eff_op <= 0.0:
             return
 
+        css = self._merged_css(el)
+
+        def elem_prop(name: str) -> str | None:
+            if name in css:
+                return css[name]
+            return el.attrib.get(name)
+
+        # Handle SVG <mask> via Spec 13 §9 `mask X Y W H ... content ... end`
+        if not skip_mask:
+            mask_raw = elem_prop("mask")
+            if mask_raw and mask_raw.strip().lower() != "none":
+                mm = re.match(r"^url\(\s*['\"]?#([^)'\"]+)['\"]?\s*\)$", mask_raw.strip())
+                mask_id = mm.group(1) if mm else None
+                if mask_id and mask_id in self.svg_masks and mask_id not in self._active_masks:
+                    if len(self.state_stack) + self._block_depth < MAX_NESTING - 4:
+                        mask_el = self.svg_masks[mask_id]
+                        self._active_masks.add(mask_id)
+                        self._block_depth += 1
+                        prev_lum = self._mask_luminance_mode
+                        self.body_lines.append(f"mask 0 0 {fmt_num(self.canvas_w)} {fmt_num(self.canvas_h)}")
+                        # Mask channel draws in luminance-to-alpha mode with isolated DrawState
+                        self.state_stack.append(DrawState())
+                        self._mask_luminance_mode = True
+                        try:
+                            for mchild in mask_el:
+                                self._visit(mchild, SvgStyle(), 1.0, depth + 1)
+                        finally:
+                            self._mask_luminance_mode = prev_lum
+                            self.state_stack.pop()
+                        self.body_lines.append("content")
+                        self.state_stack.append(DrawState())
+                        try:
+                            self._visit(el, parent_style, group_opacity, depth, allow_symbol=allow_symbol, skip_mask=True)
+                        finally:
+                            self.state_stack.pop()
+                            self.body_lines.append("end")
+                            self._block_depth -= 1
+                            self._active_masks.discard(mask_id)
+                        return
+                    else:
+                        self.warn(f"nesting depth limit prevented translating mask '#{mask_id}'")
+                else:
+                    self.warn(f"element uses unresolved/unsupported SVG mask={mask_raw!r} (not translated)")
+
         t_mat = parse_transform(el.attrib.get("transform"))
         if abs(mat_det(t_mat)) < 1e-12:
             return  # Singular transform has zero area
         t_cmd = emit_transform_cmd(t_mat)
 
-        css = parse_inline_style(el.attrib.get("style"))
-        clip_raw = css.get("clip-path", el.attrib.get("clip-path", ""))
+        clip_raw = elem_prop("clip-path") or ""
         clip_id = None
-        if clip_raw and clip_raw != "none":
+        if clip_raw and clip_raw.strip().lower() != "none":
             cm = re.match(r"^url\(\s*['\"]?#([^)'\"]+)['\"]?\s*\)$", clip_raw.strip())
             if cm:
                 clip_id = cm.group(1)
 
-        need_push = (t_cmd is not None) or (clip_id is not None)
+        # Handle SVG <filter> -> Spec 13 §9 `blur R` for pure feGaussianBlur
+        blur_val: str | None = None
+        filt_raw = elem_prop("filter")
+        if filt_raw and filt_raw.strip().lower() != "none":
+            fm = re.match(r"^url\(\s*['\"]?#([^)'\"]+)['\"]?\s*\)$", filt_raw.strip())
+            fid = fm.group(1) if fm else None
+            if fid and fid in self.svg_filters and self.svg_filters[fid] is not None:
+                r_blur = self.svg_filters[fid]
+                assert r_blur is not None
+                if r_blur > 1e-4:
+                    blur_val = fmt_num(r_blur)
+            else:
+                self.warn(f"element uses unsupported SVG filter={filt_raw!r} (not translated)")
+
+        # Handle CSS mix-blend-mode -> Spec 13 §9 `blend MODE`
+        blend_val: str | None = None
+        bm_raw = elem_prop("mix-blend-mode")
+        if bm_raw:
+            bm = bm_raw.strip().lower()
+            if bm in ("multiply", "screen"):
+                blend_val = bm
+            elif bm not in ("normal", "inherit"):
+                self.warn(f"element uses unsupported mix-blend-mode={bm_raw!r} (not translated)")
+
+        need_push = (t_cmd is not None) or (clip_id is not None) or (blur_val is not None) or (blend_val is not None)
         if need_push:
-            if len(self.state_stack) >= MAX_NESTING - 2:
+            if len(self.state_stack) + self._block_depth >= MAX_NESTING - 2:
                 self.warn("nesting depth approached GVEC limit; flattening subtree")
                 need_push = False
             else:
                 self._push()
                 if t_cmd is not None:
                     self.body_lines.append(t_cmd)
+                if blur_val is not None:
+                    self._set_state(blur=blur_val)
+                if blend_val is not None:
+                    self._set_state(blend=blend_val)
 
         did_clip = False
         if clip_id is not None:
             did_clip = self._emit_clip_open(clip_id)
 
         try:
-            if tag in ("svg", "g", "a", "switch"):
+            if tag in ("svg", "g", "a", "switch", "symbol"):
                 for child in el:
                     self._visit(child, style, eff_op, depth + 1)
+            elif tag == "image":
+                if style.visibility == "visible":
+                    self._emit_embedded_image(el, eff_op)
             elif tag == "use":
                 href = get_href(el)
                 if href and href.startswith("#") and href[1:] in self.id_map and depth < 16:
                     ux = parse_length(el.attrib.get("x"), self.canvas_w)
                     uy = parse_length(el.attrib.get("y"), self.canvas_h)
                     target = self.id_map[href[1:]]
+                    is_sym_target = local_tag(target) == "symbol"
                     if abs(ux) > 1e-6 or abs(uy) > 1e-6:
                         self._push()
                         self.body_lines.append(f"translate {fmt_num(ux)} {fmt_num(uy)}")
-                        self._visit(target, style, eff_op, depth + 1)
+                        self._visit(target, style, eff_op, depth + 1, allow_symbol=is_sym_target)
                         self._pop()
                     else:
-                        self._visit(target, style, eff_op, depth + 1)
+                        self._visit(target, style, eff_op, depth + 1, allow_symbol=is_sym_target)
             elif tag == "rect":
                 x = parse_length(el.attrib.get("x"), self.canvas_w)
                 y = parse_length(el.attrib.get("y"), self.canvas_h)
@@ -1147,12 +1462,19 @@ class SvgToGvecConverter:
                 rx = clamp(rx, 0.0, w * 0.5)
                 ry = clamp(ry, 0.0, h * 0.5)
                 bbox = (x, y, x + w, y + h)
+                w_s, h_s = fmt_num(w), fmt_num(h)
+                if float(w_s) <= 0.0 or float(h_s) <= 0.0:
+                    return
                 if rx <= 1e-5 or ry <= 1e-5:
-                    cmd = f"rect {fmt_num(x)} {fmt_num(y)} {fmt_num(w)} {fmt_num(h)}"
+                    cmd = f"rect {fmt_num(x)} {fmt_num(y)} {w_s} {h_s}"
                     self._emit_shape_with_style(style, eff_op, bbox, lambda: self.body_lines.append(cmd))
                 elif abs(rx - ry) <= 1e-4:
-                    r = min(rx, ry, w * 0.5, h * 0.5)
-                    cmd = f"roundrect {fmt_num(x)} {fmt_num(y)} {fmt_num(w)} {fmt_num(h)} {fmt_num(r)}"
+                    r_max = min(float(w_s), float(h_s)) * 0.5
+                    r = min(rx, ry, r_max)
+                    r_s = fmt_num(r)
+                    if float(r_s) > r_max:
+                        r_s = fmt_num(math.floor(r_max * 10000.0) / 10000.0)
+                    cmd = f"roundrect {fmt_num(x)} {fmt_num(y)} {w_s} {h_s} {r_s}"
                     self._emit_shape_with_style(style, eff_op, bbox, lambda: self.body_lines.append(cmd))
                 else:
                     # Elliptical rounded rectangle as explicit GVEC path
@@ -1304,6 +1626,9 @@ class SvgToGvecConverter:
         if self.grad_defs:
             out_lines.append("")
             out_lines.extend(self.grad_defs)
+        if self.raster_defs:
+            out_lines.append("")
+            out_lines.extend(self.raster_defs)
         if cleaned:
             out_lines.append("")
             out_lines.extend(cleaned)
@@ -1332,7 +1657,7 @@ class SvgToGvecConverter:
                             depth -= 1
                             if depth == 0:
                                 break
-                        elif tok in ("rect", "roundrect", "circle", "ellipse", "polygon", "path", "squircle", "draw", "image"):
+                        elif tok in ("rect", "roundrect", "circle", "ellipse", "polygon", "path", "squircle", "draw", "image", "mask", "layer"):
                             has_draw = True
                         j += 1
                     if depth == 0 and not has_draw:
@@ -1355,6 +1680,7 @@ class GvecInfo:
     shapes: int
     path_segments: int
     uses_current: bool
+    rasters: int = 0
 
 
 def _strip_comment(line: str) -> str:
@@ -1430,10 +1756,12 @@ def validate_gvec(text: str) -> GvecInfo:
     defined_names: set[str] = set()
     defined_grads: set[str] = set()
     defined_blocks: set[str] = set()
+    defined_rasters: set[str] = set()
 
     shapes = 0
     path_segments = 0
     uses_current = False
+    cumulative_raster_pixels = 0
 
     def validate_path_block(start_lineno: int) -> int:
         segs = 0
@@ -1544,30 +1872,63 @@ def validate_gvec(text: str) -> GvecInfo:
         defined_names.add(name)
         defined_grads.add(name)
 
-    def validate_stream(top_level: bool, base_depth: int, stop_on_end: bool) -> None:
+    def validate_raster(name: str, fmt: str, start_lineno: int) -> None:
+        nonlocal cumulative_raster_pixels
+        if fmt != "png":
+            raise ValueError(f"line {start_lineno}: unsupported raster format {fmt!r} (only 'png' is valid)")
+        if not IDENT_RE.match(name):
+            raise ValueError(f"line {start_lineno}: invalid raster name {name!r}")
+        if name in defined_names:
+            raise ValueError(f"line {start_lineno}: duplicate definition name {name!r}")
+        if len(defined_names) >= MAX_DEFS:
+            raise ValueError(f"line {start_lineno}: exceeds max definitions ({MAX_DEFS})")
+        chunks: list[str] = []
+        while True:
+            item = next_tokens()
+            if item is None:
+                raise ValueError(f"line {start_lineno}: unterminated raster block")
+            ln, t = item
+            if t == ["end"]:
+                break
+            chunks.extend(t)
+        b64_payload = "".join(chunks)
+        if not b64_payload:
+            raise ValueError(f"line {start_lineno}: empty raster block")
+        try:
+            raw_png = base64.b64decode(b64_payload, validate=True)
+            rw, rh = validate_png_bytes(raw_png)
+        except Exception as exc:
+            raise ValueError(f"line {start_lineno}: invalid embedded PNG raster: {exc}") from exc
+        cumulative_raster_pixels += rw * rh
+        if cumulative_raster_pixels > MAX_RASTER_PIXELS:
+            raise ValueError(f"line {start_lineno}: cumulative raster pixels exceed {MAX_RASTER_PIXELS}")
+        defined_names.add(name)
+        defined_rasters.add(name)
+
+    def validate_stream(top_level: bool, base_depth: int, stop_tokens: tuple[str, ...] = ()) -> str | None:
         nonlocal shapes, path_segments, uses_current
         push_depth = 0
         clip_depths: list[int] = [0]
         while True:
             item = next_tokens()
             if item is None:
-                if stop_on_end:
-                    raise ValueError("unterminated block (missing 'end')")
+                if stop_tokens:
+                    raise ValueError(f"unterminated block (expected {'/'.join(stop_tokens)})")
                 if push_depth != 0:
                     raise ValueError(f"unbalanced push/pop at EOF (depth={push_depth})")
                 if clip_depths[-1] != 0:
                     raise ValueError(f"unclosed clip at EOF (clips={clip_depths[-1]})")
-                return
+                return None
             ln, t = item
             op = t[0]
-            if op == "end":
-                if not stop_on_end or len(t) != 1:
-                    raise ValueError(f"line {ln}: unexpected 'end'")
+            if op in ("end", "content"):
+                if op not in stop_tokens or len(t) != 1:
+                    raise ValueError(f"line {ln}: unexpected {op!r}")
                 if push_depth != 0:
-                    raise ValueError(f"line {ln}: unbalanced push/pop before 'end'")
+                    raise ValueError(f"line {ln}: unbalanced push/pop before {op!r}")
                 if clip_depths[-1] != 0:
-                    raise ValueError(f"line {ln}: unclosed clip before 'end'")
-                return
+                    raise ValueError(f"line {ln}: unclosed clip before {op!r}")
+                return op
             if op in ("linear", "radial", "conic"):
                 if not top_level or push_depth != 0:
                     raise ValueError(f"line {ln}: gradient {op} must be declared at top level")
@@ -1583,19 +1944,51 @@ def validate_gvec(text: str) -> GvecInfo:
                     if len(t) != 5: raise ValueError(f"line {ln}: conic expects 4 args")
                     for a in t[2:]: _check_num(a, ln)
                 validate_gradient(op, t[1], ln)
+            elif op == "raster":
+                if not top_level or push_depth != 0 or len(t) != 3:
+                    raise ValueError(f"line {ln}: raster expects 'raster NAME png' at top level")
+                validate_raster(t[1], t[2], ln)
             elif op == "define":
                 if not top_level or push_depth != 0 or len(t) != 2:
                     raise ValueError(f"line {ln}: invalid define")
                 name = t[1]
                 if not IDENT_RE.match(name) or name in defined_names:
                     raise ValueError(f"line {ln}: invalid or duplicate define name {name!r}")
-                validate_stream(top_level=False, base_depth=base_depth + 1, stop_on_end=True)
+                if base_depth + 1 > MAX_NESTING:
+                    raise ValueError(f"line {ln}: nesting depth exceeds {MAX_NESTING}")
+                validate_stream(top_level=False, base_depth=base_depth + 1, stop_tokens=("end",))
                 defined_names.add(name)
                 defined_blocks.add(name)
             elif op == "draw":
                 if len(t) != 2 or not t[1].startswith("@") or t[1][1:] not in defined_blocks:
                     raise ValueError(f"line {ln}: invalid draw reference")
                 shapes += 1
+            elif op == "image":
+                if len(t) != 6 or not t[1].startswith("@") or t[1][1:] not in defined_rasters:
+                    raise ValueError(f"line {ln}: invalid image reference")
+                _check_num(t[2], ln); _check_num(t[3], ln)
+                if _check_num(t[4], ln) <= 0.0 or _check_num(t[5], ln) <= 0.0:
+                    raise ValueError(f"line {ln}: image dimensions must be positive")
+                shapes += 1
+            elif op == "blur":
+                if len(t) != 2: raise ValueError(f"line {ln}: blur expects 1 arg")
+                br = _check_num(t[1], ln)
+                if not (0.0 <= br <= MAX_BLUR_RADIUS):
+                    raise ValueError(f"line {ln}: blur radius out of [0,{MAX_BLUR_RADIUS}]: {br}")
+            elif op == "shadow":
+                if t == ["shadow", "none"]:
+                    pass
+                else:
+                    if len(t) != 5: raise ValueError(f"line {ln}: shadow expects 'none' or 4 args")
+                    _check_num(t[1], ln); _check_num(t[2], ln)
+                    sr = _check_num(t[3], ln)
+                    if not (0.0 <= sr <= MAX_BLUR_RADIUS):
+                        raise ValueError(f"line {ln}: shadow radius out of [0,{MAX_BLUR_RADIUS}]: {sr}")
+                    if not COLOR_RE.match(t[4]):
+                        raise ValueError(f"line {ln}: invalid shadow color {t[4]!r}")
+            elif op == "blend":
+                if len(t) != 2 or t[1] not in ("source-over", "multiply", "screen"):
+                    raise ValueError(f"line {ln}: invalid blend mode {t[1:]!r}")
             elif op == "fill":
                 if len(t) != 2: raise ValueError(f"line {ln}: fill expects 1 arg")
                 if _check_paint(t[1], defined_grads, ln): uses_current = True
@@ -1716,11 +2109,24 @@ def validate_gvec(text: str) -> GvecInfo:
                 la = _check_num(t[5], ln)
                 if not (0.0 <= la <= 1.0):
                     raise ValueError(f"line {ln}: layer alpha out of [0,1]")
-                validate_stream(top_level=False, base_depth=base_depth + push_depth + 1, stop_on_end=True)
+                next_depth = base_depth + push_depth + sum(clip_depths) + 1
+                if next_depth > MAX_NESTING:
+                    raise ValueError(f"line {ln}: layer nesting depth exceeds {MAX_NESTING}")
+                validate_stream(top_level=False, base_depth=next_depth, stop_tokens=("end",))
+            elif op == "mask":
+                if len(t) != 5: raise ValueError(f"line {ln}: mask expects 4 args")
+                _check_num(t[1], ln); _check_num(t[2], ln)
+                if _check_num(t[3], ln) <= 0.0 or _check_num(t[4], ln) <= 0.0:
+                    raise ValueError(f"line {ln}: mask dimensions must be positive")
+                next_depth = base_depth + push_depth + sum(clip_depths) + 1
+                if next_depth > MAX_NESTING:
+                    raise ValueError(f"line {ln}: mask nesting depth exceeds {MAX_NESTING}")
+                validate_stream(top_level=False, base_depth=next_depth, stop_tokens=("content",))
+                validate_stream(top_level=False, base_depth=next_depth, stop_tokens=("end",))
             else:
                 raise ValueError(f"line {ln}: unknown GVEC v1 command {op!r}")
 
-    validate_stream(top_level=True, base_depth=0, stop_on_end=False)
+    validate_stream(top_level=True, base_depth=0, stop_tokens=())
     return GvecInfo(
         canvas_w=cw,
         canvas_h=ch,
@@ -1728,12 +2134,13 @@ def validate_gvec(text: str) -> GvecInfo:
         shapes=shapes,
         path_segments=path_segments,
         uses_current=uses_current,
+        rasters=len(defined_rasters),
     )
 
 
 def convert_svg_file(src: Path, dst: Path | None = None, symbolic: bool | None = None) -> tuple[str, list[str], GvecInfo]:
     if symbolic is None:
-        symbolic = src.stem.endswith("-symbolic")
+        symbolic = src.stem.endswith(("-symbolic", "-symbolic-rtl"))
     conv = SvgToGvecConverter(symbolic=symbolic)
     gvec_text = conv.convert(src.read_text(encoding="utf-8"))
     info = validate_gvec(gvec_text)

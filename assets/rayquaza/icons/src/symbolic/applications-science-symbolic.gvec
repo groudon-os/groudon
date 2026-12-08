@@ -1,0 +1,42 @@
+gvec 1
+canvas 16 16
+
+fill current
+opacity 0.25
+path
+    move 6.205 9
+    line 4 13
+    line 12 13
+    line 9.795 9
+    close
+end
+winding evenodd
+opacity 1
+path
+    move 5.5 1
+    cubic 5.223 1 5 1.223 5 1.5
+    cubic 5 1.777 5.223 2 5.5 2
+    line 6 2
+    line 6 5.2344
+    line 2.2441 12.0332
+    cubic 1.5204 13.3456 2.4954 14.9989 3.9941 15
+    line 12.0059 15
+    cubic 13.5046 14.999 14.4796 13.3456 13.7559 12.0332
+    line 10 5.2344
+    line 10 2
+    line 10.5 2
+    cubic 10.777 2 11 1.777 11 1.5
+    cubic 11 1.223 10.777 1 10.5 1
+    close
+    move 7 2
+    line 9 2
+    line 9 5.3633
+    cubic 9 5.448 9.0215 5.5313 9.0625 5.6055
+    line 12.8809 12.5176
+    cubic 13.2594 13.204 12.7897 13.9994 12.0059 14
+    line 3.9941 14
+    cubic 3.2103 13.9994 2.7406 13.204 3.1191 12.5176
+    line 6.9375 5.6055
+    cubic 6.9785 5.5314 7 5.448 7 5.3633
+    close
+end

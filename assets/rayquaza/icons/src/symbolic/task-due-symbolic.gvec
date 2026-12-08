@@ -1,0 +1,99 @@
+gvec 1
+canvas 16 16
+
+fill current
+path
+    move 7.4492 0
+    cubic 7.1998 0 7 0.223 7 0.5
+    line 7 1
+    line 5.5 1
+    cubic 5.223 1 5 1.223 5 1.5
+    line 5 2.5
+    cubic 5 2.777 5.223 3 5.5 3
+    line 10.5 3
+    cubic 10.777 3 11 2.777 11 2.5
+    line 11 1.5
+    cubic 11 1.223 10.777 1 10.5 1
+    line 9 1
+    line 9 0.5
+    cubic 9 0.223 8.8002 0 8.5508 0
+    line 7.4492 0
+    close
+    move 2.5 1
+    cubic 1.669 1 1 1.669 1 2.5
+    line 1 14.5
+    cubic 1 15.331 1.669 16 2.5 16
+    line 8.0781 16
+    cubic 7.9597 15.6206 7.9913 15.1933 8.1895 14.8477
+    line 8.6699 14
+    line 3 14
+    line 3 2
+    line 4 2
+    line 4 1
+    line 2.5 1
+    close
+    move 12 1
+    line 12 2
+    line 13 2
+    line 13 8.8359
+    cubic 13.3101 8.9548 13.5871 9.1645 13.752 9.4531
+    arc 1.001 1.001 0 0 0 13.7539 9.4551
+    line 15 11.6543
+    line 15 2.5
+    cubic 15 1.669 14.331 1 13.5 1
+    line 12 1
+    close
+    move 5.25 5
+    cubic 5.1115 5 5 5.1115 5 5.25
+    line 5 5.75
+    cubic 5 5.8885 5.1115 6 5.25 6
+    line 10.75 6
+    cubic 10.8885 6 11 5.8885 11 5.75
+    line 11 5.25
+    cubic 11 5.1115 10.8885 5 10.75 5
+    line 5.25 5
+    close
+    move 5.25 7
+    cubic 5.1115 7 5 7.1115 5 7.25
+    line 5 7.75
+    cubic 5 7.8885 5.1115 8 5.25 8
+    line 10.75 8
+    cubic 10.8885 8 11 7.8885 11 7.75
+    line 11 7.25
+    cubic 11 7.1115 10.8885 7 10.75 7
+    line 5.25 7
+    close
+    move 5.25 9
+    cubic 5.1115 9 5 9.1115 5 9.25
+    line 5 9.75
+    cubic 5 9.8885 5.1115 10 5.25 10
+    line 7.75 10
+    cubic 7.8885 10 8 9.8885 8 9.75
+    line 8 9.25
+    cubic 8 9.1115 7.8885 9 7.75 9
+    line 5.25 9
+    close
+end
+fill #F9C440
+winding evenodd
+path
+    move 12.48 9.729
+    arc 0.44 0.44 0 0 0 12.12 9.949
+    line 9.059 15.346
+    arc 0.437 0.437 0 0 0 9.438 16
+    line 15.563 16
+    arc 0.437 0.437 0 0 0 15.942 15.346
+    line 12.882 9.949
+    arc 0.439 0.439 0 0 0 12.481 9.729
+    close
+    move 12 11
+    line 13 11
+    line 13 13
+    line 12 13
+    close
+    move 12 14
+    line 13 14
+    line 13 15
+    line 12 15
+    close
+end

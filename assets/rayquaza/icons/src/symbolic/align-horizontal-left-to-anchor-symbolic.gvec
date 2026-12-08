@@ -1,0 +1,70 @@
+gvec 1
+canvas 16 16
+
+push
+scale 3.779531 3.779531
+push
+scale 0.2646 0.2646
+fill current
+path
+    move 5 0
+    line 5 1
+    line 0.5 1
+    cubic 0.223 1 0 1.223 0 1.5
+    line 0 5.5
+    cubic 0 5.777 0.223 6 0.5 6
+    line 5 6
+    line 5 16
+    line 7 16
+    line 7 14
+    line 15.5 14
+    cubic 15.777 14 16 13.777 16 13.5
+    line 16 9.5
+    cubic 16 9.223 15.777 9 15.5 9
+    line 7 9
+    line 7 8
+    line 12.5 8
+    cubic 12.777 8 13 7.777 13 7.5
+    line 13 3.5
+    cubic 13 3.223 12.777 3 12.5 3
+    line 7 3
+    line 7 0
+    line 5 0
+    close
+    move 1 2
+    line 5 2
+    line 5 5
+    line 1 5
+    line 1 2
+    close
+    move 7 4
+    line 12 4
+    line 12 7
+    line 7 7
+    line 7 4
+    close
+    move 7 10
+    line 15 10
+    line 15 13
+    line 7 13
+    line 7 10
+    close
+end
+pop
+fill current
+opacity 0.3
+rect 0.2646 0.5292 1.3229 0.7937
+opacity 0.1
+path
+    move 1.5875 1.0583
+    line 1.5875 1.8521
+    line 3.175 1.8521
+    line 3.175 1.0583
+    close
+    move 1.5875 2.6458
+    line 1.5875 3.4396
+    line 3.9688 3.4396
+    line 3.9688 2.6458
+    close
+end
+pop

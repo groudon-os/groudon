@@ -1,0 +1,297 @@
+gvec 1
+canvas 64 64
+
+radial g0 54.0943 59.5 4.4468
+    stop 0 #181818
+    stop 1 #18181800
+end
+radial g1 -9.9058 -59.5 4.4468
+    stop 0 #181818
+    stop 1 #18181800
+end
+linear g2 33.6707 62.0198 33.6707 56.9996
+    stop 0 #18181800
+    stop 0.5 #181818
+    stop 1 #18181800
+end
+linear g3 46 -48 58 -48
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF99
+end
+linear g4 45.6506 -29.0692 75.9615 -11.5692
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF99
+end
+linear g5 32.8468 -5.1077 56.8468 36.4615
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF99
+end
+linear g6 12 6 12 58
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF99
+end
+linear g7 12 49.5 12 54.5
+    stop 0 #D4D4D4
+    stop 1 #7E8087
+end
+linear g8 12 50 12 54
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF99
+end
+
+fill @g0
+opacity 0.4
+rect 54.1054 57 7.8948 5
+push
+scale -1 -1
+fill @g1
+rect -9.8948 -62 7.8948 5
+pop
+fill @g2
+rect 9.8948 57 44.2106 5
+push
+rotate 90
+fill #FAFAFA
+opacity 1
+roundrect 45 -59 14 54 2.5
+pop
+push
+rotate 90
+fill none
+stroke @g3
+opacity 1
+roundrect 45.4992 -58.4992 13 53 2
+pop
+push
+rotate 90
+fill #FF8C82
+opacity 1
+roundrect 48.5 -55.5 7 7 1
+pop
+push
+rotate 90
+fill #ED5353
+opacity 1
+roundrect 48.5 -45.5 7 7 1
+pop
+push
+rotate 90
+fill #C6262E
+opacity 1
+roundrect 48.5 -35.5 7 7 1
+pop
+push
+rotate 90
+fill #A10705
+opacity 1
+roundrect 48.5 -25.5 7 7 1
+pop
+push
+rotate 90
+fill none
+stroke #555761
+roundrect 44.5 -59.5 15 55 3
+pop
+push
+rotate 90
+fill none
+stroke #7A0000
+roundrect 48.5 -55.5 7 7 1
+pop
+push
+rotate 90
+fill none
+stroke #7A0000
+opacity 0.5
+roundrect 48.5 -45.5 7 7 1
+pop
+push
+rotate 90
+fill none
+stroke #7A0000
+opacity 0.6
+roundrect 48.5 -35.5 7 7 1
+pop
+push
+rotate 90
+fill none
+stroke #7A0000
+opacity 0.7
+roundrect 48.5 -25.5 7 7 1
+pop
+push
+rotate 60
+fill #FAFAFA
+opacity 1
+roundrect 44.0367 -31.3899 14 54 2.5
+pop
+push
+rotate 60
+fill #FFC27D
+opacity 1
+roundrect 47.5367 -27.8899 7 7 1
+pop
+push
+rotate 60
+fill none
+stroke @g4
+opacity 1
+roundrect 44.5326 -30.8919 13 53 2
+pop
+push
+rotate 60
+fill #FFA154
+opacity 1
+roundrect 47.5367 -17.8899 7 7 1
+pop
+push
+rotate 60
+fill #F37329
+opacity 1
+roundrect 47.5367 -7.8899 7 7 1
+pop
+push
+rotate 60
+fill #CC3B02
+opacity 1
+roundrect 47.5367 2.1101 7 7 1
+pop
+push
+rotate 60
+fill none
+stroke #555761
+roundrect 43.5367 -31.8899 15 55 3
+pop
+push
+rotate 60
+fill none
+stroke #A62100
+roundrect 47.5367 -27.8899 7 7 1
+pop
+push
+rotate 60
+fill none
+stroke #A62100
+opacity 0.5
+roundrect 47.5367 -17.8899 7 7 1
+pop
+push
+rotate 60
+fill none
+stroke #A62100
+opacity 0.6
+roundrect 47.5367 -7.8899 7 7 1
+pop
+push
+rotate 60
+fill none
+stroke #A62100
+opacity 0.7
+roundrect 47.5367 2.1101 7 7 1
+pop
+push
+rotate 30
+fill #FAFAFA
+opacity 1
+roundrect 29.3937 -7.965 14 54 2.5
+pop
+push
+rotate 30
+fill #8CD5FF
+opacity 1
+roundrect 32.8937 -4.465 7 7 1
+pop
+push
+rotate 30
+fill #64BAFF
+opacity 1
+roundrect 32.8937 5.535 7 7 1
+pop
+push
+rotate 30
+fill #3689E6
+opacity 1
+roundrect 32.8937 15.535 7 7 1
+pop
+push
+rotate 30
+fill #0D52BF
+opacity 1
+roundrect 32.8937 25.535 7 7 1
+pop
+push
+rotate 30
+fill none
+stroke #555761
+roundrect 28.8937 -8.465 15 55 3
+pop
+push
+rotate 30
+fill none
+stroke #002E99
+roundrect 32.8937 -4.465 7 7 1
+pop
+push
+rotate 30
+fill none
+stroke #002E99
+opacity 0.5
+roundrect 32.8937 5.535 7 7 1
+pop
+push
+rotate 30
+fill none
+stroke #002E99
+opacity 0.6
+roundrect 32.8937 15.535 7 7 1
+pop
+push
+rotate 30
+fill none
+stroke #002E99
+opacity 0.7
+roundrect 32.8937 25.535 7 7 1
+pop
+push
+rotate 30
+fill none
+stroke @g5
+opacity 1
+roundrect 29.8919 -7.4666 13 53 2
+pop
+fill #FAFAFA
+opacity 1
+roundrect 5 5 14 54 2.5
+fill #D1FF82
+roundrect 8.5 8.5 7 7 1
+fill #9BDB4D
+roundrect 8.5 18.5 7 7 1
+fill #68B723
+roundrect 8.5 28.5 7 7 1
+fill #3A9104
+roundrect 8.5 38.5 7 7 1
+fill none
+stroke #555761
+opacity 0.4
+roundrect 4.5 4.5 15 55 3
+stroke #206B00
+roundrect 8.5 8.5 7 7 1
+opacity 0.5
+roundrect 8.5 18.5 7 7 1
+opacity 0.6
+roundrect 8.5 28.5 7 7 1
+opacity 0.7
+roundrect 8.5 38.5 7 7 1
+stroke @g6
+opacity 1
+roundrect 5.5 5.5 13 53 2
+fill @g7
+stroke none
+circle 12 52 2.5
+fill none
+stroke #555761
+opacity 0.5
+circle 12 52 2.5
+stroke @g8
+opacity 0.2
+circle 12 52 1.5

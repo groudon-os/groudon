@@ -1,0 +1,98 @@
+gvec 1
+canvas 16 16
+
+fill current
+path
+    move 1 1
+    cubic 0.446 1 0 1.446 0 2
+    line 0 12
+    cubic 0 12.554 0.446 13 1 13
+    line 6 13
+    line 6 14
+    cubic 6 14 6 15 5 15
+    line 5 16
+    line 11 16
+    line 11 15
+    cubic 10 15 10 14 10 14
+    line 10 13
+    line 15 13
+    cubic 15.554 13 16 12.554 16 12
+    line 16 2
+    cubic 16 1.446 15.554 1 15 1
+    close
+    move 1.5 2
+    line 14.5 2
+    cubic 14.5 2 15 2 15 2.5
+    line 15 11.5
+    cubic 15 12 14.5 12 14.5 12
+    line 1.5 12
+    cubic 1 12 1 11.5 1 11.5
+    line 1 2.5
+    cubic 1 2.5 1 2 1.5 2
+    close
+    move 4 4
+    line 4 5
+    line 5 5
+    line 5 4
+    close
+    move 5 5
+    line 5 6
+    line 6 6
+    line 6 5
+    close
+    move 6 5
+    line 7 5
+    line 7 4
+    line 6 4
+    close
+    move 6 6
+    line 6 7
+    line 7 7
+    line 7 6
+    close
+    move 5 6
+    line 4 6
+    line 4 7
+    line 5 7
+    close
+    move 9 4
+    line 9 5
+    line 10 5
+    line 10 4
+    close
+    move 10 5
+    line 10 6
+    line 11 6
+    line 11 5
+    close
+    move 11 5
+    line 12 5
+    line 12 4
+    line 11 4
+    close
+    move 11 6
+    line 11 7
+    line 12 7
+    line 12 6
+    close
+    move 10 6
+    line 9 6
+    line 9 7
+    line 10 7
+    close
+    move 5 8
+    line 5 9
+    line 11 9
+    line 11 8
+    close
+    move 11 9
+    line 11 10
+    line 12 10
+    line 12 9
+    close
+    move 5 9
+    line 4 9
+    line 4 10
+    line 5 10
+    close
+end

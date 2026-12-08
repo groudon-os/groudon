@@ -1,0 +1,181 @@
+gvec 1
+canvas 24 24
+
+linear g0 10.8686 9.5819 10.8686 19.3857
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g1 9.5012 11 9.5012 18
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g2 17.8686 3.4569 17.8686 14.5107
+    stop 0 #64BAFF
+    stop 1 #3689E6
+end
+linear g3 15.5104 5 15.5104 13
+    stop 0 #FFFFFF
+    stop 0.497714 #FFFFFF3C
+    stop 0.75 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+fill none
+stroke #ABACAE
+opacity 0.6
+path
+    move 16.5 9
+    line 16.5 20
+end
+path
+    move 4 7.5
+    line 15 7.5
+end
+fill @g0
+stroke none
+opacity 1
+roundrect 4.5 9.5 10 10 1
+fill none
+stroke @g1
+cap round
+join round
+rect 5.5013 10.4987 8 8
+stroke #555761
+opacity 0.5
+roundrect 4.5 9.5 10 10 1
+fill #FAFAFA
+stroke #7E8087F2
+opacity 1
+path
+    move 1.5 20.5
+    line 3.5 20.5
+    line 3.5 22.5
+    line 1.5 22.5
+    close
+end
+fill none
+stroke #ABACAE
+cap butt
+join miter
+opacity 0.6
+path
+    move 4 21.5
+    line 15 21.5
+end
+path
+    move 2.5 9
+    line 2.5 20
+end
+fill #FAFAFA
+stroke #7E8087F2
+cap round
+join round
+opacity 1
+path
+    move 15.5 20.5
+    line 17.5 20.5
+    line 17.5 22.5
+    line 15.5 22.5
+    close
+end
+path
+    move 1.5 6.5
+    line 3.5 6.5
+    line 3.5 8.5
+    line 1.5 8.5
+    close
+end
+path
+    move 7.5 1.5
+    line 9.5 1.5
+    line 9.5 3.5
+    line 7.5 3.5
+    close
+end
+fill @g2
+stroke none
+path
+    move 20.5 9
+    arc 5.5 5.5 0 1 1 9.5 9
+    arc 5.5 5.5 0 1 1 20.5 9
+    close
+end
+fill none
+stroke @g3
+opacity 0.5
+path
+    move 19.5 9
+    arc 4.5 4.5 0 1 1 10.5 9
+    arc 4.5 4.5 0 1 1 19.5 9
+    close
+end
+stroke #002E99
+path
+    move 20.5 9
+    arc 5.5 5.5 0 1 1 9.5 9
+    arc 5.5 5.5 0 1 1 20.5 9
+    close
+end
+stroke #ABACAE
+cap butt
+join miter
+opacity 0.6
+path
+    move 10 15.5
+    line 20 15.5
+end
+fill #FAFAFA
+stroke #7E8087F2
+cap round
+join round
+opacity 1
+path
+    move 20.5 1.5
+    line 22.5 1.5
+    line 22.5 3.5
+    line 20.5 3.5
+    close
+end
+path
+    move 20.5 14.5
+    line 22.5 14.5
+    line 22.5 16.5
+    line 20.5 16.5
+    close
+end
+fill none
+stroke #ABACAE
+cap butt
+join miter
+opacity 0.6
+path
+    move 8.5 4
+    line 8.5 14
+end
+fill #FAFAFA
+stroke #7E8087F2
+cap round
+join round
+opacity 1
+path
+    move 7.5 14.5
+    line 9.5 14.5
+    line 9.5 16.5
+    line 7.5 16.5
+    close
+end
+fill none
+stroke #ABACAE
+cap butt
+join miter
+opacity 0.6
+path
+    move 10 2.5
+    line 20 2.5
+end
+path
+    move 21.5 4
+    line 21.5 14
+end

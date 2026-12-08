@@ -1,0 +1,279 @@
+gvec 1
+canvas 48 48
+
+radial g0 24 42.5 8.4853
+    stop 0 #3D3D3D
+    stop 0.5 #6868687F
+    stop 1 #68686800
+end
+linear g1 -35.9706 25 -11.3912 25
+    stop 0 #002E9900
+    stop 0.080172 #002E99
+    stop 0.487018 #002E9900
+    stop 0.826056 #002E99
+    stop 1 #002E9900
+end
+linear g2 11.4019 31.5 36.5 31.5
+    stop 0 #64BAFF
+    stop 1 #3689E6
+end
+linear g3 29.5556 5.2231 11.963 5.2231
+    stop 0 #9D9D9D
+    stop 1 #FFFFFF
+end
+linear g4 25 5 20 5
+    stop 0 #B4B4B4
+    stop 1 #FFFFFF
+end
+linear g5 30 7 30 43
+    stop 0 #FFFFFF
+    stop 0.027778 #FFFFFF3C
+    stop 0.972222 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g6 14 6 20 44
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF00
+end
+linear g7 31 6 34 44
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF00
+end
+radial g8 16.5 7.5 2.2913
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF00
+end
+
+fill @g0
+path
+    move 40 42.5
+    arc 16 4.5 0 0 1 8 42.5
+    arc 16 4.5 0 1 1 40 42.5
+    close
+end
+push
+scale -1 1
+fill @g1
+opacity 0.1
+path
+    move -24 5.5
+    line -24 5.5
+    arc 12.5 1.5 0 0 1 -11.5 7
+    line -11.5 43
+    arc 12.5 1.5 0 0 1 -24 44.5
+    line -24 44.5
+    arc 12.5 1.5 0 0 1 -36.5 43
+    line -36.5 7
+    arc 12.5 1.5 0 0 1 -24 5.5
+    close
+end
+pop
+fill @g2
+path
+    move 24 18.5
+    line 24 18.5
+    arc 12.5 1.5 0 0 1 36.5 20
+    line 36.5 43
+    arc 12.5 1.5 0 0 1 24 44.5
+    line 24 44.5
+    arc 12.5 1.5 0 0 1 11.5 43
+    line 11.5 20
+    arc 12.5 1.5 0 0 1 24 18.5
+    close
+end
+fill @g3
+path
+    move 24 5.5
+    cubic 17.075 5.5 11.5 6.169 11.5 7
+    line 11.5 9
+    cubic 11.5 8.169 17.075 7.5 24 7.5
+    cubic 30.925 7.5 36.5 8.169 36.5 9
+    line 36.5 7
+    cubic 36.5 6.169 30.925 5.5 24 5.5
+    close
+end
+fill none
+stroke #000000
+miter 7
+opacity 0.3
+path
+    move 11.5 9
+    cubic 11.5 8.169 17.075 7.5 24 7.5
+    cubic 30.925 7.5 36.5 8.169 36.5 9
+end
+fill @g4
+stroke none
+opacity 1
+path
+    move 27.5 5.5625
+    line 27.5 4.3438
+    cubic 27.5 3.8749 25.939 3.5 24 3.5
+    cubic 22.061 3.5 20.5 3.8749 20.5 4.3438
+    line 20.5 5.5625
+end
+fill none
+stroke #000000
+opacity 0.3
+path
+    move 27.5 5.5625
+    line 27.5 4.3438
+    cubic 27.5 3.8749 25.939 3.5 24 3.5
+    cubic 22.061 3.5 20.5 3.8749 20.5 4.3438
+    line 20.5 5.5625
+end
+push
+matrix 0.92 0 0 1 1.92 0
+stroke @g5
+width 1.0426
+opacity 0.8
+path
+    move 24 6.5
+    cubic 20.2901 6.5 16.9473 6.6725 14.5625 6.9375
+    cubic 13.3701 7.07 12.4073 7.2182 11.8125 7.375
+    cubic 11.6489 7.4181 11.5993 7.4319 11.5 7.4688
+    line 11.5 42.5312
+    cubic 11.5993 42.5681 11.6489 42.5819 11.8125 42.625
+    cubic 12.4073 42.7818 13.3701 42.93 14.5625 43.0625
+    cubic 16.9473 43.3275 20.2901 43.5 24 43.5
+    cubic 27.7099 43.5 31.0527 43.3275 33.4375 43.0625
+    cubic 34.6299 42.93 35.5927 42.7818 36.1875 42.625
+    cubic 36.3511 42.5819 36.4007 42.5681 36.5 42.5312
+    line 36.5 7.4688
+    cubic 36.4007 7.4319 36.3511 7.4181 36.1875 7.375
+    cubic 35.5927 7.2182 34.6299 7.07 33.4375 6.9375
+    cubic 31.0527 6.6725 27.7099 6.5 24 6.5
+    close
+end
+pop
+fill @g6
+stroke none
+path
+    move 20 5.5938
+    cubic 16.7873 5.7149 15.4927 5.9542 14 6.3125
+    line 14 43.6875
+    cubic 15.4927 44.0458 16.7873 44.2851 20 44.4062
+    close
+end
+fill @g7
+opacity 0.1
+path
+    move 31 5.875
+    line 31 44.125
+    cubic 32.1367 44.0013 33.3043 43.8545 34 43.6875
+    line 34 6.3125
+    cubic 33.3043 6.1455 32.1367 5.9987 31 5.875
+    close
+end
+push
+matrix 0.908658 0 0 2.065656 1.5071 -8.7384
+fill @g8
+opacity 0.2
+path
+    move 20 7.5
+    arc 3.5 1.5 0 1 1 13 7.5
+    arc 3.5 1.5 0 1 1 20 7.5
+    close
+end
+pop
+fill none
+stroke #FFFFFF
+opacity 0.2
+path
+    move 35.969 20.564
+    cubic 34.4209 19.9467 29.6616 19.4996 24 19.4996
+    cubic 18.3573 19.4996 13.611 19.9437 12.0467 20.5578
+end
+stroke #000000
+opacity 0.3
+path
+    move 36.5 9
+    line 36.5 7
+    cubic 36.5 6.169 30.925 5.5 24 5.5
+    cubic 17.075 5.5 11.5 6.169 11.5 7
+    line 11.5 9
+end
+stroke #002E99
+miter 4
+path
+    move 11.5 9
+    line 11.5 20
+    line 11.5 9
+    close
+    move 36.5 9
+    line 36.5 20
+    line 36.5 9
+    close
+end
+fill #FFFFFF
+stroke none
+opacity 0.4
+path
+    move 24.5 14.9998
+    cubic 24.2016 14.9998 23.9332 15.1304 23.75 15.3377
+    line 15.1406 27.4902
+    cubic 15.0518 27.6396 15 27.8136 15 28
+    cubic 15 28.5523 15.4477 29 16 29
+    line 24 29
+    line 22.584 35.5998
+    cubic 22.5304 35.7223 22.5 35.8579 22.5 36.0002
+    cubic 22.5 36.5525 22.9477 37.0002 23.5 37.0002
+    cubic 23.7984 37.0002 24.0668 36.8696 24.25 36.6623
+    line 32.8594 24.5098
+    cubic 32.9482 24.3604 33 24.1864 33 24
+    cubic 33 23.4477 32.5523 23 32 23
+    line 24 23
+    line 25.416 16.4002
+    cubic 25.4696 16.2777 25.5 16.1421 25.5 15.9998
+    cubic 25.5 15.4475 25.0523 14.9998 24.5 14.9998
+    close
+end
+fill #0D52BF
+opacity 0.95
+path
+    move 24 18.5
+    cubic 22.871 18.5 21.7987 18.5233 20.7598 18.5566
+    line 15.1406 26.4902
+    cubic 15.0518 26.6396 15 26.8136 15 27
+    cubic 15 27.5523 15.4477 28 16 28
+    line 24 28
+    line 22.584 34.5996
+    cubic 22.5304 34.7221 22.5 34.8577 22.5 35
+    cubic 22.5 35.5523 22.9477 36 23.5 36
+    cubic 23.7984 36 24.0668 35.8694 24.25 35.6621
+    line 32.8594 23.5098
+    cubic 32.9482 23.3604 33 23.1864 33 23
+    cubic 33 22.4477 32.5523 22 32 22
+    line 24 22
+    line 24.748 18.5098
+    cubic 24.4956 18.508 24.2564 18.5 24 18.5
+    close
+end
+fill #7F7F7F
+opacity 1
+path
+    move 24.5 14
+    cubic 24.2016 14 23.9332 14.1306 23.75 14.3379
+    line 20.7617 18.5566
+    cubic 21.8 18.5233 22.8717 18.5 24 18.5
+    cubic 24.2564 18.5 24.4956 18.508 24.748 18.5098
+    line 25.416 15.4004
+    cubic 25.4696 15.2779 25.5 15.1423 25.5 15
+    cubic 25.5 14.4477 25.0523 14 24.5 14
+    close
+end
+fill none
+stroke #0D52BF
+miter 7
+opacity 0.5
+path
+    move 24 18.5
+    line 24 18.5
+    arc 12.5 1.5 0 0 1 36.5 20
+    line 36.5 43
+    arc 12.5 1.5 0 0 1 24 44.5
+    line 24 44.5
+    arc 12.5 1.5 0 0 1 11.5 43
+    line 11.5 20
+    arc 12.5 1.5 0 0 1 24 18.5
+    close
+end

@@ -1,0 +1,27 @@
+gvec 1
+canvas 48 48
+
+linear g0 8.0833 -24 39.9558 -24
+    stop 0 #ED585A
+    stop 1 #D7353C
+end
+linear g1 26.6425 5.0669 26.6425 42.9393
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+push
+rotate 90
+fill @g0
+stroke #7A000080
+cap round
+join round
+roundrect 3.5 -44.5 41 41 2
+pop
+fill none
+stroke @g1
+join round
+opacity 0.5
+roundrect 4.5 4.5 39 39 1

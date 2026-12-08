@@ -1,0 +1,190 @@
+gvec 1
+canvas 16 16
+
+linear g0 0.1778 16.5405 -0.1406 16.5405
+    stop 0 #FCAF3E
+    stop 1 #FCAF3E00
+end
+linear g1 0.1505 16.353 -0.1873 16.353
+    stop 0 #CE5C00
+    stop 1 #CE5C0000
+end
+linear g2 -15.1705 -18.4467 -15.8145 -18.4467
+    stop 0 #FCAF3E
+    stop 1 #FCAF3E00
+end
+linear g3 -15.3767 -18.6342 -16.0488 -18.6342
+    stop 0 #CE5C00
+    stop 1 #CE5C0000
+end
+linear g4 -15.1705 -27.4467 -15.8145 -27.4467
+    stop 0 #FCAF3E
+    stop 1 #FCAF3E00
+end
+linear g5 -15.3767 -27.6342 -16.0488 -27.6342
+    stop 0 #CE5C00
+    stop 1 #CE5C0000
+end
+linear g6 0.1778 25.5405 -0.1406 25.5405
+    stop 0 #FCAF3E
+    stop 1 #FCAF3E00
+end
+linear g7 0.1505 25.353 -0.1873 25.353
+    stop 0 #CE5C00
+    stop 1 #CE5C0000
+end
+
+push
+matrix 0 -1 1 0 0.0139 -13.9936
+push
+rotate 90
+fill #FCAF3E
+stroke #CE5C00
+join round
+miter 1
+rect 3.4861 25.4936 3.0001 2
+pop
+push
+rotate 90
+fill #FCAF3E
+stroke #CE5C00
+join round
+miter 1
+rect 8.4861 25.4936 3.0001 2
+pop
+push
+rotate 90
+fill @g0
+stroke @g1
+join round
+miter 1
+rect -1.5139 16.4936 3.0001 2
+pop
+fill none
+stroke #555753
+width 3
+cap square
+path
+    move -28.4936 5.499
+    line -26.4936 5.499
+    cubic -20.5498 5.499 -23.433 10.499 -17.4936 10.499
+    line -15.4936 10.499
+end
+push
+rotate 90
+fill #FCAF3E
+stroke #CE5C00
+width 1
+cap butt
+join round
+miter 1
+rect 3.4861 16.4936 3.0001 2
+pop
+push
+rotate 90
+fill #FCAF3E
+stroke #CE5C00
+width 1
+cap butt
+join round
+miter 1
+rect 8.4861 16.4936 3.0001 2
+pop
+push
+rotate -90
+fill @g2
+stroke @g3
+width 1
+cap butt
+join round
+miter 1
+rect -16.4862 -18.4936 3.0001 2
+pop
+push
+rotate -90
+fill @g4
+stroke @g5
+width 1
+cap butt
+join round
+miter 1
+rect -16.4862 -27.4936 3.0001 2
+pop
+stroke #D3D7CF
+width 1
+path
+    move -29.4936 5.499
+    line -26.4936 5.499
+    cubic -20.5498 5.499 -23.433 10.499 -17.4936 10.499
+    line -14.4936 10.499
+end
+push
+translate -30 -1
+fill #BABDB6
+stroke #888A85
+cap round
+join round
+path
+    move 1.9386 4.499
+    line 5.0678 4.499
+    arc 0.4322 0.433 0 0 1 5.5 4.932
+    line 5.5 8.067
+    arc 0.4322 0.433 0 0 1 5.0678 8.5
+    line 1.9386 8.5
+    arc 0.4322 0.433 0 0 1 1.5064 8.067
+    line 1.5064 4.932
+    arc 0.4322 0.433 0 0 1 1.9386 4.499
+    close
+end
+fill none
+stroke #FFFFFF
+join miter
+path
+    move 2.5064 5.499
+    line 4.5 5.499
+    line 4.5 7.5
+    line 2.5064 7.5
+    line 2.5064 5.499
+    close
+end
+pop
+push
+translate -21 4
+fill #BABDB6
+stroke #888A85
+cap round
+join round
+path
+    move 1.9386 4.499
+    line 5.0678 4.499
+    arc 0.4322 0.433 0 0 1 5.5 4.932
+    line 5.5 8.067
+    arc 0.4322 0.433 0 0 1 5.0678 8.5
+    line 1.9386 8.5
+    arc 0.4322 0.433 0 0 1 1.5064 8.067
+    line 1.5064 4.932
+    arc 0.4322 0.433 0 0 1 1.9386 4.499
+    close
+end
+fill none
+stroke #FFFFFF
+join miter
+path
+    move 2.5064 5.499
+    line 4.5 5.499
+    line 4.5 7.5
+    line 2.5064 7.5
+    line 2.5064 5.499
+    close
+end
+pop
+push
+rotate 90
+fill @g6
+stroke @g7
+cap butt
+join round
+miter 1
+rect -1.5139 25.4936 3.0001 2
+pop
+pop

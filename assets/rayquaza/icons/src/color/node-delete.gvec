@@ -1,0 +1,99 @@
+gvec 1
+canvas 16 16
+
+linear g0 -19.0001 410.4549 3.0001 410.4549
+    stop 0 #55575300
+    stop 0.2 #555753
+    stop 0.8 #555753
+    stop 1 #55575300
+end
+linear g1 -19.0003 410.594 2.4655 410.594
+    stop 0 #BABDB600
+    stop 0.2 #BABDB6
+    stop 0.844444 #BABDB6
+    stop 1 #BABDB600
+end
+linear g2 -9.7662 424.1354 -6.3621 427.5396
+    stop 0 #D3D7CF
+    stop 1 #FAFBFA
+end
+linear g3 -9.0982 423.6529 -9.0982 429.0097
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF00
+end
+
+push
+translate 17 -397.0001
+fill @g0
+path
+    move -19 409
+    line 3 409
+    line 3 412
+    line -19 412
+    line -19 409
+    close
+end
+fill @g1
+path
+    move -19 410.0052
+    line 3 410.0052
+    line 3 411.0105
+    line -19 411.0105
+    line -19 410.0052
+    close
+end
+pop
+push
+matrix 0.857147 0 0 0.857147 18.2858 -351.7159
+fill @g2
+stroke #888A85
+width 1.1667
+cap round
+join round
+path
+    move -11.4167 422.5832
+    line -5.5833 422.5832
+    line -5.5833 428.4165
+    line -11.4167 428.4165
+    line -11.4167 422.5832
+    close
+end
+fill none
+stroke @g3
+join miter
+path
+    move -10.25 423.7501
+    line -6.75 423.7501
+    line -6.75 427.25
+    line -10.25 427.25
+    line -10.25 423.7501
+    close
+end
+pop
+fill #EF2929
+stroke #A40000
+cap round
+join round
+miter 3
+path
+    move 0.5 3.5
+    line 0.5 6.5
+    line 9.5 6.5
+    line 9.5 3.5
+    line 0.5 3.5
+    close
+end
+push
+translate -6 -2
+fill none
+stroke #FFFFFF
+cap square
+join miter
+miter 4
+opacity 0.5
+path
+    move 14.5 6.5
+    line 7.5 6.5
+    line 7.5 7.5
+end
+pop

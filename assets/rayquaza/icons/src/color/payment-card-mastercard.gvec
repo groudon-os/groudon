@@ -1,0 +1,89 @@
+gvec 1
+canvas 48 48
+
+linear g0 19.0509 43 19.0509 46
+    stop 0 #00000000
+    stop 0.5 #000000
+    stop 1 #00000000
+end
+radial g1 3.5117 44.4824 2.214
+    stop 0 #000000
+    stop 1 #00000000
+end
+radial g2 44.4883 44.4824 2.214
+    stop 0 #000000
+    stop 1 #00000000
+end
+linear g3 22.7205 -34.2911 22.7205 64.6861
+    stop 0 #333333
+    stop 1 #1A1A1A
+end
+linear g4 42.9321 10.0449 42.9321 42.8971
+    stop 0 #FFFFFF
+    stop 0.041683 #FFFFFF3C
+    stop 0.963757 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g5 11.35 13.8333 22.85 31.3333
+    stop 0 #FFFFFF
+    stop 1 #FFFFFF00
+end
+
+fill @g0
+opacity 0.3
+rect 3.6 43 40.8 3
+fill @g1
+path
+    move 3.6 43.0001
+    cubic 3.6 43.0001 3.6 46 3.6 46
+    cubic 2.1109 46.0056 0 45.3279 0 44.4999
+    cubic 0 43.6719 1.6618 43.0001 3.6 43.0001
+    close
+end
+fill @g2
+path
+    move 44.4 43.0001
+    cubic 44.4 43.0001 44.4 46 44.4 46
+    cubic 45.8891 46.0056 48 45.3279 48 44.4999
+    cubic 48 43.6719 46.3382 43.0001 44.4 43.0001
+    close
+end
+fill @g3
+opacity 1
+roundrect 1.5 8.5 45 36 3
+fill none
+stroke #000000
+cap round
+join round
+opacity 0.5
+roundrect 1.5 8.5 45 36 3
+stroke @g4
+opacity 0.25
+roundrect 2.5 9.5 43 34 2
+fill #F79E1B
+stroke none
+opacity 1
+circle 29 26.5 8.5
+fill #EB001B
+circle 19 26.5 8.5
+fill #FF5F00
+path
+    move 24.002 19.6387
+    arc 8.5 8.5 0 0 0 20.5 26.5
+    arc 8.5 8.5 0 0 0 23.998 33.3613
+    arc 8.5 8.5 0 0 0 27.5 26.5
+    arc 8.5 8.5 0 0 0 24.002 19.6387
+    close
+end
+fill @g5
+opacity 0.15
+path
+    move 4.5 8.5
+    cubic 2.838 8.5 1.5 9.838 1.5 11.5
+    line 1.5 28.834
+    line 46.5 13.8535
+    line 46.5 11.5
+    cubic 46.5 9.838 45.162 8.5 43.5 8.5
+    line 4.5 8.5
+    close
+end

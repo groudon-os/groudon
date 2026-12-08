@@ -1,0 +1,136 @@
+gvec 1
+canvas 24 24
+
+linear g0 -17.5255 16.7713 -5.5509 16.7713
+    stop 0 #D4D4D4
+    stop 1 #FAFAFA
+end
+linear g1 -20.4494 6.9727 -2.4748 6.9727
+    stop 0 #D4D4D4
+    stop 1 #FAFAFA
+end
+linear g2 -4 7 -19 7
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g3 -7 17 -16 17
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 0.988886 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g4 12 11.9485 23 11.9485
+    stop 0 #FFA154
+    stop 0.909091 #FFA154EC
+    stop 1 #FFA15400
+end
+linear g5 12 11.8758 23 11.8758
+    stop 0 #CC3B02
+    stop 0.901479 #CC3B02
+    stop 1 #CC3B0200
+end
+
+push
+rotate -90
+fill @g0
+rect -17.5001 13.5001 12 7
+pop
+push
+rotate -90
+fill @g1
+winding evenodd
+rect -20.5 3.4964 17.9997 7.0036
+pop
+push
+rotate -90
+fill none
+stroke @g2
+width 1.0002
+cap round
+miter 2
+rect -19.5003 4.5002 15.9998 4.9999
+pop
+push
+rotate -90
+fill none
+stroke @g3
+miter 3
+rect -16.5001 14.5001 10 5
+pop
+push
+rotate -90
+fill none
+stroke #555761
+join round
+miter 3
+opacity 0.5
+rect -17.5001 13.5001 12 7
+pop
+push
+rotate -90
+fill none
+stroke #555761
+join round
+miter 3
+opacity 0.5
+rect -20.5 3.4964 17.9997 7.0036
+pop
+fill @g4
+path
+    move 23 10.5001
+    line 20.5 10.5001
+    line 20.5 12.5001
+    line 23 12.5001
+    close
+    move 18.5 10.5001
+    line 15.5 10.5001
+    line 15.5 12.5001
+    line 18.5 12.5001
+    close
+    move 13.5 10.5001
+    line 10.5 10.5001
+    line 10.5 12.5001
+    line 13.5 12.5001
+    close
+    move 8.5 10.5001
+    line 5.5 10.5001
+    line 5.5 12.5001
+    line 8.5 12.5001
+    close
+    move 3.5 10.5001
+    line 1 10.5001
+    line 1 12.5001
+    line 3.5 12.5001
+    close
+end
+fill none
+stroke @g5
+join round
+opacity 0.5
+path
+    move 23 10.5001
+    line 20.5 10.5001
+    line 20.5 12.5001
+    line 23 12.5001
+    move 18.5 10.5001
+    line 15.5 10.5001
+    line 15.5 12.5001
+    line 18.5 12.5001
+    close
+    move 13.5 10.5001
+    line 10.5 10.5001
+    line 10.5 12.5001
+    line 13.5 12.5001
+    close
+    move 8.5 10.5001
+    line 5.5 10.5001
+    line 5.5 12.5001
+    line 8.5 12.5001
+    close
+    move 1 12.5001
+    line 3.5 12.5001
+    line 3.5 10.5001
+    line 1 10.5001
+end

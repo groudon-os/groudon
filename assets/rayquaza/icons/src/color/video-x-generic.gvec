@@ -1,0 +1,404 @@
+gvec 1
+canvas 64 64
+
+linear g0 25.3284 56 25.3284 61
+    stop 0 #00000000
+    stop 0.5 #000000
+    stop 1 #00000000
+end
+radial g1 4.4019 58.4706 3.0129
+    stop 0 #000000
+    stop 1 #00000000
+end
+radial g2 33.2573 -10.5828 173.2813
+    stop 0 #505050
+    stop 0.26238 #2B2B2B
+    stop 0.704952 #0A0A0A
+    stop 1 #000000
+end
+linear g3 57.096 12.4671 57.096 57.4956
+    stop 0 #FFFFFF
+    stop 0.034578 #FFFFFF3C
+    stop 0.963757 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+fill @g0
+opacity 0.3
+rect 4.5 56 55 5
+fill @g1
+path
+    move 4.5 56.0002
+    cubic 4.5 56.0002 4.5 60.9999 4.5 60.9999
+    cubic 2.8454 61.0099 0.5 59.8797 0.5 58.4997
+    cubic 0.5 57.1197 2.3464 56.0002 4.5 56.0002
+    close
+end
+fill @g2
+opacity 0.9
+roundrect 2.5 11.5 59 47 2
+fill none
+stroke @g3
+cap round
+join round
+opacity 0.3
+roundrect 3.5 12.5713 57 45 1
+stroke #000000
+opacity 0.7
+roundrect 2.5 11.5 59 47 2
+fill #000000
+width 2
+cap butt
+join miter
+opacity 0.15
+path
+    move 25.75 29
+    cubic 25.3345 29 25 29.3345 25 29.75
+    line 25 43.25
+    cubic 25 43.6655 25.3345 44 25.75 44
+    line 38.25 44
+    cubic 38.6655 44 39 43.6655 39 43.25
+    line 39 29.75
+    cubic 39 29.3345 38.6655 29 38.25 29
+    line 25.75 29
+    close
+    move 26 30
+    line 27 30
+    line 27 31
+    line 26 31
+    line 26 30
+    close
+    move 28.5 30
+    line 35.5 30
+    cubic 35.777 30 36 30.223 36 30.5
+    line 36 35.5
+    cubic 36 35.777 35.777 36 35.5 36
+    line 28.5 36
+    cubic 28.223 36 28 35.777 28 35.5
+    line 28 30.5
+    cubic 28 30.223 28.223 30 28.5 30
+    close
+    move 37 30
+    line 38 30
+    line 38 31
+    line 37 31
+    line 37 30
+    close
+    move 26 32
+    line 27 32
+    line 27 33
+    line 26 33
+    line 26 32
+    close
+    move 37 32
+    line 38 32
+    line 38 33
+    line 37 33
+    line 37 32
+    close
+    move 26 34
+    line 27 34
+    line 27 35
+    line 26 35
+    line 26 34
+    close
+    move 37 34
+    line 38 34
+    line 38 35
+    line 37 35
+    line 37 34
+    close
+    move 26 36
+    line 27 36
+    line 27 37
+    line 26 37
+    line 26 36
+    close
+    move 37 36
+    line 38 36
+    line 38 37
+    line 37 37
+    line 37 36
+    close
+    move 28.5 37
+    line 35.5 37
+    cubic 35.777 37 36 37.223 36 37.5
+    line 36 42.5
+    cubic 36 42.777 35.777 43 35.5 43
+    line 28.5 43
+    cubic 28.223 43 28 42.777 28 42.5
+    line 28 37.5
+    cubic 28 37.223 28.223 37 28.5 37
+    close
+    move 26 38
+    line 27 38
+    line 27 39
+    line 26 39
+    line 26 38
+    close
+    move 37 38
+    line 38 38
+    line 38 39
+    line 37 39
+    line 37 38
+    close
+    move 26 40
+    line 27 40
+    line 27 41
+    line 26 41
+    line 26 40
+    close
+    move 37 40
+    line 38 40
+    line 38 41
+    line 37 41
+    line 37 40
+    close
+    move 26 42
+    line 27 42
+    line 27 43
+    line 26 43
+    line 26 42
+    close
+    move 37 42
+    line 38 42
+    line 38 43
+    line 37 43
+    line 37 42
+    close
+end
+stroke none
+path
+    move 25.75 29
+    cubic 25.3345 29 25 29.3345 25 29.75
+    line 25 43.25
+    cubic 25 43.6655 25.3345 44 25.75 44
+    line 38.25 44
+    cubic 38.6655 44 39 43.6655 39 43.25
+    line 39 29.75
+    cubic 39 29.3345 38.6655 29 38.25 29
+    line 25.75 29
+    close
+    move 26 30
+    line 27 30
+    line 27 31
+    line 26 31
+    line 26 30
+    close
+    move 28.5 30
+    line 35.5 30
+    cubic 35.777 30 36 30.223 36 30.5
+    line 36 35.5
+    cubic 36 35.777 35.777 36 35.5 36
+    line 28.5 36
+    cubic 28.223 36 28 35.777 28 35.5
+    line 28 30.5
+    cubic 28 30.223 28.223 30 28.5 30
+    close
+    move 37 30
+    line 38 30
+    line 38 31
+    line 37 31
+    line 37 30
+    close
+    move 26 32
+    line 27 32
+    line 27 33
+    line 26 33
+    line 26 32
+    close
+    move 37 32
+    line 38 32
+    line 38 33
+    line 37 33
+    line 37 32
+    close
+    move 26 34
+    line 27 34
+    line 27 35
+    line 26 35
+    line 26 34
+    close
+    move 37 34
+    line 38 34
+    line 38 35
+    line 37 35
+    line 37 34
+    close
+    move 26 36
+    line 27 36
+    line 27 37
+    line 26 37
+    line 26 36
+    close
+    move 37 36
+    line 38 36
+    line 38 37
+    line 37 37
+    line 37 36
+    close
+    move 28.5 37
+    line 35.5 37
+    cubic 35.777 37 36 37.223 36 37.5
+    line 36 42.5
+    cubic 36 42.777 35.777 43 35.5 43
+    line 28.5 43
+    cubic 28.223 43 28 42.777 28 42.5
+    line 28 37.5
+    cubic 28 37.223 28.223 37 28.5 37
+    close
+    move 26 38
+    line 27 38
+    line 27 39
+    line 26 39
+    line 26 38
+    close
+    move 37 38
+    line 38 38
+    line 38 39
+    line 37 39
+    line 37 38
+    close
+    move 26 40
+    line 27 40
+    line 27 41
+    line 26 41
+    line 26 40
+    close
+    move 37 40
+    line 38 40
+    line 38 41
+    line 37 41
+    line 37 40
+    close
+    move 26 42
+    line 27 42
+    line 27 43
+    line 26 43
+    line 26 42
+    close
+    move 37 42
+    line 38 42
+    line 38 43
+    line 37 43
+    line 37 42
+    close
+end
+fill #FFFFFF
+opacity 1
+path
+    move 25.75 28
+    cubic 25.3345 28 25 28.3345 25 28.75
+    line 25 42.25
+    cubic 25 42.6655 25.3345 43 25.75 43
+    line 38.25 43
+    cubic 38.6655 43 39 42.6655 39 42.25
+    line 39 28.75
+    cubic 39 28.3345 38.6655 28 38.25 28
+    line 25.75 28
+    close
+    move 26 29
+    line 27 29
+    line 27 30
+    line 26 30
+    line 26 29
+    close
+    move 28.5 29
+    line 35.5 29
+    cubic 35.777 29 36 29.223 36 29.5
+    line 36 34.5
+    cubic 36 34.777 35.777 35 35.5 35
+    line 28.5 35
+    cubic 28.223 35 28 34.777 28 34.5
+    line 28 29.5
+    cubic 28 29.223 28.223 29 28.5 29
+    close
+    move 37 29
+    line 38 29
+    line 38 30
+    line 37 30
+    line 37 29
+    close
+    move 26 31
+    line 27 31
+    line 27 32
+    line 26 32
+    line 26 31
+    close
+    move 37 31
+    line 38 31
+    line 38 32
+    line 37 32
+    line 37 31
+    close
+    move 26 33
+    line 27 33
+    line 27 34
+    line 26 34
+    line 26 33
+    close
+    move 37 33
+    line 38 33
+    line 38 34
+    line 37 34
+    line 37 33
+    close
+    move 26 35
+    line 27 35
+    line 27 36
+    line 26 36
+    line 26 35
+    close
+    move 37 35
+    line 38 35
+    line 38 36
+    line 37 36
+    line 37 35
+    close
+    move 28.5 36
+    line 35.5 36
+    cubic 35.777 36 36 36.223 36 36.5
+    line 36 41.5
+    cubic 36 41.777 35.777 42 35.5 42
+    line 28.5 42
+    cubic 28.223 42 28 41.777 28 41.5
+    line 28 36.5
+    cubic 28 36.223 28.223 36 28.5 36
+    close
+    move 26 37
+    line 27 37
+    line 27 38
+    line 26 38
+    line 26 37
+    close
+    move 37 37
+    line 38 37
+    line 38 38
+    line 37 38
+    line 37 37
+    close
+    move 26 39
+    line 27 39
+    line 27 40
+    line 26 40
+    line 26 39
+    close
+    move 37 39
+    line 38 39
+    line 38 40
+    line 37 40
+    line 37 39
+    close
+    move 26 41
+    line 27 41
+    line 27 42
+    line 26 42
+    line 26 41
+    close
+    move 37 41
+    line 38 41
+    line 38 42
+    line 37 42
+    line 37 41
+    close
+end

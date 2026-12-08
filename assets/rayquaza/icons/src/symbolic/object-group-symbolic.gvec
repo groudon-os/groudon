@@ -1,0 +1,143 @@
+gvec 1
+canvas 16 16
+
+fill current
+opacity 0.25
+rect 3 1 10 1
+rect 3 14 10 1
+push
+rotate 90
+rect 3 -15 10 1
+pop
+push
+rotate 90
+rect 3 -2 10 1
+pop
+opacity 1
+path
+    move 0.5 0
+    cubic 0.223 0 0 0.223 0 0.5
+    line 0 2.5
+    cubic 0 2.777 0.223 3 0.5 3
+    line 2.5 3
+    cubic 2.777 3 3 2.777 3 2.5
+    line 3 0.5
+    cubic 3 0.223 2.777 0 2.5 0
+    line 0.5 0
+    close
+    move 1.25 1
+    line 1.75 1
+    cubic 1.8885 1 2 1.1115 2 1.25
+    line 2 1.75
+    cubic 2 1.8885 1.8885 2 1.75 2
+    line 1.25 2
+    cubic 1.1115 2 1 1.8885 1 1.75
+    line 1 1.25
+    cubic 1 1.1115 1.1115 1 1.25 1
+    close
+end
+path
+    move 13.5 0
+    cubic 13.223 0 13 0.223 13 0.5
+    line 13 2.5
+    cubic 13 2.777 13.223 3 13.5 3
+    line 15.5 3
+    cubic 15.777 3 16 2.777 16 2.5
+    line 16 0.5
+    cubic 16 0.223 15.777 0 15.5 0
+    close
+    move 14.25 1
+    line 14.75 1
+    cubic 14.8885 1 15 1.1115 15 1.25
+    line 15 1.75
+    cubic 15 1.8885 14.8885 2 14.75 2
+    line 14.25 2
+    cubic 14.1115 2 14 1.8885 14 1.75
+    line 14 1.25
+    cubic 14 1.1115 14.1115 1 14.25 1
+    close
+end
+path
+    move 0.5 13
+    cubic 0.223 13 0 13.223 0 13.5
+    line 0 15.5
+    cubic 0 15.777 0.223 16 0.5 16
+    line 2.5 16
+    cubic 2.777 16 3 15.777 3 15.5
+    line 3 13.5
+    cubic 3 13.223 2.777 13 2.5 13
+    close
+    move 1.25 14
+    line 1.75 14
+    cubic 1.8885 14 2 14.1115 2 14.25
+    line 2 14.75
+    cubic 2 14.8885 1.8885 15 1.75 15
+    line 1.25 15
+    cubic 1.1115 15 1 14.8885 1 14.75
+    line 1 14.25
+    cubic 1 14.1115 1.1115 14 1.25 14
+    close
+end
+path
+    move 13.5 13
+    cubic 13.223 13 13 13.223 13 13.5
+    line 13 15.5
+    cubic 13 15.777 13.223 16 13.5 16
+    line 15.5 16
+    cubic 15.777 16 16 15.777 16 15.5
+    line 16 13.5
+    cubic 16 13.223 15.777 13 15.5 13
+    close
+    move 14.25 14
+    line 14.75 14
+    cubic 14.8885 14 15 14.1115 15 14.25
+    line 15 14.75
+    cubic 15 14.8885 14.8885 15 14.75 15
+    line 14.25 15
+    cubic 14.1115 15 14 14.8885 14 14.75
+    line 14 14.25
+    cubic 14 14.1115 14.1115 14 14.25 14
+    close
+end
+path
+    move 10.1172 2.0019
+    arc 4 4 0 0 0 6 6
+    arc 4 4 0 0 0 6.0137 6.2871
+    arc 4 4 0 0 1 6 6
+    line 3.5 6
+    cubic 3.223 6 3 6.223 3 6.5
+    line 3 12.5
+    cubic 3 12.777 3.223 13 3.5 13
+    line 9.5 13
+    cubic 9.777 13 10 12.777 10 12.5
+    line 10 9.9961
+    arc 4 4 0 0 0 14 6
+    arc 4 4 0 0 0 10.1172 2.0019
+    close
+    move 10.0859 3.0019
+    arc 3 2.9994 0 0 1 13 6
+    arc 3 2.9994 0 0 1 7 6
+    arc 3 2.9994 0 0 1 10.0859 3.0019
+    close
+    move 6.041 6.5449
+    arc 4 4 0 0 0 6.0586 6.6602
+    arc 4 4 0 0 1 6.041 6.5449
+    close
+    move 4.25 7
+    line 6.1309 7
+    arc 4 4 0 0 0 9 9.8691
+    line 9 11.75
+    cubic 9 11.8885 8.8885 12 8.75 12
+    line 4.25 12
+    cubic 4.1115 12 4 11.8885 4 11.75
+    line 4 7.25
+    cubic 4 7.1115 4.1115 7 4.25 7
+    close
+end
+opacity 0.25
+path
+    move 13 6
+    arc 3 2.9994 0 1 1 7 6
+    arc 3 2.9994 0 1 1 13 6
+    close
+end

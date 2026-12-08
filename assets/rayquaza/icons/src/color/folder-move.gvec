@@ -1,0 +1,129 @@
+gvec 1
+canvas 24 24
+
+linear g0 8.092 -11.443 8.092 1.906
+    stop 0 #F4F4F4
+    stop 1 #DBDBDB
+end
+linear g1 10.474 -9.3541 10.474 -0.3338
+    stop 0 #FFFFFF
+    stop 0.057493 #FFFFFF3C
+    stop 0.950563 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g2 4.3109 -10.3333 4.3109 -0.428
+    stop 0 #FFFFFF
+    stop 0.057493 #FFFFFF3C
+    stop 0.950563 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g3 4.7988 1.9119 4.7988 -12.2214
+    stop 0 #00000052
+    stop 1 #0000003D
+end
+linear g4 11.98 -8.8565 11.98 2.1435
+    stop 0 #EFDFC4
+    stop 1 #E7C591
+end
+linear g5 7.7931 -7.3606 7.7931 0.6449
+    stop 0 #FFFFFF
+    stop 0.095056 #FFFFFF3C
+    stop 0.906522 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+push
+translate 6.2072 19.3565
+fill @g0
+path
+    move 2.2931 -11.3565
+    cubic 2.2406 -11.3565 2.1898 -11.3537 2.1388 -11.3487
+    cubic 2.0377 -11.3385 1.9399 -11.3192 1.8459 -11.2901
+    cubic 1.3756 -11.1444 1.0052 -10.774 0.8595 -10.3038
+    cubic 0.8304 -10.2097 0.8111 -10.1119 0.8009 -10.0108
+    cubic 0.7958 -9.9602 0.7931 -9.9084 0.7931 -9.8565
+    line 0.7931 -7.3565
+    line 0.7931 -1.3565
+    line 14.7931 -1.3565
+    line 14.7931 -7.3565
+    line 14.7931 -8.8565
+    cubic 14.7931 -9.6962 14.1328 -10.3565 13.2931 -10.3565
+    line 7.1798 -10.3565
+    cubic 6.7621 -10.3565 6.4196 -10.4793 6.1896 -10.6436
+    cubic 5.9596 -10.8079 5.8446 -10.9509 5.674 -11.0713
+    cubic 5.4204 -11.2503 5.1211 -11.3565 4.7931 -11.3565
+    close
+end
+fill none
+stroke @g1
+cap round
+join round
+path
+    move 14.2931 -8.3565
+    line 14.2931 -8.8565
+    cubic 14.2931 -9.4259 13.8625 -9.8565 13.2931 -9.8565
+    line 7.2931 -9.8565
+end
+stroke @g2
+path
+    move 7.2931 -9.8565
+    cubic 6.7988 -9.8565 6.1916 -10.0251 5.8943 -10.2373
+    cubic 5.597 -10.4496 5.5022 -10.5787 5.3826 -10.6631
+    cubic 5.2065 -10.7874 5.011 -10.8565 4.7931 -10.8565
+    line 2.2931 -10.8565
+    cubic 1.7233 -10.8565 1.2931 -10.4259 1.2931 -9.8565
+    line 1.2931 -8.3565
+end
+stroke @g3
+cap butt
+path
+    move 15.2931 -7.3565
+    line 15.2931 -8.8565
+    cubic 15.2931 -9.9644 14.4011 -10.8565 13.2931 -10.8565
+    line 7.1795 -10.8565
+    cubic 6.4953 -10.8565 6.4054 -11.167 5.9627 -11.4795
+    cubic 5.6321 -11.7129 5.2302 -11.8565 4.7928 -11.8565
+    line 2.2928 -11.8565
+    cubic 1.1848 -11.8565 0.2928 -10.9645 0.2928 -9.8565
+    line 0.2928 -7.3565
+end
+fill @g4
+stroke #9871247F
+roundrect 0.2931 -8.8565 15 11 1.5
+fill none
+stroke @g5
+cap round
+opacity 0.5
+roundrect 1.2931 -7.8565 13 9 0.5
+pop
+fill #7E8087
+winding evenodd
+roundrect 2 3 3 1 0.5
+push
+rotate 90
+roundrect 3 -3 3 1 0.5
+pop
+push
+rotate 90
+roundrect 8 -3 3 1 0.5
+pop
+push
+scale -1 -1
+roundrect -15 -4 3 1 0.5
+pop
+push
+scale -1 -1
+roundrect -10 -4 3 1 0.5
+pop
+push
+rotate -90
+roundrect -6 14 3 1 0.5
+pop
+push
+rotate 90
+roundrect 13 -3 3 1 0.5
+pop
+push
+scale -1 -1
+roundrect -5 -16 3 1 0.5
+pop

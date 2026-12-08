@@ -1,0 +1,57 @@
+gvec 1
+canvas 16 16
+
+fill current
+path
+    move 5 2
+    line 5 3
+    line 6 3
+    line 4 12
+    line 3 12
+    line 3 13
+    line 6 13
+    line 6 12
+    line 5.089 12
+    line 6 8
+    line 9 8
+    line 9 9
+    line 10 9
+    line 10 6
+    line 9 6
+    line 9 7
+    line 6.221 7
+    line 7.221 3
+    line 12.001 3
+    line 12.001 4
+    line 13.001 4
+    line 13.001 2
+    close
+end
+winding evenodd
+path
+    move 9 10
+    line 9 11
+    cubic 9 11.277 9.112 11.526 9.293 11.707
+    line 10.086 12.5
+    line 9.293 13.293
+    arc 0.996 0.996 0 0 0 9 14
+    line 9 15
+    line 10 15
+    arc 0.996 0.996 0 0 0 10.707 14.707
+    line 11.5 13.914
+    line 12.293 14.707
+    cubic 12.473 14.887 12.723 15 13 15
+    line 14 15
+    line 14 14
+    arc 0.996 0.996 0 0 0 13.707 13.293
+    line 12.914 12.5
+    line 13.707 11.707
+    cubic 13.888 11.527 14 11.277 14 11
+    line 14 10
+    line 13 10
+    arc 0.996 0.996 0 0 0 12.293 10.293
+    line 11.5 11.086
+    line 10.707 10.293
+    arc 0.996 0.996 0 0 0 10 10
+    close
+end

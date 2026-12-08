@@ -1,0 +1,119 @@
+gvec 1
+canvas 24 24
+
+linear g0 16 3.6182 16 15.4976
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g1 17 5.0002 17 14
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g2 7.7114 3.4721 7.7114 21.286
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g3 6.4303 4.9995 6.4303 20
+    stop 0 #FFFFFF
+    stop 0.000001 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g4 12.0001 3.5515 23.0001 3.5515
+    stop 0 #FFA154
+    stop 0.909091 #FFA154EC
+    stop 1 #FFA15400
+end
+linear g5 12.0001 3.6242 23.0001 3.6242
+    stop 0 #CC3B02
+    stop 0.901479 #CC3B02
+    stop 1 #CC3B0200
+end
+
+fill @g0
+path
+    move 13.5002 15.5
+    line 13.5002 3.5
+    line 20.5002 3.5
+    line 20.5002 15.5
+    close
+end
+fill none
+stroke @g1
+miter 3
+path
+    move 14.5002 14.5
+    line 14.5002 4.5
+    line 19.5002 4.5
+    line 19.5002 14.5
+    close
+end
+fill @g2
+stroke none
+winding evenodd
+path
+    move 3.4965 3.5001
+    line 3.4965 21.4999
+    line 10.5001 21.4999
+    line 10.5001 3.5001
+    close
+end
+fill none
+stroke @g3
+width 1.0002
+cap round
+miter 2
+path
+    move 4.5003 20.4996
+    line 4.5003 4.4998
+    line 9.5002 4.4998
+    line 9.5002 20.4996
+    close
+end
+stroke #555761
+width 1
+cap butt
+join round
+miter 3
+opacity 0.5
+path
+    move 13.5002 3.5
+    line 13.5002 15.5
+    line 20.5002 15.5
+    line 20.5002 3.5
+    close
+end
+width 1.0002
+miter 1
+path
+    move 3.4965 3.5001
+    line 3.4965 21.4999
+    line 10.5001 21.4999
+    line 10.5001 3.5001
+    close
+end
+fill @g4
+stroke none
+winding nonzero
+opacity 1
+path
+    move 23.0001 2.4999
+    line 23.0001 4.4999
+    line 1.0001 4.4999
+    line 1.0001 2.4999
+    close
+end
+fill none
+stroke @g5
+width 1
+join miter
+miter 4
+opacity 0.5
+path
+    move 23.0001 4.4999
+    line 1.0001 4.4999
+    move 1.0001 2.4999
+    line 23.0001 2.4999
+end

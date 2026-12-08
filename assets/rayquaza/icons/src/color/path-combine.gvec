@@ -1,0 +1,104 @@
+gvec 1
+canvas 24 24
+
+linear g0 7.0444 22 7.0444 24
+    stop 0 #00000000
+    stop 0.5 #000000
+    stop 1 #00000000
+end
+radial g1 2.4632 22.9883 1.1669
+    stop 0 #000000
+    stop 1 #00000000
+end
+radial g2 14.5368 22.9883 1.1669
+    stop 0 #000000
+    stop 1 #00000000
+end
+linear g3 10.416 1.5522 10.416 22.34
+    stop 0 #43D6B5
+    stop 1 #28BCA3
+end
+linear g4 8.5 10 8.5 21
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g5 15.7373 3 15.7373 15
+    stop 0 #FFFFFF
+    stop 0.5 #FFFFFF3C
+    stop 0.75 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+opacity 0.05
+path
+    move 23 10.0008
+    arc 8 7.9991 0 1 1 7 10.0008
+    arc 8 7.9991 0 1 1 23 10.0008
+    close
+end
+opacity 0.07
+path
+    move 22.5 10.0008
+    arc 7.5 7.4983 0 1 1 7.5 10.0008
+    arc 7.5 7.4983 0 1 1 22.5 10.0008
+    close
+end
+fill @g0
+opacity 0.15
+rect 2.5 22 12 2
+fill @g1
+path
+    move 2.5 22.0001
+    cubic 2.5 22.0001 2.5 24 2.5 24
+    cubic 1.8795 24.0038 1 23.5519 1 22.9999
+    cubic 1 22.4479 1.6924 22.0001 2.5 22.0001
+    close
+end
+fill @g2
+path
+    move 14.5 22.0001
+    cubic 14.5 22.0001 14.5 24 14.5 24
+    cubic 15.1205 24.0038 16 23.5519 16 22.9999
+    cubic 16 22.4479 15.3076 22.0001 14.5 22.0001
+    close
+end
+fill @g3
+opacity 1
+path
+    move 15.2168 1.5039
+    arc 7.5 7.4983 0 0 0 7.5254 8.5
+    line 3 8.5
+    cubic 2.169 8.5 1.5 9.169 1.5 10
+    line 1.5 21
+    cubic 1.5 21.831 2.169 22.5 3 22.5
+    line 14 22.5
+    cubic 14.831 22.5 15.5 21.831 15.5 21
+    line 15.5 16.4805
+    arc 7.5 7.4983 0 0 0 22.5 9
+    arc 7.5 7.4983 0 0 0 15.2168 1.5039
+    close
+end
+fill none
+stroke @g4
+cap round
+join round
+opacity 0.5
+roundrect 2.5 9.5 12 12 0.75
+stroke #007367
+roundrect 1.5 8.5 14 14 1.5
+stroke @g5
+path
+    move 21.5 8.998
+    arc 6.5 6.5 0 1 1 8.5 8.998
+    arc 6.5 6.5 0 1 1 21.5 8.998
+    close
+end
+stroke #007367
+path
+    move 22.5 9
+    arc 7.5 7.5 0 1 1 7.5 9
+    arc 7.5 7.5 0 1 1 22.5 9
+    close
+end

@@ -1,0 +1,220 @@
+gvec 1
+canvas 48 48
+
+radial g0 39.993 44 3.3573
+    stop 0 #181818
+    stop 1 #18181800
+end
+radial g1 -8.007 -44 3.3573
+    stop 0 #181818
+    stop 1 #18181800
+end
+linear g2 25.2093 46.2678 25.2093 41.7496
+    stop 0 #18181800
+    stop 0.5 #181818
+    stop 1 #18181800
+end
+linear g3 24.8107 7.7324 24.8107 49.949
+    stop 0 #F4F4F4
+    stop 1 #DBDBDB
+end
+linear g4 13.3172 9.0356 13.3172 45.6695
+    stop 0 #FFFFFF
+    stop 0.079453 #FFFFFF3C
+    stop 0.946944 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g5 36.0004 12.0106 36.0004 44.901
+    stop 0 #FFFFFF
+    stop 0.073117 #FFFFFF3C
+    stop 0.946944 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g6 -30.982 50.3073 -30.982 7.4681
+    stop 0 #00000051
+    stop 1 #0000003D
+end
+linear g7 26.091 15.5 26.091 44.5
+    stop 0 #EFDFC4
+    stop 1 #E7C591
+end
+linear g8 39.8108 17 39.8108 42.9969
+    stop 0 #FFFFFF
+    stop 0.09566 #FFFFFF3C
+    stop 0.904109 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+radial g9 36.884 27.0665 31.0195
+    stop 0 #CDF87E
+    stop 0.26238 #A2E34F
+    stop 0.66094 #68B723
+    stop 1 #1D7E0D
+end
+linear g10 38.2467 29 38.2467 45
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g11 38.0429 35 38.0429 39
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+push
+translate 0 0.25
+fill @g0
+opacity 0.25
+rect 40 41.75 5 4.5
+push
+scale -1 -1
+fill @g1
+rect -8 -46.25 5 4.5
+pop
+fill @g2
+rect 8 41.75 32 4.5
+pop
+fill @g3
+path
+    move 7.5046 8
+    cubic 5.5548 8 3.9998 9.5535 3.9998 11.5013
+    line 3.9998 17
+    line 43.9998 17
+    line 43.9998 14.4974
+    cubic 43.9998 12.5496 42.4448 10.9961 40.4951 10.9961
+    line 21.9999 10.9961
+    cubic 21.1437 10.9961 20.2832 10.5577 19.5105 10.0852
+    cubic 18.7377 9.6126 18.0724 9.0834 17.7435 8.8095
+    cubic 17.1372 8.3046 16.3602 8 15.502 8
+    close
+end
+fill #B6802E
+winding evenodd
+opacity 0.05
+roundrect 3 13 42 10 4.5
+fill none
+stroke @g4
+cap round
+join round
+opacity 1
+path
+    move 22 11.5039
+    cubic 20.9446 11.5039 20.0495 11.0085 19.2422 10.5137
+    cubic 18.4349 10.0189 17.7537 9.4765 17.4121 9.1914
+    cubic 16.8939 8.7588 16.2355 8.5 15.498 8.5
+    line 7.4961 8.5
+    cubic 5.8197 8.5 4.5 9.8196 4.5 11.498
+    line 4.5 16.5
+end
+stroke @g5
+path
+    move 43.5 16.5
+    line 43.5 14.5039
+    cubic 43.5 12.8254 42.1803 11.5039 40.504 11.5039
+    line 22 11.5039
+end
+fill #B6802E
+stroke none
+opacity 0.1
+path
+    move 8 14
+    line 40 14
+    arc 4 3.5 0 0 1 44 17.5
+    line 44 20.5
+    arc 4 3.5 0 0 1 40 24
+    line 8 24
+    arc 4 3.5 0 0 1 4 20.5
+    line 4 17.5
+    arc 4 3.5 0 0 1 8 14
+    close
+end
+fill none
+stroke @g6
+cap butt
+opacity 1
+path
+    move 44.5 17.5
+    line 44.5 14.5
+    cubic 44.5 12.284 42.716 10.5 40.5 10.5
+    line 22 10.5
+    cubic 20.6713 10.5 18.6928 8.9518 18.0589 8.4233
+    cubic 17.3669 7.8464 16.4758 7.5 15.5 7.5
+    line 7.5 7.5
+    cubic 5.284 7.5 3.5 9.284 3.5 11.5
+    line 3.5 17.5
+end
+fill @g7
+stroke #9871247F
+join miter
+winding nonzero
+roundrect 3.5 15.5 41 29 4
+fill none
+stroke @g8
+cap round
+join round
+opacity 0.5
+roundrect 4.5 16.5 39 27 3
+fill @g9
+stroke none
+opacity 1
+path
+    move 33.5 33.5
+    line 33.5 27.4726
+    line 40.5 27.4726
+    line 40.5 33.5
+    line 46.5073 33.5
+    line 46.5073 40.5
+    line 40.5 40.5
+    line 40.5 46.5073
+    line 33.5 46.5073
+    line 33.5 40.5
+    line 27.4927 40.5
+    line 27.4927 33.5
+    close
+end
+fill none
+stroke @g10
+cap butt
+join miter
+opacity 0.5
+path
+    move 34.5 35.4592
+    line 34.5 28.5
+    line 39.5 28.5
+    line 39.5 35.4499
+    move 39.5 38.5455
+    line 39.5 45.5
+    line 34.5 45.5
+    line 34.5 38.5455
+end
+stroke @g11
+path
+    move 40 34.5199
+    line 45.4998 34.5018
+    line 45.4998 39.4821
+    line 40 39.5002
+    move 34 39.5002
+    line 28.4998 39.4821
+    line 28.4998 34.5018
+    line 34 34.5199
+end
+stroke #0F5A00
+cap round
+join round
+path
+    move 33.5 33.5
+    line 33.5 27.4726
+    line 40.5 27.4726
+    line 40.5 33.5
+    line 46.5073 33.5
+    line 46.5073 40.5
+    line 40.5 40.5
+    line 40.5 46.5073
+    line 33.5 46.5073
+    line 33.5 40.5
+    line 27.4927 40.5
+    line 27.4927 33.5
+    close
+end

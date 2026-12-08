@@ -1,0 +1,137 @@
+gvec 1
+canvas 24 24
+
+radial g0 5.8213 14.7719 3.7072
+    stop 0 #000000
+    stop 1 #00000000
+end
+linear g1 6.7968 6.5008 6.7968 19.5047
+    stop 0 #90DBEC
+    stop 0.26238 #55C1EC
+    stop 0.704952 #3689E6
+    stop 1 #2B63A0
+end
+linear g2 4.4585 9.8094 4.4585 13
+    stop 0 #FFFFFF
+    stop 0.37316 #FFFFFF3C
+    stop 0.68658 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+fill #4D4D4D
+opacity 0.4
+path
+    move 14 3
+    line 14 4
+    line 16 4
+    line 16 3
+    line 14 3
+    close
+    move 4 5
+    line 4 6
+    line 12 6
+    line 12 5
+    line 4 5
+    close
+    move 14 5
+    line 14 6
+    line 23 6
+    line 23 5
+    line 14 5
+    close
+    move 4 16
+    line 4 17
+    line 12 17
+    line 12 16
+    line 4 16
+    close
+    move 14 16
+    line 14 17
+    line 23 17
+    line 23 16
+    line 14 16
+    close
+    move 4 18
+    line 4 19
+    line 12 19
+    line 12 18
+    line 4 18
+    close
+    move 14 18
+    line 14 19
+    line 17 19
+    line 17 18
+    line 14 18
+    close
+    move 14 20
+    line 14 21
+    line 16 21
+    line 16 20
+    line 14 20
+    close
+end
+opacity 1
+path
+    move 14 8
+    line 14 10
+    line 23 10
+    line 23 8
+    line 14 8
+    close
+    move 14 12
+    line 14 14
+    line 21 14
+    line 21 12
+    line 14 12
+    close
+end
+fill @g0
+winding evenodd
+opacity 0.2
+path
+    move 11.3176 14.7719
+    arc 5.4964 2.5005 0 1 0 0.3249 14.7719
+    arc 5.4964 2.5005 0 0 0 11.3176 14.7719
+    close
+end
+fill @g1
+winding nonzero
+opacity 1
+path
+    move 6.5 16.5
+    line 0.5 11.5
+    line 6.5 6.5
+    line 6.5 9.5
+    line 11.5 9.5
+    line 11.5 13.5
+    line 6.5 13.5
+    close
+end
+fill none
+stroke #004372
+join round
+miter 7
+opacity 0.5
+path
+    move 6.4998 16.5
+    line 0.5 11.5
+    line 6.4998 6.4999
+    line 6.4998 9.5
+    line 11.5 9.5
+    line 11.5005 13.5
+    line 6.5002 13.5
+    close
+end
+stroke @g2
+join miter
+opacity 0.401
+path
+    move 5.5 14.3442
+    line 2.0449 11.5
+    line 5.5 8.667
+    line 5.5 10.5
+    line 10.5 10.5
+    line 10.5 12.5
+    line 5.5 12.5
+    close
+end

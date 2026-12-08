@@ -1,0 +1,51 @@
+gvec 1
+canvas 16 16
+
+linear g0 1.8697 5.5504 1.8697 3.6092
+    stop 0 #555753
+    stop 1 #55575300
+end
+linear g1 1.888 4.8425 1.888 3.5108
+    stop 0 #BABDB6
+    stop 1 #EEEEEC00
+end
+
+fill none
+stroke @g0
+width 3
+cap square
+path
+    move 13.3754 3.422
+    cubic 14.1105 7.2536 11.5221 10.487 7.4947 10.487
+    cubic 3.4215 10.487 0.9248 7.3 1.6139 3.422
+end
+stroke @g1
+width 1
+path
+    move 13.3816 3.3181
+    cubic 14.093 7.3034 11.5303 10.5909 7.507 10.5909
+    cubic 3.4381 10.5909 0.8751 7.3511 1.6324 3.3181
+end
+fill #D3D7CF
+stroke #888A85
+cap round
+join round
+path
+    move 5.5 8.5
+    line 9.5 8.5
+    line 9.5 12.5
+    line 5.5 12.5
+    line 5.5 8.5
+    close
+end
+fill none
+stroke #FFFFFF
+join miter
+path
+    move 6.5 9.5
+    line 8.5 9.5
+    line 8.5 11.5001
+    line 6.5 11.5001
+    line 6.5 9.5
+    close
+end

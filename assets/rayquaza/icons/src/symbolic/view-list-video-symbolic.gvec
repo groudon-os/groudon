@@ -1,0 +1,13 @@
+gvec 1
+canvas 16 16
+
+fill current
+roundrect 1.031 4 9.969 9 1
+path
+    move 11 8.47
+    line 14.47 5
+    line 15 5
+    line 15 12
+    line 14.5 12
+    close
+end

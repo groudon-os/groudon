@@ -1,0 +1,10 @@
+gvec 1
+canvas 16 16
+
+fill current
+path
+    move 8 2
+    arc 6 6 0 1 1 8 14
+    arc 6 6 0 0 1 8 2
+    close
+end

@@ -1,0 +1,148 @@
+gvec 1
+canvas 24 24
+
+linear g0 14.4829 -17.6714 22.42 -17.6714
+    stop 0 #FFE16B
+    stop 1 #F9C440
+end
+linear g1 6.4081 1.5561 6.4081 14.5271
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g2 6.3052 3 6.3052 13.7758
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g3 17.3693 15 17.3693 21
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g4 14.5919 6.4615 14.5919 14.5269
+    stop 0 #FAFAFA
+    stop 1 #D4D4D4
+end
+linear g5 14.6882 8 14.6882 14
+    stop 0 #FFFFFF
+    stop 0 #FFFFFF3C
+    stop 1 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+linear g6 12.0001 14.4485 23.0001 14.4485
+    stop 0 #FFA154
+    stop 0.909091 #FFA154EC
+    stop 1 #FFA15400
+end
+linear g7 12.0001 14.3758 23.0001 14.3758
+    stop 0 #CC3B02
+    stop 0.901479 #CC3B02
+    stop 1 #CC3B0200
+end
+
+push
+rotate 90
+fill @g0
+rect 14.5 -20.5 8 6
+pop
+fill @g1
+path
+    move 3.5001 14.5
+    line 3.5001 1.5
+    line 9.5001 1.5
+    line 9.5001 14.5
+    close
+end
+fill none
+stroke @g2
+miter 3
+path
+    move 4.5001 13.5001
+    line 4.5001 2.5001
+    line 8.5001 2.5001
+    line 8.5001 13.5001
+    close
+end
+stroke #555761
+join round
+opacity 0.5
+path
+    move 3.5001 14.5
+    line 3.5001 1.5
+    line 9.5001 1.5
+    line 9.5001 14.5
+    close
+end
+stroke @g3
+join miter
+opacity 0.6
+path
+    move 15.5 21.5001
+    line 15.5 15.5001
+    line 19.5 15.5001
+    line 19.5 21.5001
+    close
+end
+stroke #AD5F00
+join round
+opacity 0.5
+path
+    move 14.5001 22.5
+    line 14.5001 14.5
+    line 20.5001 14.5
+    line 20.5001 22.5
+    close
+end
+fill @g4
+stroke none
+opacity 1
+path
+    move 11.5001 14.5
+    line 11.5001 6.5
+    line 17.5001 6.5
+    line 17.5001 14.5
+    close
+end
+fill none
+stroke @g5
+join miter
+path
+    move 12.5 13.5001
+    line 12.5 7.5001
+    line 16.5 7.5001
+    line 16.5 13.5001
+    close
+end
+stroke #555761
+join round
+opacity 0.5
+path
+    move 11.5001 14.5
+    line 11.5001 6.5
+    line 17.5001 6.5
+    line 17.5001 14.5
+    close
+end
+fill @g6
+stroke none
+opacity 1
+path
+    move 23.0001 15.5001
+    line 23.0001 13.5001
+    line 1.0001 13.5001
+    line 1.0001 15.5001
+    close
+end
+fill none
+stroke @g7
+join miter
+miter 4
+opacity 0.5
+path
+    move 23.0001 13.5001
+    line 1.0001 13.5001
+    move 1.0001 15.5001
+    line 23.0001 15.5001
+end

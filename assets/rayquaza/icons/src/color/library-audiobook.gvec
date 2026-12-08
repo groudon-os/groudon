@@ -1,0 +1,82 @@
+gvec 1
+canvas 16 16
+
+linear g0 1.5183 22.2143 4.2369 6.9038
+    stop 0 #9B876C
+    stop 0.924776 #9B876C
+    stop 0.935817 #C2C2C2
+    stop 1 #C2C2C2
+end
+linear g1 10.3 13.4744 10.3 15.5308
+    stop 0 #272727
+    stop 1 #454545
+end
+radial g2 8.5 0.4036 15.7772
+    stop 0 #DDCFBD
+    stop 1 #856F50
+end
+linear g3 8.6855 0.4437 8.6855 13.7138
+    stop 0 #A79071
+    stop 1 #6F5D45
+end
+radial g4 10.3 0.6942 17.5539
+    stop 0 #5F5F5F
+    stop 0.26238 #4F4F4F
+    stop 0.704952 #3B3B3B
+    stop 1 #2B2B2B
+end
+linear g5 10.3 13.6667 10.3 0.2997
+    stop 0 #272727
+    stop 1 #454545
+end
+linear g6 8 0.9816 8 12.8951
+    stop 0 #FFFFFF
+    stop 0.086916 #FFFFFF3C
+    stop 0.918605 #FFFFFF28
+    stop 1 #FFFFFF64
+end
+
+fill #E9E9E9
+stroke @g0
+width 1.0174
+join round
+miter 1
+path
+    move 13.4913 13.6956
+    cubic 13.3947 14.3507 13.4549 14.8666 13.4015 15.4913
+    line 3.5087 15.4913
+    line 3.5671 13.5087
+end
+stroke @g1
+width 1
+cap round
+miter 4
+path
+    move 4.5 13.5
+    line 2.9 13.5
+    cubic 2.6717 13.5 2.5 13.5212 2.5 13.5488
+    line 2.5 14.947
+    cubic 2.5 15.391 2.7236 15.5 3.0164 15.5
+    line 4.5 15.5
+end
+fill @g2
+stroke @g3
+width 1.019
+miter 1
+rect 3.5095 0.5095 9.981 12.981
+fill @g4
+stroke @g5
+width 1
+miter 4
+path
+    move 4.5 0.5
+    cubic 4.5 0.5 4.5 9.5395 4.5 13.5
+    line 2.9 13.5
+    cubic 2.6717 13.5 2.5 13.3624 2.5 13.1829
+    line 2.5 0.5
+    close
+end
+fill none
+stroke @g6
+opacity 0.5
+rect 3.5 1.5 9 11

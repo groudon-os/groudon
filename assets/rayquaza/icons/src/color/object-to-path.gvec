@@ -1,0 +1,133 @@
+gvec 1
+canvas 16 16
+
+push
+matrix 0.681657 0 0 0.692478 -254.1781 -290.0718
+fill none
+stroke #204A87
+width 4.3665
+cap square
+path
+    move 392.6875 430.5312
+    arc 8.125 8.0312 0 1 1 376.4375 430.5312
+    arc 8.125 8.0312 0 1 1 392.6875 430.5312
+    close
+end
+pop
+push
+matrix 0.681656 0 0 0.692388 -254.178 -290.0339
+fill none
+stroke #91B6DD
+width 1.7467
+cap square
+path
+    move 392.6875 430.5312
+    arc 8.125 8.0312 0 1 1 376.4375 430.5312
+    arc 8.125 8.0312 0 1 1 392.6875 430.5312
+    close
+end
+pop
+push
+translate -384 -424
+fill #BABDB6
+stroke #888A85
+cap round
+join round
+path
+    move 389.5 435.5
+    line 393.5 435.5
+    line 393.5 439.4999
+    line 389.5 439.4999
+    line 389.5 435.5
+    close
+end
+fill none
+stroke #FFFFFF
+join miter
+path
+    move 390.5 436.5
+    line 392.5 436.5
+    line 392.5 438.5001
+    line 390.5 438.5001
+    line 390.5 436.5
+    close
+end
+pop
+push
+translate -383 -435
+fill #BABDB6
+stroke #888A85
+cap round
+join round
+path
+    move 389.5 435.5
+    line 393.5 435.5
+    line 393.5 439.4999
+    line 389.5 439.4999
+    line 389.5 435.5
+    close
+end
+fill none
+stroke #FFFFFF
+join miter
+path
+    move 390.5 436.5
+    line 392.5 436.5
+    line 392.5 438.5001
+    line 390.5 438.5001
+    line 390.5 436.5
+    close
+end
+pop
+push
+matrix 0 1 -1 0 440 -384
+fill #BABDB6
+stroke #888A85
+cap round
+join round
+path
+    move 389.5 435.5
+    line 393.5 435.5
+    line 393.5 439.4999
+    line 389.5 439.4999
+    line 389.5 435.5
+    close
+end
+fill none
+stroke #FFFFFF
+join miter
+path
+    move 390.5 436.5
+    line 392.5 436.5
+    line 392.5 438.5001
+    line 390.5 438.5001
+    line 390.5 436.5
+    close
+end
+pop
+push
+translate -5 0
+fill #BABDB6
+stroke #888A85
+cap round
+join round
+path
+    move 20.4999 6.5
+    line 20.4999 10.5
+    line 16.5 10.5
+    line 16.5 6.5
+    line 20.4999 6.5
+    close
+end
+fill none
+stroke #FFFFFF
+join miter
+path
+    move 19.4999 7.5
+    line 19.4999 9.5
+    line 17.4998 9.5
+    line 17.4998 7.5
+    line 19.4999 7.5
+    close
+end
+pop
