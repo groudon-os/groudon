@@ -3105,19 +3105,19 @@ region text
         if bar_r > 18 then
             bar_r = 18
         end
-        local dock_r: i32 = _S(ctx, 11)
-        if dock_r < 6 then
-            dock_r = 6
+        local dock_r: i32 = _S(ctx, 14)
+        if dock_r < 8 then
+            dock_r = 8
         end
-        if dock_r > 16 then
-            dock_r = 16
+        if dock_r > 20 then
+            dock_r = 20
         end
         if ctx.theme == THEME_DARK then
             _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (140 << 24) | 0x121620, ctx.bar_va)
-            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (122 << 24) | 0x151B28, ctx.dock_va)
+            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (162 << 24) | 0x141923, ctx.dock_va)
         else
             _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (148 << 24) | 0xF2F6FA, ctx.bar_va)
-            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (74 << 24) | 0xEBF2FA, ctx.dock_va)
+            _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (84 << 24) | 0xEDF3FA, ctx.dock_va)
         end
         ctx.vec_chunk_cid = 0xFFFFFFFF
         ctx.has_wall = 1
@@ -7373,13 +7373,13 @@ region text
             if cy1 > ctx.surf.clip_y1 then
                 cy1 = ctx.surf.clip_y1
             end
-            local out_a: u32 = 38
-            local rim_a: u32 = 104
-            local hi_a: u32 = 22
+            local out_a: u32 = 40
+            local rim_a: u32 = 0
+            local hi_a: u32 = 0
             if ctx.theme == THEME_DARK then
-                out_a = 112
-                rim_a = 76
-                hi_a = 18
+                out_a = 136
+                rim_a = 38
+                hi_a = 0
             end
             local rad16: i32 = rad * 16
             local py: i32 = cy0
@@ -7482,25 +7482,25 @@ region text
             end
         else
             if ctx.theme == THEME_DARK then
-                local rim_d: u32 = blit.premul_rgb(0xFFFFFF, 0x38)
-                local glass_d: u32 = blit.premul_rgb(0x1A2130, 0xB8)
+                local rim_d: u32 = blit.premul_rgb(0xFFFFFF, 0x26)
+                local glass_d: u32 = blit.premul_rgb(0x141923, 0xB8)
                 blit.fill_round_rect_aa(&ctx.surf, dx - 1, dy - 1, _pack_wh(dw + 2, dh + 12), (rad + 1) as u32, rim_d)
                 blit.fill_round_rect_aa(&ctx.surf, dx, dy, _pack_wh(dw, dh + 10), rad as u32, glass_d)
             else
-                local rim_l: u32 = blit.premul_rgb(0xFFFFFF, 0x70)
-                local glass_l: u32 = blit.premul_rgb(0xEEF5FC, 0x78)
+                local rim_l: u32 = blit.premul_rgb(0x000000, 0x28)
+                local glass_l: u32 = blit.premul_rgb(0xEDF3FA, 0x78)
                 blit.fill_round_rect_aa(&ctx.surf, dx - 1, dy - 1, _pack_wh(dw + 2, dh + 12), (rad + 1) as u32, rim_l)
                 blit.fill_round_rect_aa(&ctx.surf, dx, dy, _pack_wh(dw, dh + 10), rad as u32, glass_l)
             end
         end
 
-        local dot_col: u32 = 0xE81C1F24
+        local dot_col: u32 = blit.premul_rgb(0x080A0E, 0xF2)
         if ctx.theme == THEME_DARK then
-            dot_col = 0xFFF5F7FC
+            dot_col = blit.premul_rgb(0xFFFFFF, 0x8C)
         end
         local dot_r: u32 = 2
         local base_iy: i32 = dy + _S(ctx, 4)
-        local dot_y: i32 = base_iy + ctx.dock_icon + _S(ctx, 5)
+        local dot_y: i32 = ctx.scr_h - _S(ctx, 4)
         if dot_y > ctx.scr_h - (dot_r as i32) - 2 then
             dot_y = ctx.scr_h - (dot_r as i32) - 2
         end
@@ -7574,14 +7574,12 @@ region text
             idx = idx + 1
         end
 
-        // Catalina Vertical Glass Separator between apps (0..4) and Gallery/Preferences/Trash (5..7)
+        // Catalina Vertical Glass Separator: crisp single 1pt translucent line (no 2px bevel!)
         local sep_x: i32 = ctx.dock_x + ctx.dock_pad + (5 * ctx.dock_icon) + (4 * ctx.dock_gap) + (ctx.dock_sep_w >> 1)
         if ctx.theme == THEME_DARK then
-            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x5AFFFFFF)
-            blit.blend_straight_rect(&ctx.surf, sep_x + 1, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x38000000)
+            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x4BFFFFFF)
         else
-            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x46000000)
-            blit.blend_straight_rect(&ctx.surf, sep_x + 1, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x48FFFFFF)
+            blit.blend_straight_rect(&ctx.surf, sep_x, dy + _S(ctx, 10), 1, dh - _S(ctx, 20), 0x68000000)
         end
 
         // Authentic Theme-Aware Catalina Dock Hover Tooltip Bubble with Downward Pointer Triangle!
