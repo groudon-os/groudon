@@ -16,6 +16,7 @@ STYLE_SERIF = 3
 STYLE_MONO = 4
 ICON_CACHE_SLOTS = 64
 WIN_F_HAS_TOOLBAR = 32768
+WIN_ID_ALERT = 32767
 UI_ST_HOVER = 256
 UI_ST_PRESSED = 512
 UI_ST_INACTIVE = 1024
@@ -39,6 +40,26 @@ CTRL_ICONS_PREV = 30
 CTRL_ICONS_NEXT = 31
 CTRL_EDITOR_SAVE = 40
 CTRL_EDITOR_RELOAD = 41
+CTRL_APP_EDITOR_SAVE = 40
+CTRL_APP_EDITOR_RELOAD = 41
+CTRL_APP_ALERT_CANCEL = 42
+CTRL_APP_ALERT_OK = 43
+CTRL_PREFS_TILE = 50
+CTRL_PREFS_QUICK_ABOUT = 51
+CTRL_PREFS_QUICK_ICONS = 52
+CTRL_PREFS_APPEAR = 53
+CTRL_PREFS_ACCENT = 54
+CTRL_PREFS_ICONPACK = 55
+CTRL_PREFS_SUBTAB = 56
+CTRL_PREFS_ROLE_PREV = 57
+CTRL_PREFS_ROLE_NEXT = 58
+CTRL_PREFS_WALL = 59
+CTRL_PREFS_DOCK_IND = 60
+CTRL_PREFS_DESK_ICONS = 61
+CTRL_PREFS_DISP_RADIO = 62
+CTRL_PREFS_SCALE_CARD = 63
+CTRL_PREFS_SCALE_STEP = 64
+CTRL_PREFS_NET_ROW = 65
 APP_TERMINAL = 0
 APP_FILES = 1
 APP_INFO = 2
@@ -377,8 +398,17 @@ struct DeskCtx, layout=c
     wp_thumb_dark_va: u64 // hydro: *u32
     wp_thumb_ok: u32
     dock_cache_y0: u32 // hydro: i32
+    press_ctrl_win: u32 // hydro: i32
+    press_ctrl_id: u32
+    press_ctrl_sub: u32
+    press_ctrl_inside: u32
+    press_ctrl_x: u32 // hydro: i32
+    press_ctrl_y: u32 // hydro: i32
+    press_ctrl_w: u32 // hydro: i32
+    press_ctrl_h: u32 // hydro: i32
+    prefs_net_sel: u32
 end
-assert DeskCtx.SIZE == 3344
+assert DeskCtx.SIZE == 3384
 assert DeskCtx.surf == 0
 assert DeskCtx.fb_va == 40
 assert DeskCtx.font_va == 48
@@ -628,6 +658,15 @@ assert DeskCtx.wp_thumb_light_va == 3320
 assert DeskCtx.wp_thumb_dark_va == 3328
 assert DeskCtx.wp_thumb_ok == 3336
 assert DeskCtx.dock_cache_y0 == 3340
+assert DeskCtx.press_ctrl_win == 3344
+assert DeskCtx.press_ctrl_id == 3348
+assert DeskCtx.press_ctrl_sub == 3352
+assert DeskCtx.press_ctrl_inside == 3356
+assert DeskCtx.press_ctrl_x == 3360
+assert DeskCtx.press_ctrl_y == 3364
+assert DeskCtx.press_ctrl_w == 3368
+assert DeskCtx.press_ctrl_h == 3372
+assert DeskCtx.prefs_net_sel == 3376
 
 // hydro: function DeskCtx.win_ptr(self: *DeskCtx, idx: u32): *DeskWin
 contract DeskCtx__win_ptr

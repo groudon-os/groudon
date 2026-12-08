@@ -1752,8 +1752,17 @@ region text
         local by_a: i32 = ay + ah - bh_a - dth.S(ctx, 16)
         local bx_ok: i32 = ax + aw - bw_ok - dth.S(ctx, 20)
         local bx_cn: i32 = bx_ok - bw_cn - dth.S(ctx, 12)
-        dw.push_button(ctx, smath.pack_xy(bx_cn, by_a), smath.pack_wh(bw_cn, bh_a), 0, "Cancel")
-        dw.push_button(ctx, smath.pack_xy(bx_ok, by_a), smath.pack_wh(bw_ok, bh_a), 1, "Shut Down")
+        local st_cn: u32 = 0
+        local st_ok: u32 = 1
+        if (ctx.press_ctrl_win == dt.WIN_ID_ALERT) and (ctx.press_ctrl_inside ~= 0) then
+            if ctx.press_ctrl_id == dt.CTRL_APP_ALERT_CANCEL then
+                st_cn = st_cn | dt.UI_ST_PRESSED
+            elseif ctx.press_ctrl_id == dt.CTRL_APP_ALERT_OK then
+                st_ok = st_ok | dt.UI_ST_PRESSED
+            end
+        end
+        dw.push_button(ctx, smath.pack_xy(bx_cn, by_a), smath.pack_wh(bw_cn, bh_a), st_cn, "Cancel")
+        dw.push_button(ctx, smath.pack_xy(bx_ok, by_a), smath.pack_wh(bw_ok, bh_a), st_ok, "Shut Down")
     end
 
     // ---- Authentic Catalina Right-Click Desktop Context Menu ----

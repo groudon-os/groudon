@@ -854,7 +854,35 @@ region text
         end
     end
 
+    function _ctrl_cancel(ctx: *DeskCtx)
+        if ctx.press_ctrl_win >= 0 then
+            da.add_damage(ctx, ctx.press_ctrl_x - 3, ctx.press_ctrl_y - 3, ctx.press_ctrl_w + 6, ctx.press_ctrl_h + 6)
+            ctx.press_ctrl_win = -1
+            ctx.press_ctrl_id = 0
+            ctx.press_ctrl_sub = 0
+            ctx.press_ctrl_inside = 0
+        end
+    end
+
+    function _ctrl_begin(ctx: *DeskCtx, win_idx: i32, id_sub: u64, xy: u64, wh: u32)
+        _ctrl_cancel(ctx)
+        local x: i32 = (xy >> 32) as u32 as i32
+        local y: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local w_px: i32 = (wh & 0xFFFF) as i32
+        local h_px: i32 = (wh >> 16) as i32
+        ctx.press_ctrl_win = win_idx
+        ctx.press_ctrl_id = (id_sub & 0xFFFFFFFF) as u32
+        ctx.press_ctrl_sub = (id_sub >> 32) as u32
+        ctx.press_ctrl_inside = 1
+        ctx.press_ctrl_x = x
+        ctx.press_ctrl_y = y
+        ctx.press_ctrl_w = w_px
+        ctx.press_ctrl_h = h_px
+        da.add_damage(ctx, x - 3, y - 3, w_px + 6, h_px + 6)
+    end
+
     function _focus_top_visible(ctx: *DeskCtx)
+        _ctrl_cancel(ctx)
         local prev: i32 = ctx.focused_win
         ctx.focused_win = -1
         local i: i32 = (ctx.z_count as i32) - 1
@@ -896,6 +924,7 @@ region text
         end
         ctx.focused_win = win_idx as i32
         if prev ~= (win_idx as i32) then
+            _ctrl_cancel(ctx)
             ctx.search_app = 0
             if ctx.popup_open ~= 0 then
                 ctx.popup_open = 0
@@ -1035,6 +1064,9 @@ region text
             ctx.press_tl_win = -1
             ctx.press_tl_btn = -1
             ctx.press_tl_inside = 0
+        end
+        if ctx.press_ctrl_win == (win_idx as i32) then
+            _ctrl_cancel(ctx)
         end
         if ctx.hover_tl_win == (win_idx as i32) then
             ctx.hover_tl_win = -1
@@ -1394,6 +1426,15 @@ region text
         ctx.dock_size_pt = 48
         ctx.dock_show_ind = 1
         ctx.show_desk_icons = 1
+        ctx.press_ctrl_win = -1
+        ctx.press_ctrl_id = 0
+        ctx.press_ctrl_sub = 0
+        ctx.press_ctrl_inside = 0
+        ctx.press_ctrl_x = 0
+        ctx.press_ctrl_y = 0
+        ctx.press_ctrl_w = 0
+        ctx.press_ctrl_h = 0
+        ctx.prefs_net_sel = 0
 
         blit.blit_surface_init(_surf(ctx), ctx.fb_va, sw as u32, sh as u32, sw as u32)
         ctx.text_lcd_ok = 1
@@ -1803,6 +1844,16 @@ region text
                     da.add_damage(ctx, pw_tl.x, pw_tl.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ptl_h)
                 end
             end
+        elseif ctx.press_ctrl_win >= 0 then
+            // Universal AppKit control press / drag-off / re-enter tracking: damage ONLY captured rect!
+            local now_in_c: u32 = 0
+            if (px >= ctx.press_ctrl_x) and (px < ctx.press_ctrl_x + ctx.press_ctrl_w) and (py >= ctx.press_ctrl_y) and (py < ctx.press_ctrl_y + ctx.press_ctrl_h) then
+                now_in_c = 1
+            end
+            if now_in_c ~= ctx.press_ctrl_inside then
+                ctx.press_ctrl_inside = now_in_c
+                da.add_damage(ctx, ctx.press_ctrl_x - 3, ctx.press_ctrl_y - 3, ctx.press_ctrl_w + 6, ctx.press_ctrl_h + 6)
+            end
         elseif ctx.popup_open ~= 0 then
             local ph_p: i32 = dth.S(ctx, 10) + (3 * dth.S(ctx, 22))
             local nh_p: i32 = -1
@@ -2168,6 +2219,7 @@ region text
                 ctx.sup_action_req = 3
                 ctx:log_cstr("[screen] menu: uikit\n")
             elseif row == 6 then
+                _ctrl_cancel(ctx)
                 ctx.alert_open = 1
                 dc.alert_damage(ctx)
                 ctx:log_cstr("[screen] alert: shutdown\n")
@@ -2469,16 +2521,24 @@ region text
         // 0. Modal Catalina Shut Down Alert active: Escape cancels, Enter confirms poweroff!
         if ctx.alert_open ~= 0 then
             if hid == 41 then
+                _ctrl_cancel(ctx)
                 ctx.alert_open = 0
                 dc.alert_damage(ctx)
                 return 1
             elseif hid == 40 then
+                _ctrl_cancel(ctx)
                 ctx.alert_open = 0
                 dc.alert_damage(ctx)
                 ctx.sup_action_req = 2
                 ctx:log_cstr("[screen] menu: shutdown\n")
                 return 1
             end
+            return 1
+        end
+
+        // 00. Escape cancels any active AppKit control press capture!
+        if (hid == 41) and (ctx.press_ctrl_win >= 0) then
+            _ctrl_cancel(ctx)
             return 1
         end
 
@@ -2851,6 +2911,24 @@ region text
     end
 
     // Returns 1 if scene needs present; fills ctx.log_buf with plain-English event telemetry!
+    function _handle_prefs_act(ctx: *DeskCtx, w: *DeskWin, act: u32)
+        if act == dp.PREFS_ACT_TOGGLE_THEME then
+            desk_toggle_theme(ctx)
+        elseif act == dp.PREFS_ACT_TOGGLE_ICONS then
+            desk_toggle_icon_theme(ctx)
+        elseif act == dp.PREFS_ACT_OPEN_EDITOR then
+            _open_or_focus_builtin(ctx, dt.APP_EDITOR, smath.pack_xy(dth.S(ctx, 220), ctx.menubar_h + dth.S(ctx, 56)), smath.pack_xy(dth.S(ctx, 520), dth.S(ctx, 370)), "icons.toml")
+        elseif act == dp.PREFS_ACT_OPEN_ABOUT then
+            ctx.sup_action_req = 1
+        elseif act == dp.PREFS_ACT_OPEN_ICONS then
+            _open_or_focus_builtin(ctx, dt.APP_ICONS, smath.pack_xy(dth.S(ctx, 120), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 380)), "Icon Gallery")
+        elseif act == dp.PREFS_ACT_DOCK_CHANGED then
+            _apply_dock_size_change(ctx, w)
+        elseif act == dp.PREFS_ACT_SET_SCALE then
+            desk_set_scale(ctx, ctx.last_ev_a)
+        end
+    end
+
     export function desk_on_pointer_btn(ctx: *DeskCtx, btn: u32, down: u32): u32
         ctx:log_reset()
         ctx.last_ev_win = -1
@@ -2935,6 +3013,57 @@ region text
                 ctx.ptr_capture_win = -1
                 if _is_csd_win(ctx:win_ptr(cap_l as u32)) ~= 0 then
                     _emit_ptr_ev(ctx, cap_l, wmsg.PTR_EV_UP, smath.pack_xy(px, py), 1, 0)
+                end
+                return 1
+            end
+            if ctx.press_ctrl_win >= 0 then
+                local pwin_c: i32 = ctx.press_ctrl_win
+                local pid_c: u32 = ctx.press_ctrl_id
+                local psub_c: u32 = ctx.press_ctrl_sub
+                local pin_c: u32 = ctx.press_ctrl_inside
+                local rx_c: i32 = ctx.press_ctrl_x
+                local ry_c: i32 = ctx.press_ctrl_y
+                local rw_c: i32 = ctx.press_ctrl_w
+                local rh_c: i32 = ctx.press_ctrl_h
+                ctx.press_ctrl_win = -1
+                ctx.press_ctrl_id = 0
+                ctx.press_ctrl_sub = 0
+                ctx.press_ctrl_inside = 0
+                da.add_damage(ctx, rx_c - 3, ry_c - 3, rw_c + 6, rh_c + 6)
+                if pin_c ~= 0 then
+                    if pwin_c == dt.WIN_ID_ALERT then
+                        if ctx.alert_open ~= 0 then
+                            if pid_c == dt.CTRL_APP_ALERT_CANCEL then
+                                ctx.alert_open = 0
+                                dc.alert_damage(ctx)
+                            elseif pid_c == dt.CTRL_APP_ALERT_OK then
+                                ctx.alert_open = 0
+                                dc.alert_damage(ctx)
+                                ctx.sup_action_req = 2
+                                ctx:log_cstr("[screen] menu: shutdown\n")
+                            end
+                        end
+                    elseif (pwin_c >= 0) and (pwin_c < (dt.MAX_WINS as i32)) then
+                        local pw_c: *DeskWin = ctx:win_ptr(pwin_c as u32)
+                        if pw_c.in_use ~= 0 then
+                            if pw_c.app_kind == dt.APP_PREFS then
+                                _handle_prefs_act(ctx, pw_c, dp.prefs_fire_captured(ctx, pw_c, pid_c, psub_c))
+                            elseif pw_c.app_kind == dt.APP_EDITOR then
+                                if pid_c == dt.CTRL_APP_EDITOR_SAVE then
+                                    local prev_s2: u32 = ctx.user_scale_q16
+                                    da.ledger_commit_live(ctx)
+                                    if ctx.user_scale_q16 ~= prev_s2 then
+                                        desk_set_scale(ctx, ctx.user_scale_q16)
+                                    end
+                                elseif pid_c == dt.CTRL_APP_EDITOR_RELOAD then
+                                    da.ledger_serialize_toml(ctx)
+                                    ctx.ledger_dirty = 0
+                                    ctx.ledger_status = 0
+                                    dap.editor_damage(ctx)
+                                end
+                            end
+                        end
+                    end
                 end
                 return 1
             end
@@ -3071,6 +3200,8 @@ region text
             return 1
         end
 
+        _ctrl_cancel(ctx)
+
         // 0. If Desktop Context Menu or Spotlight is open, handle click/dismiss first!
         if ctx.ctx_open ~= 0 then
             local chr: i32 = dc.ctx_hit_row(ctx, px, py)
@@ -3095,6 +3226,7 @@ region text
             end
             ctx.popup_open = 0
             ctx.popup_hover = -1
+            da.add_damage(ctx, ctx.popup_x - 6, ctx.popup_y - dth.S(ctx, 30), ctx.popup_w + 12, dth.S(ctx, 34))
             dc.popup_damage(ctx)
             return 1
         end
@@ -3119,14 +3251,10 @@ region text
             local bx_cn: i32 = bx_ok - bw_cn - dth.S(ctx, 12)
             if (py >= by_a) and (py < by_a + bh_a) then
                 if (px >= bx_cn) and (px < bx_cn + bw_cn) then
-                    ctx.alert_open = 0
-                    dc.alert_damage(ctx)
+                    _ctrl_begin(ctx, dt.WIN_ID_ALERT, dt.CTRL_APP_ALERT_CANCEL as u64, smath.pack_xy(bx_cn, by_a), smath.pack_wh(bw_cn, bh_a))
                     return 1
                 elseif (px >= bx_ok) and (px < bx_ok + bw_ok) then
-                    ctx.alert_open = 0
-                    dc.alert_damage(ctx)
-                    ctx.sup_action_req = 2
-                    ctx:log_cstr("[screen] menu: shutdown\n")
+                    _ctrl_begin(ctx, dt.WIN_ID_ALERT, dt.CTRL_APP_ALERT_OK as u64, smath.pack_xy(bx_ok, by_a), smath.pack_wh(bw_ok, bh_a))
                     return 1
                 end
             end
@@ -3362,7 +3490,7 @@ region text
             end
             // APP_PREFS unified 38pt toolbar controls (< | >, Show All, Search) take priority over drag!
             if w.app_kind == dt.APP_PREFS then
-                if dp.prefs_on_click(ctx, w, hi, px, py) ~= dp.PREFS_ACT_NONE then
+                if dp.prefs_on_down(ctx, w, hi, px, py) ~= dp.PREFS_ACT_NONE then
                     return 1
                 end
             end
@@ -3683,22 +3811,7 @@ region text
 
         // Catalina System Preferences multi-pane interactive routing (delegated to desk_prefs.hydro!)
         if w.app_kind == dt.APP_PREFS then
-            local act: u32 = dp.prefs_on_click(ctx, w, hi, px, py)
-            if act == dp.PREFS_ACT_TOGGLE_THEME then
-                desk_toggle_theme(ctx)
-            elseif act == dp.PREFS_ACT_TOGGLE_ICONS then
-                desk_toggle_icon_theme(ctx)
-            elseif act == dp.PREFS_ACT_OPEN_EDITOR then
-                _open_or_focus_builtin(ctx, dt.APP_EDITOR, smath.pack_xy(dth.S(ctx, 220), ctx.menubar_h + dth.S(ctx, 56)), smath.pack_xy(dth.S(ctx, 520), dth.S(ctx, 370)), "icons.toml")
-            elseif act == dp.PREFS_ACT_OPEN_ABOUT then
-                ctx.sup_action_req = 1
-            elseif act == dp.PREFS_ACT_OPEN_ICONS then
-                _open_or_focus_builtin(ctx, dt.APP_ICONS, smath.pack_xy(dth.S(ctx, 120), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 380)), "Icon Gallery")
-            elseif act == dp.PREFS_ACT_DOCK_CHANGED then
-                _apply_dock_size_change(ctx, w)
-            elseif act == dp.PREFS_ACT_SET_SCALE then
-                desk_set_scale(ctx, ctx.last_ev_a)
-            end
+            _handle_prefs_act(ctx, w, dp.prefs_on_down(ctx, w, hi, px, py))
             return 1
         end
 
@@ -3715,20 +3828,13 @@ region text
                 if py < by_e + bh_e then
                     if px >= sb_x then
                         if px < sb_x + sb_w then
-                            local prev_s2: u32 = ctx.user_scale_q16
-                            da.ledger_commit_live(ctx)
-                            if ctx.user_scale_q16 ~= prev_s2 then
-                                desk_set_scale(ctx, ctx.user_scale_q16)
-                            end
+                            _ctrl_begin(ctx, hi, dt.CTRL_APP_EDITOR_SAVE as u64, smath.pack_xy(sb_x, by_e), smath.pack_wh(sb_w, bh_e))
                             return 1
                         end
                     end
                     if px >= rb_x then
                         if px < rb_x + rb_w then
-                            da.ledger_serialize_toml(ctx)
-                            ctx.ledger_dirty = 0
-                            ctx.ledger_status = 0
-                            dap.editor_damage(ctx)
+                            _ctrl_begin(ctx, hi, dt.CTRL_APP_EDITOR_RELOAD as u64, smath.pack_xy(rb_x, by_e), smath.pack_wh(rb_w, bh_e))
                             return 1
                         end
                     end
@@ -3833,6 +3939,12 @@ region text
                     if (w.flags & wmsg.WIN_F_VISIBLE) ~= 0 then
                         if (w.flags & wmsg.WIN_F_MINIMIZED) == 0 then
                             da.add_damage(ctx, w.x + 1, w.y + ctx.title_h, w.w - 2, w.h - ctx.title_h - 1)
+                        end
+                    end
+                elseif (w.app_kind == dt.APP_PREFS) and (ctx.prefs_pane == 7) then
+                    if (w.flags & wmsg.WIN_F_VISIBLE) ~= 0 then
+                        if (w.flags & wmsg.WIN_F_MINIMIZED) == 0 then
+                            da.add_damage(ctx, w.x + dth.S(ctx, 380), w.y + dth.S(ctx, 96), dth.S(ctx, 190), dth.S(ctx, 210))
                         end
                     end
                 end

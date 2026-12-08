@@ -21,6 +21,7 @@ export const STYLE_MONO: u32 = 4
 export const ICON_CACHE_SLOTS: u32 = 64
 
 export const WIN_F_HAS_TOOLBAR: u32 = 0x8000
+export const WIN_ID_ALERT: i32 = 0x7FFF
 
 export const UI_ST_HOVER: u32 = 0x100
 export const UI_ST_PRESSED: u32 = 0x200
@@ -46,6 +47,26 @@ export const CTRL_ICONS_PREV: u32 = 30
 export const CTRL_ICONS_NEXT: u32 = 31
 export const CTRL_EDITOR_SAVE: u32 = 40
 export const CTRL_EDITOR_RELOAD: u32 = 41
+export const CTRL_APP_EDITOR_SAVE: u32 = 40
+export const CTRL_APP_EDITOR_RELOAD: u32 = 41
+export const CTRL_APP_ALERT_CANCEL: u32 = 42
+export const CTRL_APP_ALERT_OK: u32 = 43
+export const CTRL_PREFS_TILE: u32 = 50
+export const CTRL_PREFS_QUICK_ABOUT: u32 = 51
+export const CTRL_PREFS_QUICK_ICONS: u32 = 52
+export const CTRL_PREFS_APPEAR: u32 = 53
+export const CTRL_PREFS_ACCENT: u32 = 54
+export const CTRL_PREFS_ICONPACK: u32 = 55
+export const CTRL_PREFS_SUBTAB: u32 = 56
+export const CTRL_PREFS_ROLE_PREV: u32 = 57
+export const CTRL_PREFS_ROLE_NEXT: u32 = 58
+export const CTRL_PREFS_WALL: u32 = 59
+export const CTRL_PREFS_DOCK_IND: u32 = 60
+export const CTRL_PREFS_DESK_ICONS: u32 = 61
+export const CTRL_PREFS_DISP_RADIO: u32 = 62
+export const CTRL_PREFS_SCALE_CARD: u32 = 63
+export const CTRL_PREFS_SCALE_STEP: u32 = 64
+export const CTRL_PREFS_NET_ROW: u32 = 65
 
 export const APP_TERMINAL: u32 = 0
 export const APP_FILES: u32 = 1
@@ -372,6 +393,16 @@ export struct DeskCtx
     wp_thumb_dark_va:    *u32
     wp_thumb_ok:         u32
     dock_cache_y0:       i32
+    // Wave 2: Universal AppKit Control Press / Drag-Off / Re-Enter / Release State Machine
+    press_ctrl_win:      i32
+    press_ctrl_id:       u32
+    press_ctrl_sub:      u32
+    press_ctrl_inside:   u32
+    press_ctrl_x:        i32
+    press_ctrl_y:        i32
+    press_ctrl_w:        i32
+    press_ctrl_h:        i32
+    prefs_net_sel:       u32
 end
 
 region text

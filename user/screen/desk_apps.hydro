@@ -1348,8 +1348,25 @@ region text
         local by_e: i32 = cy + dth.S(ctx, 6)
         local sb_x: i32 = cx + cw - sb_w - dth.S(ctx, 10)
         local rb_x: i32 = sb_x - rb_w - dth.S(ctx, 6)
-        dw.draw_cat_btn(ctx, rb_x, by_e, smath.pack_wh(rb_w, bh_e), "Reload", 0)
-        dw.draw_cat_btn(ctx, sb_x, by_e, smath.pack_wh(sb_w, bh_e), "Save & Apply", 1)
+        local ed_ina: u32 = dt.UI_ST_INACTIVE
+        if ctx.focused_win >= 0 then
+            if ctx:win_ptr(ctx.focused_win as u32) == w then
+                ed_ina = 0
+            end
+        end
+        local rb_st: u32 = 0 | ed_ina
+        local sb_st: u32 = 1 | ed_ina
+        if (ctx.press_ctrl_win >= 0) and (ctx.press_ctrl_inside ~= 0) then
+            if (ctx.press_ctrl_win < (dt.MAX_WINS as i32)) and (ctx:win_ptr(ctx.press_ctrl_win as u32) == w) then
+                if ctx.press_ctrl_id == dt.CTRL_APP_EDITOR_RELOAD then
+                    rb_st = rb_st | dt.UI_ST_PRESSED
+                elseif ctx.press_ctrl_id == dt.CTRL_APP_EDITOR_SAVE then
+                    sb_st = sb_st | dt.UI_ST_PRESSED
+                end
+            end
+        end
+        dw.draw_cat_btn(ctx, rb_x, by_e, smath.pack_wh(rb_w, bh_e), "Reload", rb_st)
+        dw.draw_cat_btn(ctx, sb_x, by_e, smath.pack_wh(sb_w, bh_e), "Save & Apply", sb_st)
 
         // 2. Catalina TextEdit Format / Ruler Strip
         local fmt_bg: u32 = 0xFFF2F3F5

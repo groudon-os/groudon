@@ -1964,6 +1964,13 @@ region text
             r = 6
         end
         local col: u32 = dth.accent_swatch(ctx.theme, aid)
+        if (extra & 0x1000) ~= 0 then
+            if ctx.theme == wmsg.THEME_DARK then
+                col = _blend255(col, 0xFFFFFFFF, 56)
+            else
+                col = _blend255(col, 0xFF000000, 56)
+            end
+        end
         if ctx.theme == wmsg.THEME_DARK then
             blit.fill_disc_aa(_surf(ctx), cx_s, cy_s, r, _blend255(col, 0xFFFFFFFF, 52))
         else
@@ -2203,6 +2210,8 @@ region text
         local prs_seg: u32 = act_i & 1
         if (active & 0x2000) ~= 0 then
             prs_seg = 1
+        elseif (active & 0x1000) ~= 0 then
+            prs_seg = 0
         elseif act_i == 2 then
             prs_seg = 0
         elseif act_i == 3 then
@@ -2274,6 +2283,214 @@ region text
         local w1: i32 = dth.measure_cstr_styled(ctx, lbl1, dt.STYLE_SANS_SMALL)
         dth.draw_cstr_styled(ctx, x + ((hw - w0) >> 1), y + ((bh - gh) >> 1), lbl0, dt.STYLE_SANS_SMALL, c0)
         dth.draw_cstr_styled(ctx, x + hw + (((bw - hw) - w1) >> 1), y + ((bh - gh) >> 1), lbl1, dt.STYLE_SANS_SMALL, c1)
+    end
+
+    // Authentic 1:1 macOS Catalina 3-segment border-straddling tab control:
+    //   wh_st low 32 bits: smath.pack_wh(bw, bh)
+    //   wh_st high 32 bits (state):
+    //     bits 0..1: 0..2 = active segment
+    //     bit 8 (0x100): 1 = In-Window Select-One Accent Tab, 0 = Toolbar View Switcher
+    //     dt.UI_ST_PRESSED (0x200): pressed state; bits 13..14 ((state >> 13) & 3) = pressed segment 0..2
+    //     dt.UI_ST_INACTIVE (0x400): dims accent selection to neutral raised gray when window is unfocused
+    export function cat_seg3(ctx: *DeskCtx, xy: u64, wh_st: u64, lbl0: *const u8, lbl1: *const u8, lbl2: *const u8)
+        local x: i32 = (xy >> 32) as u32 as i32
+        local y: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local wh: u32 = (wh_st & 0xFFFFFFFF) as u32
+        local state: u32 = (wh_st >> 32) as u32
+        local bw: i32 = (wh & 0xFFFF) as i32
+        local bh: i32 = (wh >> 16) as i32
+        if (bw < 24) or (bh < 10) then
+            return
+        end
+        local sw0: i32 = smath.sdiv32(bw, 3)
+        local sw1: i32 = smath.sdiv32(bw * 2, 3) - sw0
+        local sw2: i32 = bw - sw0 - sw1
+        local x1: i32 = x + sw0
+        local x2: i32 = x1 + sw1
+        local act_i: u32 = state & 3
+        if act_i > 2 then
+            act_i = 2
+        end
+        local in_win: u32 = (state >> 8) & 1
+        local prs_fl: u32 = state & dt.UI_ST_PRESSED
+        local ina_fl: u32 = state & dt.UI_ST_INACTIVE
+        local prs_seg: u32 = (state >> 13) & 3
+        if prs_seg > 2 then
+            prs_seg = act_i
+        end
+
+        local fg: u32 = 0xFF262626
+        local act_fg: u32 = 0xFFFFFFFF
+        local prs_tint: u32 = 0x1A000000
+        if ctx.theme == wmsg.THEME_DARK then
+            fg = 0xFFEAECEF
+            prs_tint = 0x22FFFFFF
+            if ina_fl ~= 0 then
+                act_fg = 0xFFEAECEF
+            elseif in_win == 0 then
+                act_fg = 0xFF1E1E20
+            end
+        else
+            if ina_fl ~= 0 then
+                act_fg = 0xFF262626
+            end
+        end
+
+        seg_track(ctx, xy, wh, 3 | (in_win << 8))
+
+        local pill_s: u32 = 2 | ina_fl
+        if in_win ~= 0 then
+            pill_s = 1 | ina_fl
+        end
+        if (prs_fl ~= 0) and (prs_seg == act_i) then
+            pill_s = pill_s | dt.UI_ST_PRESSED
+        end
+
+        if act_i == 0 then
+            seg_pill(ctx, smath.pack_xy(x, y), smath.pack_wh(sw0 + 1, bh), pill_s, 0 as *const u8)
+        elseif act_i == 1 then
+            // Clip middle segment pill horizontally so its left/right edges sit crisply on the dividers!
+            local sx0: i32 = ctx.surf.clip_x0
+            local sy0: i32 = ctx.surf.clip_y0
+            local sx1: i32 = ctx.surf.clip_x1
+            local sy1: i32 = ctx.surf.clip_y1
+            local mc0: i32 = x1
+            local mc1: i32 = x2 + 1
+            if mc0 < sx0 then
+                mc0 = sx0
+            end
+            if mc1 > sx1 then
+                mc1 = sx1
+            end
+            if mc1 > mc0 then
+                blit.blit_set_clip(_surf(ctx), mc0, sy0, mc1, sy1)
+                seg_pill(ctx, smath.pack_xy(x1 - 4, y), smath.pack_wh(sw1 + 9, bh), pill_s, 0 as *const u8)
+            end
+            blit.blit_set_clip(_surf(ctx), sx0, sy0, sx1, sy1)
+        else
+            seg_pill(ctx, smath.pack_xy(x2, y), smath.pack_wh(sw2, bh), pill_s, 0 as *const u8)
+        end
+
+        if (prs_fl ~= 0) and (prs_seg ~= act_i) then
+            if prs_seg == 0 then
+                blit.blend_straight_rect(_surf(ctx), x + 1, y + 1, sw0 - 1, bh - 2, prs_tint)
+            elseif prs_seg == 1 then
+                blit.blend_straight_rect(_surf(ctx), x1 + 1, y + 1, sw1 - 1, bh - 2, prs_tint)
+            else
+                blit.blend_straight_rect(_surf(ctx), x2 + 1, y + 1, sw2 - 2, bh - 2, prs_tint)
+            end
+        end
+
+        local c0: u32 = fg
+        local c1: u32 = fg
+        local c2: u32 = fg
+        if act_i == 0 then
+            c0 = act_fg
+        elseif act_i == 1 then
+            c1 = act_fg
+        else
+            c2 = act_fg
+        end
+        local gh: i32 = ctx.style_gh[dt.STYLE_SANS_SMALL] as i32
+        if ctx.has_assets == 0 then
+            gh = 14
+        end
+        local w0: i32 = dth.measure_cstr_styled(ctx, lbl0, dt.STYLE_SANS_SMALL)
+        local w1: i32 = dth.measure_cstr_styled(ctx, lbl1, dt.STYLE_SANS_SMALL)
+        local w2: i32 = dth.measure_cstr_styled(ctx, lbl2, dt.STYLE_SANS_SMALL)
+        dth.draw_cstr_styled(ctx, x + ((sw0 - w0) >> 1), y + ((bh - gh) >> 1), lbl0, dt.STYLE_SANS_SMALL, c0)
+        dth.draw_cstr_styled(ctx, x1 + ((sw1 - w1) >> 1), y + ((bh - gh) >> 1), lbl1, dt.STYLE_SANS_SMALL, c1)
+        dth.draw_cstr_styled(ctx, x2 + ((sw2 - w2) >> 1), y + ((bh - gh) >> 1), lbl2, dt.STYLE_SANS_SMALL, c2)
+    end
+
+    // Authentic 20pt circular macOS Catalina '?' Help Button centered at (cx, cy)
+    export function paint_catalina_help_btn(ctx: *DeskCtx, cx: i32, cy: i32)
+        local sz: i32 = dth.S(ctx, 20)
+        if sz < 16 then
+            sz = 16
+        end
+        local r: i32 = sz >> 1
+        local px: i32 = cx - r
+        local py: i32 = cy - r
+        local bz: AgfxBezelStyle
+        local fg: u32 = 0xFF262626
+        if ctx.theme == wmsg.THEME_DARK then
+            fg = 0xFFEAECEF
+            bz.fill_top = 0xFF5D5E60
+            bz.fill_bot = 0xFF555658
+            bz.bdr_top = 0x42000000
+            bz.bdr_bot = 0x88000000
+            bz.spec_col = 0x3CFFFFFF
+            bz.shad_col = 0x40000000
+        else
+            bz.fill_top = 0xFFFFFFFF
+            bz.fill_bot = 0xFFF4F4F4
+            bz.bdr_top = 0x26000000
+            bz.bdr_bot = 0x3E000000
+            bz.spec_col = 0x40FFFFFF
+            bz.shad_col = 0x1A000000
+        end
+        _ui_bezel_sdf(ctx, smath.pack_xy(px, py), smath.pack_wh(sz, sz), r, &bz as *const AgfxBezelStyle)
+        local qw: i32 = dth.measure_cstr_styled(ctx, "?", dt.STYLE_SANS_UI)
+        local gh: i32 = ctx.style_gh[dt.STYLE_SANS_UI] as i32
+        if ctx.has_assets == 0 then
+            gh = 14
+        end
+        dth.draw_cstr_styled(ctx, cx - (qw >> 1), cy - (gh >> 1), "?", dt.STYLE_SANS_UI, fg)
+    end
+
+    // Authentic 16x20pt macOS Catalina Bottom-Left Golden Padlock Icon (Security, Date & Time, Startup Disk)
+    export function paint_catalina_padlock(ctx: *DeskCtx, x: i32, y: i32, locked: u32)
+        local pw: i32 = dth.S(ctx, 16)
+        local ph: i32 = dth.S(ctx, 20)
+        if pw < 12 then
+            pw = 12
+        end
+        if ph < 16 then
+            ph = 16
+        end
+        local bg_cut: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_WINDOW_BG)
+        local sh_col: u32 = 0xFF8E8E93
+        if ctx.theme == wmsg.THEME_DARK then
+            sh_col = 0xFFAEAEB2
+        end
+        // Metallic silver shackle arch
+        local sw_s: i32 = (pw * 5) >> 3
+        if sw_s < 8 then
+            sw_s = 8
+        end
+        local sh_s: i32 = (ph * 11) >> 4
+        local sx_s: i32 = x + ((pw - sw_s) >> 1)
+        local sy_s: i32 = y
+        if locked == 0 then
+            sx_s = sx_s + (pw >> 2)
+            sy_s = y - dth.S_min1(ctx, 2)
+        end
+        local sh_rad: u32 = (sw_s >> 1) as u32
+        blit.fill_round_rect_aa(_surf(ctx), sx_s, sy_s, smath.pack_wh(sw_s, sh_s), sh_rad, sh_col)
+        local thk: i32 = dth.S_min1(ctx, 2)
+        local in_w: i32 = sw_s - (thk * 2)
+        if in_w >= 3 then
+            blit.fill_round_rect_aa(_surf(ctx), sx_s + thk, sy_s + thk, smath.pack_wh(in_w, sh_s - thk), (in_w >> 1) as u32, bg_cut)
+        end
+        // Golden vertical gradient padlock body
+        local by_l: i32 = y + ((ph * 7) >> 4)
+        local bh_l: i32 = ph - ((ph * 7) >> 4)
+        if bh_l < 8 then
+            bh_l = 8
+        end
+        local brad: u32 = dth.S_min1(ctx, 2) as u32
+        blit.fill_round_rect_aa(_surf(ctx), x, by_l, smath.pack_wh(pw, bh_l), brad, 0xFF9C6912)
+        blit.vgrad_rect(_surf(ctx), x + 1, by_l + 1, smath.pack_wh(pw - 2, bh_l - 2), 0xFFE8B844, 0xFFC48612)
+        blit.fill_rect(_surf(ctx), x + 1, by_l + 1, pw - 2, 1, 0xFFF5D270)
+        // Subtle horizontal brushed groove + crisp keyhole
+        local kcx: i32 = x + (pw >> 1)
+        local kcy: i32 = by_l + ((bh_l * 5) >> 4) + 1
+        local kr: u32 = dth.S_min1(ctx, 2) as u32
+        blit.fill_disc_aa(_surf(ctx), kcx, kcy, kr, 0xFF5A3B08)
+        local kw: i32 = dth.S_min1(ctx, 2)
+        local kh: i32 = dth.S_min1(ctx, 4)
+        blit.fill_rect(_surf(ctx), kcx - (kw >> 1), kcy, kw, kh, 0xFF5A3B08)
     end
 
     // Authentic Catalina recessed search pill (delegates to AppKit search_field!)

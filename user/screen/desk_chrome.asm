@@ -9188,7 +9188,7 @@ paint_shutdown_alert:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l6: u64, l7: u64, l8: u64, l9: u64, l10: u64, l11: u64, l12: u64, l13: u64, l14: u64, l15: u64, l16: u64, l17: u64, l18: u64, l19: u64, l20: u64, l21: u64, l22: u64, e0: u64, e1: u64, e2: u64, e3: u64, e4: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l6: u64, l7: u64, l8: u64, l9: u64, l10: u64, l11: u64, l12: u64, l13: u64, l14: u64, l15: u64, l16: u64, l17: u64, l18: u64, l19: u64, l20: u64, l21: u64, l22: u64, l23: u64, l24: u64, e0: u64, e1: u64, e2: u64, e3: u64, e4: u64), align 16
             r_s0 := a0
             t0 := r_s0
             t0 += 1920
@@ -10040,6 +10040,55 @@ paint_shutdown_alert:
             t0 -= t1
             t0 = sext32(t0)
             mem64[stack + frame.l22] = t0
+            t0 = 0
+            mem64[stack + frame.l23] = t0
+            t0 = 1
+            mem64[stack + frame.l24] = t0
+            t0 := r_s0
+            t0 += 3344
+            t0 = smem32[t0]
+            t1 = 32767
+            if t0 == t1 then
+                t0 = 1
+            else
+                t0 = 0
+            end
+            if t0 == 0 then
+                goto .L71
+            end
+            t0 := r_s0
+            t0 += 3356
+            t0 = mem32[t0]
+            t1 = 0
+            if t0 ~= t1 then
+                t0 = 1
+            else
+                t0 = 0
+            end
+            .L71:
+            if t0 ~= 0 then
+            t0 := r_s0
+            t0 += 3348
+            t0 = mem32[t0]
+            t1 = 42
+            if t0 == t1 then
+            t0 = mem64[stack + frame.l23]
+            t1 = 512
+            t0 |= t1
+            mem64[stack + frame.l23] = t0
+            else
+            t0 := r_s0
+            t0 += 3348
+            t0 = mem32[t0]
+            t1 = 43
+            if t0 == t1 then
+            t0 = mem64[stack + frame.l24]
+            t1 = 512
+            t0 |= t1
+            mem64[stack + frame.l24] = t0
+            end
+            end
+            end
             t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l22]
@@ -10056,9 +10105,9 @@ paint_shutdown_alert:
             invoke smath.pack_wh
             t0 := r0
             mem64[stack + frame.e2] = t0
-            t0 = 0
+            t0 = mem64[stack + frame.l23]
             mem64[stack + frame.e3] = t0
-            addr.near @t0, _hstr_7928
+            addr.near @t0, _hstr_7972
             a4 := t0
             a0 = mem64[stack + frame.e0]
             a1 = mem64[stack + frame.e1]
@@ -10081,9 +10130,9 @@ paint_shutdown_alert:
             invoke smath.pack_wh
             t0 := r0
             mem64[stack + frame.e2] = t0
-            t0 = 1
+            t0 = mem64[stack + frame.l24]
             mem64[stack + frame.e3] = t0
-            addr.near @t0, _hstr_7945
+            addr.near @t0, _hstr_7989
             a4 := t0
             a0 = mem64[stack + frame.e0]
             a1 = mem64[stack + frame.e1]
@@ -10139,14 +10188,14 @@ ctx_row_label:
             t0 := r_s0
             t1 = 0
             if t0 == t1 then
-            addr.near @t0, _hstr_7982
+            addr.near @t0, _hstr_8026
             r0 := t0
             goto .ret
             else
             t0 := r_s0
             t1 = 1
             if t0 == t1 then
-            addr.near @t0, _hstr_7988
+            addr.near @t0, _hstr_8032
             r0 := t0
             goto .ret
             else
@@ -10158,32 +10207,32 @@ ctx_row_label:
             t0 = mem32[t0]
             t1 = 1
             if t0 == t1 then
-            addr.near @t0, _hstr_8000
+            addr.near @t0, _hstr_8044
             r0 := t0
             goto .ret
             end
-            addr.near @t0, _hstr_8003
+            addr.near @t0, _hstr_8047
             r0 := t0
             goto .ret
             else
             t0 := r_s0
             t1 = 4
             if t0 == t1 then
-            addr.near @t0, _hstr_8009
+            addr.near @t0, _hstr_8053
             r0 := t0
             goto .ret
             else
             t0 := r_s0
             t1 = 5
             if t0 == t1 then
-            addr.near @t0, _hstr_8015
+            addr.near @t0, _hstr_8059
             r0 := t0
             goto .ret
             else
             t0 := r_s0
             t1 = 7
             if t0 == t1 then
-            addr.near @t0, _hstr_8021
+            addr.near @t0, _hstr_8065
             r0 := t0
             goto .ret
             end
@@ -10192,7 +10241,7 @@ ctx_row_label:
             end
             end
             end
-            addr.near @t0, _hstr_8029
+            addr.near @t0, _hstr_8073
             r0 := t0
         .ret:
         end
@@ -10476,11 +10525,11 @@ ctx_hit_row:
             mem64[stack + frame.l6] = t0
             t0 = 0
             r_s1 := t0
-            .L71:
+            .L72:
             t0 := r_s1
             t1 = 8
             if t0 >=s t1 then
-                goto .L72
+                goto .L73
             end
             t0 := r_s1
             a0 := t0
@@ -10521,8 +10570,8 @@ ctx_hit_row:
             t0 += 1
             t0 = sext32(t0)
             r_s1 := t0
-            goto .L71
-            .L72:
+            goto .L72
+            .L73:
             t0 = 1
             t0 = -t0
             t0 = sext32(t0)
@@ -10769,11 +10818,11 @@ paint_context_menu:
             r_s1 := t0
             t0 = 0
             r_s2 := t0
-            .L73:
+            .L74:
             t0 := r_s2
             t1 = 8
             if t0 >=s t1 then
-                goto .L74
+                goto .L75
             end
             t0 := r_s2
             a0 := t0
@@ -10909,8 +10958,8 @@ paint_context_menu:
             t0 += 1
             t0 = sext32(t0)
             r_s2 := t0
-            goto .L73
-            .L74:
+            goto .L74
+            .L75:
             t0 := r_s0
             t0 += 976
             mem64[stack + frame.e0] = t0
@@ -10934,11 +10983,11 @@ _has_app_open:
             r_s3 := a1
             t0 = 0
             r_s0 := t0
-            .L75:
+            .L76:
             t0 := r_s0
             t1 = 32
             if t0 >=u t1 then
-                goto .L76
+                goto .L77
             end
             t0 := r_s2
             a0 := t0
@@ -10965,8 +11014,8 @@ _has_app_open:
             t0 += 1
             t0:32 := t0:32
             r_s0 := t0
-            goto .L75
-            .L76:
+            goto .L76
+            .L77:
             t0 = 0
             r0 := t0
         .ret:
@@ -11270,11 +11319,11 @@ paint_dock:
             mem64[stack + frame.l22] = t0
             t0 = mem64[stack + frame.l8]
             mem64[stack + frame.l23] = t0
-            .L77:
+            .L78:
             t0 = mem64[stack + frame.l23]
             t1 = mem64[stack + frame.l10]
             if t0 >=s t1 then
-                goto .L78
+                goto .L79
             end
             t0 = mem64[stack + frame.l23]
             t1 = mem64[stack + frame.l2]
@@ -11312,7 +11361,7 @@ paint_dock:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L79
+                goto .L80
             end
             t0 = mem64[stack + frame.l26]
             mem64[stack + frame.e0] = t0
@@ -11326,7 +11375,7 @@ paint_dock:
             else
                 t0 = 0
             end
-            .L79:
+            .L80:
             if t0 ~= 0 then
             t0 := r_s0
             t0 += 2444
@@ -11347,11 +11396,11 @@ paint_dock:
             mem64[stack + frame.l27] = t0
             t0 = mem64[stack + frame.l7]
             mem64[stack + frame.l28] = t0
-            .L80:
+            .L81:
             t0 = mem64[stack + frame.l28]
             t1 = mem64[stack + frame.l9]
             if t0 >=s t1 then
-                goto .L81
+                goto .L82
             end
             t0 = mem64[stack + frame.l28]
             t1 = mem64[stack + frame.l1]
@@ -11995,14 +12044,14 @@ paint_dock:
             t0 += 1
             t0 = sext32(t0)
             mem64[stack + frame.l28] = t0
-            goto .L80
-            .L81:
+            goto .L81
+            .L82:
             t0 = mem64[stack + frame.l23]
             t0 += 1
             t0 = sext32(t0)
             mem64[stack + frame.l23] = t0
-            goto .L77
-            .L78:
+            goto .L78
+            .L79:
             else
             t0 := r_s0
             t0 += 160
@@ -12412,11 +12461,11 @@ paint_dock:
             mem32[t1] = t0
             t0 = 0
             mem64[stack + frame.l46] = t0
-            .L82:
+            .L83:
             t0 = mem64[stack + frame.l46]
             t1 = 8
             if t0 >=s t1 then
-                goto .L83
+                goto .L84
             end
             t0 := r_s0
             a0 := t0
@@ -12783,7 +12832,7 @@ paint_dock:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L84
+                goto .L85
             end
             t0 := r_s0
             t0 += 3284
@@ -12794,7 +12843,7 @@ paint_dock:
             else
                 t0 = 0
             end
-            .L84:
+            .L85:
             if t0 ~= 0 then
             t0 := r_s0
             a0 := t0
@@ -12844,8 +12893,8 @@ paint_dock:
             t0 += 1
             t0 = sext32(t0)
             mem64[stack + frame.l46] = t0
-            goto .L82
-            .L83:
+            goto .L83
+            .L84:
             t0 := r_s0
             t0 += 724
             t0 = smem32[t0]
@@ -12998,14 +13047,14 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 8
             if t0 <s t1 then
-            addr.near @t0, _hstr_10219
+            addr.near @t0, _hstr_10263
             mem64[stack + frame.l56] = t0
             t0 := r_s0
             t0 += 800
             t0 = smem32[t0]
             t1 = 1
             if t0 == t1 then
-            addr.near @t0, _hstr_10227
+            addr.near @t0, _hstr_10271
             mem64[stack + frame.l56] = t0
             else
             t0 := r_s0
@@ -13013,7 +13062,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 2
             if t0 == t1 then
-            addr.near @t0, _hstr_10235
+            addr.near @t0, _hstr_10279
             mem64[stack + frame.l56] = t0
             else
             t0 := r_s0
@@ -13021,7 +13070,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 3
             if t0 == t1 then
-            addr.near @t0, _hstr_10243
+            addr.near @t0, _hstr_10287
             mem64[stack + frame.l56] = t0
             else
             t0 := r_s0
@@ -13029,7 +13078,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 4
             if t0 == t1 then
-            addr.near @t0, _hstr_10251
+            addr.near @t0, _hstr_10295
             mem64[stack + frame.l56] = t0
             else
             t0 := r_s0
@@ -13037,7 +13086,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 5
             if t0 == t1 then
-            addr.near @t0, _hstr_10259
+            addr.near @t0, _hstr_10303
             mem64[stack + frame.l56] = t0
             else
             t0 := r_s0
@@ -13045,7 +13094,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 6
             if t0 == t1 then
-            addr.near @t0, _hstr_10267
+            addr.near @t0, _hstr_10311
             mem64[stack + frame.l56] = t0
             else
             t0 := r_s0
@@ -13053,7 +13102,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 7
             if t0 == t1 then
-            addr.near @t0, _hstr_10275
+            addr.near @t0, _hstr_10319
             mem64[stack + frame.l56] = t0
             end
             end
@@ -13284,11 +13333,11 @@ paint_dock:
             invoke dth.S
             t0 := r0
             mem64[stack + frame.l69] = t0
-            .L85:
+            .L86:
             t0 = mem64[stack + frame.l68]
             t1 = mem64[stack + frame.l69]
             if t0 >=s t1 then
-                goto .L86
+                goto .L87
             end
             t0 = mem64[stack + frame.l69]
             t1 = mem64[stack + frame.l68]
@@ -13338,8 +13387,8 @@ paint_dock:
             t0 += 1
             t0 = sext32(t0)
             mem64[stack + frame.l68] = t0
-            goto .L85
-            .L86:
+            goto .L86
+            .L87:
             t0 := r_s0
             t0 += 804
             mem64[stack + frame.e0] = t0
@@ -13872,11 +13921,11 @@ paint_desktop_icons:
             mem64[stack + frame.l11] = t0
             t0 = 1
             r_s2 := t0
-            .L87:
+            .L88:
             t0 := r_s2
             t1 = mem64[stack + frame.l11]
             if t0 >=s t1 then
-                goto .L88
+                goto .L89
             end
             t0 := r_s2
             t0:32 := t0:32
@@ -14045,8 +14094,8 @@ paint_desktop_icons:
             t0 += 1
             t0 = sext32(t0)
             r_s2 := t0
-            goto .L87
-            .L88:
+            goto .L88
+            .L89:
             t0 := r_s0
             a0 := t0
             invoke _surf
@@ -14403,7 +14452,7 @@ paint_desktop_icons:
             a2 = mem64[stack + frame.e2]
             a3 = mem64[stack + frame.e3]
             invoke blit.fill_disc_aa
-            addr.near @t0, _hstr_11282
+            addr.near @t0, _hstr_11326
             mem64[stack + frame.l27] = t0
             t0 := r_s0
             a0 := t0
@@ -14951,42 +15000,42 @@ _hstr_7832:
     byte 71, 114, 111, 117, 100, 111, 110, 32, 119, 105, 108, 108, 32, 99, 108, 111, 115, 101, 32, 97, 108, 108, 32, 111, 112, 101, 110, 32, 97, 112, 112, 115, 32, 99, 108, 101, 97, 110, 108, 121, 46, 0
 _hstr_7853:
     byte 82, 101, 111, 112, 101, 110, 32, 119, 105, 110, 100, 111, 119, 115, 32, 119, 104, 101, 110, 32, 108, 111, 103, 103, 105, 110, 103, 32, 98, 97, 99, 107, 32, 105, 110, 0
-_hstr_7928:
+_hstr_7972:
     byte 67, 97, 110, 99, 101, 108, 0
-_hstr_7945:
+_hstr_7989:
     byte 83, 104, 117, 116, 32, 68, 111, 119, 110, 0
-_hstr_7982:
+_hstr_8026:
     byte 78, 101, 119, 32, 70, 105, 110, 100, 101, 114, 32, 87, 105, 110, 100, 111, 119, 0
-_hstr_7988:
+_hstr_8032:
     byte 79, 112, 101, 110, 32, 84, 101, 114, 109, 105, 110, 97, 108, 0
-_hstr_8000:
+_hstr_8044:
     byte 83, 119, 105, 116, 99, 104, 32, 116, 111, 32, 76, 105, 103, 104, 116, 32, 65, 112, 112, 101, 97, 114, 97, 110, 99, 101, 0
-_hstr_8003:
+_hstr_8047:
     byte 83, 119, 105, 116, 99, 104, 32, 116, 111, 32, 68, 97, 114, 107, 32, 65, 112, 112, 101, 97, 114, 97, 110, 99, 101, 0
-_hstr_8009:
+_hstr_8053:
     byte 83, 121, 115, 116, 101, 109, 32, 80, 114, 101, 102, 101, 114, 101, 110, 99, 101, 115, 46, 46, 46, 0
-_hstr_8015:
+_hstr_8059:
     byte 73, 99, 111, 110, 32, 71, 97, 108, 108, 101, 114, 121, 46, 46, 46, 0
-_hstr_8021:
+_hstr_8065:
     byte 65, 98, 111, 117, 116, 32, 84, 104, 105, 115, 32, 83, 121, 115, 116, 101, 109, 0
-_hstr_8029:
+_hstr_8073:
     byte 0
-_hstr_10219:
+_hstr_10263:
     byte 84, 101, 114, 109, 105, 110, 97, 108, 0
-_hstr_10227:
+_hstr_10271:
     byte 70, 105, 110, 100, 101, 114, 0
-_hstr_10235:
+_hstr_10279:
     byte 65, 99, 116, 105, 118, 105, 116, 121, 32, 77, 111, 110, 105, 116, 111, 114, 0
-_hstr_10243:
+_hstr_10287:
     byte 67, 108, 111, 99, 107, 0
-_hstr_10251:
+_hstr_10295:
     byte 78, 111, 116, 101, 115, 0
-_hstr_10259:
+_hstr_10303:
     byte 73, 99, 111, 110, 32, 71, 97, 108, 108, 101, 114, 121, 0
-_hstr_10267:
+_hstr_10311:
     byte 83, 121, 115, 116, 101, 109, 32, 80, 114, 101, 102, 101, 114, 101, 110, 99, 101, 115, 0
-_hstr_10275:
+_hstr_10319:
     byte 84, 114, 97, 115, 104, 0
-_hstr_11282:
+_hstr_11326:
     byte 71, 114, 111, 117, 100, 111, 110, 32, 72, 68, 0
 end
