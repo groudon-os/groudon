@@ -1,0 +1,1378 @@
+// user/tests/gfx_host_test.asm — Native Linux x86_64 Host Verification Suite for user/lib/gfx/*
+// Build: .kyogre-pinned/kyogre build --target sysv_x64 -o build/gfx_host_test user/tests/gfx_host_test.asm
+// Run:   ./build/gfx_host_test
+
+bits 64
+org 0x400000
+
+import "std/abi/elf64.asm" as elf
+import "std/os/linux.asm" as linux
+import "std/gfx/blit.asm" as blit
+import "user/lib/gfx/math.asm" as math
+import "user/lib/gfx/color.asm" as color
+import "user/lib/gfx/surface.asm" as surface
+import "user/lib/gfx/blur_shadow.asm" as effects
+
+CANVAS_W = 64
+CANVAS_H = 64
+
+ehdr:
+    emit elf.elf64_wx_header(entry=_start, base=ehdr, rx_size=text_end - ehdr, rw_off=text_end - ehdr, rw_vaddr=text_end, rw_filesz=0, rw_memsz=mem_end - text_end)
+
+// ============================================================================
+// Test Runner Helpers
+// ============================================================================
+
+// print_str(rdi=ptr, rsi=len)
+print_str:
+    push rdi
+    push rsi
+    mov rdx, rsi
+    mov rsi, rdi
+    mov rdi, 1
+    call linux.write_all
+    pop rsi
+    pop rdi
+    ret
+
+// record_pass(rdi=name, rsi=name_len)
+record_pass:
+    push rdi
+    push rsi
+    lea rdi, [rip + s_pass]
+    mov rsi, 7
+    call print_str
+    pop rsi
+    pop rdi
+    call print_str
+    lea rdi, [rip + s_nl]
+    mov rsi, 1
+    call print_str
+    inc qword [rip + n_pass]
+    ret
+
+// record_fail(rdi=name, rsi=name_len)
+record_fail:
+    push rdi
+    push rsi
+    lea rdi, [rip + s_fail]
+    mov rsi, 7
+    call print_str
+    pop rsi
+    pop rdi
+    call print_str
+    lea rdi, [rip + s_nl]
+    mov rsi, 1
+    call print_str
+    inc qword [rip + n_fail]
+    ret
+
+// clear_canvas(edi=argb32)
+clear_canvas:
+    lea rsi, [rip + canvas_buf]
+    mov rcx, CANVAS_W * CANVAS_H
+.loop:
+    mov dword [rsi], edi
+    add rsi, 4
+    dec rcx
+    jnz .loop
+    ret
+
+// init_canvas_surf() -> initializes canvas_surf to 64x64 full clip
+init_canvas_surf:
+    lea rdi, [rip + canvas_surf]
+    lea rsi, [rip + canvas_buf]
+    mov edx, CANVAS_W
+    mov ecx, CANVAS_H
+    mov r8d, CANVAS_W
+    call blit.blit_surface_init
+    ret
+
+// get_pixel(edi=x, esi=y) -> eax=argb32
+get_pixel:
+    imul esi, CANVAS_W
+    add esi, edi
+    lea rdx, [rip + canvas_buf]
+    mov eax, dword [rdx + rsi * 4]
+    ret
+
+// ============================================================================
+// Suite 1: user/lib/gfx/math.asm
+// ============================================================================
+
+test_math_div_sqrt:
+    push rbx
+    // divide_unsigned_32
+    mov edi, 100
+    mov esi, 7
+    call math.divide_unsigned_32
+    cmp eax, 14
+    jne .fail
+    mov edi, 42
+    xor esi, esi
+    call math.divide_unsigned_32
+    test eax, eax
+    jnz .fail
+    mov edi, 0xFFFFFFFF
+    mov esi, 2
+    call math.divide_unsigned_32
+    cmp eax, 0x7FFFFFFF
+    jne .fail
+
+    // divide_signed_32 (negatives, div-by-zero, INT32_MIN/-1)
+    mov edi, -100
+    mov esi, 7
+    call math.divide_signed_32
+    cmp rax, -14
+    jne .fail
+    mov edi, 100
+    mov esi, -7
+    call math.divide_signed_32
+    cmp rax, -14
+    jne .fail
+    mov edi, -100
+    mov esi, -7
+    call math.divide_signed_32
+    cmp rax, 14
+    jne .fail
+    mov edi, 0x80000000
+    mov esi, -1
+    call math.divide_signed_32
+    mov rbx, -0x80000000
+    cmp rax, rbx
+    jne .fail
+    mov edi, -5
+    xor esi, esi
+    call math.divide_signed_32
+    test rax, rax
+    jnz .fail
+
+    // divide_unsigned_64 & divide_signed_64
+    mov rdi, 1000000000000
+    mov rsi, 3
+    call math.divide_unsigned_64
+    mov rbx, 333333333333
+    cmp rax, rbx
+    jne .fail
+    mov rdi, 99
+    xor rsi, rsi
+    call math.divide_unsigned_64
+    test rax, rax
+    jnz .fail
+
+    mov rdi, -1000000000000
+    mov rsi, 3
+    call math.divide_signed_64
+    mov rbx, -333333333333
+    cmp rax, rbx
+    jne .fail
+    mov rdi, 1
+    shl rdi, 63
+    mov rsi, -1
+    call math.divide_signed_64
+    mov rbx, 1
+    shl rbx, 63
+    cmp rax, rbx
+    jne .fail
+
+    // isqrt_32 & isqrt_64
+    xor edi, edi
+    call math.isqrt_32
+    test eax, eax
+    jnz .fail
+    mov edi, 15
+    call math.isqrt_32
+    cmp eax, 3
+    jne .fail
+    mov edi, 16
+    call math.isqrt_32
+    cmp eax, 4
+    jne .fail
+    mov edi, 0xFFFFFFFF
+    call math.isqrt_32
+    cmp eax, 65535
+    jne .fail
+
+    mov rdi, 1000000000000
+    call math.isqrt_64
+    cmp rax, 1000000
+    jne .fail
+    mov rdi, 999999999999
+    call math.isqrt_64
+    cmp rax, 999999
+    jne .fail
+
+    lea rdi, [rip + tn_math_div]
+    mov rsi, tn_math_div_e - tn_math_div
+    call record_pass
+    pop rbx
+    ret
+.fail:
+    lea rdi, [rip + tn_math_div]
+    mov rsi, tn_math_div_e - tn_math_div
+    call record_fail
+    pop rbx
+    ret
+
+test_math_scale_fixed:
+    push rbx
+    // scale_q16
+    mov edi, 100
+    mov esi, 98304              // 1.5x
+    call math.scale_q16
+    cmp rax, 150
+    jne .fail
+    mov edi, 1
+    mov esi, 98304
+    call math.scale_q16
+    cmp rax, 2
+    jne .fail
+    mov edi, -1
+    mov esi, 98304
+    call math.scale_q16
+    cmp rax, -2
+    jne .fail
+    mov edi, -10
+    mov esi, 131072             // 2.0x
+    call math.scale_q16
+    cmp rax, -20
+    jne .fail
+
+    // scale_q16_min1
+    xor edi, edi
+    mov esi, 65536
+    call math.scale_q16_min1
+    cmp rax, 1
+    jne .fail
+    mov edi, -5
+    mov esi, 65536
+    call math.scale_q16_min1
+    cmp rax, 1
+    jne .fail
+    mov edi, 1
+    mov esi, 16384              // 0.25x -> rounds to 0, clamped to 1
+    call math.scale_q16_min1
+    cmp rax, 1
+    jne .fail
+    mov edi, 10
+    mov esi, 131072
+    call math.scale_q16_min1
+    cmp rax, 20
+    jne .fail
+
+    // px_to_pt_q8 & px_to_pt
+    mov edi, 150
+    mov esi, 98304              // 1.5x -> 100.0 pt = 25600 Q24.8
+    call math.px_to_pt_q8
+    cmp rax, 25600
+    jne .fail
+    mov edi, -3
+    mov esi, 131072             // 2.0x -> -1.5 pt = -384 Q24.8
+    call math.px_to_pt_q8
+    cmp rax, -384
+    jne .fail
+    mov edi, 3
+    mov esi, 131072
+    call math.px_to_pt
+    cmp rax, 2
+    jne .fail
+    mov edi, -3
+    mov esi, 131072
+    call math.px_to_pt
+    cmp rax, -2
+    jne .fail
+
+    // fixed_mul_q16: 1.5 * 2.5 = 3.75 (245760), ovf=0
+    mov rdi, 98304
+    mov rsi, 163840
+    call math.fixed_mul_q16
+    test rdx, rdx
+    jnz .fail
+    cmp rax, 245760
+    jne .fail
+
+    // fixed_mul_q16: -2.0 * 3.0 = -6.0, ovf=0
+    mov rdi, -131072
+    mov rsi, 196608
+    call math.fixed_mul_q16
+    test rdx, rdx
+    jnz .fail
+    cmp rax, -393216
+    jne .fail
+
+    // fixed_mul_q16: boundary FIXED_MAX * 1.0 -> ok; FIXED_MAX * 2.0 -> overflow!
+    mov rdi, math.FIXED_MAX
+    mov rsi, math.FIXED_ONE
+    call math.fixed_mul_q16
+    test rdx, rdx
+    jnz .fail
+    mov rbx, math.FIXED_MAX
+    cmp rax, rbx
+    jne .fail
+
+    mov rdi, math.FIXED_MAX
+    mov rsi, 131072
+    call math.fixed_mul_q16
+    cmp rdx, 1
+    jne .fail
+
+    // 128-bit high-word overflow: (1 << 40) * (1 << 40) -> overflow!
+    mov rdi, 1
+    shl rdi, 40
+    mov rsi, rdi
+    call math.fixed_mul_q16
+    cmp rdx, 1
+    jne .fail
+
+    // fixed_div_q16: 1.0 / 2.0 = 0.5; -1.0 / 0.5 = -2.0; div-by-0 -> ovf=1; overflow -> ovf=1
+    mov rdi, 65536
+    mov rsi, 131072
+    call math.fixed_div_q16
+    test rdx, rdx
+    jnz .fail
+    cmp rax, 32768
+    jne .fail
+
+    mov rdi, -65536
+    mov rsi, 32768
+    call math.fixed_div_q16
+    test rdx, rdx
+    jnz .fail
+    cmp rax, -131072
+    jne .fail
+
+    mov rdi, 65536
+    xor rsi, rsi
+    call math.fixed_div_q16
+    cmp rdx, 1
+    jne .fail
+
+    mov rdi, math.FIXED_MAX
+    mov rsi, 1
+    call math.fixed_div_q16
+    cmp rdx, 1
+    jne .fail
+
+    // read_le16_u, read_le16_s, read_le32_u (unaligned offsets + sign extension)
+    lea rdi, [rip + le_test_bytes]
+    mov rsi, 1
+    call math.read_le16_u
+    cmp rax, 0xFFFE
+    jne .fail
+
+    lea rdi, [rip + le_test_bytes]
+    mov rsi, 1
+    call math.read_le16_s
+    cmp rax, -2
+    jne .fail
+
+    lea rdi, [rip + le_test_bytes]
+    mov rsi, 3
+    call math.read_le32_u
+    mov ebx, 0xDEADBEEF
+    cmp rax, rbx
+    jne .fail
+
+    lea rdi, [rip + tn_math_scale]
+    mov rsi, tn_math_scale_e - tn_math_scale
+    call record_pass
+    pop rbx
+    ret
+.fail:
+    lea rdi, [rip + tn_math_scale]
+    mov rsi, tn_math_scale_e - tn_math_scale
+    call record_fail
+    pop rbx
+    ret
+
+// Helper: check_near(rax=got, rdi=expected, rsi=tol) -> ZF=1 if |got - expected| <= tol, else ZF=0
+check_near:
+    sub rax, rdi
+    jge .pos
+    neg rax
+.pos:
+    cmp rax, rsi
+    jle .ok
+    or eax, 1               // clear ZF
+    ret
+.ok:
+    xor eax, eax            // set ZF
+    ret
+
+test_math_trig:
+    // sine_degrees_q16 at 0, 30, 45, 90, 180, 270, -90, 450, 30.5, 89.5
+    xor rdi, rdi
+    call math.sine_degrees_q16
+    test rax, rax
+    jnz .fail
+
+    mov rdi, 30 * 65536
+    call math.sine_degrees_q16
+    mov rdi, 32768
+    mov rsi, 2
+    call check_near
+    jnz .fail
+
+    mov rdi, 45 * 65536
+    call math.sine_degrees_q16
+    mov rdi, 46341
+    mov rsi, 2
+    call check_near
+    jnz .fail
+
+    mov rdi, 90 * 65536
+    call math.sine_degrees_q16
+    cmp rax, 65536
+    jne .fail
+
+    mov rdi, 180 * 65536
+    call math.sine_degrees_q16
+    test rax, rax
+    jnz .fail
+
+    mov rdi, 270 * 65536
+    call math.sine_degrees_q16
+    cmp rax, -65536
+    jne .fail
+
+    mov rdi, -90 * 65536
+    call math.sine_degrees_q16
+    cmp rax, -65536
+    jne .fail
+
+    mov rdi, 450 * 65536
+    call math.sine_degrees_q16
+    cmp rax, 65536
+    jne .fail
+
+    // Fractional angles: 30.5 deg -> 33262; 89.5 deg -> 65534 (error <= 2/65536!)
+    mov rdi, 30 * 65536 + 32768
+    call math.sine_degrees_q16
+    mov rdi, 33262
+    mov rsi, 2
+    call check_near
+    jnz .fail
+
+    mov rdi, 89 * 65536 + 32768
+    call math.sine_degrees_q16
+    mov rdi, 65534
+    mov rsi, 2
+    call check_near
+    jnz .fail
+
+    // cosine_degrees_q16 at 0, 60, 90, 180, -90
+    xor rdi, rdi
+    call math.cosine_degrees_q16
+    cmp rax, 65536
+    jne .fail
+
+    mov rdi, 60 * 65536
+    call math.cosine_degrees_q16
+    mov rdi, 32768
+    mov rsi, 2
+    call check_near
+    jnz .fail
+
+    mov rdi, 90 * 65536
+    call math.cosine_degrees_q16
+    test rax, rax
+    jnz .fail
+
+    mov rdi, 180 * 65536
+    call math.cosine_degrees_q16
+    cmp rax, -65536
+    jne .fail
+
+    mov rdi, -90 * 65536
+    call math.cosine_degrees_q16
+    test rax, rax
+    jnz .fail
+
+    // atan2_degrees_q16 across all 4 quadrants + axes (dy, dx)
+    mov rdi, 0
+    mov rsi, 10
+    call math.atan2_degrees_q16
+    test rax, rax
+    jnz .fail
+
+    mov rdi, 10
+    mov rsi, 10
+    call math.atan2_degrees_q16
+    cmp rax, 45 * 65536
+    jne .fail
+
+    mov rdi, 10
+    mov rsi, 0
+    call math.atan2_degrees_q16
+    cmp rax, 90 * 65536
+    jne .fail
+
+    mov rdi, 10
+    mov rsi, -10
+    call math.atan2_degrees_q16
+    cmp rax, 135 * 65536
+    jne .fail
+
+    mov rdi, 0
+    mov rsi, -10
+    call math.atan2_degrees_q16
+    cmp rax, 180 * 65536
+    jne .fail
+
+    mov rdi, -10
+    mov rsi, -10
+    call math.atan2_degrees_q16
+    cmp rax, 225 * 65536
+    jne .fail
+
+    mov rdi, -10
+    mov rsi, 0
+    call math.atan2_degrees_q16
+    cmp rax, 270 * 65536
+    jne .fail
+
+    mov rdi, -10
+    mov rsi, 10
+    call math.atan2_degrees_q16
+    cmp rax, 315 * 65536
+    jne .fail
+
+    // Non-diagonal Q1: atan2(1000, 1732) ~= 30.0 deg (1966080 Q16, tol 128)
+    mov rdi, 1000
+    mov rsi, 1732
+    call math.atan2_degrees_q16
+    mov rdi, 30 * 65536
+    mov rsi, 256
+    call check_near
+    jnz .fail
+
+    // Non-diagonal Q3: atan2(-1000, -1732) ~= 210.0 deg
+    mov rdi, -1000
+    mov rsi, -1732
+    call math.atan2_degrees_q16
+    mov rdi, 210 * 65536
+    mov rsi, 256
+    call check_near
+    jnz .fail
+
+    lea rdi, [rip + tn_math_trig]
+    mov rsi, tn_math_trig_e - tn_math_trig
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_math_trig]
+    mov rsi, tn_math_trig_e - tn_math_trig
+    call record_fail
+    ret
+
+// ============================================================================
+// Suite 2: user/lib/gfx/color.asm
+// ============================================================================
+
+test_color_roundtrip:
+    push rbx
+    xor ebx, ebx
+.loop:
+    cmp ebx, 256
+    jae .bounds
+    mov edi, ebx
+    call color.to_linear12
+    mov edi, eax
+    call color.from_linear12
+    cmp eax, ebx
+    jne .fail
+    inc ebx
+    jmp .loop
+.bounds:
+    // Endpoint & clamp checks
+    xor edi, edi
+    call color.to_linear12
+    test eax, eax
+    jnz .fail
+    mov edi, 255
+    call color.to_linear12
+    cmp eax, 4095
+    jne .fail
+    mov edi, 999
+    call color.to_linear12
+    cmp eax, 4095
+    jne .fail
+    mov edi, 9999
+    call color.from_linear12
+    cmp eax, 255
+    jne .fail
+
+    lea rdi, [rip + tn_color_rt]
+    mov rsi, tn_color_rt_e - tn_color_rt
+    call record_pass
+    pop rbx
+    ret
+.fail:
+    lea rdi, [rip + tn_color_rt]
+    mov rsi, tn_color_rt_e - tn_color_rt
+    call record_fail
+    pop rbx
+    ret
+
+test_color_accents:
+    push rbx
+    push r12
+    push r13
+    lea r12, [rip + expected_accents]
+    xor ebx, ebx                // accent 0..7
+.acc_loop:
+    cmp ebx, 8
+    jae .fallback
+    xor r13d, r13d              // shade 0..4
+.sh_loop:
+    cmp r13d, 5
+    jae .next_acc
+    mov edi, ebx
+    mov esi, r13d
+    call color.accent_shade
+    mov ecx, dword [r12]
+    cmp eax, ecx
+    jne .fail
+    add r12, 4
+    inc r13d
+    jmp .sh_loop
+.next_acc:
+    inc ebx
+    jmp .acc_loop
+
+.fallback:
+    mov edi, 9
+    mov esi, 2
+    call color.accent_shade
+    cmp eax, 0xFF3689E6
+    jne .fail
+    mov edi, 0
+    mov esi, 7
+    call color.accent_shade
+    cmp eax, 0xFF3689E6
+    jne .fail
+
+    lea rdi, [rip + tn_color_acc]
+    mov rsi, tn_color_acc_e - tn_color_acc
+    call record_pass
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.fail:
+    lea rdi, [rip + tn_color_acc]
+    mov rsi, tn_color_acc_e - tn_color_acc
+    call record_fail
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+test_color_blending:
+    // Linear-light midpoint: #FFFFFF over #000000 at 50% (cov=128) MUST be #FFBCBCBC (NOT #808080!)
+    mov edi, 0xFF000000
+    mov esi, 0xFFFFFFFF
+    mov edx, 128
+    call color.blend_linear_over
+    cmp eax, 0xFFBCBCBC
+    jne .fail
+
+    // Coverage 0 -> exact dst; coverage 255 -> exact opaque src
+    mov edi, 0xFF112233
+    mov esi, 0xFFAABBCC
+    xor edx, edx
+    call color.blend_linear_over
+    cmp eax, 0xFF112233
+    jne .fail
+
+    mov edi, 0xFF112233
+    mov esi, 0xFFAABBCC
+    mov edx, 255
+    call color.blend_linear_over
+    cmp eax, 0xFFAABBCC
+    jne .fail
+
+    // Translucent over transparent preserves RGB with effective alpha
+    xor edi, edi
+    mov esi, 0xFFFF0000
+    mov edx, 128
+    call color.blend_linear_over
+    cmp eax, 0x80FF0000
+    jne .fail
+
+    // Translucent over translucent: 50% white over 50% black -> out_a = 192 (0xC0), linear R=G=B ~= 214 (2/3 linear light!)
+    mov edi, 0x80000000
+    mov esi, 0x80FFFFFF
+    mov edx, 255
+    call color.blend_linear_over
+    mov ecx, eax
+    shr ecx, 24
+    cmp ecx, 191
+    jb .fail
+    cmp ecx, 193
+    ja .fail
+    and eax, 0xFF
+    cmp eax, 210
+    jb .fail
+    cmp eax, 218
+    ja .fail
+
+    // Straight sRGB blend at alpha=128 gives #FF808080
+    mov edi, 0xFF000000
+    mov esi, 0x00FFFFFF
+    mov edx, 128
+    call color.blend_straight_over
+    cmp eax, 0xFF808080
+    jne .fail
+
+    // Linear gradient lerp midpoint black -> white = ~#FFBCBCBC (0xBB..0xBC)
+    mov edi, 0xFF000000
+    mov esi, 0xFFFFFFFF
+    mov edx, 32768
+    call color.lerp_linear_rgb
+    cmp eax, 0xFFBCBCBC
+    jne .fail
+
+    // Premultiplied fade-to-transparent preserves pure white RGB with zero dark halo!
+    mov edi, 0xFFFFFFFF
+    xor esi, esi
+    mov edx, 32768
+    call color.lerp_linear_rgb
+    mov ecx, eax
+    and ecx, 0x00FFFFFF
+    cmp ecx, 0x00FFFFFF
+    jne .fail
+    shr eax, 24
+    cmp eax, 127
+    jb .fail
+    cmp eax, 128
+    ja .fail
+
+    lea rdi, [rip + tn_color_blend]
+    mov rsi, tn_color_blend_e - tn_color_blend
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_color_blend]
+    mov rsi, tn_color_blend_e - tn_color_blend
+    call record_fail
+    ret
+
+// ============================================================================
+// Suite 3: user/lib/gfx/surface.asm
+// ============================================================================
+
+test_surface_bordered_box:
+    push rbx
+    mov edi, 0xFF202020
+    call clear_canvas
+    call init_canvas_surf
+
+    // Fill RoundedBoxSpec at (10, 10, 40, 30, radius=6)
+    lea rsi, [rip + box_spec]
+    mov dword [rsi + surface.RoundedBoxSpec.x], 10
+    mov dword [rsi + surface.RoundedBoxSpec.y], 10
+    mov dword [rsi + surface.RoundedBoxSpec.width], 40
+    mov dword [rsi + surface.RoundedBoxSpec.height], 30
+    mov dword [rsi + surface.RoundedBoxSpec.radius_px], 6
+    mov dword [rsi + surface.RoundedBoxSpec._pad], 0
+    mov dword [rsi + surface.RoundedBoxSpec.fill_top], 0xFFE0E0E0
+    mov dword [rsi + surface.RoundedBoxSpec.fill_bottom], 0xFFA0A0A0
+    mov dword [rsi + surface.RoundedBoxSpec.border_color], 0xFF101010
+    mov dword [rsi + surface.RoundedBoxSpec.highlight_color], 0xFFFFFFFF
+
+    lea rdi, [rip + canvas_surf]
+    lea rsi, [rip + box_spec]
+    call surface.draw_bordered_box
+
+    // 1. Outer rounded corner pixel (10, 10) must remain untouched background 0xFF202020
+    mov edi, 10
+    mov esi, 10
+    call get_pixel
+    cmp eax, 0xFF202020
+    jne .fail
+
+    // 1b. Curved corner edge pixel (11, 12) must have AA blend strictly between background and box!
+    mov edi, 11
+    mov esi, 12
+    call get_pixel
+    cmp eax, 0xFF202020
+    je .fail
+    cmp eax, 0xFF101010
+    je .fail
+
+    // 2. Top border (30, 10), bottom border (30, 39), left (10, 25), right (49, 25) == 0xFF101010
+    mov edi, 30
+    mov esi, 10
+    call get_pixel
+    cmp eax, 0xFF101010
+    jne .fail
+    mov edi, 30
+    mov esi, 39
+    call get_pixel
+    cmp eax, 0xFF101010
+    jne .fail
+    mov edi, 10
+    mov esi, 25
+    call get_pixel
+    cmp eax, 0xFF101010
+    jne .fail
+    mov edi, 49
+    mov esi, 25
+    call get_pixel
+    cmp eax, 0xFF101010
+    jne .fail
+
+    // 3. Top inner highlight row (30, 11) == 0xFFFFFFFF
+    mov edi, 30
+    mov esi, 11
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+
+    // 4. Interior vertical gradient: (30, 14) strictly brighter than (30, 35)
+    mov edi, 30
+    mov esi, 14
+    call get_pixel
+    and eax, 0xFF
+    mov ebx, eax
+    mov edi, 30
+    mov esi, 35
+    call get_pixel
+    and eax, 0xFF
+    cmp ebx, eax
+    jbe .fail
+    cmp eax, 0xA0
+    jb .fail
+    cmp ebx, 0xE0
+    ja .fail
+
+    // 5. Clipping check: set clip to [20, 40) x [20, 30), draw full-canvas rounded box,
+    //    verify pixel (5, 5) outside clip stays 0xFF202020!
+    lea rdi, [rip + canvas_surf]
+    mov esi, 20
+    mov edx, 20
+    mov ecx, 40
+    mov r8d, 30
+    call blit.blit_set_clip
+
+    lea rsi, [rip + box_spec]
+    mov dword [rsi + surface.RoundedBoxSpec.x], 0
+    mov dword [rsi + surface.RoundedBoxSpec.y], 0
+    mov dword [rsi + surface.RoundedBoxSpec.width], 64
+    mov dword [rsi + surface.RoundedBoxSpec.height], 64
+    mov dword [rsi + surface.RoundedBoxSpec.radius_px], 4
+    mov dword [rsi + surface.RoundedBoxSpec.fill_top], 0xFFFF0000
+    mov dword [rsi + surface.RoundedBoxSpec.fill_bottom], 0xFFFF0000
+    lea rdi, [rip + canvas_surf]
+    call surface.draw_rounded_box
+
+    mov edi, 5
+    mov esi, 5
+    call get_pixel
+    cmp eax, 0xFF202020
+    jne .fail
+    mov edi, 25
+    mov esi, 25
+    call get_pixel
+    cmp eax, 0xFFFF0000
+    jne .fail
+
+    lea rdi, [rip + tn_surf_box]
+    mov rsi, tn_surf_box_e - tn_surf_box
+    call record_pass
+    pop rbx
+    ret
+.fail:
+    lea rdi, [rip + tn_surf_box]
+    mov rsi, tn_surf_box_e - tn_surf_box
+    call record_fail
+    pop rbx
+    ret
+
+test_surface_line:
+    mov edi, 0xFF000000
+    call clear_canvas
+    call init_canvas_surf
+
+    // Draw diagonal white line from (4, 4) to (28, 28) in Q4 with thickness 2.0 px (32 Q4)
+    // Note: 7th argument argb passed on stack per sysv_x64 ABI!
+    sub rsp, 16
+    mov dword [rsp], 0xFFFFFFFF
+    lea rdi, [rip + canvas_surf]
+    mov esi, 4 * 16
+    mov edx, 4 * 16
+    mov ecx, 28 * 16
+    mov r8d, 28 * 16
+    mov r9d, 32
+    call surface.draw_line_segment
+    add rsp, 16
+
+    // Center pixel (16, 16) must be full white 0xFFFFFFFF
+    mov edi, 16
+    mov esi, 16
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+
+    // Adjacent diagonal AA pixel (17, 15) must have partial coverage (0 < R < 255)
+    mov edi, 17
+    mov esi, 15
+    call get_pixel
+    and eax, 0xFF
+    test eax, eax
+    jz .fail
+    cmp eax, 255
+    jae .fail
+
+    // Far pixel (4, 28) must remain pure black 0xFF000000
+    mov edi, 4
+    mov esi, 28
+    call get_pixel
+    cmp eax, 0xFF000000
+    jne .fail
+
+    lea rdi, [rip + tn_surf_line]
+    mov rsi, tn_surf_line_e - tn_surf_line
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_surf_line]
+    mov rsi, tn_surf_line_e - tn_surf_line
+    call record_fail
+    ret
+
+test_surface_blit_retina:
+    // Build 4x4 source texture: top-left=red, top-right=green, bottom-left=blue, bottom-right=white (2x2 quadrants)
+    lea rdi, [rip + src_tex]
+    mov dword [rdi + 0],  0xFFFF0000
+    mov dword [rdi + 4],  0xFFFF0000
+    mov dword [rdi + 8],  0xFF00FF00
+    mov dword [rdi + 12], 0xFF00FF00
+    mov dword [rdi + 16], 0xFFFF0000
+    mov dword [rdi + 20], 0xFFFF0000
+    mov dword [rdi + 24], 0xFF00FF00
+    mov dword [rdi + 28], 0xFF00FF00
+    mov dword [rdi + 32], 0xFF0000FF
+    mov dword [rdi + 36], 0xFF0000FF
+    mov dword [rdi + 40], 0xFFFFFFFF
+    mov dword [rdi + 44], 0xFFFFFFFF
+    mov dword [rdi + 48], 0xFF0000FF
+    mov dword [rdi + 52], 0xFF0000FF
+    mov dword [rdi + 56], 0xFFFFFFFF
+    mov dword [rdi + 60], 0xFFFFFFFF
+
+    mov edi, 0xFF111111
+    call clear_canvas
+    call init_canvas_surf
+
+    // 1. 1:1 opaque blit at (2, 2)
+    lea rsi, [rip + blit_spec]
+    lea rax, [rip + src_tex]
+    mov qword [rsi + surface.RetinaBlitSpec.src_pixels], rax
+    mov dword [rsi + surface.RetinaBlitSpec.src_width], 4
+    mov dword [rsi + surface.RetinaBlitSpec.src_height], 4
+    mov dword [rsi + surface.RetinaBlitSpec.src_stride_px], 4
+    mov dword [rsi + surface.RetinaBlitSpec.dst_x], 2
+    mov dword [rsi + surface.RetinaBlitSpec.dst_y], 2
+    mov dword [rsi + surface.RetinaBlitSpec.dst_width], 4
+    mov dword [rsi + surface.RetinaBlitSpec.dst_height], 4
+    mov dword [rsi + surface.RetinaBlitSpec.corner_radius], 0
+    mov dword [rsi + surface.RetinaBlitSpec.flags], 0
+    lea rdi, [rip + canvas_surf]
+    call surface.blit_retina
+
+    mov edi, 2
+    mov esi, 2
+    call get_pixel
+    cmp eax, 0xFFFF0000
+    jne .fail
+    mov edi, 5
+    mov esi, 5
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+
+    // 2. 2x scaled nearest blit (4x4 -> 8x8) at (16, 16)
+    lea rsi, [rip + blit_spec]
+    mov dword [rsi + surface.RetinaBlitSpec.dst_x], 16
+    mov dword [rsi + surface.RetinaBlitSpec.dst_y], 16
+    mov dword [rsi + surface.RetinaBlitSpec.dst_width], 8
+    mov dword [rsi + surface.RetinaBlitSpec.dst_height], 8
+    mov dword [rsi + surface.RetinaBlitSpec.corner_radius], 0
+    mov dword [rsi + surface.RetinaBlitSpec.flags], 0
+    lea rdi, [rip + canvas_surf]
+    call surface.blit_retina
+
+    mov edi, 16
+    mov esi, 16
+    call get_pixel
+    cmp eax, 0xFFFF0000
+    jne .fail
+    mov edi, 19
+    mov esi, 19
+    call get_pixel
+    cmp eax, 0xFFFF0000
+    jne .fail
+    mov edi, 20
+    mov esi, 16
+    call get_pixel
+    cmp eax, 0xFF00FF00
+    jne .fail
+    mov edi, 23
+    mov esi, 23
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+
+    // 3. 4x scaled bilinear + AA rounded corner clip (4x4 -> 16x16, r=6) at (32, 32)
+    lea rsi, [rip + blit_spec]
+    mov dword [rsi + surface.RetinaBlitSpec.dst_x], 32
+    mov dword [rsi + surface.RetinaBlitSpec.dst_y], 32
+    mov dword [rsi + surface.RetinaBlitSpec.dst_width], 16
+    mov dword [rsi + surface.RetinaBlitSpec.dst_height], 16
+    mov dword [rsi + surface.RetinaBlitSpec.corner_radius], 6
+    mov dword [rsi + surface.RetinaBlitSpec.flags], surface.BLIT_FLAG_BILINEAR
+    lea rdi, [rip + canvas_surf]
+    call surface.blit_retina
+
+    // Outer corner (32, 32) must remain untouched 0xFF111111
+    mov edi, 32
+    mov esi, 32
+    call get_pixel
+    cmp eax, 0xFF111111
+    jne .fail
+    // Inside bottom-right white quadrant (44, 44) must be white (or bright)
+    mov edi, 43
+    mov esi, 43
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+
+    lea rdi, [rip + tn_surf_blit]
+    mov rsi, tn_surf_blit_e - tn_surf_blit
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_surf_blit]
+    mov rsi, tn_surf_blit_e - tn_surf_blit
+    call record_fail
+    ret
+
+// ============================================================================
+// Suite 4: user/lib/gfx/blur_shadow.asm
+// ============================================================================
+
+test_blur_separable:
+    push rbx
+    push r12
+    // 1. Uniform-color preservation across 32x32 with radius=5
+    lea rdi, [rip + blur_buf]
+    mov rcx, 32 * 32
+.u_fill:
+    mov dword [rdi], 0xCC804020
+    add rdi, 4
+    dec rcx
+    jnz .u_fill
+
+    lea rdi, [rip + blur_buf]
+    mov esi, 32
+    mov edx, 32
+    mov ecx, 32
+    mov r8d, 5
+    lea r9, [rip + scratch_buf]
+    call effects.blur_box_separable
+
+    lea rdi, [rip + blur_buf]
+    mov rcx, 32 * 32
+.u_chk:
+    cmp dword [rdi], 0xCC804020
+    jne .fail
+    add rdi, 4
+    dec rcx
+    jnz .u_chk
+
+    // 2. Impulse response: single white pixel at (16, 16) blurred with radius=2 (5x5 kernel)
+    lea rdi, [rip + blur_buf]
+    mov rcx, 32 * 32
+.z_fill:
+    mov dword [rdi], 0
+    add rdi, 4
+    dec rcx
+    jnz .z_fill
+
+    lea rdi, [rip + blur_buf]
+    mov dword [rdi + (16 * 32 + 16) * 4], 0xFFFFFFFF
+
+    lea rdi, [rip + blur_buf]
+    mov esi, 32
+    mov edx, 32
+    mov ecx, 32
+    mov r8d, 2
+    lea r9, [rip + scratch_buf]
+    call effects.blur_box_separable
+
+    // Verify every pixel: inside [14..18] x [14..18] == 0x0A0A0A0A, outside == 0
+    xor ebx, ebx                // y = 0..31
+.imp_y:
+    cmp ebx, 32
+    jae .imp_ok
+    xor r12d, r12d              // x = 0..31
+.imp_x:
+    cmp r12d, 32
+    jae .imp_next_y
+    mov eax, ebx
+    shl eax, 5
+    add eax, r12d
+    lea rdx, [rip + blur_buf]
+    mov ecx, dword [rdx + rax * 4]
+    // Check if 14 <= x <= 18 && 14 <= y <= 18
+    cmp r12d, 14
+    jb .exp_zero
+    cmp r12d, 18
+    ja .exp_zero
+    cmp ebx, 14
+    jb .exp_zero
+    cmp ebx, 18
+    ja .exp_zero
+    cmp ecx, 0x0A0A0A0A
+    jne .fail
+    jmp .imp_next_x
+.exp_zero:
+    test ecx, ecx
+    jnz .fail
+.imp_next_x:
+    inc r12d
+    jmp .imp_x
+.imp_next_y:
+    inc ebx
+    jmp .imp_y
+
+.imp_ok:
+    lea rdi, [rip + tn_blur]
+    mov rsi, tn_blur_e - tn_blur
+    call record_pass
+    pop r12
+    pop rbx
+    ret
+.fail:
+    lea rdi, [rip + tn_blur]
+    mov rsi, tn_blur_e - tn_blur
+    call record_fail
+    pop r12
+    pop rbx
+    ret
+
+test_elevation_shadow:
+    push rbx
+    push r12
+    mov edi, 0xFFFFFFFF
+    call clear_canvas
+    call init_canvas_surf
+
+    // Caster box at (16, 12, 32, 24, r=4, offset_y=4, spread=10, alpha=180)
+    // Opaque skip interior: [20, 44) x [16, 32)
+    // Shadow bottom edge: y = 12 + 4 + 24 = 40; outer limit y = 50
+    lea rsi, [rip + shadow_spec]
+    mov dword [rsi + effects.ShadowSpec.x], 16
+    mov dword [rsi + effects.ShadowSpec.y], 12
+    mov dword [rsi + effects.ShadowSpec.width], 32
+    mov dword [rsi + effects.ShadowSpec.height], 24
+    mov dword [rsi + effects.ShadowSpec.corner_radius], 4
+    mov dword [rsi + effects.ShadowSpec.offset_y], 4
+    mov dword [rsi + effects.ShadowSpec.spread], 10
+    mov dword [rsi + effects.ShadowSpec.alpha], 180
+
+    lea rdi, [rip + canvas_surf]
+    call effects.draw_elevation_shadow
+
+    // 1. Interior skip: (32, 24) MUST be untouched 0xFFFFFFFF
+    mov edi, 32
+    mov esi, 24
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+
+    // 2. Monotonic falloff below shadow bottom edge (x=32, y=40, 42, 44, 46, 48, 52)
+    // Closer to caster -> darker (smaller blue/RGB channel)
+    mov edi, 32
+    mov esi, 40
+    call get_pixel
+    and eax, 0xFF
+    mov ebx, eax                // y=40 (darkest)
+    cmp ebx, 200
+    jae .fail                   // must actually darken noticeably
+
+    mov edi, 32
+    mov esi, 42
+    call get_pixel
+    and eax, 0xFF
+    cmp eax, ebx
+    jbe .fail
+    mov ebx, eax
+
+    mov edi, 32
+    mov esi, 44
+    call get_pixel
+    and eax, 0xFF
+    cmp eax, ebx
+    jbe .fail
+    mov ebx, eax
+
+    mov edi, 32
+    mov esi, 46
+    call get_pixel
+    and eax, 0xFF
+    cmp eax, ebx
+    jbe .fail
+    mov ebx, eax
+
+    mov edi, 32
+    mov esi, 48
+    call get_pixel
+    and eax, 0xFF
+    cmp eax, ebx
+    jbe .fail
+
+    // 3. Outside spread (x=32, y=55) MUST be untouched 0xFFFFFFFF
+    mov edi, 32
+    mov esi, 55
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+
+    lea rdi, [rip + tn_shadow]
+    mov rsi, tn_shadow_e - tn_shadow
+    call record_pass
+    pop r12
+    pop rbx
+    ret
+.fail:
+    lea rdi, [rip + tn_shadow]
+    mov rsi, tn_shadow_e - tn_shadow
+    call record_fail
+    pop r12
+    pop rbx
+    ret
+
+// ============================================================================
+// Entry Point
+// ============================================================================
+
+_start:
+    lea rdi, [rip + s_banner]
+    mov rsi, s_banner_e - s_banner
+    call print_str
+
+    call test_math_div_sqrt
+    call test_math_scale_fixed
+    call test_math_trig
+    call test_color_roundtrip
+    call test_color_accents
+    call test_color_blending
+    call test_surface_bordered_box
+    call test_surface_line
+    call test_surface_blit_retina
+    call test_blur_separable
+    call test_elevation_shadow
+
+    mov rax, [rip + n_fail]
+    test rax, rax
+    jnz .exit_fail
+    lea rdi, [rip + s_all_ok]
+    mov rsi, s_all_ok_e - s_all_ok
+    call print_str
+    xor rdi, rdi
+    call linux.exit
+
+.exit_fail:
+    lea rdi, [rip + s_some_fail]
+    mov rsi, s_some_fail_e - s_some_fail
+    call print_str
+    mov rdi, 1
+    call linux.exit
+
+// ============================================================================
+// Emitted Library Code & Read-Only Data
+// ============================================================================
+
+emit linux.text
+emit blit.text
+emit math.text
+emit color.text
+emit surface.text
+emit effects.text
+
+align 8
+emit math.rodata
+emit color.rodata
+
+// ============================================================================
+// Test Read-Only Data & Labels
+// ============================================================================
+
+align 8
+le_test_bytes:
+    byte 0xAA, 0xFE, 0xFF, 0xEF, 0xBE, 0xAD, 0xDE, 0x00
+
+expected_accents:
+    dword 0xFF8CD5FF, 0xFF64BAFF, 0xFF3689E6, 0xFF0D52BF, 0xFF002E99
+    dword 0xFFE4C6FA, 0xFFCD9EF7, 0xFFA56DE2, 0xFF7239B3, 0xFF452981
+    dword 0xFFFE9AB8, 0xFFF4679D, 0xFFDE3E80, 0xFFBC245D, 0xFF910E38
+    dword 0xFFFF8C82, 0xFFED5353, 0xFFC6262E, 0xFFA10705, 0xFF7A0000
+    dword 0xFFFFC27D, 0xFFFFA154, 0xFFF37329, 0xFFCC3B02, 0xFFA62100
+    dword 0xFFFFF394, 0xFFFFE16B, 0xFFF9C440, 0xFFD48E15, 0xFFAD5F00
+    dword 0xFFD1FF82, 0xFF9BDB4D, 0xFF68B723, 0xFF3A9104, 0xFF206B00
+    dword 0xFF95A3AB, 0xFF667885, 0xFF485A6C, 0xFF273445, 0xFF0E141F
+
+s_banner:       byte "=== Rayquaza Graphics Foundation (user/lib/gfx/*) Host Verification ===\n"
+s_banner_e:
+s_pass:         byte "[PASS] "
+s_fail:         byte "[FAIL] "
+s_nl:           byte "\n"
+s_all_ok:       byte "=== ALL 11 GFX HOST TESTS PASSED ===\n"
+s_all_ok_e:
+s_some_fail:    byte "=== SOME GFX HOST TESTS FAILED ===\n"
+s_some_fail_e:
+
+tn_math_div:    byte "1. math: divide_u32/s32/u64/s64 (edge cases) & isqrt_32/64"
+tn_math_div_e:
+tn_math_scale:  byte "2. math: scale_q16/min1, px_to_pt/q8, fixed_mul/div_q16 overflow, read_le"
+tn_math_scale_e:
+tn_math_trig:   byte "3. math: sine/cosine_degrees_q16 (<=2/65536) & atan2_degrees_q16 (4 quadrants)"
+tn_math_trig_e:
+tn_color_rt:    byte "4. color: sRGB -> linear12 -> sRGB exact round-trip (all 256 values)"
+tn_color_rt_e:
+tn_color_acc:   byte "5. color: 8 Aqua accents x 5 shades + out-of-range fallback"
+tn_color_acc_e:
+tn_color_blend: byte "6. color: linear-light midpoint (#BCBCBC), straight blend & premul lerp"
+tn_color_blend_e:
+tn_surf_box:    byte "7. surface: draw_bordered_box (interior, border, highlight, AA corner, clip)"
+tn_surf_box_e:
+tn_surf_line:   byte "8. surface: draw_line_segment (16x AA diagonal capsule coverage)"
+tn_surf_line_e:
+tn_surf_blit:   byte "9. surface: blit_retina (1:1, 2x nearest, 4x bilinear + AA rounded clip)"
+tn_surf_blit_e:
+tn_blur:        byte "10. blur_shadow: blur_box_separable (uniform preservation & 5x5 impulse)"
+tn_blur_e:
+tn_shadow:      byte "11. blur_shadow: draw_elevation_shadow (interior skip & monotonic falloff)"
+tn_shadow_e:
+
+align 4096
+text_end:
+
+// ============================================================================
+// BSS (RW, nobits)
+// ============================================================================
+
+canvas_buf  = text_end
+blur_buf    = canvas_buf + CANVAS_W * CANVAS_H * 4
+scratch_buf = blur_buf + 32 * 32 * 4
+src_tex     = scratch_buf + 256 * 4
+canvas_surf = src_tex + 16 * 4
+box_spec    = canvas_surf + 64
+blit_spec   = box_spec + 64
+shadow_spec = blit_spec + 64
+n_pass      = shadow_spec + 64
+n_fail      = n_pass + 8
+mem_end     = n_fail + 4096
