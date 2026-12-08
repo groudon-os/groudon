@@ -143,6 +143,20 @@ region text, exec, align=16
             ret
         end
 
+    // win_open_csd(arg0=win_h, arg1=w, arg2=h, arg3=extra_flags, arg4=title_sptr, arg5=min_wh) -> ret0=err
+    // Opens a Client-Side Decorated window by ORing WIN_F_CLIENT_DECORATED into extra_flags.
+    align 4
+    win_open_csd:
+        do
+            let a3 @ abi.arg3, t0 @ abi.t0
+            frame save abi.lr, align 16
+                movi @t0, wmsg.WIN_F_CLIENT_DECORATED
+                a3 |= t0
+                invoke win_open_ex
+            end
+            ret
+        end
+
     // win_draw_fill(arg0=buf, arg1=pos, arg2=(x<<16)|y, arg3=(w<<16)|h, arg4=color) -> ret0=new_pos
     align 4
     win_draw_fill:
@@ -611,6 +625,180 @@ region text, exec, align=16
                 mem32[a1 + wmsg.WinMsgHeader.size] = t1:32
                 mem32[a1 + wmsg.WinMsgHeader.serial] = a3:32
                 mem32[a1 + wmsg.WinMsgHeader.aux] = t0:32
+                a2 := t1
+                a3 = 0
+                invoke win_send_raw
+            end
+            ret
+        end
+
+    // Internal helper: sends a 16-byte WinMsgHeader (kind, serial, aux) via win_send_raw.
+    // win_send_hdr(arg0=win_h, arg1=kind, arg2=serial, arg3=aux) -> ret0=err
+    align 4
+    win_send_hdr:
+        do
+            let h @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, locals(hdr: u8[wmsg.WinMsgHeader.SIZE]), align 16
+                h := a0
+                addr_stack @t0, frame.hdr
+                mem16[t0 + wmsg.WinMsgHeader.kind] = a1
+                t1 = 0
+                mem16[t0 + wmsg.WinMsgHeader.flags] = t1
+                t1 = wmsg.WinMsgHeader.SIZE
+                mem32[t0 + wmsg.WinMsgHeader.size] = t1:32
+                mem32[t0 + wmsg.WinMsgHeader.serial] = a2:32
+                mem32[t0 + wmsg.WinMsgHeader.aux] = a3:32
+                a0 := h
+                a1 := t0
+                a2 = wmsg.WinMsgHeader.SIZE
+                a3 = 0
+                invoke win_send_raw
+            end
+            ret
+        end
+
+    // win_start_move(arg0=win_h, arg1=press_serial) -> ret0=err
+    // Requests interactive window move tied to a live pointer press_serial.
+    align 4
+    win_start_move:
+        do
+            let a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            frame save abi.lr, align 16
+                a2 := a1
+                a1 = wmsg.WIN_MSG_START_MOVE
+                a3 = 0
+                invoke win_send_hdr
+            end
+            ret
+        end
+
+    // win_start_resize(arg0=win_h, arg1=press_serial, arg2=edges) -> ret0=err
+    // Requests interactive window resize for WIN_EDGE_* bitmask tied to press_serial.
+    align 4
+    win_start_resize:
+        do
+            let a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            frame save abi.lr, align 16
+                a3 := a2
+                a2 := a1
+                a1 = wmsg.WIN_MSG_START_RESIZE
+                invoke win_send_hdr
+            end
+            ret
+        end
+
+    // win_set_state(arg0=win_h, arg1=state_req) -> ret0=err
+    // Requests window state transition (WIN_STATE_MINIMIZE / WIN_STATE_ZOOM / WIN_STATE_RESTORE).
+    align 4
+    win_set_state:
+        do
+            let a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            frame save abi.lr, align 16
+                a3 := a1
+                a1 = wmsg.WIN_MSG_SET_STATE
+                a2 = 0
+                invoke win_send_hdr
+            end
+            ret
+        end
+
+    // win_ack_config(arg0=win_h, arg1=config_serial) -> ret0=err
+    // Acknowledges receipt of a WinConfigEv with the matching config_serial.
+    align 4
+    win_ack_config:
+        do
+            let a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            frame save abi.lr, align 16
+                a2 := a1
+                a1 = wmsg.WIN_MSG_ACK_CONFIG
+                a3 = 0
+                invoke win_send_hdr
+            end
+            ret
+        end
+
+    // win_use_pixels(arg0=win_h, arg1=vmo_h, arg2=req_ptr) -> ret0=err
+    // Stamps hdr.kind = WIN_MSG_USE_PIXELS and hdr.size = WinPixelsReq.SIZE into caller's 48B
+    // WinPixelsReq and sends via win_send_raw with vmo_h attenuated to RO (READ|MAP|INSPECT).
+    align 4
+    win_use_pixels:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0
+            if a1 == 0 then
+                r0 = err.ERR_INVAL
+                ret
+            end
+            if a2 == 0 then
+                r0 = err.ERR_INVAL
+                ret
+            end
+            frame save abi.lr, align 16
+                t0 = wmsg.WIN_MSG_USE_PIXELS
+                mem16[a2 + wmsg.WinMsgHeader.kind] = t0
+                t0 = wmsg.WinPixelsReq.SIZE
+                mem32[a2 + wmsg.WinMsgHeader.size] = t0:32
+                a3 := a1
+                a1 := a2
+                a2 = wmsg.WinPixelsReq.SIZE
+                invoke win_send_raw
+            end
+            ret
+        end
+
+    // win_show_pixels(arg0=win_h, arg1=slot, arg2=frame_serial, arg3=config_serial, arg4=dmg_rects_ptr_or_0, arg5=dmg_count) -> ret0=err
+    // Builds WinShowPixelsReq + up to WIN_MAX_DAMAGE (16) inline WinRectU32s on stack (280 B) and sends via win_send_raw.
+    // If dmg_rects_ptr == 0 or dmg_count > WIN_MAX_DAMAGE, falls back to dmg_count = 0 (full-surface damage).
+    align 4
+    win_show_pixels:
+        do
+            let h @ abi.s0, dptr @ abi.s1, dcnt @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(buf: u8[wmsg.WinShowPixelsReq.SIZE + wmsg.WIN_MAX_DAMAGE * wmsg.WinRectU32.SIZE]), align 16
+                h := a0
+                dptr := a4
+                dcnt := a5
+                if dptr == 0 then
+                    dcnt = 0
+                end
+                if dcnt >u wmsg.WIN_MAX_DAMAGE then
+                    dcnt = 0
+                end
+
+                addr_stack @t0, frame.buf
+                t1 = wmsg.WIN_MSG_SHOW_PIXELS
+                mem16[t0 + wmsg.WinMsgHeader.kind] = t1
+                t1 = 0
+                mem16[t0 + wmsg.WinMsgHeader.flags] = t1
+
+                // msg_len = WinShowPixelsReq.SIZE + dcnt * WinRectU32.SIZE (24 + dcnt * 16)
+                t1 := dcnt
+                t1 <<= 4
+                t1 += wmsg.WinShowPixelsReq.SIZE
+                mem32[t0 + wmsg.WinMsgHeader.size] = t1:32
+                mem32[t0 + wmsg.WinMsgHeader.serial] = a2:32
+                mem32[t0 + wmsg.WinMsgHeader.aux] = a3:32
+                mem32[t0 + wmsg.WinShowPixelsReq.slot] = a1:32
+                mem32[t0 + wmsg.WinShowPixelsReq.dmg_count] = dcnt:32
+
+                if dcnt ~= 0 then
+                    a0 := t0
+                    a0 += wmsg.WinShowPixelsReq.SIZE
+                    a1 := dcnt
+                    a1 <<= 4
+                    a2 = 0
+                    while a2 <u a1 do
+                        a3:32 = mem32[dptr + a2]
+                        mem32[a0 + a2] = a3:32
+                        a2 += 4
+                    end
+                end
+
+                a0 := h
+                addr_stack @a1, frame.buf
                 a2 := t1
                 a3 = 0
                 invoke win_send_raw

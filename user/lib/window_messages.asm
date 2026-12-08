@@ -3,11 +3,12 @@
 // with X11 (server-side Catalina decorations, drag/resize/zoom/minimize, + retained draw-list mode).
 
 // ---- Protocol Version & Limits ----
-WIN_PROTO_VER          = 1
+WIN_PROTO_VER          = 2
 WIN_MAX_TITLE          = 48
 WIN_MAX_DAMAGE         = 16
 WIN_MAX_DRAW_BYTES     = 3968                // fits in one 4 KiB ChannelEnd message with header
 WIN_MAX_CLIENTS        = 24
+WIN_PIXELS_V1_SIZE     = 40                  // v1 WinPixelsReq size (offsets 0..39 preserved in v2)
 
 // ---- Theme Modes ----
 THEME_LIGHT            = 0
@@ -21,15 +22,46 @@ WIN_F_RESIZABLE        = 0x08                // 1 << 3
 WIN_F_BUILTIN_TERM     = 0x10                // 1 << 4
 WIN_F_CLOSABLE         = 0x20                // 1 << 5
 WIN_F_UNIFIED_TITLE    = 0x40                // 1 << 6 — seamless Catalina utility titlebar (About This Mac style)
+WIN_F_CLIENT_DECORATED = 0x80                // CSD: client owns entire window frame from (0, 0)
+WIN_F_NO_SHADOW        = 0x100               // Suppress server outer Gaussian drop shadow
+WIN_F_ALPHA_PREMUL     = 0x200               // Client pixel surface carries premultiplied ARGB8888 alpha
+WIN_F_CORNER_CLIP      = 0x400               // Server applies AA rounded-corner clip to CSD surface
+
+// ---- Pixel Formats (for WinPixelsReq.pixel_format) ----
+PIX_FMT_XRGB8888        = 0
+PIX_FMT_ARGB8888_PREMUL = 1
+
+// ---- Resize Edge Bitmask (for WIN_MSG_START_RESIZE hdr.aux) ----
+WIN_EDGE_TOP           = 0x01
+WIN_EDGE_BOTTOM        = 0x02
+WIN_EDGE_LEFT          = 0x04
+WIN_EDGE_RIGHT         = 0x08
+
+// ---- Window State Requests (for WIN_MSG_SET_STATE hdr.aux) ----
+WIN_STATE_MINIMIZE     = 1
+WIN_STATE_ZOOM         = 2
+WIN_STATE_RESTORE      = 3
+
+// ---- Pointer Event Kinds (for WinPointerEv.kind) ----
+PTR_EV_ENTER           = 1
+PTR_EV_MOVE            = 2
+PTR_EV_LEAVE           = 3
+PTR_EV_DOWN            = 4
+PTR_EV_UP              = 5
+PTR_EV_CANCEL          = 6
 
 // ---- Client -> Desktop Message Kinds ----
 WIN_MSG_OPEN           = 1                   // WinOpenReq: request a window
 WIN_MSG_USE_PIXELS     = 2                   // WinPixelsReq + attached RO VmObj handle
-WIN_MSG_SHOW_PIXELS    = 3                   // WinShowPixelsReq + inline RectU32[0..16]
+WIN_MSG_SHOW_PIXELS    = 3                   // WinShowPixelsReq + inline WinRectU32[0..16]
 WIN_MSG_SHOW_DRAWING   = 4                   // WinMsgHeader + packed draw-list op stream
 WIN_MSG_SET_TITLE      = 5                   // WinTitleReq
 WIN_MSG_CLOSE          = 6                   // WinMsgHeader (voluntary close)
 WIN_MSG_ACTION         = 7                   // WinMsgHeader (aux: 1 = open Activity Monitor)
+WIN_MSG_START_MOVE     = 8                   // WinMsgHeader (serial = live press_serial)
+WIN_MSG_START_RESIZE   = 9                   // WinMsgHeader (serial = live press_serial, aux = WIN_EDGE_*)
+WIN_MSG_SET_STATE      = 10                  // WinMsgHeader (aux = WIN_STATE_*)
+WIN_MSG_ACK_CONFIG     = 11                  // WinMsgHeader (serial = config_serial)
 
 // ---- Desktop -> Client Message Kinds ----
 WIN_MSG_READY          = 101                 // WinConfigEv: initial window size & theme
@@ -41,6 +73,8 @@ WIN_MSG_INPUT          = 106                 // WinMsgHeader + 48B InputEvent (w
 WIN_MSG_FRAME_SHOWN    = 107                 // WinFrameEv: frame presented on display
 WIN_MSG_PIXELS_FREE    = 108                 // WinFrameEv: pixel buffer slot safe to reuse
 WIN_MSG_MOUSE          = 109                 // WinMouseEv: logical window-local pointer press/release!
+WIN_MSG_POINTER        = 110                 // WinPointerEv: enter/move/leave/down/up/cancel + Q24.8 local coords + press_serial
+WIN_MSG_SCALE          = 111                 // WinConfigEv: live output scale changed
 
 // ---- Desktop <-> Supervisor Launch Message Kinds ----
 SUP_MSG_LAUNCH_APP     = 201                 // Desktop -> Supervisor: launch allowlisted app + attach window chan
@@ -182,13 +216,23 @@ struct WinPixelsReq, layout=c
     stride_bytes: u32                        // +0x18 bytes per row
     buffers:      u32                        // +0x1C 1 or 2 buffer slots inside VMO
     slot_stride:  u64                        // +0x20 byte offset between buffer 0 and buffer 1
+    pixel_format: u32                        // +0x28 PIX_FMT_*
+    pool_gen:     u32                        // +0x2C monotonic client VMO pool generation
 end
-assert WinPixelsReq.SIZE == 40
+assert WinPixelsReq.SIZE == 48
+
+struct WinRectU32, layout=c
+    x:            u32                        // +0x00 damage rect X (px)
+    y:            u32                        // +0x04 damage rect Y (px)
+    w:            u32                        // +0x08 damage rect width (px)
+    h:            u32                        // +0x0C damage rect height (px)
+end
+assert WinRectU32.SIZE == 16
 
 struct WinShowPixelsReq, layout=c
     hdr:          WinMsgHeader               // +0x00 (16 B)
     slot:         u32                        // +0x10 buffer slot (0 or 1)
-    dmg_count:    u32                        // +0x14 0..16 inline RectU32s following struct
+    dmg_count:    u32                        // +0x14 0..16 inline WinRectU32s following struct
 end
 assert WinShowPixelsReq.SIZE == 24
 
@@ -198,8 +242,12 @@ struct WinConfigEv, layout=c
     height:       u32                        // +0x14 content height
     theme:        u32                        // +0x18 THEME_LIGHT / THEME_DARK
     focused:      u32                        // +0x1C 1 if focused
+    scale_q16:    u32                        // +0x20 65536 = 1.00x, 131072 = 2.00x Retina
+    native_w:     u32                        // +0x24 exact physical backing width in px for 1:1 Retina
+    native_h:     u32                        // +0x28 exact physical backing height in px for 1:1 Retina
+    win_flags:    u32                        // +0x2C authoritative server window flags/state
 end
-assert WinConfigEv.SIZE == 32
+assert WinConfigEv.SIZE == 48
 
 struct WinLaunchReq, layout=c
     hdr:          WinMsgHeader               // +0x00 (16 B)
@@ -217,3 +265,14 @@ struct WinMouseEv, layout=c
     down:         u32                        // +0x1C 1 = press, 0 = release
 end
 assert WinMouseEv.SIZE == 32
+
+struct WinPointerEv, layout=c
+    hdr:          WinMsgHeader               // +0x00 (16 B)
+    kind:         u32                        // +0x10 PTR_EV_*
+    x_q8:         i32                        // +0x14 logical window-local X in Q24.8 points
+    y_q8:         i32                        // +0x18 logical window-local Y in Q24.8 points
+    btn:          u32                        // +0x1C 1 = left, 2 = right
+    mods:         u32                        // +0x20 keyboard modifier mask
+    press_serial: u32                        // +0x24 authoritative press serial for START_MOVE/START_RESIZE
+end
+assert WinPointerEv.SIZE == 40
