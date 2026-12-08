@@ -95,7 +95,7 @@ export KYOGRE HYDRO OVMF_CODE OVMF_VARS AAVMF_CODE AAVMF_VARS QEMU_X64 QEMU_ARM6
 
 KAHLUA_SENTINEL  := user/kahlua/kahlua/kahlua_lib.asm
 
-.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui fonts icons test-gfx test-font test-gvec test-phase1 test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
@@ -449,6 +449,29 @@ test-panes: check direct initrd
 
 test-reclaim: check direct initrd
 	$(PYTHON) tools/ci/test_reclaim_e2e.py
+
+fonts:
+	$(PYTHON) tools/mkfonts.py -o assets/rayquaza/fonts/fonts.gfnt
+
+icons:
+	$(PYTHON) tools/mkicons.py
+
+test-gfx: | $(BUILD_DIR)
+	$(KYOGRE) build --target sysv_x64 -I . -o $(BUILD_DIR)/gfx_host_test user/tests/gfx_host_test.asm
+	@chmod +x $(BUILD_DIR)/gfx_host_test
+	./$(BUILD_DIR)/gfx_host_test
+
+test-font: | $(BUILD_DIR)
+	$(KYOGRE) build --target sysv_x64 -I . -o $(BUILD_DIR)/font_host_test user/tests/font_host_test.asm
+	@chmod +x $(BUILD_DIR)/font_host_test
+	./$(BUILD_DIR)/font_host_test
+
+test-gvec: | $(BUILD_DIR)
+	$(PYTHON) tools/test_gvec.py
+
+test-phase1: test-gfx test-font test-gvec
+	$(PYTHON) tools/mkfonts.py --verify
+	$(PYTHON) tools/mkicons.py --verify
 
 define MKGFS_DISK_RECIPE
 	$(PYTHON) tools/mkgfs.py -o $@ --size-mb $(DISK_MB) --ro-dir apps \
