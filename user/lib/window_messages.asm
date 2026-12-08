@@ -131,6 +131,9 @@ THEME_COL_HAIRLINE     = 6
 THEME_COL_CARD_BG      = 7
 THEME_COL_TAB_ACTIVE   = 8
 THEME_COL_BTN_BORDER   = 9
+THEME_COL_SEG_ACT_TEXT = 10
+THEME_COL_SEG_INA_TEXT = 11
+THEME_COL_TERTIARY     = 12
 
 // ---- Frozen Wire Structs ----
 struct WinMsgHeader, layout=c

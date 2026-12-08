@@ -104,29 +104,35 @@ region text, exec, align=16
                 invoke win.win_draw_widget
                 pos := r0
 
-                // Active neutral Catalina toolbar pill positioned at active_tab * 75!
+                // Active neutral Catalina toolbar pill (occludes adjacent dividers cleanly!)
                 addr @a0, msg_buf
                 a0 += wmsg.WinMsgHeader.SIZE
                 a1 := pos
                 if tab == 0 then
                     movi @a2, (148 << 16) | 0xFFEA
+                    movi @a3, (75 << 16) | 18
                 elseif tab == 1 then
-                    movi @a2, (223 << 16) | 0xFFEA
+                    movi @a2, (222 << 16) | 0xFFEA
+                    movi @a3, (76 << 16) | 18
                 else
                     movi @a2, (297 << 16) | 0xFFEA
+                    movi @a3, (75 << 16) | 18
                 end
-                movi @a3, (75 << 16) | 18
                 a4 = wmsg.WIDGET_SEG_ACTIVE
                 a5 = 0
                 invoke win.win_draw_widget
                 pos := r0
 
-                // Authentic Catalina Toolbar Tab Labels (11pt Regular weight — NEVER Bold!)
+                // Authentic Catalina Toolbar Tab Labels (11pt Regular — active inverts to white/dark!)
                 addr @a0, msg_buf
                 a0 += wmsg.WinMsgHeader.SIZE
                 a1 := pos
                 movi @a2, (162 << 16) | 0xFFEC
-                a3 = wmsg.THEME_COL_LABEL
+                if tab == 0 then
+                    a3 = wmsg.THEME_COL_SEG_ACT_TEXT
+                else
+                    a3 = wmsg.THEME_COL_SEG_INA_TEXT
+                end
                 addr @a4, str_tab0
                 movi @a5, (11 << 8) | wmsg.FONT_FACE_SANS
                 invoke win.win_draw_text_styled
@@ -136,7 +142,11 @@ region text, exec, align=16
                 a0 += wmsg.WinMsgHeader.SIZE
                 a1 := pos
                 movi @a2, (238 << 16) | 0xFFEC
-                a3 = wmsg.THEME_COL_LABEL
+                if tab == 1 then
+                    a3 = wmsg.THEME_COL_SEG_ACT_TEXT
+                else
+                    a3 = wmsg.THEME_COL_SEG_INA_TEXT
+                end
                 addr @a4, str_tab1
                 movi @a5, (11 << 8) | wmsg.FONT_FACE_SANS
                 invoke win.win_draw_text_styled
@@ -146,7 +156,11 @@ region text, exec, align=16
                 a0 += wmsg.WinMsgHeader.SIZE
                 a1 := pos
                 movi @a2, (314 << 16) | 0xFFEC
-                a3 = wmsg.THEME_COL_LABEL
+                if tab == 2 then
+                    a3 = wmsg.THEME_COL_SEG_ACT_TEXT
+                else
+                    a3 = wmsg.THEME_COL_SEG_INA_TEXT
+                end
                 addr @a4, str_tab2
                 movi @a5, (11 << 8) | wmsg.FONT_FACE_SANS
                 invoke win.win_draw_text_styled
@@ -188,7 +202,7 @@ region text, exec, align=16
                     a0 += wmsg.WinMsgHeader.SIZE
                     a1 := pos
                     movi @a2, (190 << 16) | 56
-                    a3 = wmsg.THEME_COL_SECONDARY
+                    a3 = wmsg.THEME_COL_LABEL
                     addr @a4, str_ver
                     movi @a5, (11 << 8) | wmsg.FONT_FACE_SANS
                     invoke win.win_draw_text_styled
@@ -204,7 +218,7 @@ region text, exec, align=16
                     invoke win.win_draw_text_styled
                     pos := r0
 
-                    // 5 tight Catalina 11pt spec rows
+                    // 5 tight Catalina 11pt inline key+value spec rows (512pixels ~9pt inline gap!)
                     addr @a0, msg_buf
                     a0 += wmsg.WinMsgHeader.SIZE
                     a1 := pos
@@ -217,7 +231,7 @@ region text, exec, align=16
                     addr @a0, msg_buf
                     a0 += wmsg.WinMsgHeader.SIZE
                     a1 := pos
-                    movi @a2, (256 << 16) | 100
+                    movi @a2, (252 << 16) | 100
                     a3 = wmsg.THEME_COL_LABEL
                     addr @a4, str_v1
                     movi @a5, (11 << 8) | wmsg.FONT_FACE_SANS
@@ -236,7 +250,7 @@ region text, exec, align=16
                     addr @a0, msg_buf
                     a0 += wmsg.WinMsgHeader.SIZE
                     a1 := pos
-                    movi @a2, (256 << 16) | 117
+                    movi @a2, (242 << 16) | 117
                     a3 = wmsg.THEME_COL_LABEL
                     addr @a4, str_v2
                     movi @a5, (11 << 8) | wmsg.FONT_FACE_SANS
@@ -255,7 +269,7 @@ region text, exec, align=16
                     addr @a0, msg_buf
                     a0 += wmsg.WinMsgHeader.SIZE
                     a1 := pos
-                    movi @a2, (256 << 16) | 134
+                    movi @a2, (246 << 16) | 134
                     a3 = wmsg.THEME_COL_LABEL
                     addr @a4, str_v3
                     movi @a5, (11 << 8) | wmsg.FONT_FACE_SANS
@@ -274,7 +288,7 @@ region text, exec, align=16
                     addr @a0, msg_buf
                     a0 += wmsg.WinMsgHeader.SIZE
                     a1 := pos
-                    movi @a2, (256 << 16) | 151
+                    movi @a2, (240 << 16) | 151
                     a3 = wmsg.THEME_COL_LABEL
                     addr @a4, str_v4
                     movi @a5, (11 << 8) | wmsg.FONT_FACE_SANS
@@ -293,19 +307,19 @@ region text, exec, align=16
                     addr @a0, msg_buf
                     a0 += wmsg.WinMsgHeader.SIZE
                     a1 := pos
-                    movi @a2, (256 << 16) | 168
+                    movi @a2, (243 << 16) | 168
                     a3 = wmsg.THEME_COL_LABEL
                     addr @a4, str_v5
                     movi @a5, (11 << 8) | wmsg.FONT_FACE_SANS
                     invoke win.win_draw_text_styled
                     pos := r0
 
-                    // Authentic 21pt Catalina Raised Push Buttons (Regular weight!)
+                    // Authentic 19pt Catalina Raised Push Buttons (11pt Regular weight!)
                     addr @a0, msg_buf
                     a0 += wmsg.WinMsgHeader.SIZE
                     a1 := pos
                     movi @a2, (190 << 16) | 195
-                    movi @a3, (114 << 16) | 21
+                    movi @a3, (108 << 16) | 19
                     a4 = wmsg.WIDGET_PUSH_BTN
                     a5 = 0
                     invoke win.win_draw_widget
@@ -313,18 +327,18 @@ region text, exec, align=16
                     addr @a0, msg_buf
                     a0 += wmsg.WinMsgHeader.SIZE
                     a1 := pos
-                    movi @a2, (203 << 16) | 199
+                    movi @a2, (201 << 16) | 198
                     a3 = wmsg.THEME_COL_LABEL
                     addr @a4, str_btn1
-                    movi @a5, (12 << 8) | wmsg.FONT_FACE_SANS
+                    movi @a5, (11 << 8) | wmsg.FONT_FACE_SANS
                     invoke win.win_draw_text_styled
                     pos := r0
 
                     addr @a0, msg_buf
                     a0 += wmsg.WinMsgHeader.SIZE
                     a1 := pos
-                    movi @a2, (314 << 16) | 195
-                    movi @a3, (126 << 16) | 21
+                    movi @a2, (310 << 16) | 195
+                    movi @a3, (122 << 16) | 19
                     a4 = wmsg.WIDGET_PUSH_BTN
                     a5 = 0
                     invoke win.win_draw_widget
@@ -332,10 +346,10 @@ region text, exec, align=16
                     addr @a0, msg_buf
                     a0 += wmsg.WinMsgHeader.SIZE
                     a1 := pos
-                    movi @a2, (327 << 16) | 199
+                    movi @a2, (321 << 16) | 198
                     a3 = wmsg.THEME_COL_LABEL
                     addr @a4, str_btn2
-                    movi @a5, (12 << 8) | wmsg.FONT_FACE_SANS
+                    movi @a5, (11 << 8) | wmsg.FONT_FACE_SANS
                     invoke win.win_draw_text_styled
                     pos := r0
 
@@ -636,12 +650,12 @@ region text, exec, align=16
                     pos := r0
                 end
 
-                // ---- Shared Catalina Copyright Footer ----
+                // ---- Shared Catalina Copyright Footer (subtle tertiary gray, centered) ----
                 addr @a0, msg_buf
                 a0 += wmsg.WinMsgHeader.SIZE
                 a1 := pos
-                movi @a2, (130 << 16) | 242
-                a3 = wmsg.THEME_COL_SECONDARY
+                movi @a2, (124 << 16) | 243
+                a3 = wmsg.THEME_COL_TERTIARY
                 addr @a4, str_footer
                 movi @a5, (10 << 8) | wmsg.FONT_FACE_SANS
                 invoke win.win_draw_text_styled
@@ -784,17 +798,17 @@ region text, exec, align=16
                                         end
                                     end
 
-                                    // Check Overview Push Buttons (active_tab == 0, y in [194 .. 218])
+                                    // Check Overview Push Buttons (active_tab == 0, y in [194 .. 216])
                                     addr @t1, active_tab
                                     a5 = mem64[t1]
                                     if a5 == 0 then
                                         movi @t1, 194
                                         if a4 >=s t1 then
-                                            movi @t1, 218
+                                            movi @t1, 216
                                             if a4 <=s t1 then
                                                 movi @t1, 190
                                                 if a3 >=s t1 then
-                                                    movi @t1, 304
+                                                    movi @t1, 298
                                                     if a3 <=s t1 then
                                                         // [ System Report... ] -> open Activity Monitor live!
                                                         addr @t1, status_mode
@@ -807,9 +821,9 @@ region text, exec, align=16
                                                         goto .drain_ev
                                                     end
                                                 end
-                                                movi @t1, 314
+                                                movi @t1, 310
                                                 if a3 >=s t1 then
-                                                    movi @t1, 440
+                                                    movi @t1, 432
                                                     if a3 <=s t1 then
                                                         // [ Software Update... ] -> show up-to-date status!
                                                         addr @t1, status_mode

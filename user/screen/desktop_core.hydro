@@ -145,6 +145,9 @@ const THEME_COL_HAIRLINE: u32 = 6
 const THEME_COL_CARD_BG: u32 = 7
 const THEME_COL_TAB_ACTIVE: u32 = 8
 const THEME_COL_BTN_BORDER: u32 = 9
+const THEME_COL_SEG_ACT_TEXT: u32 = 10
+const THEME_COL_SEG_INA_TEXT: u32 = 11
+const THEME_COL_TERTIARY: u32 = 12
 
 // Exact mirror of std/gfx/blit.asm BlitSurface (40 bytes)
 struct BlitSurface
@@ -639,6 +642,12 @@ region text
                 return 0xFF6B6C6D
             elseif id == THEME_COL_BTN_BORDER then
                 return 0xFF323336
+            elseif id == THEME_COL_SEG_ACT_TEXT then
+                return 0xFF2B2C2E
+            elseif id == THEME_COL_SEG_INA_TEXT then
+                return 0xFFFFFFFF
+            elseif id == THEME_COL_TERTIARY then
+                return 0xFF636365
             end
             return 0xFF303032
         end
@@ -660,6 +669,12 @@ region text
             return 0xFFFAFAFA
         elseif id == THEME_COL_BTN_BORDER then
             return 0xFFC2C2C6
+        elseif id == THEME_COL_SEG_ACT_TEXT then
+            return 0xFFFFFFFF
+        elseif id == THEME_COL_SEG_INA_TEXT then
+            return 0xFF565656
+        elseif id == THEME_COL_TERTIARY then
+            return 0xFFB1B1B1
         end
         return 0xFFECECEC
     end
@@ -6103,12 +6118,12 @@ region text
                 end
                 bz.bdr_top = 0x40000000
                 bz.bdr_bot = 0x90000000
-                bz.spec_col = 0x36FFFFFF
+                bz.spec_col = 0x44FFFFFF
                 bz.shad_col = 0x4C000000
             else
                 fg = 0xFF1D1D1F
                 bz.fill_top = 0xFFFFFFFF
-                bz.fill_bot = 0xFFFAFAFA
+                bz.fill_bot = 0xFFF3F3F3
                 if is_prs ~= 0 then
                     bz.fill_top = 0xFFEAEAEA
                     bz.fill_bot = 0xFFE4E4E4
@@ -6132,7 +6147,8 @@ region text
         end
     end
 
-    // Authentic macOS Catalina Segmented Control Track (Single-Pass SDF Bezel + subtle 0.12-alpha dividers!)
+    // Authentic 1:1 macOS Catalina Segmented Control Track (512 Pixels Calibrated!)
+    // seg_count low 8 bits = segment count; bit 8 (0x100) = in-window recessed dark track (vs raised toolbar track)
     function _ui_seg_track(ctx: *DeskCtx, xy: u64, wh: u32, seg_count: u32)
         local px: i32 = (xy >> 32) as u32 as i32
         local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
@@ -6149,30 +6165,37 @@ region text
             rad = 5
         end
         local bz: BezelStyle
-        local div_col: u32 = 0x22000000
+        local div_col: u32 = 0x1C000000
         if ctx.theme == THEME_DARK then
-            div_col = 0x44000000
-            bz.fill_top = 0xFF4A4B4D
-            bz.fill_bot = 0xFF47484A
-            bz.bdr_top = 0x50000000
-            bz.bdr_bot = 0x90000000
-            bz.spec_col = 0x28FFFFFF
-            bz.shad_col = 0x38000000
-        else
-            if seg_count >= 3 then
-                // About This Mac / Tab strip recessed Light track (#E6E6E8 -> #DCDCE0) so crisp white active pill pops!
-                bz.fill_top = 0xFFE6E6E8
-                bz.fill_bot = 0xFFDCDCE0
+            if (seg_count & 0x100) ~= 0 then
+                div_col = 0x44000000
+                bz.fill_top = 0xFF4A4B4D
+                bz.fill_bot = 0xFF47484A
+                bz.bdr_top = 0x50000000
+                bz.bdr_bot = 0x90000000
+                bz.spec_col = 0x28FFFFFF
+                bz.shad_col = 0x38000000
             else
-                bz.fill_top = 0xFFFBFBFB
-                bz.fill_bot = 0xFFF3F3F3
+                // Catalina Dark Toolbar Segmented Track: medium gray #6C6D6E -> #666768 + #878787 top specular
+                div_col = 0x2E000000
+                bz.fill_top = 0xFF6C6D6E
+                bz.fill_bot = 0xFF666768
+                bz.bdr_top = 0x45000000
+                bz.bdr_bot = 0x85000000
+                bz.spec_col = 0x42FFFFFF
+                bz.shad_col = 0x38000000
             end
-            bz.bdr_top = 0x2C000000
-            bz.bdr_bot = 0x4C000000
+        else
+            // Catalina Light Segmented Track: ALWAYS raised white #FCFCFC -> #F3F3F3 (active pill is dark gray!)
+            bz.fill_top = 0xFFFCFCFC
+            bz.fill_bot = 0xFFF3F3F3
+            bz.bdr_top = 0x28000000
+            bz.bdr_bot = 0x48000000
             bz.spec_col = 0x44FFFFFF
             bz.shad_col = 0x1E000000
         end
         _ui_bezel_sdf(ctx, xy, wh, rad, &bz as *const BezelStyle)
+        seg_count = seg_count & 0xFF
         if seg_count > 1 then
             local i: u32 = 1
             while i < seg_count do
@@ -6183,11 +6206,11 @@ region text
         end
     end
 
-    // Authentic 1:1 macOS Catalina Active Segmented Tab Pill (Regular weight!)
+    // Authentic 1:1 macOS Catalina Active Segmented Tab Pill (512 Pixels Calibrated!)
     // style:
-    //   0 = Neutral Toolbar Tab (About This Mac: Light #FCFCFC->#F4F4F4 / Dark #6C6D6E->#666768 + #878787 spec)
-    //   1 = In-Window Select-One Accent Tab (SysPrefs/TabView: live System Accent fill, white Regular text!)
-    //   2 = Catalina Finder Toolbar Active View Segment (Light DARK SLATE #6E6E6E / Dark BRIGHT #C5C6C8!)
+    //   0 or 2 = Catalina Toolbar Active Segment (Light DARK SLATE #6F6F6F->#666666 + white text /
+    //            Dark BRIGHT SILVER #CACACB->#C4C5C6 + #DDDEDF spec + dark #3C3D3E text!)
+    //   1      = In-Window Select-One Accent Tab (SysPrefs/TabView: live System Accent fill, white text!)
     function _ui_seg_pill(ctx: *DeskCtx, xy: u64, wh: u32, style: u32, label: *const u8)
         local px: i32 = (xy >> 32) as u32 as i32
         local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
@@ -6218,8 +6241,8 @@ region text
                 bz.spec_col = 0x00000000
                 if ctx.theme == THEME_DARK then
                     fg = 0xFFEAECEF
-                    bz.fill_top = 0xFF5A5B5E
-                    bz.fill_bot = 0xFF56575A
+                    bz.fill_top = 0xFF727376
+                    bz.fill_bot = 0xFF6C6D70
                     bz.spec_col = 0x24FFFFFF
                 end
             else
@@ -6230,39 +6253,22 @@ region text
                 bz.bdr_bot = 0x70000000 | (_accent_bdr(ctx) & 0x00FFFFFF)
                 bz.spec_col = _accent_spec(ctx)
             end
-        elseif base_s == 2 then
-            // Authentic 512-Pixels Catalina Toolbar Active Segment!
-            if ctx.theme == THEME_DARK then
-                fg = 0xFF1E1E20
-                bz.fill_top = 0xFFC5C6C8
-                bz.fill_bot = 0xFFC2C3C5
-                bz.bdr_top = 0x30000000
-                bz.bdr_bot = 0x55000000
-                bz.spec_col = 0x60FFFFFF
-            else
-                fg = 0xFFFFFFFF
-                bz.fill_top = 0xFF6E6E6E
-                bz.fill_bot = 0xFF686868
-                bz.bdr_top = 0x44000000
-                bz.bdr_bot = 0x58000000
-                bz.spec_col = 0x24000000
-            end
         else
-            // Neutral Catalina Toolbar Tab (About This Mac)
+            // Authentic 512-Pixels Catalina Toolbar Active Tab/Segment (About This Mac & Finder!)
             if ctx.theme == THEME_DARK then
-                fg = 0xFFFFFFFF
-                bz.fill_top = 0xFF6C6D6E
-                bz.fill_bot = 0xFF666768
-                bz.bdr_top = 0x40000000
-                bz.bdr_bot = 0x80000000
-                bz.spec_col = 0x44FFFFFF
-            else
-                fg = 0xFF1D1D1F
-                bz.fill_top = 0xFFFCFCFC
-                bz.fill_bot = 0xFFF4F4F4
+                fg = 0xFF3C3D3E
+                bz.fill_top = 0xFFCACACB
+                bz.fill_bot = 0xFFC4C5C6
                 bz.bdr_top = 0x30000000
                 bz.bdr_bot = 0x55000000
-                bz.spec_col = 0x55FFFFFF
+                bz.spec_col = 0x58FFFFFF
+            else
+                fg = 0xFFFFFFFF
+                bz.fill_top = 0xFF6F6F6F
+                bz.fill_bot = 0xFF666666
+                bz.bdr_top = 0x48000000
+                bz.bdr_bot = 0x5C000000
+                bz.spec_col = 0x18000000
             end
         end
         _ui_bezel_sdf(ctx, xy, wh, rad, &bz as *const BezelStyle)
@@ -7822,7 +7828,7 @@ region text
             _ui_push_button(ctx, xy, wh, 2, 0 as *const u8)
             blit.blend_straight_rect(&ctx.surf, x + hw, y + 1, 1, bh - 2, div_c)
         else
-            _ui_seg_track(ctx, xy, wh, 2)
+            _ui_seg_track(ctx, xy, wh, 2 | (in_win << 8))
             local pill_s: u32 = 2
             if in_win ~= 0 then
                 pill_s = 1 | ina_fl
@@ -9669,9 +9675,9 @@ region text
         if rad < 12 then
             return
         end
-        local rim_w: i32 = _S(ctx, 4)
-        if rim_w < 3 then
-            rim_w = 3
+        local rim_w: i32 = _S(ctx, 5)
+        if rim_w < 4 then
+            rim_w = 4
         end
         local r_in: i32 = rad - rim_w
         local r_out16: i32 = rad * 16
@@ -9690,10 +9696,8 @@ region text
         blit.fill_disc_aa(&ctx.surf, cx_m, cy_m + _S(ctx, 3), (rad + _S(ctx, 2)) as u32, blit.premul_rgb(0x000000, sh_a1))
         blit.fill_disc_aa(&ctx.surf, cx_m, cy_m + _S(ctx, 1), (rad + 1) as u32, blit.premul_rgb(0x000000, sh_a2))
 
+        // Authentic 512pixels Catalina: pure #FFFFFF ring in BOTH Light and Dark modes!
         local ring_col: u32 = 0xFFFFFFFF
-        if ctx.theme == THEME_DARK then
-            ring_col = 0xFFEAECEF
-        end
         local ring_r: u32 = (ring_col >> 16) & 0xFF
         local ring_g: u32 = (ring_col >> 8) & 0xFF
         local ring_b: u32 = ring_col & 0xFF
@@ -10212,20 +10216,31 @@ region text
             blit.fill_round_rect_aa(&ctx.surf, w.x, w.y, _pack_wh(w.w, th + (wr as i32)), wr, border_col)
             if is_unified ~= 0 then
                 local u_top: u32 = 0xFFE5E5E5
-                local u_bot: u32 = 0xFFCFCFCF
-                local u_line: u32 = 0xFFBEBEBE
+                local u_bot: u32 = 0xFFCDCDCD
+                local u_line: u32 = 0xFFA7A7A7
                 if ctx.theme == THEME_DARK then
-                    u_top = 0xFF414243
-                    u_bot = 0xFF373838
-                    u_line = 0xFF2B2C2D
+                    if is_focus ~= 0 then
+                        u_top = 0xFF424344
+                        u_bot = 0xFF363738
+                    else
+                        u_top = 0xFF2D2E30
+                        u_bot = 0xFF2D2E30
+                    end
+                    u_line = 0xFF000000
+                else
+                    if is_focus == 0 then
+                        u_top = 0xFFF6F6F6
+                        u_bot = 0xFFF6F6F6
+                        u_line = 0xFFD4D4D8
+                    end
                 end
                 blit.fill_round_rect_aa(&ctx.surf, w.x + 1, w.y + 1, _pack_wh(w.w - 2, th + (wr as i32) - 1), wr - 1, u_top)
-                blit.vgrad_rect(&ctx.surf, w.x + 2, w.y + 2, _pack_wh(w.w - 4, th - 3), u_top, u_bot)
+                blit.vgrad_rect(&ctx.surf, w.x + 1, w.y + (wr as i32), _pack_wh(w.w - 2, th - (wr as i32) - 1), u_top, u_bot)
                 blit.blend_straight_rect(&ctx.surf, w.x + (wr as i32), w.y + 1, w.w - ((wr as i32) * 2), 1, top_hi)
                 blit.fill_rect(&ctx.surf, w.x + 1, w.y + th - 1, w.w - 2, 1, u_line)
             else
                 blit.fill_round_rect_aa(&ctx.surf, w.x + 1, w.y + 1, _pack_wh(w.w - 2, th + (wr as i32) - 1), wr - 1, tb_top)
-                blit.vgrad_rect(&ctx.surf, w.x + 2, w.y + (wr as i32), _pack_wh(w.w - 4, th - (wr as i32)), tb_top, tb_bot)
+                blit.vgrad_rect(&ctx.surf, w.x + 1, w.y + (wr as i32), _pack_wh(w.w - 2, th - (wr as i32)), tb_top, tb_bot)
                 blit.blend_straight_rect(&ctx.surf, w.x + (wr as i32), w.y + 1, w.w - ((wr as i32) * 2), 1, top_hi)
                 // Suppress double-header seam on unified titlebar+toolbar windows!
                 if has_tb == 0 then
