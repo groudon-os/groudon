@@ -31,7 +31,7 @@ elseif_arch aarch64
     SMP_RESCHED_VEC = tt.SGI_RESCHED_A64
 end
 
-SMP_MAX_BOOT_APS   = 31
+SMP_MAX_BOOT_APS   = 63
 WORK_LOCK_100K     = 1
 WORK_PMM_MAG_100K  = 2
 WORK_TLB_READ      = 3

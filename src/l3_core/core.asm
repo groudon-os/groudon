@@ -55,7 +55,10 @@ USER_STACK_TOP     = 0x0000000020000000
 USER_DEFAULT_STACK = 262144
 USER_NEXT_VA_INIT  = 0x0000000040000000
 GEX_MAX_IMAGE_BYTES = 4194304               // 4 MiB (PMM order 10) max user GEX1 image size
-CORE_MAX_CPUS      = 32
+CORE_MAX_CPUS      = 64
+HANDLE_SLOT_SHIFT  = 7                      // 1 << 7 == 128 == st.MAX_HANDLES_PER_PROC
+assert (1 << HANDLE_SLOT_SHIFT) == st.MAX_HANDLES_PER_PROC
+assert st.MAX_VMSPACES <= 254               // ARMv8.0 8-bit ASID 1..254 safety
 CONSOLE_STREAM_IDX = 1
 
 // Kernel-private attached SPSC ring state (64B, parallel to ports_pool[MAX_PORTS])
@@ -94,8 +97,9 @@ region bss, nobits, align=16
     core_sched_active:  reserve u32
     core_pid1_exit:     reserve u64
     dev_cb_ptr:         reserve u64
-    dev_teardown_mask:  reserve u64
-    dev_teardown_inprog: reserve u64
+    dev_teardown_any:   reserve u64
+    dev_teardown_pending: reserve u8[st.MAX_PROCS]
+    align 8
     core_reap_busy:     reserve u64
     reap_sp_idx:        reserve u32[REAP_MAX_SPACES]
     reap_sp_asid:       reserve u32[REAP_MAX_SPACES]
@@ -322,7 +326,7 @@ region text
                 t1 = 1
                 mem64[t0] = t1
                 addr @t0, core_kstack_slot
-                t1 = 32
+                t1 = CORE_MAX_CPUS
                 mem64[t0] = t1
                 addr @t0, core_next_asid
                 t1 = 1
@@ -411,7 +415,7 @@ region text
         do
             let pidx @ abi.arg0, slot @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0
             r0 := pidx
-            r0 <<= 6                                    // * 64 slots
+            r0 <<= HANDLE_SLOT_SHIFT                    // * MAX_HANDLES_PER_PROC slots
             r0 += slot
             r0 <<= 4                                    // * 16 bytes
             addr @t0, handles_pool
@@ -436,7 +440,7 @@ region text
             slot = 0
             while slot <u st.MAX_HANDLES_PER_PROC do
                 t0 = pidx
-                t0 <<= 6
+                t0 <<= HANDLE_SLOT_SHIFT
                 t0 += slot
                 t0 <<= 4
                 addr @t1, handles_pool
@@ -488,7 +492,7 @@ region text
                 ret
             end
             t0 = pidx
-            t0 <<= 6
+            t0 <<= HANDLE_SLOT_SHIFT
             t0 += slot
             t0 <<= 4
             addr @t1, handles_pool
@@ -544,7 +548,7 @@ region text
                 ret
             end
             ent = pidx
-            ent <<= 6
+            ent <<= HANDLE_SLOT_SHIFT
             ent += t0
             ent <<= 4
             addr @t0, handles_pool
@@ -2234,16 +2238,10 @@ end
                 a1 := pidx
                 a2 = ipc.SIG_PROC_TERMINATED
                 invoke core_ipc_notify_locked
-                addr @t0, dev_teardown_mask
-                a0 = 1
-                if_arch x86
-                    mov ecx, @pidx:32
-                    shl @a0, cl
-                elseif_arch aarch64
-                    lsl @a0, @a0, @pidx
-                end
-                t1 = mem64[t0]
-                t1 |= a0
+                addr @t0, dev_teardown_pending
+                t1 = 1
+                mem8[t0 + pidx] = t1
+                addr @t0, dev_teardown_any
                 mem64[t0] = t1
 
                 addr @a0, core_lock
@@ -2750,7 +2748,7 @@ end
 
                 // Zero Proc handle table slots for this fresh process
                 a0 = pidx
-                a0 <<= 6
+                a0 <<= HANDLE_SLOT_SHIFT
                 a0 <<= 4
                 addr @a1, handles_pool
                 a0 += a1
@@ -3410,14 +3408,15 @@ end
                 end
                 jidx := r0
 
-                // Compute recursive Job subtree bitmask (fixed-point over MAX_JOBS=32, zero recursion!)
-                a2 = 1
-                if_arch x86
-                    mov ecx, @jidx:32
-                    shl @a2, cl
-                elseif_arch aarch64
-                    lsl @a2, @a2, @jidx
-                end
+                // Mark target Job & recursive subtree as killed (in_use=2, fixed-point over MAX_JOBS, zero 64-bit cap!)
+                t0 = jidx
+                movi @t1, st.JobObj.SIZE
+                t0 *= t1
+                addr @t1, jobs_pool
+                t0 += t1
+                t1 = 2
+                mem32[t0 + st.JobObj.in_use] = t1:32
+
                 a4 = 1
                 while a4 ~= 0 do
                     a4 = 0
@@ -3431,26 +3430,16 @@ end
                         t1:32 = mem32[t0 + st.JobObj.in_use]
                         if t1:32 == 1 then
                             a1:32 = mem32[t0 + st.JobObj.parent_idx]
-                            t1 = a2
-                            if_arch x86
-                                mov ecx, @a1:32
-                                shr @t1, cl
-                            elseif_arch aarch64
-                                lsr @t1, @t1, @a1
-                            end
-                            t1 &= 1
-                            if t1 ~= 0 then
-                                t1 = 1
-                                if_arch x86
-                                    mov ecx, @a0:32
-                                    shl @t1, cl
-                                elseif_arch aarch64
-                                    lsl @t1, @t1, @a0
-                                end
-                                a1 = a2
-                                a1 &= t1
-                                if a1 == 0 then
-                                    a2 |= t1
+                            if a1:32 <u st.MAX_JOBS then
+                                a2 = a1
+                                movi @t1, st.JobObj.SIZE
+                                a2 *= t1
+                                addr @t1, jobs_pool
+                                a2 += t1
+                                t1:32 = mem32[a2 + st.JobObj.in_use]
+                                if t1:32 == 2 then
+                                    t1 = 2
+                                    mem32[t0 + st.JobObj.in_use] = t1:32
                                     a4 = 1
                                 end
                             end
@@ -3458,32 +3447,8 @@ end
                         a0 += 1
                     end
                 end
-                jidx := a2                              // jidx now holds killed_job_mask!
 
-                // Mark every Job in killed_job_mask as killed (in_use=2)
-                a0 = 1
-                while a0 <u st.MAX_JOBS do
-                    t1 = jidx
-                    if_arch x86
-                        mov ecx, @a0:32
-                        shr @t1, cl
-                    elseif_arch aarch64
-                        lsr @t1, @t1, @a0
-                    end
-                    t1 &= 1
-                    if t1 ~= 0 then
-                        t0 = a0
-                        movi @t1, st.JobObj.SIZE
-                        t0 *= t1
-                        addr @t1, jobs_pool
-                        t0 += t1
-                        t1 = 2
-                        mem32[t0 + st.JobObj.in_use] = t1:32
-                    end
-                    a0 += 1
-                end
-
-                // Kill all procs & threads belonging to any Job in killed_job_mask (and close handles abruptly!)
+                // Kill all procs & threads belonging to any killed Job (in_use==2) and close handles abruptly!
                 a0 = 1
                 while a0 <u st.MAX_PROCS do
                     t0 = a0
@@ -3494,36 +3459,30 @@ end
                     t1:32 = mem32[t0 + st.ProcObj.state]
                     if t1:32 == st.PROC_ALIVE then
                         a1:32 = mem32[t0 + st.ProcObj.job_idx]
-                        t1 = jidx
-                        if_arch x86
-                            mov ecx, @a1:32
-                            shr @t1, cl
-                        elseif_arch aarch64
-                            lsr @t1, @t1, @a1
-                        end
-                        t1 &= 1
-                        if t1 ~= 0 then
-                            t1 = st.PROC_FAULTED
-                            mem32[t0 + st.ProcObj.state] = t1:32
-                            addr @t0, dev_teardown_mask
-                            t1 = 1
-                            if_arch x86
-                                mov ecx, @a0:32
-                                shl @t1, cl
-                            elseif_arch aarch64
-                                lsl @t1, @t1, @a0
+                        if a1:32 <u st.MAX_JOBS then
+                            a2 = a1
+                            movi @t1, st.JobObj.SIZE
+                            a2 *= t1
+                            addr @t1, jobs_pool
+                            a2 += t1
+                            t1:32 = mem32[a2 + st.JobObj.in_use]
+                            if t1:32 == 2 then
+                                t1 = st.PROC_FAULTED
+                                mem32[t0 + st.ProcObj.state] = t1:32
+                                addr @t0, dev_teardown_pending
+                                t1 = 1
+                                mem8[t0 + a0] = t1
+                                addr @t0, dev_teardown_any
+                                mem64[t0] = t1
+                                a1 = 1
+                                res := a0
+                                invoke core_proc_close_all_handles_locked
+                                a0 = typ.OBJ_PROC
+                                a1 := res
+                                a2 = ipc.SIG_PROC_TERMINATED
+                                invoke core_ipc_notify_locked
+                                a0 := res
                             end
-                            a1 = mem64[t0]
-                            a1 |= t1
-                            mem64[t0] = a1
-                            a1 = 1
-                            res := a0
-                            invoke core_proc_close_all_handles_locked
-                            a0 = typ.OBJ_PROC
-                            a1 := res
-                            a2 = ipc.SIG_PROC_TERMINATED
-                            invoke core_ipc_notify_locked
-                            a0 := res
                         end
                     end
                     a0 += 1
@@ -3538,17 +3497,17 @@ end
                     t1:32 = mem32[t0 + st.ThreadObj.in_use]
                     if t1:32 ~= 0 then
                         a1:32 = mem32[t0 + st.ThreadObj.job_idx]
-                        t1 = jidx
-                        if_arch x86
-                            mov ecx, @a1:32
-                            shr @t1, cl
-                        elseif_arch aarch64
-                            lsr @t1, @t1, @a1
-                        end
-                        t1 &= 1
-                        if t1 ~= 0 then
-                            t1 = st.THREAD_DEAD
-                            mem32[t0 + st.ThreadObj.state] = t1:32
+                        if a1:32 <u st.MAX_JOBS then
+                            a2 = a1
+                            movi @t1, st.JobObj.SIZE
+                            a2 *= t1
+                            addr @t1, jobs_pool
+                            a2 += t1
+                            t1:32 = mem32[a2 + st.JobObj.in_use]
+                            if t1:32 == 2 then
+                                t1 = st.THREAD_DEAD
+                                mem32[t0 + st.ThreadObj.state] = t1:32
+                            end
                         end
                     end
                     a0 += 1
@@ -9578,19 +9537,8 @@ end
 
                 .chk_proc:
                     // Ensure no pending or in-progress L4 device teardown for pidx `i`!
-                    a1 = 1
-                    if_arch x86
-                        mov ecx, @i:32
-                        shl @a1, cl
-                    elseif_arch aarch64
-                        lsl @a1, @a1, @i
-                    end
-                    addr @t1, dev_teardown_mask
-                    a0 = mem64[t1]
-                    addr @t1, dev_teardown_inprog
-                    t1 = mem64[t1]
-                    a0 |= t1
-                    a0 &= a1
+                    addr @t1, dev_teardown_pending
+                    a0 = mem8[t1 + i]
                     if a0 ~= 0 then
                         goto .next_proc
                     end
@@ -10077,43 +10025,72 @@ end
             ret
         end
 
-    // core_drain_dev_teardowns(cpu) — atomically claim dev_teardown_mask, invoke L4 teardown, then run deferred reaper!
+    // core_drain_dev_teardowns(cpu) — claim pending per-proc teardowns, invoke L4 teardown, then run deferred reaper!
     align 4
     contract core_drain_dev_teardowns
         inputs    cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 464
+        stack_max 480
         stack_net 0
     end
     core_drain_dev_teardowns:
         do
-            let mask @ abi.s0, i @ abi.s1
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let i @ abi.s0, saved @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, align 16
-                addr @a0, dev_teardown_mask
-                a1 = 0
-                invoke atom.atomic_xchg_u64
-                mask := r0
-                if mask ~= 0 then
-                    addr @a0, dev_teardown_inprog
-                    a1 := mask
-                    invoke atom.atomic_store_rel_u64
+                addr @a0, dev_teardown_any
+                a1 = mem64[a0]
+                if a1 ~= 0 then
+                .drain_next:
+                    addr @a0, core_lock
+                    a1 = lt.LOCK_RANK_JOB
+                    invoke lck.lock_take
+                    saved := r0
+
+                    addr @t0, dev_teardown_pending
                     i = 0
                     while i <u st.MAX_PROCS do
-                        t0 = mask
-                        t0 &= 1
-                        if t0 ~= 0 then
-                            a0 := i
-                            invoke core_call_dev_teardown
+                        t1 = mem8[t0 + i]
+                        if t1 == 1 then
+                            t1 = 2
+                            mem8[t0 + i] = t1
+                            goto .got_one
                         end
-                        mask >>= 1
                         i += 1
                     end
-                    addr @a0, dev_teardown_inprog
-                    a1 = 0
-                    invoke atom.atomic_store_rel_u64
+                    addr @t0, dev_teardown_any
+                    t1 = 0
+                    mem64[t0] = t1
+                    addr @a0, core_lock
+                    a1 := saved
+                    a2 = lt.LOCK_RANK_JOB
+                    invoke lck.lock_release
+                    goto .reap
+
+                .got_one:
+                    addr @a0, core_lock
+                    a1 := saved
+                    a2 = lt.LOCK_RANK_JOB
+                    invoke lck.lock_release
+
+                    a0 := i
+                    invoke core_call_dev_teardown
+
+                    addr @a0, core_lock
+                    a1 = lt.LOCK_RANK_JOB
+                    invoke lck.lock_take
+                    saved := r0
+                    addr @t0, dev_teardown_pending
+                    t1 = 0
+                    mem8[t0 + i] = t1
+                    addr @a0, core_lock
+                    a1 := saved
+                    a2 = lt.LOCK_RANK_JOB
+                    invoke lck.lock_release
+                    goto .drain_next
                 end
+            .reap:
                 invoke core_reap_step
             end
             ret
@@ -10125,7 +10102,7 @@ end
         inputs    cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 496
+        stack_max 512
         stack_net 0
     end
     core_call_dev_poll:

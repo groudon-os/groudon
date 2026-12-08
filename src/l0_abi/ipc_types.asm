@@ -119,12 +119,12 @@ end
 assert ConsoleResizeMsg.SIZE == 16
 
 // ---- Kernel IPC Object Pool Capacities ----
-MAX_PORTS               = 16
+MAX_PORTS               = 64
 PORT_MAX_CQ             = 64                // max CQ events per Port (64 * 64B = 4 KiB = 1 PMM page!)
-MAX_PORT_BINDS          = 64
-MAX_PORT_TIMERS         = 64
-MAX_CHAN_PAIRS          = 32                // 64 ChannelEnd indices (pair*2 + side)
-MAX_STREAM_PAIRS        = 16                // 32 ByteStream endpoints (pair*2 + side; idx 0 reserved, idx 1 = early console)
+MAX_PORT_BINDS          = 256
+MAX_PORT_TIMERS         = 256
+MAX_CHAN_PAIRS          = 128               // 256 ChannelEnd indices (pair*2 + side)
+MAX_STREAM_PAIRS        = 64                // 128 ByteStream endpoints (pair*2 + side; idx 0 reserved, idx 1 = early console)
 
 // ---- Kernel Port Object (64 bytes; CQ events stored on PMM-allocated 4 KiB page) ----
 struct PortObj, layout=c

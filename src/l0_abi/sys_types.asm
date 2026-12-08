@@ -7,14 +7,14 @@ BASE_WEIGHT             = 100               // default Job CPU weight
 STEAL_PROBES            = 4                 // max peer CPUs probed for work-stealing
 FPU_STATE_BYTES         = 544               // 16B-aligned: 512 B FXSAVE (x64) / 528 B Q0..Q31+FPCR+FPSR (arm64)
 
-MAX_JOBS                = 32
-MAX_PROCS               = 32
-MAX_THREADS             = 128
-MAX_VMOBJS              = 128
-MAX_VMSPACES            = 32
-MAX_VMAS_PER_SPACE      = 32
-MAX_HANDLES_PER_PROC    = 64
-MAX_FUTEX_WAITERS       = 64
+MAX_JOBS                = 128
+MAX_PROCS               = 128
+MAX_THREADS             = 512
+MAX_VMOBJS              = 512
+MAX_VMSPACES            = 128               // <= 254 (1:1 ARMv8.0 8-bit ASID invariant)
+MAX_VMAS_PER_SPACE      = 64
+MAX_HANDLES_PER_PROC    = 128
+MAX_FUTEX_WAITERS       = 256
 
 // ---- Thread States ----
 THREAD_UNUSED           = 0
