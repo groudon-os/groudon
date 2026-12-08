@@ -624,6 +624,8 @@ region text
                     dap.paint_prefs_content(ctx, w)
                 elseif w.app_kind == dt.APP_EDITOR then
                     dap.paint_editor_content(ctx, w)
+                elseif w.app_kind == dt.APP_ABOUT_APP then
+                    dap.paint_about_app_content(ctx, w)
                 else
                     if w.pix_va ~= 0 then
                         _blit_client_pixels(ctx, w)
@@ -1037,12 +1039,31 @@ region text
             _focus_top_visible(ctx)
             return
         end
+        local was_about: u32 = 0
+        if w.app_kind == dt.APP_ABOUT_APP then
+            was_about = 1
+        end
         w.in_use = 0
         w.flags = 0
         w.pix_va = 0
         w.draw_len = 0
         _z_remove(ctx, win_idx)
-        _focus_top_visible(ctx)
+        local restored_focus: u32 = 0
+        if was_about ~= 0 then
+            local rw_idx: i32 = ctx.about_return_win
+            if (rw_idx >= 0) and ((rw_idx as u32) < dt.MAX_WINS) then
+                local rw: *DeskWin = ctx:win_ptr(rw_idx as u32)
+                if (rw.in_use ~= 0) and (rw.id == ctx.about_return_id) and ((rw.flags & wmsg.WIN_F_MINIMIZED) == 0) then
+                    desk_raise_focus(ctx, rw_idx as u32)
+                    restored_focus = 1
+                end
+            end
+            ctx.about_return_win = -1
+            ctx.about_return_id = 0
+        end
+        if restored_focus == 0 then
+            _focus_top_visible(ctx)
+        end
         da.add_damage(ctx, ctx.dock_x, ctx.scr_h - ctx.dock_h, ctx.dock_w, ctx.dock_h)
     end
 
@@ -1294,6 +1315,13 @@ region text
         ctx.ptr_leave_win = -1
         ctx.ptr_leave_x_q8 = 0
         ctx.ptr_leave_y_q8 = 0
+        ctx.about_target_kind = dt.APP_FILES
+        ctx.about_target_icon = wmsg.ICON_ID_FILES
+        ctx.about_target_tlen = 0
+        ctx.about_target_title[0] = 0
+        ctx.about_return_win = -1
+        ctx.about_return_id = 0
+        ctx.menu_about_buf[0] = 0
 
         blit.blit_surface_init(_surf(ctx), ctx.fb_va, sw as u32, sh as u32, sw as u32)
         ctx.text_lcd_ok = 1
@@ -1953,6 +1981,90 @@ region text
         end
     end
 
+    function _app_icon_for_kind(ak: u32): u32
+        if ak == dt.APP_TERMINAL then
+            return wmsg.ICON_ID_TERMINAL
+        elseif ak == dt.APP_FILES then
+            return wmsg.ICON_ID_FILES
+        elseif ak == dt.APP_INFO then
+            return wmsg.ICON_ID_INFO
+        elseif ak == dt.APP_CLOCK then
+            return wmsg.ICON_ID_CLOCK
+        elseif ak == dt.APP_NOTES then
+            return wmsg.ICON_ID_NOTES
+        elseif ak == dt.APP_ICONS then
+            return wmsg.ICON_ID_ICONS
+        elseif ak == dt.APP_PREFS then
+            return wmsg.ICON_ID_SETTINGS
+        elseif ak == dt.APP_EDITOR then
+            return wmsg.ICON_ID_TEXT_FILE
+        end
+        return wmsg.ICON_ID_APP
+    end
+
+    function _open_about_for_focused_app(ctx: *DeskCtx)
+        local ak: u32 = dc.focused_app_kind(ctx)
+        if ctx.focused_win >= 0 then
+            local fw: *DeskWin = ctx:win_ptr(ctx.focused_win as u32)
+            if (fw.in_use ~= 0) and (fw.app_kind ~= dt.APP_ABOUT_APP) then
+                ctx.about_return_win = ctx.focused_win
+                ctx.about_return_id = fw.id
+            end
+        else
+            ctx.about_return_win = -1
+            ctx.about_return_id = 0
+        end
+
+        local owner: *const u8 = dc.app_owner_name(ctx, ak)
+        local ti: u32 = 0
+        while ti < 47 do
+            local ch: u8 = owner[ti]
+            if ch == 0 then
+                break
+            end
+            ctx.about_target_title[ti] = ch
+            ti = ti + 1
+        end
+        ctx.about_target_title[ti] = 0
+        ctx.about_target_tlen = ti
+        ctx.about_target_kind = ak
+        ctx.about_target_icon = _app_icon_for_kind(ak)
+
+        local found: i32 = -1
+        local i: u32 = 0
+        while i < dt.MAX_WINS do
+            local w: *DeskWin = ctx:win_ptr(i)
+            if (w.in_use ~= 0) and (w.app_kind == dt.APP_ABOUT_APP) then
+                found = i as i32
+                break
+            end
+            i = i + 1
+        end
+
+        if found >= 0 then
+            desk_raise_focus(ctx, found as u32)
+            da.damage_win(ctx, ctx:win_ptr(found as u32))
+        else
+            local aw: i32 = dth.S(ctx, 284)
+            local ah: i32 = dth.S(ctx, 236)
+            local ax: i32 = (ctx.scr_w - aw) >> 1
+            local work_h: i32 = ctx.scr_h - ctx.menubar_h - ctx.dock_h
+            local ay: i32 = ctx.menubar_h + ((work_h - ah) >> 1)
+            if ax < 4 then
+                ax = 4
+            end
+            if ay < ctx.menubar_h + 6 then
+                ay = ctx.menubar_h + 6
+            end
+            desk_create_window(ctx, dt.APP_ABOUT_APP, smath.pack_xy(ax, ay), smath.pack_xy(aw, ah), wmsg.WIN_F_VISIBLE | wmsg.WIN_F_CLOSABLE, "")
+        end
+
+        ctx:log_reset()
+        ctx:log_cstr("[screen] about app: ")
+        ctx:log_bytes(&ctx.about_target_title[0] as *const u8, ctx.about_target_tlen)
+        ctx:log_byte(10)
+    end
+
     function _menu_exec_action(ctx: *DeskCtx, menu_id: i32, row: i32)
         local ak: u32 = dc.focused_app_kind(ctx)
         if menu_id == 0 then
@@ -1973,7 +2085,7 @@ region text
             end
         elseif menu_id == 1 then
             if row == 0 then
-                ctx.sup_action_req = 1
+                _open_about_for_focused_app(ctx)
             elseif row == 2 then
                 _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
             elseif row == 4 then

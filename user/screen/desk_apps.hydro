@@ -2037,4 +2037,85 @@ region text
         return 0
     end
 
+    // ---- Authentic macOS Catalina Per-App About Panel ----
+    function _about_app_version(ak: u32): *const u8
+        if ak == dt.APP_EXTERNAL then
+            return "Isolated GEX1 Application (Slot 3)"
+        end
+        return "Version 1.0 (Groudon Catalina)"
+    end
+
+    function _about_app_desc(ak: u32): *const u8
+        if ak == dt.APP_TERMINAL then
+            return "Event-driven terminal & Lua 5.5 shell"
+        elseif ak == dt.APP_FILES then
+            return "Groudon desktop & file manager"
+        elseif ak == dt.APP_INFO then
+            return "Live CPU, memory & process monitor"
+        elseif ak == dt.APP_CLOCK then
+            return "Analog & digital system clock"
+        elseif ak == dt.APP_NOTES then
+            return "Rich typography scratchpad"
+        elseif ak == dt.APP_ICONS then
+            return "GVEC v2 vector icon browser"
+        elseif ak == dt.APP_PREFS then
+            return "Appearance, displays & system settings"
+        elseif ak == dt.APP_EDITOR then
+            return "Live /icons.toml configuration editor"
+        end
+        return "Capability-isolated Ring-3/EL0 window"
+    end
+
+    function _draw_centered_cstr(ctx: *DeskCtx, cx_cw: u64, y: i32, s: *const u8, style: u32, col: u32)
+        local cx: i32 = (cx_cw >> 32) as u32 as i32
+        local cw: i32 = (cx_cw & 0xFFFFFFFF) as u32 as i32
+        local tw: i32 = dth.measure_cstr_styled(ctx, s, style)
+        local tx: i32 = cx + ((cw - tw) >> 1)
+        if tx < cx + dth.S(ctx, 8) then
+            tx = cx + dth.S(ctx, 8)
+        end
+        dth.draw_cstr_styled(ctx, tx, y, s, style, col)
+    end
+
+    export function paint_about_app_content(ctx: *DeskCtx, w: *DeskWin)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + ctx.title_h
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - ctx.title_h - 1
+        if (cw <= 0) or (ch <= 0) then
+            return
+        end
+
+        local bg: u32 = 0xFFECECEC
+        local fg: u32 = 0xFF1D1D1F
+        local sec: u32 = 0xFF636366
+        local tert: u32 = 0xFF8E8E93
+        if ctx.theme == wmsg.THEME_DARK then
+            bg = 0xFF323232
+            fg = 0xFFF2F2F7
+            sec = 0xFFA5A8B2
+            tert = 0xFF7D808A
+        end
+        blit.fill_rect(_surf(ctx), cx, cy, cw, ch, bg)
+
+        // Centered 64pt native GVEC v2 vector icon
+        local ic_s: i32 = dth.S(ctx, 64)
+        da.blit_role_icon(ctx, cx + ((cw - ic_s) >> 1), cy + dth.S(ctx, 18), ctx.about_target_icon, ic_s)
+
+        // Centered 14pt Bold app name
+        local title_ptr: *const u8 = &ctx.about_target_title[0] as *const u8
+        local tw: i32 = dth.measure_str_styled(ctx, title_ptr, ctx.about_target_tlen, dt.STYLE_SANS_BOLD)
+        local tx: i32 = cx + ((cw - tw) >> 1)
+        if tx < cx + dth.S(ctx, 8) then
+            tx = cx + dth.S(ctx, 8)
+        end
+        dth.draw_str_styled(ctx, tx, cy + dth.S(ctx, 94), title_ptr, ctx.about_target_tlen | (dt.STYLE_SANS_BOLD << 16), fg)
+
+        // Centered 11pt Secondary version/build, 11pt Regular description, and 10pt Tertiary copyright
+        local cx_cw: u64 = smath.pack_xy(cx, cw)
+        _draw_centered_cstr(ctx, cx_cw, cy + dth.S(ctx, 118), _about_app_version(ctx.about_target_kind), dt.STYLE_SANS_SMALL, sec)
+        _draw_centered_cstr(ctx, cx_cw, cy + dth.S(ctx, 144), _about_app_desc(ctx.about_target_kind), dt.STYLE_SANS_SMALL, fg)
+        _draw_centered_cstr(ctx, cx_cw, cy + ch - dth.S(ctx, 26), "Copyright (C) 2026 Groudon OS Project.", dt.STYLE_SANS_SMALL, tert)
+    end
+
 end

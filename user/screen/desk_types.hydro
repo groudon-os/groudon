@@ -55,6 +55,7 @@ export const APP_EXTERNAL: u32 = 5
 export const APP_ICONS: u32 = 6
 export const APP_PREFS: u32 = 7
 export const APP_EDITOR: u32 = 8
+export const APP_ABOUT_APP: u32 = 9
 
 export const LEDGER_BUF_CAP: u32 = 3840
 export const SEARCH_BUF_CAP: u32 = 128
@@ -343,6 +344,14 @@ export struct DeskCtx
     ptr_leave_win:       i32
     ptr_leave_x_q8:      i32
     ptr_leave_y_q8:      i32
+    // Per-App About Panel target snapshot & dynamic App Menu label scratch buffer
+    about_target_kind:   u32
+    about_target_icon:   u32
+    about_target_tlen:   u32
+    about_target_title:  [48]u8
+    about_return_win:    i32
+    about_return_id:     u32
+    menu_about_buf:      [56]u8
 end
 
 region text

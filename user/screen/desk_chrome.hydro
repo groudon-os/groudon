@@ -26,7 +26,7 @@ region text
     end
 
     // ---- Authentic Per-App macOS Catalina Global Menu Bar & Working Dropdown Menus ----
-    // Returns active app kind for Menu Bar ownership (empty desktop & About utility panel -> Finder, NEVER OS name!)
+    // Returns active app kind for Menu Bar ownership (empty desktop & About Groudon -> Finder; About App keeps target owner!)
     export function focused_app_kind(ctx: *DeskCtx): u32
         if ctx.focused_win >= 0 then
             local fw: *DeskWin = ctx:win_ptr(ctx.focused_win as u32)
@@ -34,15 +34,61 @@ region text
                 if (fw.app_kind == dt.APP_EXTERNAL) and (fw.title_len >= 5) and (fw.title[0] == 65) and (fw.title[1] == 98) and (fw.title[2] == 111) then
                     return dt.APP_FILES
                 end
+                if fw.app_kind == dt.APP_ABOUT_APP then
+                    if ctx.about_target_kind == dt.APP_ABOUT_APP then
+                        return dt.APP_FILES
+                    end
+                    return ctx.about_target_kind
+                end
                 return fw.app_kind
             end
         end
         return dt.APP_FILES
     end
 
+    export function app_owner_name(ctx: *DeskCtx, ak: u32): *const u8
+        if ak == dt.APP_TERMINAL then
+            return "Terminal"
+        elseif ak == dt.APP_FILES then
+            return "Finder"
+        elseif ak == dt.APP_INFO then
+            return "Activity Monitor"
+        elseif ak == dt.APP_CLOCK then
+            return "Clock"
+        elseif ak == dt.APP_NOTES then
+            return "Notes"
+        elseif ak == dt.APP_ICONS then
+            return "Icon Gallery"
+        elseif ak == dt.APP_PREFS then
+            return "System Preferences"
+        elseif ak == dt.APP_EDITOR then
+            return "Text Editor"
+        elseif ak == dt.APP_EXTERNAL then
+            if ctx.focused_win >= 0 then
+                local fw: *DeskWin = ctx:win_ptr(ctx.focused_win as u32)
+                if fw.in_use ~= 0 then
+                    if fw.app_kind == dt.APP_ABOUT_APP then
+                        if ctx.about_target_tlen > 0 then
+                            return &ctx.about_target_title[0] as *const u8
+                        end
+                        return "Finder"
+                    end
+                    if (fw.app_kind == dt.APP_EXTERNAL) and (fw.title_len > 0) then
+                        if not ((fw.title_len >= 5) and (fw.title[0] == 65) and (fw.title[1] == 98) and (fw.title[2] == 111)) then
+                            return &fw.title[0] as *const u8
+                        end
+                    end
+                end
+            end
+        end
+        return "Finder"
+    end
+
     export function menu_top_label(ctx: *DeskCtx, idx: i32): *const u8
         local ak: u32 = focused_app_kind(ctx)
-        if idx == 2 then
+        if idx == 1 then
+            return app_owner_name(ctx, ak)
+        elseif idx == 2 then
             if ak == dt.APP_TERMINAL then
                 return "Shell"
             end
@@ -71,13 +117,7 @@ region text
         ctx.menu_x[0] = x
         x = x + dth.S(ctx, 28)
         ctx.menu_x[1] = x
-        local aw: i32 = dth.measure_cstr_styled(ctx, "Finder", dt.STYLE_SANS_BOLD)
-        if ctx.focused_win >= 0 then
-            local fw: *DeskWin = ctx:win_ptr(ctx.focused_win as u32)
-            if not ((fw.app_kind == dt.APP_EXTERNAL) and (fw.title_len >= 5) and (fw.title[0] == 65) and (fw.title[1] == 98) and (fw.title[2] == 111)) then
-                aw = dth.measure_str_styled(ctx, &fw.title[0], fw.title_len, dt.STYLE_SANS_BOLD)
-            end
-        end
+        local aw: i32 = dth.measure_cstr_styled(ctx, menu_top_label(ctx, 1), dt.STYLE_SANS_BOLD)
         x = x + aw + (pad_x * 2)
         local i: i32 = 2
         while i < 7 do
@@ -332,7 +372,26 @@ region text
             end
         elseif menu_id == 1 then
             if row == 0 then
-                return "About This App"
+                local owner: *const u8 = app_owner_name(ctx, ak)
+                ctx.menu_about_buf[0] = 65
+                ctx.menu_about_buf[1] = 98
+                ctx.menu_about_buf[2] = 111
+                ctx.menu_about_buf[3] = 117
+                ctx.menu_about_buf[4] = 116
+                ctx.menu_about_buf[5] = 32
+                local pos: u32 = 6
+                local ni: u32 = 0
+                while pos < 55 do
+                    local ch: u8 = owner[ni]
+                    if ch == 0 then
+                        break
+                    end
+                    ctx.menu_about_buf[pos] = ch
+                    pos = pos + 1
+                    ni = ni + 1
+                end
+                ctx.menu_about_buf[pos] = 0
+                return &ctx.menu_about_buf[0] as *const u8
             elseif row == 2 then
                 return "Preferences..."
             elseif row == 4 then
@@ -589,6 +648,17 @@ region text
             r = r + 1
         end
         local pw: i32 = dth.S(ctx, 214)
+        if menu_id == 1 then
+            local lbl0: *const u8 = menu_row_label(ctx, 1, 0)
+            local need_w: i32 = dth.measure_cstr_styled(ctx, lbl0, dt.STYLE_SANS_UI) + dth.S(ctx, 38)
+            if need_w > pw then
+                pw = need_w
+            end
+        end
+        local max_pw: i32 = ctx.scr_w - dth.S(ctx, 12)
+        if (max_pw > 64) and (pw > max_pw) then
+            pw = max_pw
+        end
         local px: i32 = ctx.menu_x[menu_id as u32]
         if px + pw > ctx.scr_w - dth.S(ctx, 6) then
             px = ctx.scr_w - pw - dth.S(ctx, 6)
@@ -939,21 +1009,12 @@ region text
         local prev_lcd: u32 = ctx.text_lcd_ok
         ctx.text_lcd_ok = 0
 
-        // Menu 1: Active App Title (IBM Plex SemiBold — Finder owns Desktop & About utility panel!)
+        // Menu 1: Active App Title (IBM Plex SemiBold — consistent with app_owner_name!)
         local app_fg: u32 = fg
         if ctx.open_menu == 1 then
             app_fg = 0xFFFFFFFF
         end
-        if ctx.focused_win >= 0 then
-            local fw: *DeskWin = ctx:win_ptr(ctx.focused_win as u32)
-            if (fw.app_kind == dt.APP_EXTERNAL) and (fw.title_len >= 5) and (fw.title[0] == 65) and (fw.title[1] == 98) and (fw.title[2] == 111) then
-                dth.draw_cstr_styled(ctx, ctx.menu_x[1] + pad_x, ty, "Finder", dt.STYLE_SANS_BOLD, app_fg)
-            else
-                dth.draw_str_styled(ctx, ctx.menu_x[1] + pad_x, ty, &fw.title[0], fw.title_len | (dt.STYLE_SANS_BOLD << 16), app_fg)
-            end
-        else
-            dth.draw_cstr_styled(ctx, ctx.menu_x[1] + pad_x, ty, "Finder", dt.STYLE_SANS_BOLD, app_fg)
-        end
+        dth.draw_cstr_styled(ctx, ctx.menu_x[1] + pad_x, ty, menu_top_label(ctx, 1), dt.STYLE_SANS_BOLD, app_fg)
 
         // Menus 2..6: Per-app Catalina menus
         local max_m: i32 = 7

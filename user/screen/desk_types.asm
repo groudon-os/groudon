@@ -47,6 +47,7 @@ APP_EXTERNAL = 5
 APP_ICONS = 6
 APP_PREFS = 7
 APP_EDITOR = 8
+APP_ABOUT_APP = 9
 LEDGER_BUF_CAP = 3840
 SEARCH_BUF_CAP = 128
 DRAG_NONE = 0
@@ -351,8 +352,15 @@ struct DeskCtx, layout=c
     ptr_leave_win: u32 // hydro: i32
     ptr_leave_x_q8: u32 // hydro: i32
     ptr_leave_y_q8: u32 // hydro: i32
+    about_target_kind: u32
+    about_target_icon: u32
+    about_target_tlen: u32
+    about_target_title: u8[48] // hydro: [48]u8
+    about_return_win: u32 // hydro: i32
+    about_return_id: u32
+    menu_about_buf: u8[56] // hydro: [56]u8
 end
-assert DeskCtx.SIZE == 3064
+assert DeskCtx.SIZE == 3184
 assert DeskCtx.surf == 0
 assert DeskCtx.fb_va == 40
 assert DeskCtx.font_va == 48
@@ -578,6 +586,13 @@ assert DeskCtx.ptr_ev_serial == 3044
 assert DeskCtx.ptr_leave_win == 3048
 assert DeskCtx.ptr_leave_x_q8 == 3052
 assert DeskCtx.ptr_leave_y_q8 == 3056
+assert DeskCtx.about_target_kind == 3060
+assert DeskCtx.about_target_icon == 3064
+assert DeskCtx.about_target_tlen == 3068
+assert DeskCtx.about_target_title == 3072
+assert DeskCtx.about_return_win == 3120
+assert DeskCtx.about_return_id == 3124
+assert DeskCtx.menu_about_buf == 3128
 
 // hydro: function DeskCtx.win_ptr(self: *DeskCtx, idx: u32): *DeskWin
 contract DeskCtx__win_ptr
