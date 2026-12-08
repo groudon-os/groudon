@@ -41,7 +41,7 @@ NET_ST_SEND    = 3
 NET_ST_READ    = 4
 NET_ST_TLS_HS  = 5
 
-HTTP_IDLE_TIMEOUT_MS = 30000
+HTTP_IDLE_TIMEOUT_MS = 120000
 BUILD_UNIX_EPOCH     = 1796600000
 
 region rodata, alloc, align=16
@@ -93,12 +93,12 @@ region bss, write, nobits, align=16
     ctx_arena:           reserve u8[65536]
     tx_slots:            reserve u8[32768]
     tx_lens:             reserve u64[8]
-    http_req_buf:        reserve u8[16384]
+    http_req_buf:        reserve u8[core.HTTP_REQ_CAP]
     scratch_buf:         reserve u8[4096]
 
-    sse_hdr_buf:         reserve u8[256]
-    sse_line_buf:        reserve u8[4096]
-    sse_data_buf:        reserve u8[4096]
+    sse_hdr_buf:         reserve u8[sse.SSE_HDR_CAP]
+    sse_line_buf:        reserve u8[sse.SSE_LINE_CAP]
+    sse_data_buf:        reserve u8[sse.SSE_DATA_CAP]
     sse_out_buf:         reserve u8[4096]
     sse_tool_buf:        reserve u8[2176]
 end

@@ -28,9 +28,9 @@ const CK_ST_TRAILER_ENDLF: u32 = 9
 const CK_ST_DONE: u32          = 10
 const CK_ST_ERR: u32           = 11
 
-const SSE_HDR_CAP: u32  = 256
-const SSE_LINE_CAP: u32 = 4096
-const SSE_DATA_CAP: u32 = 4096
+const SSE_HDR_CAP: u32  = 2048
+const SSE_LINE_CAP: u32 = 16384
+const SSE_DATA_CAP: u32 = 16384
 const SSE_OUT_CAP: u32  = 4080
 const SSE_ID_CAP: u32   = 64
 const SSE_NAME_CAP: u32 = 64

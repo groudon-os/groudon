@@ -47,8 +47,8 @@ const MOCK_EDIT: u32 = 4
 
 const TX_SLOTS: u32         = 8
 const TX_SLOT_STRIDE: u64   = 4096
-const HTTP_REQ_CAP: u64     = 16384
-const HTTP_HDR_RESERVE: u64 = 1024
+const HTTP_REQ_CAP: u64     = 65536
+const HTTP_HDR_RESERVE: u64 = 2048
 
 const SSE_EV_NEED_MORE: i32  = 0
 const SSE_EV_TEXT_DELTA: i32 = 1

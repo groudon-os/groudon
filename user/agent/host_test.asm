@@ -183,12 +183,12 @@ region bss, alloc, write, nobits, align=16
     ctx_arena:    reserve u8[65536]
     tx_slots:     reserve u8[32768]
     tx_lens:      reserve u64[8]
-    http_req_buf: reserve u8[16384]
+    http_req_buf: reserve u8[core.HTTP_REQ_CAP]
     scratch_buf:  reserve u8[4096]
 
-    sse_hdr_buf:  reserve u8[256]
-    sse_line_buf: reserve u8[4096]
-    sse_data_buf: reserve u8[4096]
+    sse_hdr_buf:  reserve u8[sse.SSE_HDR_CAP]
+    sse_line_buf: reserve u8[sse.SSE_LINE_CAP]
+    sse_data_buf: reserve u8[sse.SSE_DATA_CAP]
     sse_out_buf:  reserve u8[4096]
     sse_tool_buf: reserve u8[2176]
 

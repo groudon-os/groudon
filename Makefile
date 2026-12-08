@@ -527,7 +527,7 @@ define MKGFS_DISK_RECIPE
 			[ -f "$$f" ] && ICON_SEEDS="$$ICON_SEEDS icons/$$(basename $$f)=$$f"; \
 		done; \
 	fi; \
-	$(PYTHON) tools/mkgfs.py -o $@ --size-mb 16 --ro-dir apps --ro-dir icons \
+	$(PYTHON) tools/mkgfs.py -o $@ --size-mb $(DISK_MB) --ro-dir apps --ro-dir icons \
 		--seed startup.lua=user/startup.lua icons.toml=assets/icons/icons.toml \
 		--seed-ro apps/hello.gex=$(1) apps/info.gex=$(2) apps/lua.gex=$(3) apps/about.gex=$(4) apps/uikit.gex=$(5) $$ICON_SEEDS
 endef
@@ -567,8 +567,11 @@ else
 $(error Unsupported ARCH='$(ARCH)': expected auto, aarch64, arm64, or x86_64)
 endif
 
-XRES ?= 1920
-YRES ?= 1080
+XRES    ?= 1920
+YRES    ?= 1080
+SMP     ?= 4
+MEM     ?= 512M
+DISK_MB ?= 16
 
 _RUN_ACCEL := $(ACCEL)
 ifeq ($(_RUN_ACCEL),auto)
@@ -635,7 +638,7 @@ GUI_DISPLAY ?= $(shell \
 	fi)
 
 run: $(RUN_KERNEL) $(RUN_INITRD) $(RUN_DISK)
-	$(RUN_QEMU) $(RUN_MACHINE) $(GUI_CPU_FLAGS) -smp 4 -m 256M \
+	$(RUN_QEMU) $(RUN_MACHINE) $(GUI_CPU_FLAGS) -smp $(SMP) -m $(MEM) \
 		-kernel $(RUN_KERNEL) -initrd $(RUN_INITRD) \
 		-drive if=none,id=gfs0,format=raw,file=$(RUN_DISK),cache=writeback \
 		-device virtio-blk-pci,drive=gfs0,disable-legacy=on \
@@ -648,7 +651,7 @@ run: $(RUN_KERNEL) $(RUN_INITRD) $(RUN_DISK)
 
 run-gui: $(RUN_KERNEL) $(RUN_INITRD) $(RUN_DISK)
 	@$(PYTHON) tools/ci/host_env.py --check-gui --arch $(RUN_ARCH) --display "$(GUI_DISPLAY)"
-	$(RUN_QEMU) -name "Groudon OS" $(RUN_MACHINE) $(GUI_CPU_FLAGS) -smp 4 -m 256M $(RUN_GUI_VGA) \
+	$(RUN_QEMU) -name "Groudon OS" $(RUN_MACHINE) $(GUI_CPU_FLAGS) -smp $(SMP) -m $(MEM) $(RUN_GUI_VGA) \
 		$(GUI_DISPLAY) \
 		-kernel $(RUN_KERNEL) -initrd $(RUN_INITRD) \
 		-drive if=none,id=gfs0,format=raw,file=$(RUN_DISK),cache=writeback \
