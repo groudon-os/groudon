@@ -695,8 +695,9 @@ region text, exec, align=16
             addr @t0, port_h
             mem64[t0] = r0
 
-            a0 = sc.SYS_PORT_BIND
+            // Reload port_h cleanly (avoids aapcs64 a0/r0 x0 alias clobber!)
             a1 := r0
+            a0 = sc.SYS_PORT_BIND
             movi @a2, win.H_APP_WINDOW
             a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
             a4 = 1
@@ -724,10 +725,10 @@ region text, exec, align=16
             if r1 == err.OK then
                 if r0 >=u wmsg.WinMsgHeader.SIZE then
                     addr @t0, rx_buf
-                    a0 = mem16[t0 + wmsg.WinMsgHeader.kind]
-                    if a0 == wmsg.WIN_MSG_PLEASE_CLOSE then
+                    t1 = mem16[t0 + wmsg.WinMsgHeader.kind]
+                    if t1 == wmsg.WIN_MSG_PLEASE_CLOSE then
                         goto .exit
-                    elseif a0 == wmsg.WIN_MSG_MOUSE then
+                    elseif t1 == wmsg.WIN_MSG_MOUSE then
                         if r0 >=u wmsg.WinMouseEv.SIZE then
                             a1:32 = mem32[t0 + wmsg.WinMouseEv.down]
                             a2:32 = mem32[t0 + wmsg.WinMouseEv.btn]

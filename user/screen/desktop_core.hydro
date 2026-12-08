@@ -5444,6 +5444,11 @@ region text
         if ctx.ctx_open ~= 0 then
             _ctx_close(ctx)
         end
+        if ctx.popup_open ~= 0 then
+            ctx.popup_open = 0
+            ctx.popup_hover = -1
+            _popup_damage(ctx)
+        end
         ctx.spot_open = 1
         ctx.spot_len = 0
         ctx.spot_sel = 0
@@ -5848,6 +5853,10 @@ region text
         local vx: i32 = x1 - x0
         local vy: i32 = y1 - y0
         local len2: i32 = (vx * vx) + (vy * vy)
+        local inv_len2: i32 = 0
+        if len2 > 0 then
+            inv_len2 = _sdiv32(65536, len2)
+        end
         local col_a: u32 = (col >> 24) & 0xFF
         if col_a == 0 then
             col_a = 255
@@ -5871,7 +5880,7 @@ region text
                             dx = cx16 - x1
                             dy = cy16 - y1
                         else
-                            local t256: i32 = _sdiv32(dot * 256, len2)
+                            local t256: i32 = (dot * inv_len2) >> 8
                             dx = cx16 - (x0 + ((vx * t256) >> 8))
                             dy = cy16 - (y0 + ((vy * t256) >> 8))
                         end
@@ -8158,6 +8167,7 @@ region text
         if ctx.theme == THEME_DARK then
             unfocus_sel = 0xFF3C3E46
         end
+        local vis_cnt: i32 = 0
         if ctx.finder_view == 0 then
             // Catalina Striped List View with column divider & sort indicator!
             local hdr_h: i32 = _S(ctx, 22)
@@ -8180,12 +8190,11 @@ region text
 
             local row_h: i32 = _S(ctx, 22)
             local r0y: i32 = body_y + hdr_h
-            local vis_r: i32 = 0
             local ri: u32 = 0
             while ri < 5 do
                 local nm_f: *const u8 = _finder_item_name(ctx.finder_tab, ri)
                 if _str_contains_ci(nm_f, &ctx.finder_q[0] as *const u8, ctx.finder_qlen) ~= 0 then
-                    local ry: i32 = r0y + (vis_r * row_h)
+                    local ry: i32 = r0y + (vis_cnt * row_h)
                     if ry + row_h > body_y + body_h then
                         break
                     end
@@ -8199,7 +8208,7 @@ region text
                         else
                             blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, unfocus_sel)
                         end
-                    elseif (vis_r & 1) ~= 0 then
+                    elseif (vis_cnt & 1) ~= 0 then
                         blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, stripe)
                     end
                     local iid: u32 = _finder_item_icon(ctx.finder_tab, ri)
@@ -8210,41 +8219,56 @@ region text
                     end
                     _draw_cstr_styled(ctx, mx + _S(ctx, 18) + ctx.small_icon, ry + ((row_h - th_r) >> 1), nm_f, STYLE_SANS_UI, rfg)
                     _draw_cstr_styled(ctx, kx, ry + ((row_h - th_r) >> 1) + _S(ctx, 1), _finder_item_kind(ctx.finder_tab, ri), STYLE_SANS_SMALL, kfg)
-                    vis_r = vis_r + 1
+                    vis_cnt = vis_cnt + 1
                 end
                 ri = ri + 1
             end
         else
-            // Catalina Icon Grid View
+            // Catalina Icon Grid View (filtered live by Search query!)
             local g_cw: i32 = _udiv32((mw - _S(ctx, 16)) as u32, 3) as i32
             local g_ch: i32 = _S(ctx, 84)
             local ic_d: i32 = _S(ctx, 42)
             local gi: u32 = 0
             while gi < 5 do
-                local gr: i32 = _udiv32(gi, 3) as i32
-                local gc: i32 = (gi as i32) - (gr * 3)
-                local gx: i32 = mx + _S(ctx, 8) + (gc * g_cw)
-                local gy: i32 = body_y + _S(ctx, 10) + (gr * g_ch)
-                if gy + g_ch <= body_y + body_h then
-                    local gfg: u32 = fg
-                    if (gi as i32) == ctx.finder_sel then
-                        blit.fill_round_rect_aa(&ctx.surf, gx + _S(ctx, 6), gy, _pack_wh(g_cw - _S(ctx, 12), g_ch - _S(ctx, 6)), (_S(ctx, 6) as u32), _accent_sel(ctx))
-                        gfg = 0xFFFFFFFF
+                local nm_g: *const u8 = _finder_item_name(ctx.finder_tab, gi)
+                if _str_contains_ci(nm_g, &ctx.finder_q[0] as *const u8, ctx.finder_qlen) ~= 0 then
+                    local gr: i32 = _udiv32(vis_cnt as u32, 3) as i32
+                    local gc: i32 = vis_cnt - (gr * 3)
+                    local gx: i32 = mx + _S(ctx, 8) + (gc * g_cw)
+                    local gy: i32 = body_y + _S(ctx, 10) + (gr * g_ch)
+                    if gy + g_ch <= body_y + body_h then
+                        local gfg: u32 = fg
+                        if (gi as i32) == ctx.finder_sel then
+                            blit.fill_round_rect_aa(&ctx.surf, gx + _S(ctx, 6), gy, _pack_wh(g_cw - _S(ctx, 12), g_ch - _S(ctx, 6)), (_S(ctx, 6) as u32), _accent_sel(ctx))
+                            gfg = 0xFFFFFFFF
+                        end
+                        _blit_role_icon(ctx, gx + ((g_cw - ic_d) >> 1), gy + _S(ctx, 6), _finder_item_icon(ctx.finder_tab, gi), ic_d)
+                        local nw_g: i32 = _measure_cstr_styled(ctx, nm_g, STYLE_SANS_SMALL)
+                        _draw_cstr_styled(ctx, gx + ((g_cw - nw_g) >> 1), gy + ic_d + _S(ctx, 10), nm_g, STYLE_SANS_SMALL, gfg)
                     end
-                    _blit_role_icon(ctx, gx + ((g_cw - ic_d) >> 1), gy + _S(ctx, 6), _finder_item_icon(ctx.finder_tab, gi), ic_d)
-                    local nm_g: *const u8 = _finder_item_name(ctx.finder_tab, gi)
-                    local nw_g: i32 = _measure_cstr_styled(ctx, nm_g, STYLE_SANS_SMALL)
-                    _draw_cstr_styled(ctx, gx + ((g_cw - nw_g) >> 1), gy + ic_d + _S(ctx, 10), nm_g, STYLE_SANS_SMALL, gfg)
+                    vis_cnt = vis_cnt + 1
                 end
                 gi = gi + 1
             end
         end
 
-        // 4. Catalina Overlay Scrollbar + Bottom Status Bar
+        // 4. Catalina Overlay Scrollbar + Live Filtered Bottom Status Bar
         if is_f ~= 0 then
             _ui_scrollbar_v(ctx, cx + cw - _S(ctx, 9), body_y + _S(ctx, 26), 0, _S(ctx, 48))
         end
-        _cat_status_bar(ctx, cx, cy + ch - sb_h, cw, sb_h, "5 items  -  GFS CoW Volume")
+        local sb_txt: *const u8 = "5 items  -  GFS CoW Volume"
+        if vis_cnt == 0 then
+            sb_txt = "0 items  -  GFS CoW Volume"
+        elseif vis_cnt == 1 then
+            sb_txt = "1 item  -  GFS CoW Volume"
+        elseif vis_cnt == 2 then
+            sb_txt = "2 items  -  GFS CoW Volume"
+        elseif vis_cnt == 3 then
+            sb_txt = "3 items  -  GFS CoW Volume"
+        elseif vis_cnt == 4 then
+            sb_txt = "4 items  -  GFS CoW Volume"
+        end
+        _cat_status_bar(ctx, cx, cy + ch - sb_h, cw, sb_h, sb_txt)
     end
 
     // ---- Authentic macOS Catalina Activity Monitor (Unified Toolbar + Striped Process Table + Live CPU Graph!) ----
@@ -8336,25 +8360,9 @@ region text
         end
         local row_h: i32 = _S(ctx, 22)
         local r0y: i32 = tbl_y + hdr_h
+        local vis_a: i32 = 0
         local ri: u32 = 0
         while ri < 6 do
-            local ry: i32 = r0y + ((ri as i32) * row_h)
-            if ry + row_h > tbl_y + tbl_h then
-                break
-            end
-            local rfg: u32 = fg
-            local sfg: u32 = sec
-            if ri == ctx.act_sel then
-                if is_f_a ~= 0 then
-                    blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, _accent_sel(ctx))
-                    rfg = 0xFFFFFFFF
-                    sfg = 0xFFE6F0FF
-                else
-                    blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, un_sel_a)
-                end
-            elseif (ri & 1) ~= 0 then
-                blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, stripe)
-            end
             local pname: *const u8 = "screen.gex (Catalina)"
             local pcpu: *const u8 = "3.2%"
             local pmem: *const u8 = "18.6 MB"
@@ -8397,16 +8405,36 @@ region text
                 pvmo = "NIC"
                 ppid = "3"
             end
-            local ty_r: i32 = ry + _S(ctx, 4)
-            _draw_cstr_styled(ctx, c1x, ty_r, pname, STYLE_SANS_SMALL, rfg)
-            if ctx.act_tab == 0 then
-                _draw_cstr_styled(ctx, c2x, ty_r, pcpu, STYLE_MONO, rfg)
-                _draw_cstr_styled(ctx, c3x, ty_r, pthr, STYLE_MONO, sfg)
-            else
-                _draw_cstr_styled(ctx, c2x, ty_r, pmem, STYLE_MONO, rfg)
-                _draw_cstr_styled(ctx, c3x, ty_r, pvmo, STYLE_SANS_SMALL, sfg)
+            if _str_contains_ci(pname, &ctx.act_q[0] as *const u8, ctx.act_qlen) ~= 0 then
+                local ry: i32 = r0y + (vis_a * row_h)
+                if ry + row_h > tbl_y + tbl_h then
+                    break
+                end
+                local rfg: u32 = fg
+                local sfg: u32 = sec
+                if ri == ctx.act_sel then
+                    if is_f_a ~= 0 then
+                        blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, _accent_sel(ctx))
+                        rfg = 0xFFFFFFFF
+                        sfg = 0xFFE6F0FF
+                    else
+                        blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, un_sel_a)
+                    end
+                elseif (vis_a & 1) ~= 0 then
+                    blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, stripe)
+                end
+                local ty_r: i32 = ry + _S(ctx, 4)
+                _draw_cstr_styled(ctx, c1x, ty_r, pname, STYLE_SANS_SMALL, rfg)
+                if ctx.act_tab == 0 then
+                    _draw_cstr_styled(ctx, c2x, ty_r, pcpu, STYLE_MONO, rfg)
+                    _draw_cstr_styled(ctx, c3x, ty_r, pthr, STYLE_MONO, sfg)
+                else
+                    _draw_cstr_styled(ctx, c2x, ty_r, pmem, STYLE_MONO, rfg)
+                    _draw_cstr_styled(ctx, c3x, ty_r, pvmo, STYLE_SANS_SMALL, sfg)
+                end
+                _draw_cstr_styled(ctx, c4x, ty_r, ppid, STYLE_MONO, sfg)
+                vis_a = vis_a + 1
             end
-            _draw_cstr_styled(ctx, c4x, ty_r, ppid, STYLE_MONO, sfg)
             ri = ri + 1
         end
 
@@ -10623,8 +10651,14 @@ region text
             ctx.z_count = ctx.z_count + 1
         end
         ctx.focused_win = win_idx as i32
-        if prev >= 0 then
-            if prev ~= (win_idx as i32) then
+        if prev ~= (win_idx as i32) then
+            ctx.search_app = 0
+            if ctx.popup_open ~= 0 then
+                ctx.popup_open = 0
+                ctx.popup_hover = -1
+                _popup_damage(ctx)
+            end
+            if prev >= 0 then
                 _damage_win(ctx, _win_ptr(ctx, prev as u32))
             end
         end
@@ -12037,6 +12071,11 @@ region text
             end
             _close_open_menu(ctx)
             _spot_close(ctx)
+            if ctx.popup_open ~= 0 then
+                ctx.popup_open = 0
+                ctx.popup_hover = -1
+                _popup_damage(ctx)
+            end
             if py >= ctx.menubar_h then
                 if py < ctx.scr_h - ctx.dock_h then
                     if _hit_window(ctx, px, py) < 0 then
@@ -12644,6 +12683,7 @@ region text
             // Sidebar Favorites clicks
             local body_y: i32 = cy + tb_h
             if px < cx + side_w then
+                ctx.search_app = 0
                 local sy0: i32 = body_y + _S(ctx, 26)
                 local s_row_h: i32 = _S(ctx, 24)
                 if py >= sy0 then
@@ -12658,12 +12698,26 @@ region text
                     end
                 end
             else
-                // Main list view row clicks
+                // Main list view row clicks (matches 22pt row pitch + maps through live Search filter!)
+                ctx.search_app = 0
                 if ctx.finder_view == 0 then
                     local r0y: i32 = body_y + _S(ctx, 22)
-                    local row_h: i32 = _S(ctx, 26)
+                    local row_h: i32 = _S(ctx, 22)
                     if py >= r0y then
-                        local r_idx: i32 = _udiv32((py - r0y) as u32, row_h as u32) as i32
+                        local vis_target: i32 = _udiv32((py - r0y) as u32, row_h as u32) as i32
+                        local r_idx: i32 = -1
+                        local vc: i32 = 0
+                        local fi_k: u32 = 0
+                        while fi_k < 5 do
+                            if _str_contains_ci(_finder_item_name(ctx.finder_tab, fi_k), &ctx.finder_q[0] as *const u8, ctx.finder_qlen) ~= 0 then
+                                if vc == vis_target then
+                                    r_idx = fi_k as i32
+                                    break
+                                end
+                                vc = vc + 1
+                            end
+                            fi_k = fi_k + 1
+                        end
                         if r_idx >= 0 then
                             if r_idx < 5 then
                                 ctx.finder_sel = r_idx
