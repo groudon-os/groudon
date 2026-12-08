@@ -1,69 +1,55 @@
-// user/shell/panes_core.hydro — Groudon 4-Pane Serial Multiplexer Core (Hydro -> Portable Dual-Arch Kyogre .asm)
+// user/shell/panes_core.hydro — Groudon 8-Pane Serial Multiplexer Core (Hydro -> Portable Dual-Arch Kyogre .asm)
 // Implements:
-//   - 4-pane virtual screens (up to 120x40) with VT500 subset via std/tui/vt.asm
-//   - Bounded 64-line scrollback ring & 16-entry command history ring per pane
-//   - Single / Vertical Split / Horizontal Split / 2x2 Grid layout engine
-//   - Clean ASCII compositor + dirty-diff ANSI renderer via std/tui/ansi.asm
-//   - Clean text snapshot extractor (`mux snap <id>`) for users & AI broker
+//   - Up to 8 virtual screens (up to 200x64) with VT500 subset via std/tui/vt.asm
+//   - Bounded 256-line scrollback ring & 32-entry command history ring per pane
+//   - Single / Vertical Split / Horizontal Split / Grid (2x2 & 4x2) layout engine
+//   - Clean ASCII compositor + dirty-diff ANSI renderer (with SGR bold/reverse) via std/tui/ansi.asm
+//   - Clean text snapshot extractor (`panes peek <id>`) for users & AI broker
 
 import "std/tui/vt.asm" as vt
 import "std/tui/ansi.asm" as ansi
+import "user/lib/console_messages.asm" as pcon
 
-const MAX_PANES: u32 = 4
-const MAX_COLS: u32 = 200
-const MAX_ROWS: u32 = 64
-const MAX_CELLS: u32 = 12800
-const SCROLL_LINES: u32 = 256
-const LINE_CAP: u32 = 256
-const HIST_CAP: u32 = 16
-const VT_STATE_SIZE: u32 = 320
+export const MAX_PANES: u32 = 8
+export const MAX_COLS: u32 = 200
+export const MAX_ROWS: u32 = 64
+export const MAX_CELLS: u32 = MAX_COLS * MAX_ROWS
+export const SCROLL_LINES: u32 = 256
+export const LINE_CAP: u32 = 1024
+export const HIST_CAP: u32 = 32
 
-const PANE_REPL: u32 = 0
-const PANE_AI: u32 = 1
-const PANE_PROC: u32 = 2
-
-const LAYOUT_SINGLE: u32 = 0
-const LAYOUT_VSPLIT: u32 = 1
-const LAYOUT_HSPLIT: u32 = 2
-const LAYOUT_GRID: u32 = 3
-
-const CON_MODE_RAW: u32 = 0
-const CON_MODE_LINE: u32 = 1
-
-const VT_EV_NONE: u8 = 0
-const VT_EV_PRINT: u8 = 1
-const VT_EV_EXECUTE: u8 = 2
-const VT_EV_ESC: u8 = 3
-const VT_EV_CSI: u8 = 4
-
-// Exact mirrors of std/tui/vt.asm structs (verified with const assert)
-struct VtEvent
-    kind:       u8
-    flags:      u8
-    final_byte: u8
-    priv:       u8
-    inter:      u8
-    inter_cnt:  u8
-    nparams:    u8
-    _pad0:      u8
-    cp_or_len:  u32
-    sub_mask:   u32
-    osc_ptr:    u64
-    params:     [16]u16
-    omit_mask:  u16
-    _pad1:      u16
-    _pad2:      u32
+export enum PaneKind: u32
+    REPL = 0
+    AI   = 1
+    PROC = 2
 end
+
+export enum LayoutMode: u32
+    SINGLE = 0
+    VSPLIT = 1
+    HSPLIT = 2
+    GRID   = 3
+end
+
+// Flat constant aliases for assembly callers (zero duplication)
+export const PANE_REPL: u32 = PaneKind.REPL as u32
+export const PANE_AI: u32 = PaneKind.AI as u32
+export const PANE_PROC: u32 = PaneKind.PROC as u32
+
+export const LAYOUT_SINGLE: u32 = LayoutMode.SINGLE as u32
+export const LAYOUT_VSPLIT: u32 = LayoutMode.VSPLIT as u32
+export const LAYOUT_HSPLIT: u32 = LayoutMode.HSPLIT as u32
+export const LAYOUT_GRID: u32 = LayoutMode.GRID as u32
+
+// Direct aliases to std/tui/vt.asm structs (zero mirrored definitions)
+export type VtEvent = vt.VtEvent
+export type VtParser = vt.VtParser
 const assert(sizeof(VtEvent) == 64)
-
-struct VtParser
-    raw: [320]u8
-end
 const assert(sizeof(VtParser) == 320)
 
-struct Pane
+export struct Pane
     active:       u32
-    kind:         u32
+    kind:         PaneKind
     gen:          u32
     con_mode:     u32
     x:            u32
@@ -91,12 +77,12 @@ end
 
 const assert(sizeof(Pane) == 128)
 
-struct MuxCtx
+export struct MuxCtx
     host_cols:    u32
     host_rows:    u32
     active_pane:  u32
     pane_count:   u32
-    layout_mode:  u32
+    layout_mode:  LayoutMode
     mux_mode:     u32
     dirty:        u32
     force_full:   u32
@@ -128,10 +114,10 @@ region text
         return ((ctx.scroll as u64) + off) as *u8
     end
 
-    // Internal helper: pointer to pane i's VtParser state (320 bytes)
-    function _pane_vt(ctx: *MuxCtx, pane_id: u32): *u8
-        local off: u64 = (pane_id as u64) * (VT_STATE_SIZE as u64)
-        return ((ctx.vts as u64) + off) as *u8
+    // Internal helper: pointer to pane i's VtParser state (sizeof(vt.VtParser) bytes)
+    function _pane_vt(ctx: *MuxCtx, pane_id: u32): *VtParser
+        local off: u64 = (pane_id as u64) * (sizeof(vt.VtParser) as u64)
+        return ((ctx.vts as u64) + off) as *VtParser
     end
 
     // Internal helper: clear a pane's cell buffer to spaces with attr 0
@@ -161,7 +147,7 @@ region text
         end
     end
 
-    // Internal helper: scroll pane up by 1 line, pushing top row into 64-line scrollback ring
+    // Internal helper: scroll pane up by 1 line, pushing top row into 256-line scrollback ring
     function _pane_scroll_up(ctx: *MuxCtx, pane_id: u32)
         local p: *Pane = &ctx.panes[pane_id]
         local cbuf: *u8 = _pane_cells(ctx, pane_id)
@@ -217,8 +203,91 @@ region text
         end
     end
 
+    // Internal helper: append NUL-terminated string into byte buffer
+    function _bar_append_cstr(dst: *u8, pos: u32, cap: u32, s: *const u8): u32
+        local p: u32 = pos
+        local i: u64 = 0
+        while p < cap do
+            local ch: u8 = s[i]
+            if ch == 0 then
+                break
+            end
+            dst[p] = ch
+            p += 1
+            i += 1
+        end
+        return p
+    end
+
+    // Internal helper: append decimal u32 (single- or multi-digit) into byte buffer
+    function _bar_append_u32(dst: *u8, pos: u32, cap: u32, val: u32): u32
+        local p: u32 = pos
+        if val == 0 then
+            if p < cap then
+                dst[p] = '0' as u8
+                p += 1
+            end
+            return p
+        end
+        local rev: [12]u8
+        local n: u32 = 0
+        local v: u32 = val
+        while v > 0 do
+            local q: u32 = 0
+            local rem: u32 = v
+            if rem <= 81919 then
+                q = (((rem as u64) * 52429) >> 19) as u32
+                rem = v - q * 10
+            else
+                while rem >= 10 do
+                    rem -= 10
+                    q += 1
+                end
+            end
+            rev[n] = (48 + rem) as u8
+            n += 1
+            v = q
+        end
+        while n > 0 do
+            n -= 1
+            if p < cap then
+                dst[p] = rev[n]
+                p += 1
+            end
+        end
+        return p
+    end
+
+    // Internal helper: emit a 4-byte CSI SGR code ESC[<code_ch>m
+    function _emit_sgr_code(out: *u8, wpos: u64, cap: u64, code_ch: u8): u64
+        if wpos + 4 > cap then
+            return wpos
+        end
+        out[wpos] = 27
+        out[wpos + 1] = '[' as u8
+        out[wpos + 2] = code_ch
+        out[wpos + 3] = 'm' as u8
+        return wpos + 4
+    end
+
+    // Internal helper: transition terminal SGR state to attr bitmask (bit 0 = bold, bit 1 = reverse)
+    function _emit_sgr(out: *u8, wpos: u64, cap: u64, attr: u8): u64
+        local p: u64 = wpos
+        local n: isize = ansi.ansi_sgr_reset(((out as u64) + p) as *u8, (cap - p) as usize)
+        if n > 0 then
+            p += n as u64
+        end
+        if (attr & 1) ~= 0 then
+            p = _emit_sgr_code(out, p, cap, '1' as u8)
+        end
+        if (attr & 2) ~= 0 then
+            p = _emit_sgr_code(out, p, cap, '7' as u8)
+        end
+        return p
+    end
+
     // Recompute geometry (x, y, cols, rows) for all active panes based on layout_mode & host size
-    function mux_recompute_layout(ctx: *MuxCtx)
+    export function mux_recompute_layout(ctx: *MuxCtx)
         local w: u32 = ctx.host_cols
         local h: u32 = ctx.host_rows
         if w < 20 then w = 20 end
@@ -232,7 +301,7 @@ region text
         local usable_h: u32 = h - 1
 
         // Collect active pane indices in order
-        local ids: [4]u32
+        local ids: [MAX_PANES]u32
         local cnt: u32 = 0
         local i: u32 = 0
         while i < MAX_PANES do
@@ -249,14 +318,14 @@ region text
         end
 
         if cnt == 1 then
-            ctx.layout_mode = LAYOUT_SINGLE
+            ctx.layout_mode = .SINGLE
             local p0: *Pane = &ctx.panes[ids[0]]
             p0.x = 0
             p0.y = 0
             p0.cols = w
             p0.rows = usable_h
         elseif cnt == 2 then
-            if ctx.layout_mode == LAYOUT_HSPLIT then
+            if ctx.layout_mode == .HSPLIT then
                 local top_h: u32 = (usable_h - 1) >> 1
                 local bot_h: u32 = usable_h - 1 - top_h
                 local p0: *Pane = &ctx.panes[ids[0]]
@@ -270,7 +339,7 @@ region text
                 p1.cols = w
                 p1.rows = bot_h
             else
-                ctx.layout_mode = LAYOUT_VSPLIT
+                ctx.layout_mode = .VSPLIT
                 local left_w: u32 = (w - 1) >> 1
                 local right_w: u32 = w - 1 - left_w
                 local p0: *Pane = &ctx.panes[ids[0]]
@@ -284,8 +353,8 @@ region text
                 p1.cols = right_w
                 p1.rows = usable_h
             end
-        else
-            ctx.layout_mode = LAYOUT_GRID
+        elseif cnt <= 4 then
+            ctx.layout_mode = .GRID
             local left_w: u32 = (w - 1) >> 1
             local right_w: u32 = w - 1 - left_w
             local top_h: u32 = (usable_h - 1) >> 1
@@ -316,6 +385,35 @@ region text
                 p3.cols = right_w
                 p3.rows = bot_h
             end
+        else
+            // 5..8 panes: 4 columns x 2 rows grid
+            ctx.layout_mode = .GRID
+            local col_w: u32 = (w - 3) >> 2
+            local last_w: u32 = w - 3 - col_w * 3
+            local top_h: u32 = (usable_h - 1) >> 1
+            local bot_h: u32 = usable_h - 1 - top_h
+
+            local idx: u32 = 0
+            while idx < cnt do
+                local pg: *Pane = &ctx.panes[ids[idx]]
+                local col_i: u32 = idx
+                local row_y: u32 = 0
+                local row_h: u32 = top_h
+                if idx >= 4 then
+                    col_i = idx - 4
+                    row_y = top_h + 1
+                    row_h = bot_h
+                end
+                pg.x = col_i * (col_w + 1)
+                pg.y = row_y
+                if col_i < 3 then
+                    pg.cols = col_w
+                else
+                    pg.cols = last_w
+                end
+                pg.rows = row_h
+                idx += 1
+            end
         end
 
         // Clamp cursors of all active panes into new bounds
@@ -336,12 +434,12 @@ region text
     end
 
     // Initialize multiplexer state (buffers must be wired in ctx before calling!)
-    function mux_init(ctx: *MuxCtx)
+    export function mux_init(ctx: *MuxCtx)
         ctx.host_cols = 80
         ctx.host_rows = 24
         ctx.active_pane = 0
         ctx.pane_count = 1
-        ctx.layout_mode = LAYOUT_SINGLE
+        ctx.layout_mode = .SINGLE
         ctx.mux_mode = 0
         ctx.dirty = 0
         ctx.force_full = 1
@@ -351,9 +449,9 @@ region text
         while i < MAX_PANES do
             local p: *Pane = &ctx.panes[i]
             p.active = 0
-            p.kind = PANE_REPL
+            p.kind = .REPL
             p.gen = 0
-            p.con_mode = CON_MODE_LINE
+            p.con_mode = pcon.CON_MODE_LINE as u32
             p.x = 0
             p.y = 0
             p.cols = 80
@@ -372,8 +470,7 @@ region text
             p.h_proc = 0
             p.h_job = 0
             _pane_clear_cells(ctx, i)
-            local vtp: *u8 = _pane_vt(ctx, i)
-            vt.vt_init(vtp as *vt.VtParser)
+            vt.vt_init(_pane_vt(ctx, i))
             i += 1
         end
 
@@ -390,7 +487,7 @@ region text
 
         // Activate pane #0 as primary REPL pane
         ctx.panes[0].active = 1
-        ctx.panes[0].kind = PANE_REPL
+        ctx.panes[0].kind = .REPL
         ctx.panes[0].gen = ctx.next_gen
         ctx.next_gen += 1
 
@@ -398,8 +495,8 @@ region text
     end
 
     // Allocate & open a new pane with requested kind and split orientation (is_horiz: 0=vsplit, 1=hsplit)
-    // Returns pane id (0..3) or -1 if full
-    function mux_split(ctx: *MuxCtx, kind: u32, is_horiz: u32): i32
+    // Returns pane id (0..MAX_PANES-1) or -1 if full
+    export function mux_split(ctx: *MuxCtx, kind: PaneKind, is_horiz: u32): i32
         local slot: i32 = -1
         local i: u32 = 0
         while i < MAX_PANES do
@@ -419,7 +516,7 @@ region text
         p.kind = kind
         p.gen = ctx.next_gen
         ctx.next_gen += 1
-        p.con_mode = CON_MODE_LINE
+        p.con_mode = pcon.CON_MODE_LINE as u32
         p.cur_x = 0
         p.cur_y = 0
         p.cur_attr = 0
@@ -434,17 +531,16 @@ region text
         p.h_proc = 0
         p.h_job = 0
         _pane_clear_cells(ctx, id)
-        local vtp: *u8 = _pane_vt(ctx, id)
-        vt.vt_init(vtp as *vt.VtParser)
+        vt.vt_init(_pane_vt(ctx, id))
 
         if ctx.pane_count == 1 then
             if is_horiz ~= 0 then
-                ctx.layout_mode = LAYOUT_HSPLIT
+                ctx.layout_mode = .HSPLIT
             else
-                ctx.layout_mode = LAYOUT_VSPLIT
+                ctx.layout_mode = .VSPLIT
             end
         else
-            ctx.layout_mode = LAYOUT_GRID
+            ctx.layout_mode = .GRID
         end
 
         ctx.active_pane = id
@@ -453,15 +549,21 @@ region text
     end
 
     // Cycle focus forward (dir > 0) or backward (dir < 0) among active panes
-    function mux_focus_cycle(ctx: *MuxCtx, dir: i32): u32
+    export function mux_focus_cycle(ctx: *MuxCtx, dir: i32): u32
         local cur: u32 = ctx.active_pane
         local step: u32 = 1
         while step <= MAX_PANES do
             local cand: u32 = 0
             if dir >= 0 then
-                cand = (cur + step) & 3
+                cand = cur + step
+                if cand >= MAX_PANES then
+                    cand -= MAX_PANES
+                end
             else
-                cand = (cur + MAX_PANES - step) & 3
+                cand = cur + MAX_PANES - step
+                if cand >= MAX_PANES then
+                    cand -= MAX_PANES
+                end
             end
             if ctx.panes[cand].active ~= 0 then
                 ctx.active_pane = cand
@@ -473,8 +575,8 @@ region text
         return cur
     end
 
-    // Focus specific pane id (0..3); returns 0 on success, -1 if invalid/inactive
-    function mux_focus_id(ctx: *MuxCtx, id: u32): i32
+    // Focus specific pane id (0..MAX_PANES-1); returns 0 on success, -1 if invalid/inactive
+    export function mux_focus_id(ctx: *MuxCtx, id: u32): i32
         if id >= MAX_PANES then
             return -1
         end
@@ -487,21 +589,21 @@ region text
     end
 
     // Find existing AI pane or open a new one; returns pane id or -1 if full
-    function mux_find_or_open_ai(ctx: *MuxCtx): i32
+    export function mux_find_or_open_ai(ctx: *MuxCtx): i32
         local i: u32 = 0
         while i < MAX_PANES do
-            if ctx.panes[i].active ~= 0 and ctx.panes[i].kind == PANE_AI then
+            if ctx.panes[i].active ~= 0 and ctx.panes[i].kind == .AI then
                 ctx.active_pane = i
                 ctx.dirty = 1
                 return i as i32
             end
             i += 1
         end
-        return mux_split(ctx, PANE_AI, 0)
+        return mux_split(ctx, .AI, 0)
     end
 
     // Close specific pane id (refuses if invalid, inactive, or pane_count <= 1). Returns closed pane id or -1.
-    function mux_close_pane(ctx: *MuxCtx, id: u32): i32
+    export function mux_close_pane(ctx: *MuxCtx, id: u32): i32
         if id >= MAX_PANES then
             return -1
         end
@@ -512,7 +614,7 @@ region text
             return -1
         end
         ctx.panes[id].active = 0
-        ctx.panes[id].kind = PANE_REPL
+        ctx.panes[id].kind = .REPL
         ctx.panes[id].gen += 1
         ctx.panes[id].h_io = 0
         ctx.panes[id].h_ctl = 0
@@ -535,19 +637,19 @@ region text
     end
 
     // Close active pane (refuses if pane_count <= 1). Returns closed pane id or -1.
-    function mux_close_active(ctx: *MuxCtx): i32
+    export function mux_close_active(ctx: *MuxCtx): i32
         return mux_close_pane(ctx, ctx.active_pane)
     end
 
     // Resize host terminal geometry & recompute pane layout
-    function mux_resize(ctx: *MuxCtx, cols: u32, rows: u32)
+    export function mux_resize(ctx: *MuxCtx, cols: u32, rows: u32)
         ctx.host_cols = cols
         ctx.host_rows = rows
         mux_recompute_layout(ctx)
     end
 
-    // Push a command line into pane's 16-entry circular history ring
-    function mux_hist_push(ctx: *MuxCtx, pane_id: u32, line: *const u8, len: u32)
+    // Push a command line into pane's 32-entry circular history ring
+    export function mux_hist_push(ctx: *MuxCtx, pane_id: u32, line: *const u8, len: u32)
         if pane_id >= MAX_PANES or len == 0 then
             return
         end
@@ -572,7 +674,7 @@ region text
     end
 
     // Feed raw byte stream into pane_id via std/tui/vt.asm VT500 state machine
-    function pane_feed(ctx: *MuxCtx, pane_id: u32, data: *const u8, len: u64)
+    export function pane_feed(ctx: *MuxCtx, pane_id: u32, data: *const u8, len: u64)
         if pane_id >= MAX_PANES or len == 0 then
             return
         end
@@ -580,7 +682,7 @@ region text
         if p.active == 0 then
             return
         end
-        local vtp: *vt.VtParser = _pane_vt(ctx, pane_id) as *vt.VtParser
+        local vtp: *VtParser = _pane_vt(ctx, pane_id)
         local cbuf: *u8 = _pane_cells(ctx, pane_id)
         local ev: VtEvent
         local pos: u64 = 0
@@ -588,15 +690,15 @@ region text
         while pos < len do
             local ptr: *const u8 = ((data as u64) + pos) as *const u8
             local rem: usize = (len - pos) as usize
-            local n: usize = vt.vt_next(vtp, ptr, rem, (&ev as u64) as *vt.VtEvent)
+            local n: usize = vt.vt_next(vtp, ptr, rem, &ev)
             pos += n as u64
 
             local kind: u8 = ev.kind
-            if kind == VT_EV_NONE then
+            if kind == (vt.VT_EV_NONE as u8) then
                 break
-            elseif kind == VT_EV_PRINT then
+            elseif kind == (vt.VT_EV_PRINT as u8) then
                 local cp: u32 = ev.cp_or_len
-                local ch: u8 = 63    // '?'
+                local ch: u8 = '?' as u8
                 if cp >= 32 and cp <= 126 then
                     ch = cp as u8
                 end
@@ -612,7 +714,7 @@ region text
                 cbuf[cell_idx] = ch
                 cbuf[cell_idx + 1] = p.cur_attr as u8
                 p.cur_x += 1
-            elseif kind == VT_EV_EXECUTE then
+            elseif kind == (vt.VT_EV_EXECUTE as u8) then
                 local fb: u8 = ev.final_byte
                 if fb == 13 then
                     // CR
@@ -638,7 +740,7 @@ region text
                     end
                     p.cur_x = nx
                 end
-            elseif kind == VT_EV_CSI then
+            elseif kind == (vt.VT_EV_CSI as u8) then
                 local fb: u8 = ev.final_byte
                 local p0: u32 = ev.params[0] as u32
                 local p1: u32 = ev.params[1] as u32
@@ -717,6 +819,8 @@ region text
                         p.cur_attr = p.cur_attr | 1
                     elseif p0 == 7 then
                         p.cur_attr = p.cur_attr | 2
+                    elseif p0 == 22 then
+                        p.cur_attr = p.cur_attr & (~(1 as u32))
                     elseif p0 == 27 then
                         p.cur_attr = p.cur_attr & (~(2 as u32))
                     end
@@ -728,7 +832,7 @@ region text
     end
 
     // Extract clean rendered text snapshot of pane_id into out[0..cap) -> bytes written
-    function pane_snapshot(ctx: *MuxCtx, pane_id: u32, out: *u8, cap: u64): u64
+    export function pane_snapshot(ctx: *MuxCtx, pane_id: u32, out: *u8, cap: u64): u64
         if pane_id >= MAX_PANES or cap == 0 then
             return 0
         end
@@ -803,8 +907,8 @@ region text
     end
 
     // Compose all active panes, ASCII borders, and 1-line status bar into back_buf,
-    // then emit dirty-diff ANSI stream into out[0..cap) and update front_buf.
-    function mux_compose_and_diff(ctx: *MuxCtx, out: *u8, cap: u64): u64
+    // then emit dirty-diff ANSI stream (with accurate SGR bold/reverse) into out[0..cap) and update front_buf.
+    export function mux_compose_and_diff(ctx: *MuxCtx, out: *u8, cap: u64): u64
         local w: u32 = ctx.host_cols
         local h: u32 = ctx.host_rows
         local usable_h: u32 = h - 1
@@ -844,91 +948,76 @@ region text
         end
 
         // 3. Draw ASCII split borders
-        if ctx.layout_mode == LAYOUT_VSPLIT then
+        match ctx.layout_mode
+        when .VSPLIT then
             local bx: u32 = (w - 1) >> 1
             local by: u32 = 0
             while by < usable_h do
-                _back_put(ctx, bx, by, 124, 0)    // '|'
+                _back_put(ctx, bx, by, '|' as u8, 0)
                 by += 1
             end
-        elseif ctx.layout_mode == LAYOUT_HSPLIT then
+        when .HSPLIT then
             local by: u32 = (usable_h - 1) >> 1
             local bx: u32 = 0
             while bx < w do
-                _back_put(ctx, bx, by, 45, 0)     // '-'
+                _back_put(ctx, bx, by, '-' as u8, 0)
                 bx += 1
             end
-        elseif ctx.layout_mode == LAYOUT_GRID then
-            local bx: u32 = (w - 1) >> 1
+        when .GRID then
             local by: u32 = (usable_h - 1) >> 1
-            local gy: u32 = 0
-            while gy < usable_h do
-                _back_put(ctx, bx, gy, 124, 0)    // '|'
-                gy += 1
+            if ctx.pane_count <= 4 then
+                local bx: u32 = (w - 1) >> 1
+                local gy: u32 = 0
+                while gy < usable_h do
+                    _back_put(ctx, bx, gy, '|' as u8, 0)
+                    gy += 1
+                end
+                local gx: u32 = 0
+                while gx < w do
+                    _back_put(ctx, gx, by, '-' as u8, 0)
+                    gx += 1
+                end
+                _back_put(ctx, bx, by, '+' as u8, 0)
+            else
+                local col_w: u32 = (w - 3) >> 2
+                local bx0: u32 = col_w
+                local bx1: u32 = col_w * 2 + 1
+                local bx2: u32 = col_w * 3 + 2
+                local gy: u32 = 0
+                while gy < usable_h do
+                    _back_put(ctx, bx0, gy, '|' as u8, 0)
+                    _back_put(ctx, bx1, gy, '|' as u8, 0)
+                    _back_put(ctx, bx2, gy, '|' as u8, 0)
+                    gy += 1
+                end
+                local gx: u32 = 0
+                while gx < w do
+                    _back_put(ctx, gx, by, '-' as u8, 0)
+                    gx += 1
+                end
+                _back_put(ctx, bx0, by, '+' as u8, 0)
+                _back_put(ctx, bx1, by, '+' as u8, 0)
+                _back_put(ctx, bx2, by, '+' as u8, 0)
             end
-            local gx: u32 = 0
-            while gx < w do
-                _back_put(ctx, gx, by, 45, 0)     // '-'
-                gx += 1
-            end
-            _back_put(ctx, bx, by, 43, 0)         // '+'
+        else
+            // SINGLE: no split borders
         end
 
         // 4. Render 1-line status bar on row (h - 1):
         //    "[Groudon Mux | panes:N | active:#K | Ctrl-A ?]"
         local srow: u32 = h - 1
-        local bar: [48]u8
-        bar[0]  = 91   // '['
-        bar[1]  = 71   // 'G'
-        bar[2]  = 114  // 'r'
-        bar[3]  = 111  // 'o'
-        bar[4]  = 117  // 'u'
-        bar[5]  = 100  // 'd'
-        bar[6]  = 111  // 'o'
-        bar[7]  = 110  // 'n'
-        bar[8]  = 32   // ' '
-        bar[9]  = 77   // 'M'
-        bar[10] = 117  // 'u'
-        bar[11] = 120  // 'x'
-        bar[12] = 32   // ' '
-        bar[13] = 124  // '|'
-        bar[14] = 32   // ' '
-        bar[15] = 112  // 'p'
-        bar[16] = 97   // 'a'
-        bar[17] = 110  // 'n'
-        bar[18] = 101  // 'e'
-        bar[19] = 115  // 's'
-        bar[20] = 58   // ':'
-        bar[21] = (48 + ctx.pane_count) as u8
-        bar[22] = 32   // ' '
-        bar[23] = 124  // '|'
-        bar[24] = 32   // ' '
-        bar[25] = 97   // 'a'
-        bar[26] = 99   // 'c'
-        bar[27] = 116  // 't'
-        bar[28] = 105  // 'i'
-        bar[29] = 118  // 'v'
-        bar[30] = 101  // 'e'
-        bar[31] = 58   // ':'
-        bar[32] = 35   // '#'
-        bar[33] = (48 + ctx.active_pane) as u8
-        bar[34] = 32   // ' '
-        bar[35] = 124  // '|'
-        bar[36] = 32   // ' '
-        bar[37] = 67   // 'C'
-        bar[38] = 116  // 't'
-        bar[39] = 114  // 'r'
-        bar[40] = 108  // 'l'
-        bar[41] = 45   // '-'
-        bar[42] = 65   // 'A'
-        bar[43] = 32   // ' '
-        bar[44] = 63   // '?'
-        bar[45] = 93   // ']'
+        local bar: [64]u8
+        local blen: u32 = 0
+        blen = _bar_append_cstr(&bar[0], blen, 64, "[Groudon Mux | panes:")
+        blen = _bar_append_u32(&bar[0], blen, 64, ctx.pane_count)
+        blen = _bar_append_cstr(&bar[0], blen, 64, " | active:#")
+        blen = _bar_append_u32(&bar[0], blen, 64, ctx.active_pane)
+        blen = _bar_append_cstr(&bar[0], blen, 64, " | Ctrl-A ?]")
 
         local bx2: u32 = 0
         while bx2 < w do
             local bch: u8 = 32
-            if bx2 < 46 then
+            if bx2 < blen then
                 bch = bar[bx2]
             end
             _back_put(ctx, bx2, srow, bch, 2)
@@ -938,6 +1027,7 @@ region text
         // 5. Dirty-diff back_buf vs front_buf -> ANSI stream in out[0..cap)
         local wpos: u64 = 0
         local full: u32 = ctx.force_full
+        local cur_sgr: u8 = 255
 
         // Hide cursor during frame update
         if wpos + 16 < cap then
@@ -978,8 +1068,12 @@ region text
                         if full == 0 and bc2 == fc2 and ba2 == fa2 then
                             break
                         end
-                        if wpos + 2 >= cap then
+                        if wpos + 16 >= cap then
                             break
+                        end
+                        if ba2 ~= cur_sgr then
+                            wpos = _emit_sgr(out, wpos, cap, ba2)
+                            cur_sgr = ba2
                         end
                         if bc2 < 32 then bc2 = 32 end
                         out[wpos] = bc2
@@ -993,6 +1087,12 @@ region text
                 end
             end
             ry += 1
+        end
+
+        // Reset SGR attributes before positioning and showing cursor
+        if cur_sgr ~= 0 and cur_sgr ~= 255 and wpos + 8 < cap then
+            local n: isize = ansi.ansi_sgr_reset(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
+            if n > 0 then wpos += n as u64 end
         end
 
         // Position cursor inside active pane & show cursor

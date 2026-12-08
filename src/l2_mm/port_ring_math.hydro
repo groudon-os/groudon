@@ -2,52 +2,47 @@
 // Compiled by `hydro compile -t portable` -> `src/l2_mm/port_ring_math.asm`
 // Verified by `kyogre check --emit gex --no-simd --contracts` on both sysv_x64 and aapcs64 (G0/G1/G3/G5).
 
-const RING_HDR_BYTES: u32 = 128
-const RING_ERR_INVAL: i32 = -1
-const RING_ERR_AGAIN: i32 = -6
+import "src/l0_abi/ipc_types.asm" as ipc
+import "src/l0_abi/errors.asm" as err
+
+const assert(sizeof(ipc.PortRingHeader) == 128)
 
 region text
     // ring_validate_sq_head(new_head, seen_head, sq_tail, cap) -> (pending, err)
     // Enforces wrap-safe forward monotonicity AND bounded distance <= cap!
-    function ring_validate_sq_head(new_head: u32, seen_head: u32, sq_tail: u32, cap: u32): (u32, i32)
+    export function ring_validate_sq_head(new_head: u32, seen_head: u32, sq_tail: u32, cap: u32): (u32, i32)
         local already: u32 = seen_head - sq_tail
         if already > cap then
-            return 0, RING_ERR_INVAL
+            return 0, err.ERR_INVAL as i32
         end
         local room: u32 = cap - already
         local adv: u32 = new_head - seen_head
         if adv > room then
-            return 0, RING_ERR_INVAL
+            return 0, err.ERR_INVAL as i32
         end
         local pending: u32 = new_head - sq_tail
-        return pending, 0
+        return pending, err.OK as i32
     end
 
     // ring_validate_cq_tail(new_tail, seen_tail, cq_head) -> (in_flight, err)
     // Enforces wrap-safe forward monotonicity AND prevents user tail overtaking kernel cq_head!
-    function ring_validate_cq_tail(new_tail: u32, seen_tail: u32, cq_head: u32): (u32, i32)
+    export function ring_validate_cq_tail(new_tail: u32, seen_tail: u32, cq_head: u32): (u32, i32)
         local max_adv: u32 = cq_head - seen_tail
         local adv: u32 = new_tail - seen_tail
         if adv > max_adv then
-            return 0, RING_ERR_INVAL
+            return 0, err.ERR_INVAL as i32
         end
         local inflight: u32 = cq_head - new_tail
-        return inflight, 0
+        return inflight, err.OK as i32
     end
 
     // ring_cq_can_reserve(in_flight, reserved, need, cap) -> err (0 or ERR_AGAIN)
     // Overflow-safe 64-bit sum check against bounded CQ capacity.
-    function ring_cq_can_reserve(inflight: u32, reserved: u32, need: u32, cap: u32): i32
+    export function ring_cq_can_reserve(inflight: u32, reserved: u32, need: u32, cap: u32): i32
         local total: u64 = (inflight as u64) + (reserved as u64) + (need as u64)
         if total > (cap as u64) then
-            return RING_ERR_AGAIN
+            return err.ERR_AGAIN as i32
         end
-        return 0
-    end
-
-    // ring_slot_off(idx, mask) -> byte offset of 64-byte slot inside 4 KiB ring page
-    function ring_slot_off(idx: u32, mask: u32): u32
-        local slot: u32 = idx & mask
-        return RING_HDR_BYTES + (slot << 6)
+        return err.OK as i32
     end
 end

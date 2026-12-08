@@ -42,9 +42,13 @@ KEY_AGENT          = 3
 KEY_TIMER_DRAW     = 4
 KEY_TIMER_ESC      = 5
 KEY_NETD           = 6
-KEY_PANE_IO_BASE   = 10
-KEY_PANE_CTL_BASE  = 20
-KEY_PANE_PROC_BASE = 30
+KEY_PANE_IO_BASE   = 16
+KEY_PANE_CTL_BASE  = 32
+KEY_PANE_PROC_BASE = 48
+
+RENDER_BUF_CAP     = 65536
+FS_IO_BUF_CAP      = 65536
+AI_TOOL_OUT_CAP    = 3800
 
 DRAW_COALESCE_NS   = 33000000       // 33 ms (~30 FPS dirty-diff coalescing)
 ESC_DISAMBIG_NS    = 25000000       // 25 ms ESC vs CSI disambiguation
@@ -75,6 +79,7 @@ region rodata, alloc, align=8
     str_tr_suf:     byte "\"}", 0
     str_key_id:     byte "id", 0
     str_key_name:   byte "name", 0
+    str_key_pane:   byte "pane", 0
     str_key_path:   byte "path", 0
     str_key_cont:   byte "content", 0
     str_t_snap:     byte "read_pane", 0
@@ -128,6 +133,7 @@ region rodata, alloc, align=8
     emit klua.rodata
     emit gfs.rodata
     emit errt.rodata
+    emit mux.rodata
     msg_prompt:     byte "groudon> ", 0
     msg_help:       byte "Files:   list/ls [dir], read/cat <file>, write <file> <text>, cp <src> <dst>,\n"
                     byte "         delete/rm <path>, newfolder/mkdir <path>, rename/mv <old> <new>, touch <file>\n"
@@ -146,7 +152,7 @@ region rodata, alloc, align=8
     msg_nl:         byte "\n", 0
     msg_ctrl_c:     byte "^C\n", 0
     msg_mux_off:    byte "\n[panes] returned to single-pane mode\n", 0
-    msg_mux_full:   byte "[panes] maximum 4 panes open\n", 0
+    msg_mux_full:   byte "[panes] maximum 8 panes open\n", 0
     msg_mux_opened: byte "[panes] opened pane ", 0
     msg_mux_vsp:    byte " (side by side)\n", 0
     msg_mux_hsp:    byte " (top and bottom)\n", 0
@@ -333,25 +339,25 @@ region bss, write, nobits, align=16
     pending_tool_id:          reserve u8[64]
     pending_tool_path:        reserve u8[136]
     pending_tool_content:     reserve u8[4096]
-    fs_io_buf:                reserve u8[65536]
+    fs_io_buf:                reserve u8[FS_IO_BUF_CAP]
     net_tx_buf:       reserve u8[304]
     net_rx_buf:       reserve u8[256]
     tmp_buf:          reserve u8[512]
     dec_rev:          reserve u8[24]
     one_byte:         reserve u8[8]
     snap_buf:         reserve u8[16384]
-    render_buf:       reserve u8[32768]
+    render_buf:       reserve u8[RENDER_BUF_CAP]
 
-    // 4-Pane Multiplexer backing buffers (200x64 cells + 256-line scrollback)
+    // 8-Pane Multiplexer backing buffers (200x64 cells + 256-line scrollback + 32-entry history)
     mux_ctx:          reserve u8[mux.MuxCtx.SIZE]
-    mux_panes:        reserve u8[4 * mux.Pane.SIZE]
-    mux_cells:        reserve u8[4 * 12800 * 2]
-    mux_scroll:       reserve u8[4 * 256 * 200]
-    mux_vts:          reserve u8[4 * 320]
-    mux_front:        reserve u8[12800 * 2]
-    mux_back:         reserve u8[12800 * 2]
-    mux_lines:        reserve u8[4 * 256]
-    mux_hists:        reserve u8[4 * 16 * 256]
+    mux_panes:        reserve u8[mux.MAX_PANES * mux.Pane.SIZE]
+    mux_cells:        reserve u8[mux.MAX_PANES * mux.MAX_CELLS * 2]
+    mux_scroll:       reserve u8[mux.MAX_PANES * mux.SCROLL_LINES * mux.MAX_COLS]
+    mux_vts:          reserve u8[mux.MAX_PANES * vt.VtParser.SIZE]
+    mux_front:        reserve u8[mux.MAX_CELLS * 2]
+    mux_back:         reserve u8[mux.MAX_CELLS * 2]
+    mux_lines:        reserve u8[mux.MAX_PANES * mux.LINE_CAP]
+    mux_hists:        reserve u8[mux.MAX_PANES * mux.HIST_CAP * mux.LINE_CAP]
     // Kahlua Lua 5.5 VM state & output capture buffer (heap backed by 1 MiB VmObj!)
     kahlua_vm:        reserve u8[klua.KAHLUA_VM_SIZE]
     kahlua_ready:     reserve u64
@@ -505,7 +511,7 @@ region text, exec, align=16
                 end
                 addr @a0, mux_ctx
                 addr @a1, render_buf
-                movi @a2, 32768
+                movi @a2, RENDER_BUF_CAP
                 invoke mux.mux_compose_and_diff
                 if r0 ~= 0 then
                     a1 := r0
@@ -1072,28 +1078,26 @@ region text, exec, align=16
             ret
         end
 
-    // json_extract_str(arg0=jptr, arg1=jlen, arg2=key_cstr, arg3=dst, arg4=cap) -> (ret0=out_len, ret1=found)
-    // Scans JSON string tokens (skipping non-matching string values safely) for "<key>" : "<val>"
-    // and unescapes \", \\, \n, \r, \t, \/ into dst[0..cap).
+    // json_find_value(arg0=jptr, arg1=jlen, arg2=key_cstr) -> (ret0=val_off, ret1=found)
+    // Scans JSON string tokens (skipping string interiors safely) for "<key>" : <val>,
+    // returning the byte offset of <val> after optional whitespace.
     align 4
-    json_extract_str:
+    json_find_value:
         do
-            let jp @ abi.s0, jn @ abi.s1, key @ abi.s2, dst @ abi.s3, cap @ abi.s4, i @ abi.s5
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(s0_i: u64, s1_i: u64, j_i: u64), align 16
+            let jp @ abi.s0, jn @ abi.s1, key @ abi.s2, i @ abi.s3, s0_i @ abi.s4, s1_i @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
                 jp = a0
                 jn = a1
                 key = a2
-                dst = a3
-                cap = a4
                 i = 0
                 while i <u jn do
                     t0 = mem8[jp + i]
                     if t0 == 34 then
                         // Found opening quote of a JSON string token
                         i += 1
-                        mem64[stack + frame.s0_i] = i
+                        s0_i = i
                         while i <u jn do
                             t0 = mem8[jp + i]
                             if t0 == 92 then
@@ -1107,18 +1111,17 @@ region text, exec, align=16
                         if i >=u jn then
                             break
                         end
-                        mem64[stack + frame.s1_i] = i
+                        s1_i = i
                         // Check if token == key
                         a0 := jp
-                        t0 = mem64[stack + frame.s0_i]
-                        a0 += t0
-                        a1 := i
-                        a1 -= t0
+                        a0 += s0_i
+                        a1 := s1_i
+                        a1 -= s0_i
                         a2 := key
                         invoke buf_eq_cstr
                         if r0 ~= 0 then
-                            // Check for optional whitespace + ':' + optional whitespace + '"'
-                            a0 = mem64[stack + frame.s1_i]
+                            // Check for optional whitespace + ':' + optional whitespace
+                            a0 = s1_i
                             a0 += 1
                             while a0 <u jn do
                                 t0 = mem8[jp + a0]
@@ -1153,47 +1156,14 @@ region text, exec, align=16
                                         end
                                     end
                                     if a0 <u jn then
-                                        t0 = mem8[jp + a0]
-                                        if t0 == 34 then
-                                            // Found value string! Parse & unescape into dst[0..cap)
-                                            a0 += 1
-                                            a2 = 0
-                                            while a0 <u jn do
-                                                t0 = mem8[jp + a0]
-                                                if t0 == 34 then
-                                                    break
-                                                end
-                                                if t0 == 92 then
-                                                    t1 = a0
-                                                    t1 += 1
-                                                    if t1 >=u jn then
-                                                        break
-                                                    end
-                                                    a0 = t1
-                                                    t0 = mem8[jp + a0]
-                                                    if t0 == 'n' then
-                                                        t0 = 10
-                                                    elseif t0 == 'r' then
-                                                        t0 = 13
-                                                    elseif t0 == 't' then
-                                                        t0 = 9
-                                                    end
-                                                end
-                                                if a2 <u cap then
-                                                    mem8[dst + a2] = t0
-                                                    a2 += 1
-                                                end
-                                                a0 += 1
-                                            end
-                                            r0 := a2
-                                            r1 = 1
-                                            goto .done
-                                        end
+                                        r0 := a0
+                                        r1 = 1
+                                        goto .done
                                     end
                                 end
                             end
                         end
-                        i = mem64[stack + frame.s1_i]
+                        i = s1_i
                         i += 1
                     else
                         i += 1
@@ -1201,6 +1171,69 @@ region text, exec, align=16
                 end
                 r0 = 0
                 r1 = 0
+            .done:
+            end
+            ret
+        end
+
+    // json_extract_str(arg0=jptr, arg1=jlen, arg2=key_cstr, arg3=dst, arg4=cap) -> (ret0=out_len, ret1=found)
+    // Uses json_find_value for "<key>" : "<val>" and unescapes \", \\, \n, \r, \t, \/ into dst[0..cap).
+    align 4
+    json_extract_str:
+        do
+            let jp @ abi.s0, jn @ abi.s1, dst @ abi.s2, cap @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                jp = a0
+                jn = a1
+                dst = a3
+                cap = a4
+                invoke json_find_value
+                if r1 == 0 then
+                    r0 = 0
+                    r1 = 0
+                    goto .done
+                end
+                a0 := r0
+                t0 = mem8[jp + a0]
+                if t0 ~= 34 then
+                    r0 = 0
+                    r1 = 0
+                    goto .done
+                end
+                // Parse & unescape string value into dst[0..cap)
+                a0 += 1
+                a2 = 0
+                while a0 <u jn do
+                    t0 = mem8[jp + a0]
+                    if t0 == 34 then
+                        break
+                    end
+                    if t0 == 92 then
+                        t1 = a0
+                        t1 += 1
+                        if t1 >=u jn then
+                            break
+                        end
+                        a0 = t1
+                        t0 = mem8[jp + a0]
+                        if t0 == 'n' then
+                            t0 = 10
+                        elseif t0 == 'r' then
+                            t0 = 13
+                        elseif t0 == 't' then
+                            t0 = 9
+                        end
+                    end
+                    if a2 <u cap then
+                        mem8[dst + a2] = t0
+                        a2 += 1
+                    end
+                    a0 += 1
+                end
+                r0 := a2
+                r1 = 1
             .done:
             end
             ret
@@ -1399,99 +1432,21 @@ region text, exec, align=16
     align 4
     json_extract_id:
         do
-            let jp @ abi.s0, jn @ abi.s1, dst @ abi.s2, cap @ abi.s3
-            let i @ abi.s4, j @ abi.s5
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
-                jp = a0
-                jn = a1
+            let dst @ abi.s0, cap @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, align 16
                 dst = a2
                 cap = a3
-                if jn <u 4 then
-                    goto .fallback
-                end
-                i = 0
-                while i <u jn do
-                    t1 = i
-                    t1 += 4
-                    if t1 >u jn then
-                        break
+                a4 := cap
+                a3 := dst
+                addr @a2, str_key_id
+                invoke json_extract_str
+                if r1 ~= 0 then
+                    if r0 ~= 0 then
+                        goto .done
                     end
-                    a0 := jp
-                    a0 += i
-                    t0 = mem8[a0 + 0]
-                    if t0 == 34 then
-                        t0 = mem8[a0 + 1]
-                        if t0 == 'i' then
-                            t0 = mem8[a0 + 2]
-                            if t0 == 'd' then
-                                t0 = mem8[a0 + 3]
-                                if t0 == 34 then
-                                    j = i
-                                    j += 4
-                                    while j <u jn do
-                                        t0 = mem8[jp + j]
-                                        if t0 == ' ' then
-                                            j += 1
-                                        elseif t0 == 9 then
-                                            j += 1
-                                        else
-                                            break
-                                        end
-                                    end
-                                    if j <u jn then
-                                        t0 = mem8[jp + j]
-                                        if t0 == ':' then
-                                            j += 1
-                                            while j <u jn do
-                                                t0 = mem8[jp + j]
-                                                if t0 == ' ' then
-                                                    j += 1
-                                                elseif t0 == 9 then
-                                                    j += 1
-                                                else
-                                                    break
-                                                end
-                                            end
-                                            if j <u jn then
-                                                t0 = mem8[jp + j]
-                                                if t0 == 34 then
-                                                    j += 1
-                                                    r0 = 0
-                                                    while j <u jn do
-                                                        t0 = mem8[jp + j]
-                                                        if t0 == 34 then
-                                                            break
-                                                        end
-                                                        if t0 == 92 then
-                                                            t1 = j
-                                                            t1 += 1
-                                                            if t1 <u jn then
-                                                                j = t1
-                                                                t0 = mem8[jp + j]
-                                                            end
-                                                        end
-                                                        if r0 <u cap then
-                                                            mem8[dst + r0] = t0
-                                                            r0 += 1
-                                                        end
-                                                        j += 1
-                                                    end
-                                                    if r0 ~= 0 then
-                                                        goto .done
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                    i += 1
                 end
-            .fallback:
                 // Fallback "t1"
                 if cap >=u 2 then
                     t0 = 't'
@@ -1507,87 +1462,29 @@ region text, exec, align=16
             ret
         end
 
-    // json_extract_pane(arg0=jptr, arg1=jlen) -> ret0=pane_id (0..3, default 0)
+    // json_extract_pane(arg0=jptr, arg1=jlen) -> ret0=pane_id (0..MAX_PANES-1, default 0)
     align 4
     json_extract_pane:
         do
-            let jp @ abi.s0, jn @ abi.s1, i @ abi.s2, j @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            let jp @ abi.s0, jn @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1
+            frame save abi.lr, abi.s0, abi.s1, align 16
                 jp = a0
                 jn = a1
-                if jn <u 6 then
-                    r0 = 0
-                    goto .done
-                end
-                i = 0
-                while i <u jn do
-                    t1 = i
-                    t1 += 6
-                    if t1 >u jn then
-                        break
-                    end
+                addr @a2, str_key_pane
+                invoke json_find_value
+                if r1 ~= 0 then
                     a0 := jp
-                    a0 += i
-                    t0 = mem8[a0 + 0]
-                    if t0 == 34 then
-                        t0 = mem8[a0 + 1]
-                        if t0 == 'p' then
-                            t0 = mem8[a0 + 2]
-                            if t0 == 'a' then
-                                t0 = mem8[a0 + 3]
-                                if t0 == 'n' then
-                                    t0 = mem8[a0 + 4]
-                                    if t0 == 'e' then
-                                        t0 = mem8[a0 + 5]
-                                        if t0 == 34 then
-                                            j = i
-                                            j += 6
-                                            while j <u jn do
-                                                t0 = mem8[jp + j]
-                                                if t0 == ' ' then
-                                                    j += 1
-                                                elseif t0 == 9 then
-                                                    j += 1
-                                                else
-                                                    break
-                                                end
-                                            end
-                                            if j <u jn then
-                                                t0 = mem8[jp + j]
-                                                if t0 == ':' then
-                                                    j += 1
-                                                    while j <u jn do
-                                                        t0 = mem8[jp + j]
-                                                        if t0 == ' ' then
-                                                            j += 1
-                                                        elseif t0 == 9 then
-                                                            j += 1
-                                                        else
-                                                            break
-                                                        end
-                                                    end
-                                                    if j <u jn then
-                                                        a0 := jp
-                                                        a0 += j
-                                                        a1 := jn
-                                                        a1 -= j
-                                                        invoke parse_u32
-                                                        if r1 ~= 0 then
-                                                            if r0 <u 4 then
-                                                                goto .done
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
+                    a0 += r0
+                    a1 := jn
+                    a1 -= r0
+                    invoke parse_u32
+                    if r1 ~= 0 then
+                        if r0 <u mux.MAX_PANES then
+                            goto .done
                         end
                     end
-                    i += 1
                 end
                 r0 = 0
             .done:
@@ -1609,7 +1506,8 @@ region text, exec, align=16
             frame save abi.lr, abi.s0, abi.s1, align 16
                 pid = a0
                 t0 = pid
-                t0 <<= 7                            // sizeof(Pane) == 128
+                movi @t1, mux.Pane.SIZE
+                t0 *= t1
                 addr @t1, mux_panes
                 t1 += t0
                 hctl = mem64[t1 + mux.Pane.h_ctl]
@@ -1652,9 +1550,10 @@ region text, exec, align=16
             let t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, align 16
                 i = 0
-                while i <u 4 do
+                while i <u mux.MAX_PANES do
                     t0 = i
-                    t0 <<= 7
+                    movi @t1, mux.Pane.SIZE
+                    t0 *= t1
                     addr @t1, mux_panes
                     t1 += t0
                     t0:32 = mem32[t1 + mux.Pane.active]
@@ -1807,7 +1706,8 @@ region text, exec, align=16
                     addr @a1, msg_run_fail
                     invoke pane_out_cstr
                     t0 = spid
-                    t0 <<= 7
+                    movi @t1, mux.Pane.SIZE
+                    t0 *= t1
                     addr @t1, mux_panes
                     t1 += t0
                     t0:32 = mem32[t1 + mux.Pane.kind]
@@ -1830,11 +1730,12 @@ region text, exec, align=16
                     mem64[t0] = t1
 
                     // Safety: verify spid is still valid & active
-                    if spid >=u 4 then
+                    if spid >=u mux.MAX_PANES then
                         goto .spawn_aborted
                     end
                     t0 = spid
-                    t0 <<= 7
+                    movi @t1, mux.Pane.SIZE
+                    t0 *= t1
                     addr @p_ptr, mux_panes
                     p_ptr += t0
                     t1:32 = mem32[p_ptr + mux.Pane.active]
@@ -2134,7 +2035,7 @@ region text, exec, align=16
                         a1 := r0
                         addr @a0, mux_ctx
                         addr @a2, snap_buf
-                        movi @a3, 1024
+                        movi @a3, AI_TOOL_OUT_CAP
                         invoke mux.pane_snapshot
                         snap_len = r0
                         a0 = mem64[stack + frame.tid_s]
@@ -2165,7 +2066,7 @@ region text, exec, align=16
                             goto .loop
                         end
                         addr @a0, fs_io_buf
-                        movi @a1, 2048
+                        movi @a1, AI_TOOL_OUT_CAP
                         invoke gfs.fs_list
                         if r1 ~= err.OK then
                             a0 = mem64[stack + frame.tid_s]
@@ -2231,7 +2132,7 @@ region text, exec, align=16
                         addr @a0, tool_path_buf
                         a1 = mem64[stack + frame.plen_s]
                         addr @a2, fs_io_buf
-                        movi @a3, 2048
+                        movi @a3, AI_TOOL_OUT_CAP
                         invoke gfs.fs_read
                         if r1 ~= err.OK then
                             a0 = mem64[stack + frame.tid_s]
@@ -2570,12 +2471,13 @@ region text, exec, align=16
                 // Pick target pane (net_req_pane if still active, else active_pane)
                 addr @t0, net_req_pane
                 pid = mem64[t0]
-                if pid >=u 4 then
+                if pid >=u mux.MAX_PANES then
                     addr @t0, mux_ctx
                     pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
                 else
                     t0 = pid
-                    t0 <<= 7
+                    movi @t1, mux.Pane.SIZE
+                    t0 *= t1
                     addr @t1, mux_panes
                     t1 += t0
                     t0:32 = mem32[t1 + mux.Pane.active]
@@ -2800,11 +2702,12 @@ region text, exec, align=16
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, align 16
                 pid = a0
-                if pid >=u 4 then
+                if pid >=u mux.MAX_PANES then
                     goto .done
                 end
                 t0 = pid
-                t0 <<= 7
+                movi @t1, mux.Pane.SIZE
+                t0 *= t1
                 addr @t1, mux_panes
                 t1 += t0
                 hio = mem64[t1 + mux.Pane.h_io]
@@ -2842,11 +2745,12 @@ region text, exec, align=16
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 pid = a0
-                if pid >=u 4 then
+                if pid >=u mux.MAX_PANES then
                     goto .done
                 end
                 t0 = pid
-                t0 <<= 7
+                movi @t1, mux.Pane.SIZE
+                t0 *= t1
                 addr @t1, mux_panes
                 t1 += t0
                 hctl = mem64[t1 + mux.Pane.h_ctl]
@@ -2887,7 +2791,8 @@ region text, exec, align=16
                     if t1 == pcon.CON_OP_MODE then
                         t1:32 = mem32[t0 + pcon.ConCtrlFrame.c32]
                         t0 = pid
-                        t0 <<= 7
+                        movi @a0, mux.Pane.SIZE
+                        t0 *= a0
                         addr @a0, mux_panes
                         a0 += t0
                         mem32[a0 + mux.Pane.con_mode] = t1:32
@@ -2911,11 +2816,12 @@ region text, exec, align=16
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(h_job_s: u64, target_pid: u64), align 16
                 pid = a0
-                if pid >=u 4 then
+                if pid >=u mux.MAX_PANES then
                     goto .done
                 end
                 t0 = pid
-                t0 <<= 7
+                movi @t1, mux.Pane.SIZE
+                t0 *= t1
                 addr @p_ptr, mux_panes
                 p_ptr += t0
 
@@ -3026,7 +2932,8 @@ region text, exec, align=16
                 // 7. Emit prompt on focused REPL pane & flush TUI frame if active
                 a0 = mem64[stack + frame.target_pid]
                 t0 = a0
-                t0 <<= 7
+                movi @t1, mux.Pane.SIZE
+                t0 *= t1
                 addr @t1, mux_panes
                 t1 += t0
                 t0:32 = mem32[t1 + mux.Pane.kind]
@@ -3057,7 +2964,8 @@ region text, exec, align=16
                 end
                 pid:32 = mem32[t0 + mux.MuxCtx.active_pane]
                 t0 = pid
-                t0 <<= 7
+                movi @t1, mux.Pane.SIZE
+                t0 *= t1
                 addr @p_ptr, mux_panes
                 p_ptr += t0
                 h_io   = mem64[p_ptr + mux.Pane.h_io]
@@ -3222,7 +3130,7 @@ region text, exec, align=16
                         end
                     end
                     addr @a2, fs_io_buf
-                    movi @a3, 4096
+                    movi @a3, FS_IO_BUF_CAP
                     invoke gfs.fs_list_dir
                     if r1 ~= err.OK then
                         goto .ret_nil
@@ -3916,11 +3824,12 @@ region text, exec, align=16
                     a2 := wpos
                     invoke uuser.g_memset
                     t0 = pid
-                    t0 <<= 8
+                    movi @t1, mux.LINE_CAP
+                    t0 *= t1
                     addr @a0, mux_lines
                     a0 += t0
                     a1 = 0
-                    a2 = 256
+                    movi @a2, mux.LINE_CAP
                     invoke uuser.g_memset
 
                     a0 := pid
@@ -4371,7 +4280,8 @@ region text, exec, align=16
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
                 pid = a0
                 t0 = pid
-                t0 <<= 7
+                movi @t1, mux.Pane.SIZE
+                t0 *= t1
                 addr @t1, mux_panes
                 t1 += t0
                 cnt:32 = mem32[t1 + mux.Pane.hist_count]
@@ -4383,9 +4293,11 @@ region text, exec, align=16
                     goto .done
                 end
                 start = head
-                start += 16
+                start += mux.HIST_CAP
                 start -= cnt
-                start &= 15
+                if start >=u mux.HIST_CAP then
+                    start -= mux.HIST_CAP
+                end
                 idx = 0
                 while idx <u cnt do
                     // Print "<idx+1>: <entry>\n"
@@ -4405,14 +4317,18 @@ region text, exec, align=16
                     addr @a1, tmp_buf
                     invoke pane_out_bytes
 
-                    // Compute slot = (start + idx) & 15; offset = (pid*16 + slot)*256
+                    // Compute slot = (start + idx) % HIST_CAP; offset = (pid * HIST_CAP + slot) * LINE_CAP
                     t0 = start
                     t0 += idx
-                    t0 &= 15
+                    if t0 >=u mux.HIST_CAP then
+                        t0 -= mux.HIST_CAP
+                    end
                     t1 = pid
-                    t1 <<= 4
+                    movi @a1, mux.HIST_CAP
+                    t1 *= a1
                     t1 += t0
-                    t1 <<= 8
+                    movi @a1, mux.LINE_CAP
+                    t1 *= a1
                     addr @a1, mux_hists
                     a1 += t1
                     a0 := pid
@@ -4438,9 +4354,10 @@ region text, exec, align=16
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
                 out_pid = a0
                 i = 0
-                while i <u 4 do
+                while i <u mux.MAX_PANES do
                     t0 = i
-                    t0 <<= 7
+                    movi @t1, mux.Pane.SIZE
+                    t0 *= t1
                     addr @p_ptr, mux_panes
                     p_ptr += t0
                     t0:32 = mem32[p_ptr + mux.Pane.active]
@@ -4800,7 +4717,7 @@ region text, exec, align=16
                         end
                         sub_id = r0
                     end
-                    if sub_id >=u 4 then
+                    if sub_id >=u mux.MAX_PANES then
                         a0 := pid
                         addr @a1, msg_mux_badid
                         invoke pane_out_cstr
@@ -5028,7 +4945,7 @@ region text, exec, align=16
                     a0 += t0
                 end
                 addr @a2, fs_io_buf
-                movi @a3, 4096
+                movi @a3, FS_IO_BUF_CAP
                 invoke gfs.fs_list_dir
                 if r1 ~= err.OK then
                     t0 := r1
@@ -5692,7 +5609,7 @@ region text, exec, align=16
                         addr @a0, str_apps_dir
                         a1 = 4
                         addr @a2, fs_io_buf
-                        movi @a3, 4096
+                        movi @a3, FS_IO_BUF_CAP
                         invoke gfs.fs_list_dir
                         if r1 == err.OK then
                             if r0 ~= 0 then
@@ -5954,12 +5871,14 @@ region text, exec, align=16
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
                 pid = a0
                 t0 = pid
-                t0 <<= 7
+                movi @t1, mux.Pane.SIZE
+                t0 *= t1
                 addr @t1, mux_panes
                 t1 += t0
                 llen:32 = mem32[t1 + mux.Pane.line_len]
                 t0 = pid
-                t0 <<= 8
+                movi @t1, mux.LINE_CAP
+                t0 *= t1
                 addr @lbuf, mux_lines
                 lbuf += t0
                 if llen == 0 then
@@ -7080,7 +6999,8 @@ region text, exec, align=16
                                 a2 = 2
                                 invoke pane_out_bytes
                                 t0 = p_ptr
-                                t0 <<= 7
+                                movi @t1, mux.Pane.SIZE
+                                t0 *= t1
                                 addr @t1, mux_panes
                                 t1 += t0
                                 t0:32 = mem32[t1 + mux.Pane.kind]
@@ -7151,7 +7071,8 @@ region text, exec, align=16
                 elseif bch == 3 then
                     // Ctrl-C: CON_OP_CANCEL to child proc, or cancel current line
                     t0 = pid
-                    t0 <<= 7
+                    movi @t1, mux.Pane.SIZE
+                    t0 *= t1
                     addr @p_ptr, mux_panes
                     p_ptr += t0
                     t0 = mem64[p_ptr + mux.Pane.h_ctl]
@@ -7201,7 +7122,8 @@ region text, exec, align=16
                 // ---- 4. Forward raw bytes to child PANE_PROC if attached ----
             .forward_pane:
                 t0 = pid
-                t0 <<= 7
+                movi @t1, mux.Pane.SIZE
+                t0 *= t1
                 addr @p_ptr, mux_panes
                 p_ptr += t0
                 t0 = mem64[p_ptr + mux.Pane.h_io]
@@ -7249,9 +7171,11 @@ region text, exec, align=16
                 elseif bch >=u 32 then
                     if bch <=u 126 then
                         t1:32 = mem32[p_ptr + mux.Pane.line_len]
-                        if t1 <u 255 then
+                        movi @t0, mux.LINE_CAP - 1
+                        if t1 <u t0 then
                             t0 = pid
-                            t0 <<= 8
+                            movi @a0, mux.LINE_CAP
+                            t0 *= a0
                             addr @a0, mux_lines
                             a0 += t0
                             mem8[a0 + t1] = bch
@@ -7542,7 +7466,7 @@ _start:
             end
         end
 
-        // 5. Wire MuxCtx pointers & initialize 4-pane multiplexer (starts in clean line mode!)
+        // 5. Wire MuxCtx pointers & initialize 8-pane multiplexer (starts in clean line mode!)
         addr @t0, mux_ctx
         addr @t1, mux_panes
         mem64[t0 + mux.MuxCtx.panes]     = t1

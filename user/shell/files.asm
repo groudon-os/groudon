@@ -524,7 +524,7 @@ region text, exec, align=16
         end
 
     // fs_read(arg0=path, arg1=plen, arg2=out_buf, arg3=out_cap) -> (ret0=bytes_read, ret1=err)
-    // Opens file, stats size <= 256 KiB, maps RO VMO (page-aligned), copies min(size, out_cap), unmaps & closes BOTH vmo & fh!
+    // Opens file, stats size <= FS_MAX_FILE_BYTES (~1.97 MiB), maps RO VMO (page-aligned), copies min(size, out_cap), unmaps & closes BOTH vmo & fh!
     align 4
     fs_read:
         do
@@ -674,8 +674,58 @@ region text, exec, align=16
             ret
         end
 
+    // Internal helper: fs_tx_commit_wait(arg0=dir_h, arg1=tx_id, arg2=user_key) -> ret0 = err.OK (0) or negative err
+    // Commits a staged GFS CoW transaction on private fs_port_h and waits for its terminal PortEvent.
+    // If SYS_FS_TX_COMMIT fails, automatically calls SYS_FS_TX_ABORT so the transaction never leaks.
+    align 4
+    fs_tx_commit_wait:
+        do
+            let dir_h @ abi.s0, tx_id @ abi.s1, res_e @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                dir_h = a0
+                tx_id = a1
+                a4 := a2                                // user_key
+                a0 = sc.SYS_FS_TX_COMMIT
+                a1 := dir_h
+                a2 := tx_id
+                addr @t0, fs_port_h
+                a3 = mem64[t0]
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    res_e = r1
+                    a0 = sc.SYS_FS_TX_ABORT
+                    a1 := dir_h
+                    a2 := tx_id
+                    invoke usys.u_syscall5
+                    r0 := res_e
+                    goto .done
+                end
+
+                a0 = sc.SYS_PORT_WAIT
+                addr @t0, fs_port_h
+                a1 = mem64[t0]
+                addr @a2, fs_ev_buf
+                a3 = 1
+                a4 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    r0 := r1
+                    goto .done
+                end
+
+                addr @t0, fs_ev_buf
+                r0:32 = mem32[t0 + ipc.PortEvent.status]
+                r0 = sext32(r0)
+            .done:
+            end
+            ret
+        end
+
     // fs_write(arg0=path, arg1=plen, arg2=data, arg3=dlen) -> ret0 = err.OK (0) or negative err
-    // Transactional multi-block CoW write (supports subfolders via SYS_DIR_OPEN + chunks <= 4096 B up to 256 KiB)!
+    // Transactional multi-block CoW write (supports subfolders via SYS_DIR_OPEN + chunks <= 4096 B up to FS_MAX_FILE_BYTES)!
     align 4
     fs_write:
         do
@@ -837,35 +887,12 @@ region text, exec, align=16
                 end
 
                 // 4. Commit on private fs_port_h & wait for terminal completion event!
-                a0 = sc.SYS_FS_TX_COMMIT
-                a1 = mem64[stack + frame.dir_h]
-                a2 := tx_id
-                addr @t0, fs_port_h
-                a3 = mem64[t0]
-                a4 = 1
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    res_e = r1
-                    goto .abort_tx
-                end
+                a0 = mem64[stack + frame.dir_h]
+                a1 := tx_id
+                a2 = 1
                 tx_id = 0
-
-                a0 = sc.SYS_PORT_WAIT
-                addr @t0, fs_port_h
-                a1 = mem64[t0]
-                addr @a2, fs_ev_buf
-                a3 = 1
-                a4 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    res_e = r1
-                    goto .close_dir
-                end
-
-                addr @t0, fs_ev_buf
-                res_e:32 = mem32[t0 + ipc.PortEvent.status]
-                res_e = sext32(res_e)
+                invoke fs_tx_commit_wait
+                res_e := r0
                 goto .close_dir
 
             .abort_tx:
@@ -948,35 +975,12 @@ region text, exec, align=16
                     goto .abort_tx
                 end
 
-                a0 = sc.SYS_FS_TX_COMMIT
                 addr @t0, fs_root_h
-                a1 = mem64[t0]
-                a2 := tx_id
-                addr @t0, fs_port_h
-                a3 = mem64[t0]
-                a4 = 2
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    res_e = r1
-                    goto .abort_tx
-                end
-
-                a0 = sc.SYS_PORT_WAIT
-                addr @t0, fs_port_h
-                a1 = mem64[t0]
-                addr @a2, fs_ev_buf
-                a3 = 1
-                a4 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    r0 := r1
-                    goto .done
-                end
-
-                addr @t0, fs_ev_buf
-                r0:32 = mem32[t0 + ipc.PortEvent.status]
-                r0 = sext32(r0)
+                a0 = mem64[t0]
+                a1 := tx_id
+                a2 = 2
+                tx_id = 0
+                invoke fs_tx_commit_wait
                 goto .done
 
             .abort_tx:
@@ -1091,35 +1095,12 @@ region text, exec, align=16
                     goto .abort_tx
                 end
 
-                a0 = sc.SYS_FS_TX_COMMIT
-                a1 = mem64[stack + frame.dir_h]
-                a2 := tx_id
-                addr @t0, fs_port_h
-                a3 = mem64[t0]
-                a4 = 3
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    res_e = r1
-                    goto .abort_tx
-                end
+                a0 = mem64[stack + frame.dir_h]
+                a1 := tx_id
+                a2 = 3
                 tx_id = 0
-
-                a0 = sc.SYS_PORT_WAIT
-                addr @t0, fs_port_h
-                a1 = mem64[t0]
-                addr @a2, fs_ev_buf
-                a3 = 1
-                a4 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    res_e = r1
-                    goto .close_dir
-                end
-
-                addr @t0, fs_ev_buf
-                res_e:32 = mem32[t0 + ipc.PortEvent.status]
-                res_e = sext32(res_e)
+                invoke fs_tx_commit_wait
+                res_e := r0
                 goto .close_dir
 
             .abort_tx:
@@ -1221,35 +1202,12 @@ region text, exec, align=16
                     goto .abort_tx
                 end
 
-                a0 = sc.SYS_FS_TX_COMMIT
                 addr @t0, fs_root_h
-                a1 = mem64[t0]
-                a2 := tx_id
-                addr @t0, fs_port_h
-                a3 = mem64[t0]
-                a4 = 4
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    res_e = r1
-                    goto .abort_tx
-                end
-
-                a0 = sc.SYS_PORT_WAIT
-                addr @t0, fs_port_h
-                a1 = mem64[t0]
-                addr @a2, fs_ev_buf
-                a3 = 1
-                a4 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    r0 := r1
-                    goto .done
-                end
-
-                addr @t0, fs_ev_buf
-                r0:32 = mem32[t0 + ipc.PortEvent.status]
-                r0 = sext32(r0)
+                a0 = mem64[t0]
+                a1 := tx_id
+                a2 = 4
+                tx_id = 0
+                invoke fs_tx_commit_wait
                 goto .done
 
             .abort_tx:
