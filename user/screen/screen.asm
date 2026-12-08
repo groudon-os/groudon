@@ -31,6 +31,7 @@ import "user/lib/system_calls.asm" as usys
 import "user/lib/window_messages.asm" as wmsg
 import "user/screen/font8x16.asm" as font
 import "user/screen/font_service.asm" as fsvc
+import "user/screen/aqua_gfx.asm" as agfx
 import "user/screen/desktop_core.asm" as desk
 
 if_arch x86
@@ -2210,10 +2211,21 @@ region text, exec, align=16
                 elseif a0 == wmsg.WIN_MSG_ACTION then
                     addr @t0, cli_rx_buf
                     a1:32 = mem32[t0 + wmsg.WinMsgHeader.aux]
-                    if a1 == 1 then
+                    if a1 == wmsg.WIN_ACT_OPEN_ACTMON then
                         addr @a0, desk_ctx
                         invoke desk.desk_open_activity_monitor
                         need_draw = 1
+                    elseif a1 == wmsg.WIN_ACT_TOGGLE_THEME then
+                        addr @a0, desk_ctx
+                        invoke desk.desk_toggle_theme
+                        need_draw = 1
+                    elseif a1 >=u wmsg.WIN_ACT_SET_ACCENT_0 then
+                        if a1 <u (wmsg.WIN_ACT_SET_ACCENT_0 + 8) then
+                            a1 -= wmsg.WIN_ACT_SET_ACCENT_0
+                            addr @a0, desk_ctx
+                            invoke desk.desk_set_accent
+                            need_draw = 1
+                        end
                     end
                 elseif a0 == wmsg.WIN_MSG_CLOSE then
                     a0 := c
@@ -2791,6 +2803,7 @@ region text, exec, align=16
     emit deflate.text
     emit png.text
     emit fsvc.text
+    emit agfx.text
     emit blit.text
     emit desk.text
 end

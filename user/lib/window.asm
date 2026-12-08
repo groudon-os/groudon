@@ -392,6 +392,69 @@ region text, exec, align=16
             ret
         end
 
+    // win_draw_widget_labeled(arg0=buf, arg1=pos, arg2=(x<<16)|(y&0xFFFF), arg3=(w<<16)|h, arg4=(extra<<8)|(kind&0xFF), arg5=sptr_or_0) -> ret0=new_pos
+    // Backward-compatible DRAW_OP_WIDGET with optional inline NUL-terminated UTF-8 label at +20 (4-byte aligned)!
+    align 4
+    win_draw_widget_labeled:
+        do
+            let bptr @ abi.s0, pos @ abi.s1, sptr @ abi.s2, n @ abi.s3, dptr @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                bptr = a0
+                pos = a1
+                sptr = a5
+                dptr := bptr
+                dptr += pos
+                t1 = wmsg.DRAW_OP_WIDGET
+                mem8[dptr + 0] = t1
+                t1 := a2
+                t1 >>= 16
+                mem16[dptr + 4] = t1
+                mem16[dptr + 6] = a2
+                t1 := a3
+                t1 >>= 16
+                mem16[dptr + 8] = t1
+                mem16[dptr + 10] = a3
+                t1 := a4
+                t1 &= 0xFF
+                mem32[dptr + 12] = t1:32
+                t1 := a4
+                t1 >>= 8
+                mem32[dptr + 16] = t1:32
+                if sptr == 0 then
+                    t0 = 0
+                    mem8[dptr + 1] = t0
+                    t1 = 20
+                    mem16[dptr + 2] = t1
+                    r0 := pos
+                    r0 += 20
+                else
+                    n = 0
+                    a0 := dptr
+                    a0 += 20
+                    while n <u 63 do
+                        t0 = mem8[sptr + n]
+                        if t0 == 0 then
+                            break
+                        end
+                        mem8[a0 + n] = t0
+                        n += 1
+                    end
+                    t0 = 0
+                    mem8[a0 + n] = t0
+                    mem8[dptr + 1] = n
+                    t1 := n
+                    t1 += 24
+                    t1 &= (~3)
+                    mem16[dptr + 2] = t1
+                    r0 := pos
+                    r0 += t1
+                end
+            end
+            ret
+        end
+
     // win_send_action(arg0=chan, arg1=action_id) -> ret0=err
     // Sends a 16-byte WIN_MSG_ACTION request (e.g., aux=1 -> open Activity Monitor) to the desktop compositor.
     align 4

@@ -76,6 +76,24 @@ WIDGET_SLIDER          = 10                  // Catalina tinted Aqua slider + ci
 WIDGET_PROGRESS        = 11                  // Catalina recessed capsule progress bar (extra = 0..100)
 WIDGET_DISCLOSURE      = 12                  // Catalina AA disclosure triangle (extra: 0=collapsed, 1=expanded)
 WIDGET_GROUP_BOX       = 13                  // Catalina subtle inset rounded group box
+WIDGET_TEXT_FIELD      = 14                  // Catalina square-bezel NSTextField (extra: WIDGET_ST_FOCUSED | 0x02=placeholder)
+WIDGET_PULLDOWN_BTN    = 15                  // Catalina neutral bezel pull-down button + single downward chevron
+WIDGET_STEPPER         = 16                  // Catalina 13x21pt vertical up/down NSStepper (extra: 1=up_prs, 2=dn_prs, DISABLED)
+WIDGET_SCROLLBAR       = 17                  // Catalina scrollbar (extra: pos_pct[0..7] | (thumb_pct[8..15]) | 0x10000=track)
+WIDGET_ACCENT_SWATCH   = 18                  // Catalina 16pt Aqua color swatch (extra: aid[0..2] | 0x100=sel | 0x200=auto_sys)
+WIDGET_BADGE           = 19                  // Catalina capsule pill badge (extra: 0=accent, 1=red, 2=neutral, 3=green)
+
+// Shared Widget State Flags in DRAW_OP_WIDGET `extra` (bits 8..15; WIDGET_SLIDER uses 0x100 for ticks)
+WIDGET_ST_HOVER        = 0x0100
+WIDGET_ST_PRESSED      = 0x0200
+WIDGET_ST_INACTIVE     = 0x0400
+WIDGET_ST_DISABLED     = 0x0800
+WIDGET_ST_FOCUSED      = 0x1000
+
+// WIN_MSG_ACTION aux IDs
+WIN_ACT_OPEN_ACTMON    = 1
+WIN_ACT_TOGGLE_THEME   = 2
+WIN_ACT_SET_ACCENT_0   = 16                  // 16..23 -> set global Catalina Accent Color (0..7)
 
 // ---- General Desktop FontService Face IDs (for DRAW_OP_TEXT_STYLED) ----
 FONT_FACE_SANS         = 0                   // IBM Plex Sans Regular
