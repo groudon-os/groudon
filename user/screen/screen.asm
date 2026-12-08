@@ -174,10 +174,10 @@ region bss, write, nobits, align=16
     desk_draws:   reserve u8[desk.MAX_WINS * desk.DRAW_BUF_SIZE]
     term_cells:   reserve u8[desk.TERM_CELLS]
     term_attr:    reserve u8[desk.TERM_CELLS]
-    sky_lut:      reserve u32[1200]
-    isl_top:      reserve u16[1920]
-    isl_bot:      reserve u16[1920]
-    isl_ridge:    reserve u16[1920]
+    sky_lut:      reserve u32[2880]
+    isl_top:      reserve u16[5120]
+    isl_bot:      reserve u16[5120]
+    isl_ridge:    reserve u16[5120]
     dmg_rects:    reserve u32[16 * 4]
     ptr_save_px:  reserve u32[24 * 38]
     desk_log_buf: reserve u8[128]
@@ -189,9 +189,13 @@ region bss, write, nobits, align=16
     full_gvp_len: reserve u64
     wall_va:       reserve u64
     gfx_cache_va:  reserve u64
+    bar_cache_off: reserve u64
+    dock_cache_off: reserve u64
     font_cache_va: reserve u64
     png_tmp_va:    reserve u64
+    png_tmp_cap:   reserve u64
     png_rgba_va:   reserve u64
+    png_rgba_cap:  reserve u64
 
     // External Graphical Client Window Table (MAX_CLIENTS = 6)
     cli_in_use:   reserve u64[MAX_CLIENTS]
@@ -1183,11 +1187,11 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 3. Adopt native display mode reported by DevInfo (any even WxH 640x480..1920x1080 <= 2048 pages!)
+                // 3. Adopt native display mode reported by DevInfo (any even WxH 640x480..5120x2880 <= DISP_MAX_PAGES!)
                 addr @t0, dev_info
                 w:32 = mem32[t0 + devt.DevInfo.block_bytes]
                 h:32 = mem32[t0 + devt.DevInfo.aux0]
-                // Ensure even width and bounded within 640x480..1920x1080 and <= DISP_MAX_PAGES
+                // Ensure even width and bounded within 640x480..5120x2880 and <= DISP_MAX_PAGES
                 w &= (~1)
                 if w <u 640 then
                     movi @w, 1024
@@ -1196,11 +1200,13 @@ region text, exec, align=16
                     movi @w, 1024
                     movi @h, 768
                 end
-                if w >u 1920 then
-                    movi @w, 1920
+                movi @t0, 5120
+                if w >u t0 then
+                    movi @w, 5120
                 end
-                if h >u 1200 then
-                    movi @h, 1080
+                movi @t0, 2880
+                if h >u t0 then
+                    movi @h, 2880
                 end
                 a0 := w
                 a1 := h
@@ -1399,9 +1405,34 @@ region text, exec, align=16
                     end
                 end
 
+                // Dynamically size gfx_cache_va: atlas (512K) + icon LRU (1M) + bar (scr_w*48*4) + dock (scr_w*128*4)
+                addr @t0, scr_w
+                t0 = mem64[t0]
+                a2 = t0
+                t1 = 192                                    // scr_w * 48 * 4 (max menubar_h=48)
+                a2 *= t1
+                a2 += 4095
+                a2 >>= 12
+                a2 <<= 12
+                movi @t1, 1572864                           // atlas 512K + icon LRU 1M
+                addr @a3, bar_cache_off
+                mem64[a3] = t1
+                t1 += a2
+                addr @a3, dock_cache_off
+                mem64[a3] = t1
+                a3 = t0
+                a3 <<= 9                                    // scr_w * 128 * 4 (max dock_h=128)
+                a3 += 4095
+                a3 >>= 12
+                a3 <<= 12
+                a2 = t1
+                a2 += a3
+                // Save total gfx_cache_bytes in scratch via png_tmp_cap temporarily
+                addr @t0, png_tmp_cap
+                mem64[t0] = a2
+
                 a0 = sc.SYS_VMOBJ_CREATE
                 movi @a1, H_SLOT_SELF_JOB
-                movi @a2, 3145728                           // 3.0 MiB (atlas 512K + 64-slot icon LRU 1M + bar 512K + dock 1M)
                 a3 = 0
                 a4 = 0
                 a5 = 0
@@ -1411,7 +1442,8 @@ region text, exec, align=16
                     movi @a0, H_SLOT_SELF_SPACE
                     a1 = 0
                     a3 = 0
-                    movi @a4, 3145728
+                    addr @t0, png_tmp_cap
+                    a4 = mem64[t0]
                     a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
                     invoke usys.u_sys_vm_map
                     if r1 == err.OK then
@@ -1441,9 +1473,15 @@ region text, exec, align=16
                     end
                 end
 
+                // Dynamically size PNG/blur scratch & RGBA decode buffers: max(8 MiB, fb_bytes) -> handles 1080p..5K!
+                movi @a2, 8388608
+                if fb_bytes >u a2 then
+                    a2 := fb_bytes
+                end
+                addr @t0, png_tmp_cap
+                mem64[t0] = a2
                 a0 = sc.SYS_VMOBJ_CREATE
                 movi @a1, H_SLOT_SELF_JOB
-                movi @a2, 8388608                           // 8.0 MiB (2048 pages) PNG inflate + blur + vector scratch
                 a3 = 0
                 a4 = 0
                 a5 = 0
@@ -1453,7 +1491,8 @@ region text, exec, align=16
                     movi @a0, H_SLOT_SELF_SPACE
                     a1 = 0
                     a3 = 0
-                    movi @a4, 8388608
+                    addr @t0, png_tmp_cap
+                    a4 = mem64[t0]
                     a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
                     invoke usys.u_sys_vm_map
                     if r1 == err.OK then
@@ -1462,9 +1501,14 @@ region text, exec, align=16
                     end
                 end
 
+                movi @a2, 8388608
+                if fb_bytes >u a2 then
+                    a2 := fb_bytes
+                end
+                addr @t0, png_rgba_cap
+                mem64[t0] = a2
                 a0 = sc.SYS_VMOBJ_CREATE
                 movi @a1, H_SLOT_SELF_JOB
-                movi @a2, 8388608                           // 8.0 MiB (2048 pages) 1920x1080 RGBA wallpaper decode buffer
                 a3 = 0
                 a4 = 0
                 a5 = 0
@@ -1474,7 +1518,8 @@ region text, exec, align=16
                     movi @a0, H_SLOT_SELF_SPACE
                     a1 = 0
                     a3 = 0
-                    movi @a4, 8388608
+                    addr @t0, png_rgba_cap
+                    a4 = mem64[t0]
                     a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
                     invoke usys.u_sys_vm_map
                     if r1 == err.OK then
@@ -1538,10 +1583,12 @@ region text, exec, align=16
                     movi @t1, 524288
                     t1 += a0
                     mem64[t0 + desk.DeskCtx.icon_cache_va] = t1
-                    movi @t1, 1572864
+                    addr @t1, bar_cache_off
+                    t1 = mem64[t1]
                     t1 += a0
                     mem64[t0 + desk.DeskCtx.bar_va] = t1
-                    movi @t1, 2097152
+                    addr @t1, dock_cache_off
+                    t1 = mem64[t1]
                     t1 += a0
                     mem64[t0 + desk.DeskCtx.dock_va] = t1
                 end
@@ -1553,12 +1600,14 @@ region text, exec, align=16
                 addr @t1, png_tmp_va
                 t1 = mem64[t1]
                 mem64[t0 + desk.DeskCtx.png_tmp_va] = t1
-                movi @t1, 8388608
+                addr @t1, png_tmp_cap
+                t1 = mem64[t1]
                 mem64[t0 + desk.DeskCtx.png_tmp_cap] = t1
                 addr @t1, png_rgba_va
                 t1 = mem64[t1]
                 mem64[t0 + desk.DeskCtx.png_rgba_va] = t1
-                movi @t1, 8388608
+                addr @t1, png_rgba_cap
+                t1 = mem64[t1]
                 mem64[t0 + desk.DeskCtx.png_rgba_cap] = t1
 
                 addr @a0, desk_ctx

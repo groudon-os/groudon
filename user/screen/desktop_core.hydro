@@ -959,8 +959,8 @@ region text
         if s < 208 then
             s = 208
         end
-        if s > 384 then
-            s = 384
+        if s > 512 then
+            s = 512
         end
         ctx.ui_scale = s
 
@@ -968,8 +968,8 @@ region text
         if ctx.menubar_h < 20 then
             ctx.menubar_h = 20
         end
-        if ctx.menubar_h > 36 then
-            ctx.menubar_h = 36
+        if ctx.menubar_h > 48 then
+            ctx.menubar_h = 48
         end
 
         ctx.title_h = _S(ctx, 26)
@@ -998,8 +998,8 @@ region text
             ctx.dock_sep_w = 10
         end
         ctx.dock_h = ctx.dock_icon + _S(ctx, 16)
-        if ctx.dock_h > 92 then
-            ctx.dock_h = 92
+        if ctx.dock_h > 124 then
+            ctx.dock_h = 124
         end
 
         // 8 Dock icons: Terminal, Files, Info, Clock, Notes | Icon Gallery, Appearance, Trash
@@ -1013,8 +1013,8 @@ region text
         if ctx.small_icon < 14 then
             ctx.small_icon = 14
         end
-        if ctx.small_icon > 28 then
-            ctx.small_icon = 28
+        if ctx.small_icon > 36 then
+            ctx.small_icon = 36
         end
 
         ctx.tl_rad = _S(ctx, 6)
@@ -5057,14 +5057,16 @@ region text
         if (px + pw <= ctx.surf.clip_x0) or (px >= ctx.surf.clip_x1) or (py + ph <= ctx.surf.clip_y0) or (py >= ctx.surf.clip_y1) then
             return
         end
-        if ((ctx.png_tmp_va as u64) == 0) or (((pw as u32) * (ph as u32)) > 524288) then
+        local half_cap: u64 = ctx.png_tmp_cap >> 1
+        local max_px: u64 = half_cap >> 2
+        if ((ctx.png_tmp_va as u64) == 0) or (((pw as u64) * (ph as u64)) > max_px) then
             // Safe opaque tinted fallback if blur scratch unavailable/oversized
             blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), rad as u32, 0xFF000000 | (tint_argb & 0x00FFFFFF))
             return
         end
 
         local buf_a: *u32 = ctx.png_tmp_va as *u32
-        local buf_b: *u32 = ((ctx.png_tmp_va as u64) + 2097152) as *u32
+        local buf_b: *u32 = ((ctx.png_tmp_va as u64) + half_cap) as *u32
         local stride: i32 = ctx.surf.stride_px as i32
         local sw: i32 = ctx.scr_w
         local sh: i32 = ctx.scr_h
@@ -6708,7 +6710,9 @@ region text
         if (x + w <= ctx.surf.clip_x0) or (x >= ctx.surf.clip_x1) or (y + h <= ctx.surf.clip_y0) or (y >= ctx.surf.clip_y1) then
             return
         end
-        if (ctx.has_wall == 0) or (ctx.vibrant_sidebar == 0) or (ctx.sidebar_style == 2) or ((ctx.png_tmp_va as u64) == 0) or (((w as u32) * (h as u32)) > 524288) then
+        local half_cap: u64 = ctx.png_tmp_cap >> 1
+        local max_px: u64 = half_cap >> 2
+        if (ctx.has_wall == 0) or (ctx.vibrant_sidebar == 0) or (ctx.sidebar_style == 2) or ((ctx.png_tmp_va as u64) == 0) or (((w as u64) * (h as u64)) > max_px) then
             local fb_bg: u32 = 0xFFE7E8E8
             if ctx.theme == THEME_DARK then
                 fb_bg = 0xFF2C2D2F
@@ -6717,7 +6721,7 @@ region text
             return
         end
         local buf_a: *u32 = ctx.png_tmp_va as *u32
-        local buf_b: *u32 = ((ctx.png_tmp_va as u64) + 2097152) as *u32
+        local buf_b: *u32 = ((ctx.png_tmp_va as u64) + half_cap) as *u32
         local sw: i32 = ctx.scr_w
         local sh: i32 = ctx.scr_h
         local ly: i32 = 0
