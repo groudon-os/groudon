@@ -4,11 +4,11 @@
 import "std/gfx/blit.asm" as blit
 import "user/lib/window_messages.asm" as wmsg
 import "user/screen/screen_math.hydro" as smath
-import "user/screen/font_service.asm" as fsvc
+import "user/screen/font_service.hydro" as fsvc
 import "user/screen/desk_types.hydro" as dt
-import "user/screen/desk_theme.asm" as dth
-import "user/screen/desk_widgets.asm" as dw
-import "user/screen/desk_assets.asm" as da
+import "user/screen/desk_theme.hydro" as dth
+import "user/screen/desk_widgets.hydro" as dw
+import "user/screen/desk_assets.hydro" as da
 
 type DeskCtx        = dt.DeskCtx
 type DeskWin        = dt.DeskWin

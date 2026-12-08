@@ -13,15 +13,14 @@
 import "std/gfx/blit.asm" as blit
 import "user/lib/window_messages.asm" as wmsg
 import "user/screen/screen_math.hydro" as smath
-// Note: import lossless auto-annotated .asm for large submodules until kyogre#69 reclaims imported AST bodies
-import "user/screen/font_service.asm" as fsvc
-import "user/screen/aqua_gfx.asm" as agfx
+import "user/screen/font_service.hydro" as fsvc
+import "user/screen/aqua_gfx.hydro" as agfx
 import "user/screen/desk_types.hydro" as dt
-import "user/screen/desk_theme.asm" as dth
-import "user/screen/desk_widgets.asm" as dw
-import "user/screen/desk_assets.asm" as da
-import "user/screen/desk_chrome.asm" as dc
-import "user/screen/desk_apps.asm" as dap
+import "user/screen/desk_theme.hydro" as dth
+import "user/screen/desk_widgets.hydro" as dw
+import "user/screen/desk_assets.hydro" as da
+import "user/screen/desk_chrome.hydro" as dc
+import "user/screen/desk_apps.hydro" as dap
 
 type DeskCtx        = dt.DeskCtx
 type DeskWin        = dt.DeskWin

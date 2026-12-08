@@ -196,25 +196,25 @@ user/screen/aqua_gfx.asm: user/screen/aqua_gfx.hydro user/screen/screen_math.hyd
 user/screen/gvec.asm: user/screen/gvec.hydro user/screen/screen_math.hydro user/screen/gvec_lut.asm
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/screen/desk_types.asm: user/screen/desk_types.hydro user/screen/screen_math.hydro user/screen/font_service.asm
+user/screen/desk_types.asm: user/screen/desk_types.hydro user/screen/screen_math.hydro user/screen/font_service.hydro
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/screen/desk_theme.asm: user/screen/desk_theme.hydro user/screen/desk_types.hydro user/screen/screen_math.hydro user/screen/font_service.asm user/lib/window_messages.asm
+user/screen/desk_theme.asm: user/screen/desk_theme.hydro user/screen/desk_types.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/lib/window_messages.asm
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/screen/desk_widgets.asm: user/screen/desk_widgets.hydro user/screen/desk_types.hydro user/screen/desk_theme.asm user/screen/aqua_gfx.asm user/screen/font_service.asm user/screen/screen_math.hydro user/lib/window_messages.asm
+user/screen/desk_widgets.asm: user/screen/desk_widgets.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/aqua_gfx.hydro user/screen/font_service.hydro user/screen/screen_math.hydro user/lib/window_messages.asm
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/screen/desk_assets.asm: user/screen/desk_assets.hydro user/screen/desk_types.hydro user/screen/desk_theme.asm user/screen/desk_widgets.asm user/screen/screen_math.hydro user/screen/font_service.asm user/screen/gvec.asm user/lib/window_messages.asm
+user/screen/desk_assets.asm: user/screen/desk_assets.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/screen/gvec.hydro user/lib/window_messages.asm
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/screen/desk_chrome.asm: user/screen/desk_chrome.hydro user/screen/desk_types.hydro user/screen/desk_theme.asm user/screen/desk_widgets.asm user/screen/desk_assets.asm user/screen/screen_math.hydro user/screen/font_service.asm user/lib/window_messages.asm
+user/screen/desk_chrome.asm: user/screen/desk_chrome.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/desk_assets.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/lib/window_messages.asm
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/screen/desk_apps.asm: user/screen/desk_apps.hydro user/screen/desk_types.hydro user/screen/desk_theme.asm user/screen/desk_widgets.asm user/screen/desk_assets.asm user/screen/screen_math.hydro user/screen/font_service.asm user/lib/window_messages.asm
+user/screen/desk_apps.asm: user/screen/desk_apps.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/desk_assets.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/lib/window_messages.asm
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/screen/desktop_core.asm: user/screen/desktop_core.hydro user/screen/desk_types.hydro user/screen/desk_theme.asm user/screen/desk_widgets.asm user/screen/desk_assets.asm user/screen/desk_chrome.asm user/screen/desk_apps.asm user/screen/screen_math.hydro user/screen/font_service.asm user/screen/aqua_gfx.asm user/lib/window_messages.asm
+user/screen/desktop_core.asm: user/screen/desktop_core.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/desk_assets.hydro user/screen/desk_chrome.hydro user/screen/desk_apps.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/screen/aqua_gfx.hydro user/lib/window_messages.asm
 	$(HYDRO) compile -t portable -I . $< -o $@
 
 $(SUPERVISOR_X64): user/supervisor/supervisor.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
