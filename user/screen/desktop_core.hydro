@@ -679,25 +679,43 @@ region text
         return 0xFFECECEC
     end
 
-    // ---- Wave 9: Genuine macOS Catalina 8-Color System Accent Engine (512 Pixels Calibrated!) ----
+    // ---- Wave 9: Genuine macOS Catalina 8-Color System Accent Engine (512 Pixels Light & Dark Calibrated!) ----
     // 0=Blue, 1=Purple, 2=Pink, 3=Red, 4=Orange, 5=Yellow, 6=Green, 7=Graphite
-    function _accent_swatch(aid: u32): u32
-        if aid == 1 then
-            return 0xFF9A57A3
-        elseif aid == 2 then
-            return 0xFFE55D9D
-        elseif aid == 3 then
-            return 0xFFE55552
-        elseif aid == 4 then
-            return 0xFFF08833
-        elseif aid == 5 then
-            return 0xFFF3B94B
-        elseif aid == 6 then
-            return 0xFF72B652
-        elseif aid == 7 then
-            return 0xFF8E8E93
+    function _accent_swatch(theme: u32, aid: u32): u32
+        if theme == THEME_DARK then
+            if aid == 1 then
+                return 0xFF9A58A3
+            elseif aid == 2 then
+                return 0xFFE55D9C
+            elseif aid == 3 then
+                return 0xFFEC605D
+            elseif aid == 4 then
+                return 0xFFE9873A
+            elseif aid == 5 then
+                return 0xFFF2BA4B
+            elseif aid == 6 then
+                return 0xFF78B656
+            elseif aid == 7 then
+                return 0xFF8C8C8C
+            end
+            return 0xFF2F7CF6
         end
-        return 0xFF2F7BF7
+        if aid == 1 then
+            return 0xFF8B4592
+        elseif aid == 2 then
+            return 0xFFE55E9C
+        elseif aid == 3 then
+            return 0xFFD04745
+        elseif aid == 4 then
+            return 0xFFE8873A
+        elseif aid == 5 then
+            return 0xFFF2BA4B
+        elseif aid == 6 then
+            return 0xFF77B656
+        elseif aid == 7 then
+            return 0xFF989898
+        end
+        return 0xFF2F7CF7
     end
 
     function _accent_top(ctx: *DeskCtx): u32
@@ -6599,9 +6617,9 @@ region text
             th = 3
         end
         local tr: u32 = (th >> 1) as u32
-        local ksz: i32 = _S(ctx, 16)
-        if ksz < 14 then
-            ksz = 14
+        local ksz: i32 = _S(ctx, 14)
+        if ksz < 12 then
+            ksz = 12
         end
         local kr: i32 = ksz >> 1
         local cy_s: i32 = py + kr
@@ -6744,11 +6762,11 @@ region text
         local pw: i32 = (wh & 0xFFFF) as i32
         local ph: i32 = (wh >> 16) as i32
         local rad: u32 = _S(ctx, 6) as u32
-        local bdr: u32 = 0xFFD2D4DA
-        local bg: u32 = 0xFFE4E5E8
+        local bdr: u32 = 0xFFD5D5D5
+        local bg: u32 = 0xFFE5E5E5
         if ctx.theme == THEME_DARK then
-            bdr = 0xFF3E4048
-            bg = 0xFF2B2D33
+            bdr = 0xFF434445
+            bg = 0xFF292A2B
         end
         blit.fill_round_rect_aa(&ctx.surf, px, py, wh, rad, bdr)
         blit.fill_round_rect_aa(&ctx.surf, px + 1, py + 1, _pack_wh(pw - 2, ph - 2), rad - 1, bg)
@@ -9045,11 +9063,11 @@ region text
         local th: i32 = (wh >> 16) as i32
         local r: u32 = _S(ctx, 5) as u32
         if selected ~= 0 then
-            blit.fill_round_rect_aa(&ctx.surf, x - 3, y - 3, _pack_wh(tw + 6, th + 6), r + 2, _accent_sel(ctx))
+            blit.fill_round_rect_aa(&ctx.surf, x - 2, y - 2, _pack_wh(tw + 4, th + 4), r + 2, _accent_swatch(ctx.theme, ctx.accent_id))
         else
-            local bdr: u32 = 0xFFC0C4CC
+            local bdr: u32 = 0xFFC0C0C0
             if ctx.theme == THEME_DARK then
-                bdr = 0xFF444750
+                bdr = 0xFF242526
             end
             blit.fill_round_rect_aa(&ctx.surf, x - 1, y - 1, _pack_wh(tw + 2, th + 2), r + 1, bdr)
         end
@@ -9082,17 +9100,17 @@ region text
         local cy: i32 = w.y + ctx.title_h
         local cw: i32 = w.w - 2
         local ch: i32 = w.h - ctx.title_h - 1
-        local bg: u32 = 0xFFECECEF
-        local card: u32 = 0xFFFFFFFF
-        local bdr: u32 = 0xFFD2D5DC
-        local fg: u32 = 0xFF1D1F24
-        local sec: u32 = 0xFF6B6F7A
+        local bg: u32 = 0xFFECECEC
+        local card: u32 = 0xFFF7F7F7
+        local bdr: u32 = 0xFFD5D5D5
+        local fg: u32 = 0xFF262626
+        local sec: u32 = 0xFF68696A
         if ctx.theme == THEME_DARK then
-            bg = 0xFF23252A
-            card = 0xFF2C2E35
-            bdr = 0xFF3E404A
-            fg = 0xFFECEEF4
-            sec = 0xFF9498A4
+            bg = 0xFF2F3031
+            card = 0xFF363738
+            bdr = 0xFF434445
+            fg = 0xFFE8E8E8
+            sec = 0xFFA2A3A5
         end
 
         blit.fill_rect(&ctx.surf, cx, cy, cw, ch, bg)
@@ -9115,12 +9133,12 @@ region text
         blit.fill_round_rect_aa(&ctx.surf, cx + _S(ctx, 12), py0, _pack_wh(cw - _S(ctx, 24), pane_h), (_S(ctx, 6) as u32), bdr)
         blit.fill_round_rect_aa(&ctx.surf, cx + _S(ctx, 13), py0 + 1, _pack_wh(cw - _S(ctx, 26), pane_h - 2), (_S(ctx, 5) as u32), card)
 
-        _draw_cstr_styled(ctx, cx + _S(ctx, 22), py0 + _S(ctx, 12), "Appearance:", STYLE_SANS_BOLD, fg)
+        _draw_cstr_styled(ctx, cx + _S(ctx, 22), py0 + _S(ctx, 11), "Appearance:", STYLE_SANS_UI, fg)
         local th_w: i32 = _S(ctx, 68)
-        local th_h: i32 = _S(ctx, 42)
-        local th_y: i32 = py0 + _S(ctx, 12)
+        local th_h: i32 = _S(ctx, 45)
+        local th_y: i32 = py0 + _S(ctx, 11)
         local th_lx: i32 = cx + _S(ctx, 114)
-        local th_dx: i32 = th_lx + th_w + _S(ctx, 14)
+        local th_dx: i32 = th_lx + th_w + _S(ctx, 16)
         local is_lt: u32 = 0
         local is_dk: u32 = 0
         if ctx.theme == THEME_LIGHT then
@@ -9132,8 +9150,8 @@ region text
         _paint_appearance_thumb(ctx, _pack_xy(th_dx, th_y), _pack_wh(th_w, th_h), 1, is_dk)
         local lw_a: i32 = _measure_cstr_styled(ctx, "Light", STYLE_SANS_SMALL)
         local dw_a: i32 = _measure_cstr_styled(ctx, "Dark", STYLE_SANS_SMALL)
-        _draw_cstr_styled(ctx, th_lx + ((th_w - lw_a) >> 1), th_y + th_h + _S(ctx, 6), "Light", STYLE_SANS_SMALL, fg)
-        _draw_cstr_styled(ctx, th_dx + ((th_w - dw_a) >> 1), th_y + th_h + _S(ctx, 6), "Dark", STYLE_SANS_SMALL, fg)
+        _draw_cstr_styled(ctx, th_lx + ((th_w - lw_a) >> 1), th_y + th_h + _S(ctx, 7), "Light", STYLE_SANS_SMALL, fg)
+        _draw_cstr_styled(ctx, th_dx + ((th_w - dw_a) >> 1), th_y + th_h + _S(ctx, 7), "Dark", STYLE_SANS_SMALL, fg)
 
             // Right column of General Pane: In-Window Accent Segmented Control + Edit icons.toml / Reset (21pt Catalina buttons!)
         local is_f_p: u32 = 0
@@ -9206,19 +9224,24 @@ region text
         local ah_box: i32 = _S(ctx, 56)
         if ay0 + ah_box <= cy + ch - _S(ctx, 6) then
             _ui_group_box(ctx, _pack_xy(cx + pad_x, ay0), _pack_wh(cw - (pad_x * 2), ah_box))
-            _draw_cstr_styled(ctx, cx + _S(ctx, 22), ay0 + _S(ctx, 10), "Accent:", STYLE_SANS_BOLD, fg)
+            _draw_cstr_styled(ctx, cx + _S(ctx, 22), ay0 + _S(ctx, 10), "Accent:", STYLE_SANS_UI, fg)
             local sw_x0: i32 = cx + _S(ctx, 84)
             local sw_cy: i32 = ay0 + _S(ctx, 16)
-            local sw_step: i32 = _S(ctx, 21)
-            local sw_r: u32 = _S(ctx, 7) as u32
-            if sw_r < 5 then
-                sw_r = 5
+            local sw_step: i32 = _S(ctx, 24)
+            local sw_r: u32 = _S(ctx, 8) as u32
+            if sw_r < 6 then
+                sw_r = 6
             end
             local ai: u32 = 0
             while ai < 8 do
                 local dcx: i32 = sw_x0 + ((ai as i32) * sw_step)
-                local col_a: u32 = _accent_swatch(ai)
-                blit.fill_disc_aa(&ctx.surf, dcx, sw_cy, sw_r, blit.premul_rgb(0x000000, 0x38))
+                local col_a: u32 = _accent_swatch(ctx.theme, ai)
+                // Authentic Catalina swatch rim: 20% darker in Light Mode, 20% BRIGHTER in Dark Mode!
+                if ctx.theme == THEME_DARK then
+                    blit.fill_disc_aa(&ctx.surf, dcx, sw_cy, sw_r, _blend255(col_a, 0xFFFFFFFF, 52))
+                else
+                    blit.fill_disc_aa(&ctx.surf, dcx, sw_cy, sw_r, _blend255(col_a, 0xFF000000, 52))
+                end
                 blit.fill_disc_aa(&ctx.surf, dcx, sw_cy, sw_r - 1, col_a)
                 if ctx.accent_id == ai then
                     local ir: u32 = _S(ctx, 2) as u32
@@ -12774,7 +12797,7 @@ region text
             local th_h: i32 = _S(ctx, 42)
             local th_y: i32 = py0 + _S(ctx, 12)
             local th_lx: i32 = cx + _S(ctx, 114)
-            local th_dx: i32 = th_lx + th_w + _S(ctx, 14)
+            local th_dx: i32 = th_lx + th_w + _S(ctx, 16)
 
             // Appearance Light / Dark Thumbnail clicks
             if py >= th_y - 4 then
@@ -12914,15 +12937,15 @@ region text
             local ay0: i32 = gy0 + (4 * (row_h + _S(ctx, 6))) + _S(ctx, 2)
             local ah_box: i32 = _S(ctx, 56)
             if (py >= ay0) and (py < ay0 + ah_box) then
-                // Row 1: 8 Catalina Accent Color Swatches (Blue..Graphite)
+                // Row 1: 8 Catalina Accent Color Swatches (Blue..Graphite, 16pt diameter, 24pt step)
                 local sw_x0: i32 = cx + _S(ctx, 84)
                 local sw_cy: i32 = ay0 + _S(ctx, 16)
-                local sw_step: i32 = _S(ctx, 21)
+                local sw_step: i32 = _S(ctx, 24)
                 if (py >= sw_cy - _S(ctx, 10)) and (py <= sw_cy + _S(ctx, 10)) then
                     local ai: u32 = 0
                     while ai < 8 do
                         local dcx: i32 = sw_x0 + ((ai as i32) * sw_step)
-                        if (px >= dcx - _S(ctx, 9)) and (px <= dcx + _S(ctx, 9)) then
+                        if (px >= dcx - _S(ctx, 10)) and (px <= dcx + _S(ctx, 10)) then
                             ctx.accent_id = ai
                             desk_add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
                             _log_reset(ctx)
