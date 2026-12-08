@@ -8314,7 +8314,7 @@ region text
         local vis_a: i32 = 0
         local ri: u32 = 0
         while ri < 6 do
-            local pname: *const u8 = "screen.gex (Catalina)"
+            local pname: *const u8 = "screen.gex (Desktop)"
             local pcpu: *const u8 = "3.2%"
             local pmem: *const u8 = "18.6 MB"
             local pthr: *const u8 = "2"
@@ -8645,7 +8645,7 @@ region text
         dbuf[di] = 0
         local dw_px: i32 = _measure_str_styled(ctx, &dbuf[0], di, STYLE_MONO)
         _draw_str_styled(ctx, mid_x - (dw_px >> 1), cy + _S(ctx, 148), &dbuf[0], di | (STYLE_MONO << 16), fg)
-        local cap: *const u8 = "Local Time - Catalina"
+        local cap: *const u8 = "Local Time - Groudon"
         local cw_c: i32 = _measure_cstr_styled(ctx, cap, STYLE_SANS_SMALL)
         _draw_cstr_styled(ctx, mid_x - (cw_c >> 1), cy + _S(ctx, 172), cap, STYLE_SANS_SMALL, sec)
     end
@@ -8789,11 +8789,11 @@ region text
             py = py + _S(ctx, 28)
             _draw_cstr_styled(ctx, px, py, "IBM Plex Serif for crisp editorial headings.", STYLE_SERIF, fg)
             py = py + _S(ctx, 26)
-            _draw_cstr_styled(ctx, px, py, "IBM Plex Sans for authentic Catalina UI chrome.", STYLE_SANS_UI, fg)
+            _draw_cstr_styled(ctx, px, py, "IBM Plex Sans for native Groudon UI chrome.", STYLE_SANS_UI, fg)
             py = py + _S(ctx, 24)
             _draw_cstr_styled(ctx, px, py, "IBM Plex SemiBold for titles & active menus.", STYLE_SANS_BOLD, accent_col)
             py = py + _S(ctx, 26)
-            _draw_cstr_styled(ctx, px, py, "IBM Plex Mono: 1920x1080 Catalina OK", STYLE_MONO, sec)
+            _draw_cstr_styled(ctx, px, py, "IBM Plex Mono: 1920x1080 Groudon 0.1.0 OK", STYLE_MONO, sec)
         elseif ctx.notes_sel == 1 then
             _draw_cstr_styled(ctx, px, py, "Live Icon Ledger", STYLE_SERIF, fg)
             py = py + _S(ctx, 28)

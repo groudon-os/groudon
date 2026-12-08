@@ -31,9 +31,9 @@ region rodata, alloc, align=8
     str_tab1:      byte "States", 0
     str_tab2:      byte "Typography", 0
 
-    str_hero:      byte "Catalina AppKit", 0
+    str_hero:      byte "Groudon UI Kit", 0
     str_hero_sub:  byte "Native reusable widget & typography board", 0
-    str_bdg_ver:   byte "10.15", 0
+    str_bdg_ver:   byte "0.1.0", 0
     str_bdg_live:  byte "Live", 0
     str_btn_theme: byte "Appearance", 0
 
@@ -69,9 +69,9 @@ region rodata, alloc, align=8
     str_accent_l:  byte "Live System Accent (click any swatch):", 0
 
     // Q3 strings
-    str_tf_val:    byte "Macintosh HD", 0
+    str_tf_val:    byte "Groudon HD", 0
     str_tf_ph:     byte "Enter server address...", 0
-    str_srch_val:  byte "Catalina", 0
+    str_srch_val:  byte "Groudon", 0
     str_b_appkit:  byte "AppKit", 0
     str_b_wx:      byte "W^X PIC", 0
     str_b_alert:   byte "Alert", 0
@@ -107,7 +107,7 @@ region rodata, alloc, align=8
     str_st_pd_d:   byte "Pull-Down Off", 0
 
     // Tab 2: Typography & Theme
-    str_t_26:      byte "26pt Large Title - macOS Catalina", 0
+    str_t_26:      byte "26pt Large Title - Groudon 0.1.0", 0
     str_t_22:      byte "22pt Title 1 - Window Heading", 0
     str_t_17:      byte "17pt Title 2 - Sheet & Panel Header", 0
     str_t_15:      byte "15pt Title 3 - Card Section Title", 0
@@ -120,7 +120,7 @@ region rodata, alloc, align=8
     str_t_mono:    byte "11pt IBM Plex Mono - 0xFF2F7CF6  1920x1080  60 FPS", 0
     str_t_cols:    byte "Semantic Theme Palette & Vector Icons:", 0
 
-    str_footer:    byte "Click any control, swatch, dropdown, slider, stepper, or tab to test live Catalina AppKit behavior.", 0
+    str_footer:    byte "Click any control, swatch, dropdown, slider, stepper, or tab to test live Groudon UI Kit behavior.", 0
 end
 
 region bss, write, nobits, align=16

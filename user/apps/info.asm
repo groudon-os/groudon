@@ -16,9 +16,9 @@ export _start
 
 region rodata, alloc, align=8
     if_arch x86
-        msg_hdr:  byte "Groudon 0.1\nArchitecture: x86_64\nUptime: ", 0
+        msg_hdr:  byte "Groudon 0.1.0\nArchitecture: x86_64\nUptime: ", 0
     elseif_arch aarch64
-        msg_hdr:  byte "Groudon 0.1\nArchitecture: aarch64\nUptime: ", 0
+        msg_hdr:  byte "Groudon 0.1.0\nArchitecture: aarch64\nUptime: ", 0
     end
     msg_tail:     byte " ms\nIsolation: 4 MiB memory limit (no disk or device access)\n", 0
 end

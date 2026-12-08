@@ -262,7 +262,7 @@ region rodata, alloc, align=8
     hint_size:      byte "size", 0
     msg_pwd:        byte "/\n", 0
     msg_clear_seq:  byte 27, "[2J", 27, "[H", 0
-    msg_uname:      byte "Groudon 1.0 (Catalina) bare-metal\n", 0
+    msg_uname:      byte "Groudon 0.1.0 bare-metal\n", 0
     msg_cp_usage:   byte "Usage: cp <source> <dest>\n", 0
     msg_cp_ok1:     byte "copied ", 0
     msg_cp_ok2:     byte " to ", 0

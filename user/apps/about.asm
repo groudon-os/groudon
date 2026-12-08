@@ -29,22 +29,22 @@ region rodata, alloc, align=8
     str_tab1:    byte "Displays", 0
     str_tab2:    byte "Storage", 0
     str_h1a:     byte "Groudon ", 0
-    str_h1b:     byte "Catalina", 0
-    str_ver:     byte "Version 10.15.7 (Groudon SMP W^X)", 0
+    str_h1b:     byte "OS", 0
+    str_ver:     byte "Version 0.1.0 (Groudon SMP W^X)", 0
     str_model:   byte "Groudon Workstation (Dual-Arch x86_64 / arm64)", 0
     str_k1:      byte "Processor", 0
     str_v1:      byte "4-Core 64-bit SMP (x86_64 / arm64)", 0
     str_k2:      byte "Memory", 0
     str_v2:      byte "256 MB Physical RAM (Zero-Leak)", 0
     str_k3:      byte "Graphics", 0
-    str_v3:      byte "VirtIO-GPU / GOP Catalina Glass", 0
+    str_v3:      byte "VirtIO-GPU / GOP Aqua Glass", 0
     str_k4:      byte "Storage", 0
     str_v4:      byte "GFS v2 Copy-on-Write Volume", 0
     str_k5:      byte "Security", 0
     str_v5:      byte "W^X GEX1 + Capability Isolation", 0
     str_btn1:    byte "System Report...", 0
     str_btn2:    byte "Software Update...", 0
-    str_upd_ok:  byte "Your system is up to date - Groudon Catalina 10.15.7", 0
+    str_upd_ok:  byte "Your system is up to date - Groudon 0.1.0", 0
     str_rep_ok:  byte "Opened Activity Monitor System Report.", 0
     str_footer:  byte "TM and (C) 2026 Groudon OS Project. All Rights Reserved.", 0
 
@@ -52,7 +52,7 @@ region rodata, alloc, align=8
     str_d_hdr:   byte "Built-in Retina Display", 0
     str_d_sub:   byte "Native HiDPI Linear-Light Compositor (12-bit sRGB)", 0
     str_d_k1:    byte "Graphics", 0
-    str_d_v1:    byte "VirtIO-GPU 2D / UEFI GOP Catalina Glass", 0
+    str_d_v1:    byte "VirtIO-GPU 2D / UEFI GOP Aqua Glass", 0
     str_d_k2:    byte "Scaling", 0
     str_d_v2:    byte "Arbitrary Fixed-Point HiDPI + ClearType LCD", 0
     str_d_k3:    byte "Typography", 0
