@@ -216,7 +216,10 @@ user/screen/desk_chrome.asm: user/screen/desk_chrome.hydro user/screen/desk_type
 user/screen/desk_apps.asm: user/screen/desk_apps.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/desk_assets.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/lib/window_messages.asm
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/screen/desktop_core.asm: user/screen/desktop_core.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/desk_assets.hydro user/screen/desk_chrome.hydro user/screen/desk_apps.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/screen/aqua_gfx.hydro user/lib/window_messages.asm
+user/screen/desk_prefs.asm: user/screen/desk_prefs.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/desk_assets.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/lib/window_messages.asm
+	$(HYDRO) compile -t portable -I . $< -o $@
+
+user/screen/desktop_core.asm: user/screen/desktop_core.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/desk_assets.hydro user/screen/desk_chrome.hydro user/screen/desk_apps.hydro user/screen/desk_prefs.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/screen/aqua_gfx.hydro user/lib/window_messages.asm
 	$(HYDRO) compile -t portable -I . $< -o $@
 
 $(SUPERVISOR_X64): user/supervisor/supervisor.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
@@ -261,10 +264,10 @@ $(LUA_X64): user/apps/lua.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*
 $(LUA_ARM64): user/apps/lua.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(SCREEN_X64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/desk_types.asm user/screen/desk_theme.asm user/screen/desk_widgets.asm user/screen/desk_assets.asm user/screen/desk_chrome.asm user/screen/desk_apps.asm user/screen/screen_math.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SCREEN_X64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/desk_types.asm user/screen/desk_theme.asm user/screen/desk_widgets.asm user/screen/desk_assets.asm user/screen/desk_chrome.asm user/screen/desk_apps.asm user/screen/desk_prefs.asm user/screen/screen_math.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(SCREEN_ARM64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/desk_types.asm user/screen/desk_theme.asm user/screen/desk_widgets.asm user/screen/desk_assets.asm user/screen/desk_chrome.asm user/screen/desk_apps.asm user/screen/screen_math.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SCREEN_ARM64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/desk_types.asm user/screen/desk_theme.asm user/screen/desk_widgets.asm user/screen/desk_assets.asm user/screen/desk_chrome.asm user/screen/desk_apps.asm user/screen/desk_prefs.asm user/screen/screen_math.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
 $(HELLO_X64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)

@@ -41,6 +41,7 @@ import "user/screen/desk_widgets.asm" as dw
 import "user/screen/desk_assets.asm" as da
 import "user/screen/desk_chrome.asm" as dc
 import "user/screen/desk_apps.asm" as dap
+import "user/screen/desk_prefs.asm" as dp
 import "user/screen/desktop_core.asm" as desk
 
 if_arch x86
@@ -140,6 +141,7 @@ region rodata, alloc, align=8
     emit da.rodata
     emit dc.rodata
     emit dap.rodata
+    emit dp.rodata
     emit desk.rodata
 end
 
@@ -4126,5 +4128,6 @@ region text, exec, align=16
     emit da.text
     emit dc.text
     emit dap.text
+    emit dp.text
     emit desk.text
 end

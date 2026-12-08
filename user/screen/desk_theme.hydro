@@ -367,7 +367,13 @@ region text
             ctx.title_h = 22
         end
 
-        ctx.dock_icon = S(ctx, 48)
+        local dsz_pt: i32 = ctx.dock_size_pt
+        if dsz_pt < 32 then
+            dsz_pt = 48
+        elseif dsz_pt > 64 then
+            dsz_pt = 64
+        end
+        ctx.dock_icon = S(ctx, dsz_pt)
         if ctx.dock_icon < 24 then
             ctx.dock_icon = 24
         end

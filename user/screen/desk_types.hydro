@@ -37,6 +37,7 @@ export const CTRL_PREFS_RESET: u32 = 5
 export const CTRL_PREFS_SLIDER: u32 = 6
 export const CTRL_PREFS_VIBRANT: u32 = 7
 export const CTRL_PREFS_POPUP: u32 = 8
+export const CTRL_PREFS_DOCK_SLIDER: u32 = 9
 export const CTRL_FINDER_NAV_L: u32 = 10
 export const CTRL_FINDER_NAV_R: u32 = 11
 export const CTRL_NOTES_COMPOSE: u32 = 20
@@ -352,6 +353,16 @@ export struct DeskCtx
     about_return_win:    i32
     about_return_id:     u32
     menu_about_buf:      [56]u8
+    // Catalina System Preferences multi-pane navigation, search spotlight & live Dock/Desktop settings
+    prefs_hist_arr:      [16]u8
+    prefs_hist_len:      u32
+    prefs_hist_pos:      u32
+    prefs_subtab:        u32
+    prefs_qlen:          u32
+    prefs_q:             [64]u8
+    dock_size_pt:        i32
+    dock_show_ind:       u32
+    show_desk_icons:     u32
 end
 
 region text

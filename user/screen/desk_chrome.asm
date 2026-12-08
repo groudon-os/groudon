@@ -12702,6 +12702,24 @@ paint_dock:
             t0 = mem64[stack + frame.l45]
             t1 = 7
             if t0 <s t1 then
+                t0 = 1
+            else
+                t0 = 0
+            end
+            if t0 == 0 then
+                goto .L83
+            end
+            t0 := r_s1
+            t0 += 3284
+            t0 = mem32[t0]
+            t1 = 0
+            if t0 ~= t1 then
+                t0 = 1
+            else
+                t0 = 0
+            end
+            .L83:
+            if t0 ~= 0 then
             t0 := r_s1
             a0 := t0
             addr_stack @t0, frame.l44
@@ -12904,14 +12922,14 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 8
             if t0 <s t1 then
-            addr.near @t0, _hstr_10161
+            addr.near @t0, _hstr_10166
             mem64[stack + frame.l55] = t0
             t0 := r_s1
             t0 += 800
             t0 = smem32[t0]
             t1 = 1
             if t0 == t1 then
-            addr.near @t0, _hstr_10169
+            addr.near @t0, _hstr_10174
             mem64[stack + frame.l55] = t0
             else
             t0 := r_s1
@@ -12919,7 +12937,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 2
             if t0 == t1 then
-            addr.near @t0, _hstr_10177
+            addr.near @t0, _hstr_10182
             mem64[stack + frame.l55] = t0
             else
             t0 := r_s1
@@ -12927,7 +12945,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 3
             if t0 == t1 then
-            addr.near @t0, _hstr_10185
+            addr.near @t0, _hstr_10190
             mem64[stack + frame.l55] = t0
             else
             t0 := r_s1
@@ -12935,7 +12953,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 4
             if t0 == t1 then
-            addr.near @t0, _hstr_10193
+            addr.near @t0, _hstr_10198
             mem64[stack + frame.l55] = t0
             else
             t0 := r_s1
@@ -12943,7 +12961,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 5
             if t0 == t1 then
-            addr.near @t0, _hstr_10201
+            addr.near @t0, _hstr_10206
             mem64[stack + frame.l55] = t0
             else
             t0 := r_s1
@@ -12951,7 +12969,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 6
             if t0 == t1 then
-            addr.near @t0, _hstr_10209
+            addr.near @t0, _hstr_10214
             mem64[stack + frame.l55] = t0
             else
             t0 := r_s1
@@ -12959,7 +12977,7 @@ paint_dock:
             t0 = smem32[t0]
             t1 = 7
             if t0 == t1 then
-            addr.near @t0, _hstr_10217
+            addr.near @t0, _hstr_10222
             mem64[stack + frame.l55] = t0
             end
             end
@@ -13190,11 +13208,11 @@ paint_dock:
             invoke dth.S
             t0 := r0
             mem64[stack + frame.l68] = t0
-            .L83:
+            .L84:
             t0 = mem64[stack + frame.l67]
             t1 = mem64[stack + frame.l68]
             if t0 >=s t1 then
-                goto .L84
+                goto .L85
             end
             t0 = mem64[stack + frame.l68]
             t1 = mem64[stack + frame.l67]
@@ -13244,8 +13262,8 @@ paint_dock:
             t0 += 1
             t0 = sext32(t0)
             mem64[stack + frame.l67] = t0
-            goto .L83
-            .L84:
+            goto .L84
+            .L85:
             t0 := r_s1
             t0 += 804
             mem64[stack + frame.e0] = t0
@@ -13320,6 +13338,13 @@ paint_desktop_icons:
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l1: u64, l2: u64, l3: u64, l4: u64, l6: u64, l7: u64, l8: u64, l10: u64, l11: u64, l13: u64, l14: u64, l15: u64, l16: u64, l17: u64, l19: u64, l20: u64, l21: u64, l22: u64, l23: u64, l24: u64, l25: u64, l26: u64, l27: u64, l28: u64, l29: u64, l30: u64, l31: u64, l32: u64, l33: u8[32], e0: u64, e1: u64, e2: u64, e3: u64, e4: u64), align 16
             r_s0 := a0
+            t0 := r_s0
+            t0 += 3288
+            t0 = mem32[t0]
+            t1 = 0
+            if t0 == t1 then
+            goto .ret
+            end
             t0 := r_s0
             t0 += 152
             t0 = smem32[t0]
@@ -13771,11 +13796,11 @@ paint_desktop_icons:
             mem64[stack + frame.l11] = t0
             t0 = 1
             r_s2 := t0
-            .L85:
+            .L86:
             t0 := r_s2
             t1 = mem64[stack + frame.l11]
             if t0 >=s t1 then
-                goto .L86
+                goto .L87
             end
             t0 := r_s2
             t0:32 := t0:32
@@ -13944,8 +13969,8 @@ paint_desktop_icons:
             t0 += 1
             t0 = sext32(t0)
             r_s2 := t0
-            goto .L85
-            .L86:
+            goto .L86
+            .L87:
             t0 := r_s0
             a0 := t0
             invoke _surf
@@ -14302,7 +14327,7 @@ paint_desktop_icons:
             a2 = mem64[stack + frame.e2]
             a3 = mem64[stack + frame.e3]
             invoke blit.fill_disc_aa
-            addr.near @t0, _hstr_11217
+            addr.near @t0, _hstr_11229
             mem64[stack + frame.l27] = t0
             t0 := r_s0
             a0 := t0
@@ -14870,22 +14895,22 @@ _hstr_8021:
     byte 65, 98, 111, 117, 116, 32, 84, 104, 105, 115, 32, 83, 121, 115, 116, 101, 109, 0
 _hstr_8029:
     byte 0
-_hstr_10161:
+_hstr_10166:
     byte 84, 101, 114, 109, 105, 110, 97, 108, 0
-_hstr_10169:
+_hstr_10174:
     byte 70, 105, 110, 100, 101, 114, 0
-_hstr_10177:
+_hstr_10182:
     byte 65, 99, 116, 105, 118, 105, 116, 121, 32, 77, 111, 110, 105, 116, 111, 114, 0
-_hstr_10185:
+_hstr_10190:
     byte 67, 108, 111, 99, 107, 0
-_hstr_10193:
+_hstr_10198:
     byte 78, 111, 116, 101, 115, 0
-_hstr_10201:
+_hstr_10206:
     byte 73, 99, 111, 110, 32, 71, 97, 108, 108, 101, 114, 121, 0
-_hstr_10209:
+_hstr_10214:
     byte 83, 121, 115, 116, 101, 109, 32, 80, 114, 101, 102, 101, 114, 101, 110, 99, 101, 115, 0
-_hstr_10217:
+_hstr_10222:
     byte 84, 114, 97, 115, 104, 0
-_hstr_11217:
+_hstr_11229:
     byte 71, 114, 111, 117, 100, 111, 110, 32, 72, 68, 0
 end

@@ -2153,7 +2153,7 @@ region text
                 end
                 blit.fill_round_rect_aa(_surf(ctx), ix, iy, smath.pack_wh(ctx.dock_icon, ctx.dock_icon), (dth.S(ctx, 9) as u32), fb_col)
             end
-            if idx < 7 then
+            if (idx < 7) and (ctx.dock_show_ind ~= 0) then
                 if _has_app_open(ctx, app_ids[idx as u32]) ~= 0 then
                     blit.fill_disc_aa(_surf(ctx), ix + (ctx.dock_icon >> 1), dot_y, dot_r, dot_col)
                 end
@@ -2233,6 +2233,9 @@ region text
     // ---- Iconic macOS Catalina Desktop Mounted Volume Icon ("Groudon HD", Top-Right) ----
     // Freeform brushed-aluminum Catalina drive silhouette floating over wallpaper (no black app-tile box!)
     export function paint_desktop_icons(ctx: *DeskCtx)
+        if ctx.show_desk_icons == 0 then
+            return
+        end
         if ctx.scr_w < 800 then
             return
         end

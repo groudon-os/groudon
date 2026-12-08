@@ -30,6 +30,7 @@ CTRL_PREFS_RESET = 5
 CTRL_PREFS_SLIDER = 6
 CTRL_PREFS_VIBRANT = 7
 CTRL_PREFS_POPUP = 8
+CTRL_PREFS_DOCK_SLIDER = 9
 CTRL_FINDER_NAV_L = 10
 CTRL_FINDER_NAV_R = 11
 CTRL_NOTES_COMPOSE = 20
@@ -359,8 +360,17 @@ struct DeskCtx, layout=c
     about_return_win: u32 // hydro: i32
     about_return_id: u32
     menu_about_buf: u8[56] // hydro: [56]u8
+    prefs_hist_arr: u8[16] // hydro: [16]u8
+    prefs_hist_len: u32
+    prefs_hist_pos: u32
+    prefs_subtab: u32
+    prefs_qlen: u32
+    prefs_q: u8[64] // hydro: [64]u8
+    dock_size_pt: u32 // hydro: i32
+    dock_show_ind: u32
+    show_desk_icons: u32
 end
-assert DeskCtx.SIZE == 3184
+assert DeskCtx.SIZE == 3296
 assert DeskCtx.surf == 0
 assert DeskCtx.fb_va == 40
 assert DeskCtx.font_va == 48
@@ -593,6 +603,15 @@ assert DeskCtx.about_target_title == 3072
 assert DeskCtx.about_return_win == 3120
 assert DeskCtx.about_return_id == 3124
 assert DeskCtx.menu_about_buf == 3128
+assert DeskCtx.prefs_hist_arr == 3184
+assert DeskCtx.prefs_hist_len == 3200
+assert DeskCtx.prefs_hist_pos == 3204
+assert DeskCtx.prefs_subtab == 3208
+assert DeskCtx.prefs_qlen == 3212
+assert DeskCtx.prefs_q == 3216
+assert DeskCtx.dock_size_pt == 3280
+assert DeskCtx.dock_show_ind == 3284
+assert DeskCtx.show_desk_icons == 3288
 
 // hydro: function DeskCtx.win_ptr(self: *DeskCtx, idx: u32): *DeskWin
 contract DeskCtx__win_ptr

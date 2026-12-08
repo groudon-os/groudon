@@ -21,6 +21,7 @@ import "user/screen/desk_widgets.hydro" as dw
 import "user/screen/desk_assets.hydro" as da
 import "user/screen/desk_chrome.hydro" as dc
 import "user/screen/desk_apps.hydro" as dap
+import "user/screen/desk_prefs.hydro" as dp
 
 type DeskCtx        = dt.DeskCtx
 type DeskWin        = dt.DeskWin
@@ -530,58 +531,60 @@ region text
             end
             blit.blit_set_clip(_surf(ctx), rx0, ry0, rx1, tb_clip_y1)
             blit.fill_round_rect_aa(_surf(ctx), w.x, w.y, smath.pack_wh(w.w, th + (wr as i32)), wr, border_col)
-            if is_unified ~= 0 then
-                local u_top: u32 = 0xFFE5E5E5
-                local u_bot: u32 = 0xFFCDCDCD
-                local u_line: u32 = 0xFFA7A7A7
-                if ctx.theme == wmsg.THEME_DARK then
-                    if is_focus ~= 0 then
-                        u_top = 0xFF424344
-                        u_bot = 0xFF363738
+            if w.app_kind ~= dt.APP_PREFS then
+                if is_unified ~= 0 then
+                    local u_top: u32 = 0xFFE5E5E5
+                    local u_bot: u32 = 0xFFCDCDCD
+                    local u_line: u32 = 0xFFA7A7A7
+                    if ctx.theme == wmsg.THEME_DARK then
+                        if is_focus ~= 0 then
+                            u_top = 0xFF424344
+                            u_bot = 0xFF363738
+                        else
+                            u_top = 0xFF2D2E30
+                            u_bot = 0xFF2D2E30
+                        end
+                        u_line = 0xFF000000
                     else
-                        u_top = 0xFF2D2E30
-                        u_bot = 0xFF2D2E30
+                        if is_focus == 0 then
+                            u_top = 0xFFF6F6F6
+                            u_bot = 0xFFF6F6F6
+                            u_line = 0xFFD4D4D8
+                        end
                     end
-                    u_line = 0xFF000000
+                    blit.fill_round_rect_aa(_surf(ctx), w.x + 1, w.y + 1, smath.pack_wh(w.w - 2, th + (wr as i32) - 1), wr - 1, u_top)
+                    blit.vgrad_rect(_surf(ctx), w.x + 1, w.y + (wr as i32), smath.pack_wh(w.w - 2, th - (wr as i32) - 1), u_top, u_bot)
+                    blit.blend_straight_rect(_surf(ctx), w.x + (wr as i32), w.y + 1, w.w - ((wr as i32) * 2), 1, top_hi)
+                    blit.fill_rect(_surf(ctx), w.x + 1, w.y + th - 1, w.w - 2, 1, u_line)
                 else
-                    if is_focus == 0 then
-                        u_top = 0xFFF6F6F6
-                        u_bot = 0xFFF6F6F6
-                        u_line = 0xFFD4D4D8
+                    blit.fill_round_rect_aa(_surf(ctx), w.x + 1, w.y + 1, smath.pack_wh(w.w - 2, th + (wr as i32) - 1), wr - 1, tb_top)
+                    blit.vgrad_rect(_surf(ctx), w.x + 1, w.y + (wr as i32), smath.pack_wh(w.w - 2, th - (wr as i32)), tb_top, tb_bot)
+                    blit.blend_straight_rect(_surf(ctx), w.x + (wr as i32), w.y + 1, w.w - ((wr as i32) * 2), 1, top_hi)
+                    // Suppress double-header seam on unified titlebar+toolbar windows!
+                    if has_tb == 0 then
+                        blit.fill_rect(_surf(ctx), w.x + 1, w.y + th - 1, w.w - 2, 1, tb_line)
                     end
                 end
-                blit.fill_round_rect_aa(_surf(ctx), w.x + 1, w.y + 1, smath.pack_wh(w.w - 2, th + (wr as i32) - 1), wr - 1, u_top)
-                blit.vgrad_rect(_surf(ctx), w.x + 1, w.y + (wr as i32), smath.pack_wh(w.w - 2, th - (wr as i32) - 1), u_top, u_bot)
-                blit.blend_straight_rect(_surf(ctx), w.x + (wr as i32), w.y + 1, w.w - ((wr as i32) * 2), 1, top_hi)
-                blit.fill_rect(_surf(ctx), w.x + 1, w.y + th - 1, w.w - 2, 1, u_line)
-            else
-                blit.fill_round_rect_aa(_surf(ctx), w.x + 1, w.y + 1, smath.pack_wh(w.w - 2, th + (wr as i32) - 1), wr - 1, tb_top)
-                blit.vgrad_rect(_surf(ctx), w.x + 1, w.y + (wr as i32), smath.pack_wh(w.w - 2, th - (wr as i32)), tb_top, tb_bot)
-                blit.blend_straight_rect(_surf(ctx), w.x + (wr as i32), w.y + 1, w.w - ((wr as i32) * 2), 1, top_hi)
-                // Suppress double-header seam on unified titlebar+toolbar windows!
-                if has_tb == 0 then
-                    blit.fill_rect(_surf(ctx), w.x + 1, w.y + th - 1, w.w - 2, 1, tb_line)
-                end
-            end
 
-            // Authentic 1:1 macOS 10.15 Catalina Traffic Lights (16x SDF 0.5pt hairline rim + AA glyphs + press state!)
-            local x2: i32 = w.x + ctx.tl_x0 + (ctx.tl_step * 2)
-            dw.paint_traffic_lights(ctx, w, win_idx, is_focus)
+                // Authentic 1:1 macOS 10.15 Catalina Traffic Lights (16x SDF 0.5pt hairline rim + AA glyphs + press state!)
+                local x2: i32 = w.x + ctx.tl_x0 + (ctx.tl_step * 2)
+                dw.paint_traffic_lights(ctx, w, win_idx, is_focus)
 
-            if is_unified == 0 then
-                // Authentic Catalina Window Title: 13pt REGULAR weight (NEVER Bold!)
-                local st_t: u32 = dt.STYLE_SANS_UI
-                local tw: i32 = dth.measure_str_styled(ctx, &w.title[0], w.title_len, st_t)
-                local tx: i32 = w.x + ((w.w - tw) >> 1)
-                local min_tx: i32 = x2 + ctx.tl_rad + dth.S(ctx, 10)
-                if tx < min_tx then
-                    tx = min_tx
+                if is_unified == 0 then
+                    // Authentic Catalina Window Title: 13pt REGULAR weight (NEVER Bold!)
+                    local st_t: u32 = dt.STYLE_SANS_UI
+                    local tw: i32 = dth.measure_str_styled(ctx, &w.title[0], w.title_len, st_t)
+                    local tx: i32 = w.x + ((w.w - tw) >> 1)
+                    local min_tx: i32 = x2 + ctx.tl_rad + dth.S(ctx, 10)
+                    if tx < min_tx then
+                        tx = min_tx
+                    end
+                    local t_gh: i32 = ctx.style_gh[st_t] as i32
+                    if ctx.has_assets == 0 then
+                        t_gh = 16
+                    end
+                    dth.draw_str_styled(ctx, tx, w.y + ((th - t_gh) >> 1), &w.title[0], w.title_len | (st_t << 16), title_col)
                 end
-                local t_gh: i32 = ctx.style_gh[st_t] as i32
-                if ctx.has_assets == 0 then
-                    t_gh = 16
-                end
-                dth.draw_str_styled(ctx, tx, w.y + ((th - t_gh) >> 1), &w.title[0], w.title_len | (st_t << 16), title_col)
             end
         end
 
@@ -621,7 +624,11 @@ region text
                 elseif w.app_kind == dt.APP_ICONS then
                     dap.paint_icons_content(ctx, w)
                 elseif w.app_kind == dt.APP_PREFS then
-                    dap.paint_prefs_content(ctx, w)
+                    dp.paint_prefs_content(ctx, w)
+                    local saved_th: i32 = ctx.title_h
+                    ctx.title_h = dth.S(ctx, dp.PREFS_TB_H_PT)
+                    dw.paint_traffic_lights(ctx, w, win_idx, is_focus)
+                    ctx.title_h = saved_th
                 elseif w.app_kind == dt.APP_EDITOR then
                     dap.paint_editor_content(ctx, w)
                 elseif w.app_kind == dt.APP_ABOUT_APP then
@@ -1322,6 +1329,15 @@ region text
         ctx.about_return_win = -1
         ctx.about_return_id = 0
         ctx.menu_about_buf[0] = 0
+        ctx.prefs_hist_arr[0] = 0
+        ctx.prefs_hist_len = 1
+        ctx.prefs_hist_pos = 0
+        ctx.prefs_subtab = 0
+        ctx.prefs_qlen = 0
+        ctx.prefs_q[0] = 0
+        ctx.dock_size_pt = 48
+        ctx.dock_show_ind = 1
+        ctx.show_desk_icons = 1
 
         blit.blit_surface_init(_surf(ctx), ctx.fb_va, sw as u32, sh as u32, sw as u32)
         ctx.text_lcd_ok = 1
@@ -1391,7 +1407,9 @@ region text
             i = i + 1
         end
         local wfl: u32 = wmsg.WIN_F_RESIZABLE | wmsg.WIN_F_CLOSABLE
-        if (app_kind == dt.APP_FILES) or (app_kind == dt.APP_INFO) or (app_kind == dt.APP_NOTES) or (app_kind == dt.APP_ICONS) or (app_kind == dt.APP_PREFS) or (app_kind == dt.APP_EDITOR) then
+        if app_kind == dt.APP_PREFS then
+            wfl = wmsg.WIN_F_CLOSABLE | wmsg.WIN_F_UNIFIED_TITLE
+        elseif (app_kind == dt.APP_FILES) or (app_kind == dt.APP_INFO) or (app_kind == dt.APP_NOTES) or (app_kind == dt.APP_ICONS) or (app_kind == dt.APP_EDITOR) then
             wfl = wfl | dt.WIN_F_HAS_TOOLBAR
         end
         local wi: i32 = desk_create_window(ctx, app_kind, xy, wh, wfl, title)
@@ -1401,6 +1419,23 @@ region text
             ctx:log_cstr(title)
             ctx:log_byte(10)
         end
+    end
+
+    function _open_prefs(ctx: *DeskCtx)
+        local pw: i32 = dth.S(ctx, dp.PREFS_WIN_W_PT)
+        local ph: i32 = dth.S(ctx, dp.prefs_pane_height_pt(ctx.prefs_pane))
+        local px: i32 = (ctx.scr_w - pw) >> 1
+        if px < dth.S(ctx, 12) then
+            px = dth.S(ctx, 12)
+        end
+        _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(px, ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(pw, ph), "System Preferences")
+    end
+
+    function _win_tl_h(ctx: *DeskCtx, w: *DeskWin): i32
+        if w.app_kind == dt.APP_PREFS then
+            return dth.S(ctx, dp.PREFS_TB_H_PT)
+        end
+        return ctx.title_h
     end
 
     function _hit_window(ctx: *DeskCtx, px: i32, py: i32): i32
@@ -1687,21 +1722,17 @@ region text
                 end
             end
         elseif ctx.drag_mode == dt.DRAG_SLIDER then
-            local pct: i32 = smath.sdiv32((px - ctx.slider_x) * 100, ctx.slider_w)
-            if pct < 0 then
-                pct = 0
-            elseif pct > 100 then
-                pct = 100
-            end
-            if (pct as u32) ~= ctx.glass_frost then
-                ctx.glass_frost = pct as u32
+            if dp.prefs_on_drag_slider(ctx, px) ~= 0 then
+                dth.compute_metrics(ctx, ctx.scr_w, ctx.scr_h)
+                da.rebuild_glass_strips(ctx)
                 da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
             end
         elseif ctx.press_tl_win >= 0 then
             // Track press-and-hold on a traffic-light button: dragging off cancels pressed darkening!
             local pw_tl: *DeskWin = ctx:win_ptr(ctx.press_tl_win as u32)
+            local ptl_h: i32 = _win_tl_h(ctx, pw_tl)
             local now_in: u32 = 0
-            if (pw_tl.in_use ~= 0) and (py >= pw_tl.y) and (py < pw_tl.y + ctx.title_h) then
+            if (pw_tl.in_use ~= 0) and (py >= pw_tl.y) and (py < pw_tl.y + ptl_h) then
                 local hit_r: i32 = ctx.tl_rad + 3
                 local bcx: i32 = pw_tl.x + ctx.tl_x0 + (ctx.press_tl_btn * ctx.tl_step)
                 if (px >= bcx - hit_r) and (px <= bcx + hit_r) then
@@ -1711,7 +1742,7 @@ region text
             if now_in ~= ctx.press_tl_inside then
                 ctx.press_tl_inside = now_in
                 if pw_tl.in_use ~= 0 then
-                    da.add_damage(ctx, pw_tl.x, pw_tl.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
+                    da.add_damage(ctx, pw_tl.x, pw_tl.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ptl_h)
                 end
             end
         elseif ctx.popup_open ~= 0 then
@@ -1766,7 +1797,7 @@ region text
             if hi >= 0 then
                 local hw: *DeskWin = ctx:win_ptr(hi as u32)
                 if (hw.flags & wmsg.WIN_F_CLIENT_DECORATED) == 0 then
-                    if py < hw.y + ctx.title_h then
+                    if py < hw.y + _win_tl_h(ctx, hw) then
                         local tl_end: i32 = hw.x + ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 4
                         if px >= hw.x + 4 then
                             if px <= tl_end then
@@ -1780,14 +1811,14 @@ region text
                 if ctx.hover_tl_win >= 0 then
                     local ow: *DeskWin = ctx:win_ptr(ctx.hover_tl_win as u32)
                     if ow.in_use ~= 0 then
-                        da.add_damage(ctx, ow.x, ow.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
+                        da.add_damage(ctx, ow.x, ow.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, _win_tl_h(ctx, ow))
                     end
                 end
                 ctx.hover_tl_win = new_tl
                 if new_tl >= 0 then
                     local nw2: *DeskWin = ctx:win_ptr(new_tl as u32)
                     if nw2.in_use ~= 0 then
-                        da.add_damage(ctx, nw2.x, nw2.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
+                        da.add_damage(ctx, nw2.x, nw2.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, _win_tl_h(ctx, nw2))
                     end
                 end
             end
@@ -1942,7 +1973,7 @@ region text
         elseif row == 4 then
             _open_or_focus_builtin(ctx, dt.APP_FILES, smath.pack_xy(dth.S(ctx, 72), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 560), dth.S(ctx, 360)), "Finder")
         elseif row == 5 then
-            _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
+            _open_prefs(ctx)
         end
     end
 
@@ -2072,7 +2103,7 @@ region text
                 ctx.sup_action_req = 1
                 ctx:log_cstr("[screen] menu: about\n")
             elseif row == 2 then
-                _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
+                _open_prefs(ctx)
             elseif row == 3 then
                 _open_or_focus_builtin(ctx, dt.APP_ICONS, smath.pack_xy(dth.S(ctx, 120), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 380)), "Icon Gallery")
             elseif row == 4 then
@@ -2087,7 +2118,7 @@ region text
             if row == 0 then
                 _open_about_for_focused_app(ctx)
             elseif row == 2 then
-                _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
+                _open_prefs(ctx)
             elseif row == 4 then
                 _exec_window_menu_row(ctx, 0)
             elseif row == 5 then
@@ -2327,7 +2358,7 @@ region text
         elseif item_id == 1 then
             _open_or_focus_builtin(ctx, dt.APP_FILES, smath.pack_xy(dth.S(ctx, 72), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 560), dth.S(ctx, 360)), "Finder")
         elseif item_id == 2 then
-            _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
+            _open_prefs(ctx)
         elseif item_id == 3 then
             _open_or_focus_builtin(ctx, dt.APP_INFO, smath.pack_xy(dth.S(ctx, 420), ctx.menubar_h + dth.S(ctx, 44)), smath.pack_xy(dth.S(ctx, 500), dth.S(ctx, 316)), "Activity Monitor")
         elseif item_id == 4 then
@@ -2357,7 +2388,7 @@ region text
         elseif row == 3 then
             desk_toggle_theme(ctx)
         elseif row == 4 then
-            _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
+            _open_prefs(ctx)
         elseif row == 5 then
             _open_or_focus_builtin(ctx, dt.APP_ICONS, smath.pack_xy(dth.S(ctx, 120), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 380)), "Icon Gallery")
         elseif row == 7 then
@@ -2435,11 +2466,16 @@ region text
             end
         end
 
-        // 0c. Live Interactive Search Box typing (Finder / Activity Monitor)!
+        // 0c. Live Interactive Search Box typing (Finder / Activity Monitor / System Preferences)!
         if (ctx.search_app ~= 0) and (ctrl == 0) and (ctx.focused_win >= 0) then
             local fak: u32 = dc.focused_app_kind(ctx)
             if fak == ctx.search_app then
                 local fw_s: *DeskWin = ctx:win_ptr(ctx.focused_win as u32)
+                if fak == dt.APP_PREFS then
+                    if dp.prefs_on_key(ctx, fw_s, hid) ~= 0 then
+                        return 1
+                    end
+                end
                 if hid == 41 then
                     if fak == dt.APP_FILES then
                         if ctx.finder_qlen > 0 then
@@ -2726,7 +2762,7 @@ region text
         if ctrl ~= 0 then
             if hid == 54 then
                 // Ctrl+, -> System Preferences
-                _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
+                _open_prefs(ctx)
                 return 1
             elseif hid == 26 then
                 // Ctrl+W -> Close focused window
@@ -2853,7 +2889,7 @@ region text
                 ctx.press_tl_inside = 0
                 local tw: *DeskWin = ctx:win_ptr(pwin as u32)
                 if tw.in_use ~= 0 then
-                    da.add_damage(ctx, tw.x, tw.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
+                    da.add_damage(ctx, tw.x, tw.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, _win_tl_h(ctx, tw))
                     if p_in ~= 0 then
                         if pbtn == 0 then
                             // Red Close
@@ -3111,7 +3147,7 @@ region text
                                     _open_or_focus_builtin(ctx, dt.APP_ICONS, smath.pack_xy(dth.S(ctx, 120), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 380)), "Icon Gallery")
                                     return 1
                                 elseif di == 6 then
-                                    _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
+                                    _open_prefs(ctx)
                                     return 1
                                 end
                                 return 0
@@ -3192,8 +3228,9 @@ region text
             return 1
         end
 
-        // Titlebar interaction (scaled traffic lights + drag)
-        if py < w.y + ctx.title_h then
+        // Titlebar interaction (scaled traffic lights + drag; APP_PREFS uses 38pt unified Catalina toolbar!)
+        local tl_h: i32 = _win_tl_h(ctx, w)
+        if py < w.y + tl_h then
             local lx: i32 = px - w.x
             local hit_r: i32 = ctx.tl_rad + 3
             local c0: i32 = ctx.tl_x0
@@ -3205,7 +3242,7 @@ region text
                     ctx.press_tl_win = hi
                     ctx.press_tl_btn = 0
                     ctx.press_tl_inside = 1
-                    da.add_damage(ctx, w.x, w.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
+                    da.add_damage(ctx, w.x, w.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, tl_h)
                     return 1
                 end
             end
@@ -3215,7 +3252,7 @@ region text
                     ctx.press_tl_win = hi
                     ctx.press_tl_btn = 1
                     ctx.press_tl_inside = 1
-                    da.add_damage(ctx, w.x, w.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
+                    da.add_damage(ctx, w.x, w.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, tl_h)
                     return 1
                 end
             end
@@ -3226,8 +3263,14 @@ region text
                         ctx.press_tl_win = hi
                         ctx.press_tl_btn = 2
                         ctx.press_tl_inside = 1
-                        da.add_damage(ctx, w.x, w.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
+                        da.add_damage(ctx, w.x, w.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, tl_h)
                     end
+                    return 1
+                end
+            end
+            // APP_PREFS unified 38pt toolbar controls (< | >, Show All, Search) take priority over drag!
+            if w.app_kind == dt.APP_PREFS then
+                if dp.prefs_on_click(ctx, w, hi, px, py) ~= dp.PREFS_ACT_NONE then
                     return 1
                 end
             end
@@ -3546,229 +3589,27 @@ region text
             end
         end
 
-        // Catalina System Preferences interactive controls: Appearance Thumbnails, Icon Pack Segmented, Edit icons.toml, Reset, & < / > role steppers!
+        // Catalina System Preferences multi-pane interactive routing (delegated to desk_prefs.hydro!)
         if w.app_kind == dt.APP_PREFS then
-            local py0: i32 = cy + tb_h + dth.S(ctx, 10)
-            local pane_h: i32 = dth.S(ctx, 84)
-            local th_w: i32 = dth.S(ctx, 68)
-            local th_h: i32 = dth.S(ctx, 42)
-            local th_y: i32 = py0 + dth.S(ctx, 12)
-            local th_lx: i32 = cx + dth.S(ctx, 114)
-            local th_dx: i32 = th_lx + th_w + dth.S(ctx, 16)
-
-            // Appearance Light / Dark Thumbnail clicks
-            if py >= th_y - 4 then
-                if py < th_y + th_h + dth.S(ctx, 20) then
-                    if px >= th_lx - 4 then
-                        if px < th_lx + th_w + 4 then
-                            if ctx.theme ~= wmsg.THEME_LIGHT then
-                                desk_toggle_theme(ctx)
-                            end
-                            return 1
-                        end
-                    end
-                    if px >= th_dx - 4 then
-                        if px < th_dx + th_w + 4 then
-                            if ctx.theme ~= wmsg.THEME_DARK then
-                                desk_toggle_theme(ctx)
-                            end
-                            return 1
-                        end
-                    end
-                end
+            local act: u32 = dp.prefs_on_click(ctx, w, hi, px, py)
+            if act == dp.PREFS_ACT_TOGGLE_THEME then
+                desk_toggle_theme(ctx)
+            elseif act == dp.PREFS_ACT_TOGGLE_ICONS then
+                desk_toggle_icon_theme(ctx)
+            elseif act == dp.PREFS_ACT_OPEN_EDITOR then
+                _open_or_focus_builtin(ctx, dt.APP_EDITOR, smath.pack_xy(dth.S(ctx, 220), ctx.menubar_h + dth.S(ctx, 56)), smath.pack_xy(dth.S(ctx, 520), dth.S(ctx, 370)), "icons.toml")
+            elseif act == dp.PREFS_ACT_OPEN_ABOUT then
+                ctx.sup_action_req = 1
+            elseif act == dp.PREFS_ACT_OPEN_ICONS then
+                _open_or_focus_builtin(ctx, dt.APP_ICONS, smath.pack_xy(dth.S(ctx, 120), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 380)), "Icon Gallery")
+            elseif act == dp.PREFS_ACT_DOCK_CHANGED then
+                dth.compute_metrics(ctx, ctx.scr_w, ctx.scr_h)
+                da.rebuild_glass_strips(ctx)
+                da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+            elseif act == dp.PREFS_ACT_SET_SCALE then
+                desk_set_scale(ctx, ctx.last_ev_a)
             end
-
-            // Right column: Icon Pack Segmented Control + Edit icons.toml / Reset
-            local rx_c: i32 = cx + cw - dth.S(ctx, 212)
-            local seg_w: i32 = dth.S(ctx, 190)
-            local bh_c: i32 = dth.S(ctx, 24)
-            if py >= py0 + dth.S(ctx, 12) then
-                if py < py0 + dth.S(ctx, 12) + bh_c then
-                    if px >= rx_c then
-                        if px < rx_c + (seg_w >> 1) then
-                            if ctx.icon_theme ~= wmsg.ICON_THEME_WHITESUR then
-                                desk_toggle_icon_theme(ctx)
-                            end
-                            return 1
-                        elseif px < rx_c + seg_w then
-                            if ctx.icon_theme ~= wmsg.ICON_THEME_MCMOJAVE then
-                                desk_toggle_icon_theme(ctx)
-                            end
-                            return 1
-                        end
-                    end
-                end
-            end
-            local b_ed_w: i32 = dth.S(ctx, 114)
-            local b_rst_w: i32 = dth.S(ctx, 70)
-            if py >= py0 + dth.S(ctx, 46) then
-                if py < py0 + dth.S(ctx, 46) + bh_c then
-                    if px >= rx_c then
-                        if px < rx_c + b_ed_w then
-                            _open_or_focus_builtin(ctx, dt.APP_EDITOR, smath.pack_xy(dth.S(ctx, 220), ctx.menubar_h + dth.S(ctx, 56)), smath.pack_xy(dth.S(ctx, 520), dth.S(ctx, 370)), "icons.toml")
-                            return 1
-                        end
-                    end
-                    if px >= rx_c + b_ed_w + dth.S(ctx, 6) then
-                        if px < rx_c + b_ed_w + dth.S(ctx, 6) + b_rst_w then
-                            da.ledger_reset_defaults(ctx)
-                            da.ledger_serialize_toml(ctx)
-                            ctx.ledger_dirty = 0
-                            ctx.ledger_status = 1
-                            ctx.ledger_save_req = 1
-                            da.damage_icons_no_flash(ctx)
-                            ctx:log_reset()
-                            ctx:log_cstr("[screen] ledger reset to defaults\n")
-                            return 1
-                        end
-                    end
-                end
-            end
-
-            // Check < and > steppers on the 8 role cards
-            local gy0: i32 = py0 + pane_h + dth.S(ctx, 26)
-            local pad_x: i32 = dth.S(ctx, 12)
-            local gap: i32 = dth.S(ctx, 8)
-            local col_w: i32 = (cw - (pad_x * 2) - gap) >> 1
-            local row_h: i32 = dth.S(ctx, 50)
-            local seg_sw: i32 = dth.S(ctx, 48)
-            local seg_sh: i32 = dth.S(ctx, 22)
-            local s: u32 = 0
-            while s < 8 do
-                local r: i32 = (s >> 1) as i32
-                local c: i32 = (s & 1) as i32
-                local rx: i32 = cx + pad_x + (c * (col_w + gap))
-                local ry: i32 = gy0 + (r * (row_h + dth.S(ctx, 6)))
-                local bx_s: i32 = rx + col_w - dth.S(ctx, 8) - seg_sw
-                local by_s: i32 = ry + ((row_h - seg_sh) >> 1)
-                if py >= by_s then
-                    if py < by_s + seg_sh then
-                        local delta: i32 = 0
-                        if px >= bx_s then
-                            if px < bx_s + (seg_sw >> 1) then
-                                delta = -1
-                            elseif px < bx_s + seg_sw then
-                                delta = 1
-                            end
-                        end
-                        if delta ~= 0 then
-                            local rid: u32 = dap.prefs_role_id(s)
-                            local cur_id: u32 = da.resolve_role_icon(ctx, rid)
-                            local max_id: u32 = ctx.gvp_num_ids
-                            if max_id < 2 then
-                                max_id = 2
-                            end
-                            local nxt: u32 = cur_id
-                            if delta > 0 then
-                                nxt = cur_id + 1
-                                if nxt >= max_id then
-                                    nxt = 1
-                                end
-                            else
-                                if cur_id <= 1 then
-                                    nxt = max_id - 1
-                                else
-                                    nxt = cur_id - 1
-                                end
-                            end
-                            ctx.role_map[rid] = nxt
-                            da.ledger_serialize_toml(ctx)
-                            ctx.ledger_dirty = 0
-                            ctx.ledger_status = 1
-                            ctx.ledger_save_req = 1
-                            da.damage_icons_no_flash(ctx)
-                            ctx:log_reset()
-                            ctx:log_cstr("[screen] ledger updated: ")
-                            ctx:log_cstr(dap.prefs_role_label(s))
-                            ctx:log_byte(61)
-                            ctx:log_cstr(da.gvp_icon_name(ctx, nxt))
-                            ctx:log_byte(10)
-                            return 1
-                        end
-                    end
-                end
-                s = s + 1
-            end
-
-            // Bottom Catalina Aqua Accent Swatches (0..7) + Glass Frost Slider + Vibrant Sidebars + Display Scale Presets!
-            local ay0: i32 = gy0 + (4 * (row_h + dth.S(ctx, 6))) + dth.S(ctx, 2)
-            local ah_box: i32 = dth.S(ctx, 84)
-            if (py >= ay0) and (py < ay0 + ah_box) then
-                // Row 1: 8 Catalina Accent Color Swatches (Blue..Graphite, 16pt diameter, 24pt step)
-                local sw_x0: i32 = cx + dth.S(ctx, 84)
-                local sw_cy: i32 = ay0 + dth.S(ctx, 16)
-                local sw_step: i32 = dth.S(ctx, 24)
-                if (py >= sw_cy - dth.S(ctx, 10)) and (py <= sw_cy + dth.S(ctx, 10)) then
-                    local ai: u32 = 0
-                    while ai < 8 do
-                        local dcx: i32 = sw_x0 + ((ai as i32) * sw_step)
-                        if (px >= dcx - dth.S(ctx, 10)) and (px <= dcx + dth.S(ctx, 10)) then
-                            ctx.accent_id = ai
-                            da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
-                            ctx:log_reset()
-                            ctx:log_cstr("[screen] accent: ")
-                            ctx:log_u32(ai)
-                            ctx:log_byte(10)
-                            return 1
-                        end
-                        ai = ai + 1
-                    end
-                    // Glass Frost Aqua Slider click + smooth live drag (dt.DRAG_SLIDER, 0..100%)
-                    local sl_x: i32 = cx + cw - dth.S(ctx, 138)
-                    local sl_w: i32 = dth.S(ctx, 114)
-                    if (px >= sl_x - dth.S(ctx, 6)) and (px <= sl_x + sl_w + dth.S(ctx, 6)) then
-                        local pct: i32 = smath.sdiv32((px - sl_x) * 100, sl_w)
-                        if pct < 0 then
-                            pct = 0
-                        elseif pct > 100 then
-                            pct = 100
-                        end
-                        ctx.glass_frost = pct as u32
-                        ctx.drag_mode = dt.DRAG_SLIDER
-                        ctx.drag_win = hi
-                        ctx.slider_x = sl_x
-                        ctx.slider_w = sl_w
-                        da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
-                        return 1
-                    end
-                end
-                // Row 2 Left: Translucent Vibrant Sidebars Aqua Checkbox
-                if (py >= ay0 + dth.S(ctx, 29)) and (py < ay0 + dth.S(ctx, 52)) and (px >= cx + dth.S(ctx, 18)) and (px < cx + dth.S(ctx, 210)) then
-                    ctx.vibrant_sidebar = 1 - ctx.vibrant_sidebar
-                    da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
-                    return 1
-                end
-                // Row 2 Right: Authentic Catalina Sidebar Pop-Up Menu Button!
-                local pop_bx: i32 = cx + cw - dth.S(ctx, 158)
-                local pop_bw: i32 = dth.S(ctx, 134)
-                if (py >= ay0 + dth.S(ctx, 28)) and (py < ay0 + dth.S(ctx, 52)) and (px >= pop_bx) and (px < pop_bx + pop_bw) then
-                    ctx.popup_open = 1
-                    ctx.popup_x = pop_bx
-                    ctx.popup_y = ay0 + dth.S(ctx, 28) - ((ctx.sidebar_style as i32) * dth.S(ctx, 22))
-                    ctx.popup_w = pop_bw
-                    ctx.popup_hover = ctx.sidebar_style as i32
-                    dc.popup_damage(ctx)
-                    return 1
-                end
-                // Row 3: Display Scale Segmented Control [ Auto | 100% | 150% | 200% ]
-                local sc_x: i32 = cx + dth.S(ctx, 132)
-                local sc_y: i32 = ay0 + dth.S(ctx, 56)
-                local sc_w: i32 = cw - dth.S(ctx, 154)
-                local sc_h: i32 = dth.S(ctx, 22)
-                if (sc_w > 0) and (py >= sc_y) and (py < sc_y + sc_h) and (px >= sc_x) and (px < sc_x + sc_w) then
-                    local seg_i: u32 = smath.udiv32(((px - sc_x) * 4) as u32, sc_w as u32)
-                    if seg_i == 0 then
-                        desk_set_scale(ctx, 0)
-                    elseif seg_i == 1 then
-                        desk_set_scale(ctx, 65536)
-                    elseif seg_i == 2 then
-                        desk_set_scale(ctx, 98304)
-                    else
-                        desk_set_scale(ctx, 131072)
-                    end
-                    return 1
-                end
-            end
+            return 1
         end
 
         // Live Catalina TextEdit / TOML Editor toolbar (Reload + Save & Apply) & click-to-place cursor!

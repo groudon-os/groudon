@@ -1,0 +1,1805 @@
+// user/screen/desk_prefs.hydro — Authentic macOS 10.15 Catalina System Preferences (9 Panes + Search Spotlight)
+// Portable Hydro -> Dual-Arch (`sysv_x64` + `aapcs64`) Kyogre Assembly
+
+import "std/gfx/blit.asm" as blit
+import "user/lib/window_messages.asm" as wmsg
+import "user/screen/screen_math.hydro" as smath
+import "user/screen/desk_types.hydro" as dt
+import "user/screen/desk_theme.hydro" as dth
+import "user/screen/desk_widgets.hydro" as dw
+import "user/screen/desk_assets.hydro" as da
+
+type DeskCtx = dt.DeskCtx
+type DeskWin = dt.DeskWin
+
+export const PREFS_WIN_W_PT: i32 = 668
+export const PREFS_TB_H_PT: i32  = 38
+
+export const PREFS_ACT_NONE: u32        = 0
+export const PREFS_ACT_HANDLED: u32     = 1
+export const PREFS_ACT_TOGGLE_THEME: u32 = 2
+export const PREFS_ACT_TOGGLE_ICONS: u32 = 3
+export const PREFS_ACT_OPEN_EDITOR: u32  = 4
+export const PREFS_ACT_OPEN_ABOUT: u32   = 5
+export const PREFS_ACT_OPEN_ICONS: u32   = 6
+export const PREFS_ACT_DOCK_CHANGED: u32 = 7
+export const PREFS_ACT_SET_SCALE: u32    = 8
+
+region text
+
+    function _surf(ctx: *DeskCtx): *blit.BlitSurface
+        return (&ctx.surf) as *blit.BlitSurface
+    end
+
+    export function prefs_pane_height_pt(pane: u32): i32
+        if pane == 0 then
+            return 238
+        elseif pane == 1 then
+            return 396
+        elseif pane == 2 then
+            return 466
+        elseif pane == 3 then
+            return 296
+        elseif pane == 4 then
+            return 422
+        end
+        return 336
+    end
+
+    export function prefs_pane_title(pane: u32): *const u8
+        if pane == 1 then
+            return "General"
+        elseif pane == 2 then
+            return "Desktop & Icons"
+        elseif pane == 3 then
+            return "Dock"
+        elseif pane == 4 then
+            return "Displays"
+        elseif pane == 5 then
+            return "Network"
+        elseif pane == 6 then
+            return "Security & Privacy"
+        elseif pane == 7 then
+            return "Date & Time"
+        elseif pane == 8 then
+            return "Startup Disk"
+        end
+        return "System Preferences"
+    end
+
+    export function prefs_role_id(slot: u32): u32
+        if slot == 0 then
+            return wmsg.ICON_ID_TERMINAL
+        elseif slot == 1 then
+            return wmsg.ICON_ID_FILES
+        elseif slot == 2 then
+            return wmsg.ICON_ID_INFO
+        elseif slot == 3 then
+            return wmsg.ICON_ID_CLOCK
+        elseif slot == 4 then
+            return wmsg.ICON_ID_NOTES
+        elseif slot == 5 then
+            return wmsg.ICON_ID_SETTINGS
+        elseif slot == 6 then
+            return wmsg.ICON_ID_FOLDER
+        end
+        return wmsg.ICON_ID_TRASH
+    end
+
+    export function prefs_role_label(slot: u32): *const u8
+        if slot == 0 then
+            return "terminal"
+        elseif slot == 1 then
+            return "files"
+        elseif slot == 2 then
+            return "info"
+        elseif slot == 3 then
+            return "clock"
+        elseif slot == 4 then
+            return "notes"
+        elseif slot == 5 then
+            return "settings"
+        elseif slot == 6 then
+            return "folder"
+        end
+        return "trash"
+    end
+
+    function _prefs_role_title(slot: u32): *const u8
+        if slot == 0 then
+            return "Terminal"
+        elseif slot == 1 then
+            return "Finder"
+        elseif slot == 2 then
+            return "Activity"
+        elseif slot == 3 then
+            return "Clock"
+        elseif slot == 4 then
+            return "Notes"
+        elseif slot == 5 then
+            return "Settings"
+        elseif slot == 6 then
+            return "Folders"
+        end
+        return "Trash"
+    end
+
+    function _accent_name(aid: u32): *const u8
+        if aid == 1 then
+            return "Purple"
+        elseif aid == 2 then
+            return "Pink"
+        elseif aid == 3 then
+            return "Red"
+        elseif aid == 4 then
+            return "Orange"
+        elseif aid == 5 then
+            return "Yellow"
+        elseif aid == 6 then
+            return "Green"
+        elseif aid == 7 then
+            return "Graphite"
+        end
+        return "Blue"
+    end
+
+    function _pane_icon_id(pane: u32): u32
+        if pane == 1 then
+            return wmsg.ICON_ID_SETTINGS
+        elseif pane == 2 then
+            return wmsg.ICON_ID_PHOTOS
+        elseif pane == 3 then
+            return wmsg.ICON_ID_APP
+        elseif pane == 4 then
+            return wmsg.ICON_ID_BROWSER
+        elseif pane == 5 then
+            return wmsg.ICON_ID_NETWORK
+        elseif pane == 6 then
+            return wmsg.ICON_ID_STORE
+        elseif pane == 7 then
+            return wmsg.ICON_ID_CLOCK
+        end
+        return wmsg.ICON_ID_DISK
+    end
+
+    function _pane_keywords(pane: u32): *const u8
+        if pane == 1 then
+            return "general appearance dark light accent graphite frost sidebar vibrant theme icon"
+        elseif pane == 2 then
+            return "desktop wallpaper icons ledger toml whitesur mcmojave background screen saver"
+        elseif pane == 3 then
+            return "dock size indicator applications desktop icons"
+        elseif pane == 4 then
+            return "displays retina scale resolution hidpi color gamma lcd"
+        elseif pane == 5 then
+            return "network netd tcp tls https ethernet virtio"
+        elseif pane == 6 then
+            return "security privacy wx sandbox isolation capability"
+        elseif pane == 7 then
+            return "date time clock uptime timezone"
+        elseif pane == 8 then
+            return "startup disk storage gfs volume boot icons.toml"
+        end
+        return ""
+    end
+
+    function _pane_matches_query(ctx: *DeskCtx, pane: u32): u32
+        if ctx.prefs_qlen == 0 then
+            return 1
+        end
+        if (pane < 1) or (pane > 8) then
+            return 0
+        end
+        return da.str_contains_ci(_pane_keywords(pane), &ctx.prefs_q[0], ctx.prefs_qlen)
+    end
+
+    function _first_matching_pane(ctx: *DeskCtx): u32
+        local p: u32 = 1
+        while p <= 8 do
+            if _pane_matches_query(ctx, p) ~= 0 then
+                return p
+            end
+            p = p + 1
+        end
+        return 0
+    end
+
+    // Shared cell origin in physical pixels for Main Grid panes 1..8 (full 8-column Catalina row!)
+    function _grid_cell_x(ctx: *DeskCtx, w: *DeskWin, pane: u32): i32
+        local col: i32 = (pane - 1) as i32
+        return w.x + dth.S(ctx, 10 + (col * 81))
+    end
+
+    function _grid_cell_y(ctx: *DeskCtx, w: *DeskWin, pane: u32): i32
+        return w.y + dth.S(ctx, 138)
+    end
+
+    // Authentic procedural macOS Catalina System Preferences icons for Dock, Displays & Security
+    function _paint_pane_icon(ctx: *DeskCtx, x: i32, y: i32, pane: u32, sz: i32)
+        local u_sz: u32 = sz as u32
+        if pane == 3 then
+            // Dock icon: crisp Catalina desktop frame + frosted mini Dock pill with 4 colorful app tiles
+            local r: u32 = (u_sz >> 3) + 1
+            if r < 3 then
+                r = 3
+            end
+            local yoff: i32 = (u_sz >> 3) as i32
+            local fh: i32 = sz - (yoff * 2) + 2
+            blit.fill_round_rect_aa(_surf(ctx), x, y + yoff, smath.pack_wh(sz, fh), r, 0xFF2B2E36)
+            local pad: i32 = (u_sz >> 4) as i32
+            if pad < 2 then
+                pad = 2
+            end
+            local ix: i32 = x + pad
+            local iy: i32 = y + yoff + pad
+            local iw: i32 = sz - (pad * 2)
+            local ih: i32 = fh - (pad * 2)
+            blit.vgrad_rect(_surf(ctx), ix, iy, smath.pack_wh(iw, ih >> 1), 0xFF56A8F5, 0xFFBDE0FA)
+            blit.vgrad_rect(_surf(ctx), ix, iy + (ih >> 1), smath.pack_wh(iw, ih - (ih >> 1)), 0xFF1F6FA8, 0xFF0C3868)
+            // Mini white frosted Dock pill along the bottom
+            local dw_p: i32 = iw - (pad * 2)
+            local dh_p: i32 = (ih * 3) >> 3
+            if dh_p < 5 then
+                dh_p = 5
+            end
+            local dx_p: i32 = ix + pad
+            local dy_p: i32 = iy + ih - dh_p - (pad >> 1)
+            blit.fill_round_rect_aa(_surf(ctx), dx_p, dy_p, smath.pack_wh(dw_p, dh_p), 2, 0xE8F4F7FA)
+            // 4 tiny colorful app tiles inside mini Dock
+            local tw_d: i32 = (dw_p - 5) >> 2
+            if tw_d < 2 then
+                tw_d = 2
+            end
+            local th_d: i32 = dh_p - 2
+            if th_d < 2 then
+                th_d = 2
+            end
+            local step_d: i32 = (dw_p - 2) >> 2
+            blit.fill_rect(_surf(ctx), dx_p + 1, dy_p + 1, tw_d, th_d, 0xFF222428)
+            blit.fill_rect(_surf(ctx), dx_p + 1 + step_d, dy_p + 1, tw_d, th_d, 0xFF2F9BFF)
+            blit.fill_rect(_surf(ctx), dx_p + 1 + (step_d * 2), dy_p + 1, tw_d, th_d, 0xFF34C759)
+            blit.fill_rect(_surf(ctx), dx_p + 1 + (step_d * 3), dy_p + 1, tw_d, th_d, 0xFFFF9500)
+            return
+        elseif pane == 4 then
+            // Displays icon: authentic Catalina Cinema Display (black bezel, vibrant blue screen, aluminum chin & stand)
+            local bw: i32 = sz
+            local bh: i32 = (sz * 3) >> 2
+            local r: u32 = u_sz >> 3
+            if r < 2 then
+                r = 2
+            end
+            // Tapered aluminum stand + foot
+            local st_w: i32 = sz >> 2
+            local st_h: i32 = (sz * 3) >> 4
+            blit.vgrad_rect(_surf(ctx), x + ((bw - st_w) >> 1), y + bh - 1, smath.pack_wh(st_w, st_h), 0xFFB8BDC4, 0xFFDADEE4)
+            local ft_w: i32 = (sz * 5) >> 3
+            local ft_h: i32 = sz >> 4
+            if ft_h < 2 then
+                ft_h = 2
+            end
+            blit.fill_round_rect_aa(_surf(ctx), x + ((bw - ft_w) >> 1), y + bh + st_h - 1, smath.pack_wh(ft_w, ft_h), 1, 0xFFA2A7B0)
+            // Outer dark bezel + aluminum bottom chin
+            blit.fill_round_rect_aa(_surf(ctx), x, y + 1, smath.pack_wh(bw, bh), r, 0xFF1D1E22)
+            local chin_h: i32 = (sz * 3) >> 4
+            if chin_h < 3 then
+                chin_h = 3
+            end
+            blit.vgrad_rect(_surf(ctx), x + 1, y + bh - chin_h, smath.pack_wh(bw - 2, chin_h), 0xFFE4E7EC, 0xFFC0C5CE)
+            // Vibrant Catalina sky-blue screen inside bezel
+            local pad: i32 = sz >> 4
+            if pad < 2 then
+                pad = 2
+            end
+            local sx: i32 = x + pad
+            local sy: i32 = y + 1 + pad
+            local sw: i32 = bw - (pad * 2)
+            local sh: i32 = bh - chin_h - pad - 1
+            if sh > 4 then
+                blit.vgrad_rect(_surf(ctx), sx, sy, smath.pack_wh(sw, sh >> 1), 0xFF429BF8, 0xFFA8D8FF)
+                blit.vgrad_rect(_surf(ctx), sx, sy + (sh >> 1), smath.pack_wh(sw, sh - (sh >> 1)), 0xFF1E64B4, 0xFF0A2E66)
+                // Crisp sunlit Catalina island silhouette
+                blit.fill_round_rect_aa(_surf(ctx), sx + (sw >> 2), sy + ((sh * 3) >> 3), smath.pack_wh(sw >> 1, sh >> 2), 2, 0xFFB69868)
+            end
+            return
+        elseif pane == 6 then
+            // Security & Privacy icon: authentic Catalina brushed silver badge + royal blue shield + padlock
+            local r: u32 = u_sz >> 2
+            if r < 4 then
+                r = 4
+            end
+            blit.fill_round_rect_aa(_surf(ctx), x, y, smath.pack_wh(sz, sz), r, 0xFFB6BCC6)
+            blit.vgrad_rect(_surf(ctx), x + 1, y + 1, smath.pack_wh(sz - 2, sz - 2), 0xFFECEFF4, 0xFFC5CBD4)
+            // Royal blue inner shield/house body
+            local pad: i32 = (sz * 3) >> 5
+            if pad < 3 then
+                pad = 3
+            end
+            local bx: i32 = x + pad
+            local by: i32 = y + pad
+            local bw: i32 = sz - (pad * 2)
+            local bh: i32 = sz - (pad * 2)
+            blit.fill_round_rect_aa(_surf(ctx), bx, by, smath.pack_wh(bw, bh), (r >> 1) + 1, 0xFF1D6CE0)
+            blit.vgrad_rect(_surf(ctx), bx + 1, by + 1, smath.pack_wh(bw - 2, bh - 2), 0xFF398BFF, 0xFF1252BA)
+            // White metallic padlock shackle + lock body
+            local lw: i32 = bw >> 1
+            local lh: i32 = (bh * 7) >> 4
+            local lx: i32 = x + ((sz - lw) >> 1)
+            local ly: i32 = y + (sz >> 1) - (sz >> 4)
+            local sh_w: i32 = (lw * 5) >> 3
+            local sh_h: i32 = lh - 2
+            local sh_x: i32 = x + ((sz - sh_w) >> 1)
+            local sh_y: i32 = ly - (sh_h >> 1) - 1
+            blit.fill_round_rect_aa(_surf(ctx), sh_x, sh_y, smath.pack_wh(sh_w, sh_h), (sh_w >> 1) as u32, 0xFFF2F5FA)
+            local in_w: i32 = sh_w - 4
+            if in_w >= 2 then
+                blit.fill_round_rect_aa(_surf(ctx), sh_x + 2, sh_y + 2, smath.pack_wh(in_w, sh_h - 2), (in_w >> 1) as u32, 0xFF2874E8)
+            end
+            blit.fill_round_rect_aa(_surf(ctx), lx, ly, smath.pack_wh(lw, lh), 2, 0xFFF4F7FC)
+            // Keyhole dot
+            local kh: i32 = sz >> 4
+            if kh < 2 then
+                kh = 2
+            end
+            blit.fill_rect(_surf(ctx), x + ((sz - kh) >> 1), ly + (lh >> 2), kh, kh + 2, 0xFF1554BC)
+            return
+        end
+        da.blit_role_icon(ctx, x, y, _pane_icon_id(pane), sz)
+    end
+
+    // ---- Adaptive Window Height & History Navigation ----
+    export function prefs_resize_for_pane(ctx: *DeskCtx, w: *DeskWin, pane: u32)
+        da.damage_win(ctx, w)
+        local target_h: i32 = dth.S(ctx, prefs_pane_height_pt(pane))
+        local work_y0: i32 = ctx.menubar_h
+        local work_y1: i32 = ctx.scr_h - ctx.dock_h
+        if work_y1 < work_y0 + 120 then
+            work_y1 = work_y0 + 120
+        end
+        local max_h: i32 = work_y1 - work_y0 - dth.S(ctx, 8)
+        if max_h < 120 then
+            max_h = work_y1 - work_y0
+        end
+        if target_h > max_h then
+            target_h = max_h
+        end
+        w.h = target_h
+        if w.y + w.h > work_y1 then
+            w.y = work_y1 - w.h
+        end
+        if w.y < work_y0 then
+            w.y = work_y0
+        end
+        local sq: u32 = ctx.scale_q16
+        if sq == 0 then
+            sq = smath.SCALE_1X
+        end
+        w.log_x = smath.px_to_pt(w.x, sq)
+        w.log_y = smath.px_to_pt(w.y, sq)
+        w.log_w = smath.px_to_pt(w.w, sq)
+        w.log_h = smath.px_to_pt(w.h, sq)
+        da.damage_win(ctx, w)
+    end
+
+    function _apply_pane_switch(ctx: *DeskCtx, w: *DeskWin, pane: u32)
+        if pane > 8 then
+            return
+        end
+        ctx.prefs_pane = pane
+        ctx.prefs_subtab = 0
+        if ctx.popup_open ~= 0 then
+            ctx.popup_open = 0
+            ctx.popup_hover = -1
+        end
+        prefs_resize_for_pane(ctx, w, pane)
+        ctx:log_reset()
+        ctx:log_cstr("[screen] prefs pane: ")
+        ctx:log_cstr(prefs_pane_title(pane))
+        ctx:log_byte(10)
+    end
+
+    export function prefs_open_pane(ctx: *DeskCtx, w: *DeskWin, pane: u32)
+        if pane > 8 then
+            return
+        end
+        if ctx.prefs_hist_len == 0 then
+            ctx.prefs_hist_arr[0] = ctx.prefs_pane as u8
+            ctx.prefs_hist_len = 1
+            ctx.prefs_hist_pos = 0
+        end
+        if pane == ctx.prefs_pane then
+            return
+        end
+        // Truncate forward history and push new pane
+        local next_pos: u32 = ctx.prefs_hist_pos + 1
+        if next_pos >= 16 then
+            local k: u32 = 0
+            while k < 15 do
+                ctx.prefs_hist_arr[k] = ctx.prefs_hist_arr[k + 1]
+                k = k + 1
+            end
+            next_pos = 15
+        end
+        ctx.prefs_hist_arr[next_pos] = pane as u8
+        ctx.prefs_hist_pos = next_pos
+        ctx.prefs_hist_len = next_pos + 1
+        _apply_pane_switch(ctx, w, pane)
+    end
+
+    export function prefs_go_back(ctx: *DeskCtx, w: *DeskWin)
+        if ctx.prefs_hist_pos == 0 then
+            return
+        end
+        ctx.prefs_hist_pos = ctx.prefs_hist_pos - 1
+        local p: u32 = ctx.prefs_hist_arr[ctx.prefs_hist_pos] as u32
+        _apply_pane_switch(ctx, w, p)
+    end
+
+    export function prefs_go_forward(ctx: *DeskCtx, w: *DeskWin)
+        if ctx.prefs_hist_pos + 1 >= ctx.prefs_hist_len then
+            return
+        end
+        ctx.prefs_hist_pos = ctx.prefs_hist_pos + 1
+        local p: u32 = ctx.prefs_hist_arr[ctx.prefs_hist_pos] as u32
+        _apply_pane_switch(ctx, w, p)
+    end
+
+    // ---- Shared Miniature Catalina Desktop Thumbnail (Light / Dark) ----
+    function _paint_appearance_thumb(ctx: *DeskCtx, xy: u64, wh: u32, is_dark: u32, selected: u32)
+        local x: i32 = (xy >> 32) as u32 as i32
+        local y: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local tw: i32 = (wh & 0xFFFF) as i32
+        local th: i32 = (wh >> 16) as i32
+        local r: u32 = dth.S(ctx, 5) as u32
+        if selected ~= 0 then
+            local ring: i32 = dth.S_min1(ctx, 3)
+            blit.fill_round_rect_aa(_surf(ctx), x - ring, y - ring, smath.pack_wh(tw + (ring * 2), th + (ring * 2)), r + (ring as u32), dth.accent_swatch(ctx.theme, ctx.accent_id))
+        else
+            local bdr: u32 = 0xFFC0C0C0
+            if ctx.theme == wmsg.THEME_DARK then
+                bdr = 0xFF242526
+            end
+            blit.fill_round_rect_aa(_surf(ctx), x - 1, y - 1, smath.pack_wh(tw + 2, th + 2), r + 1, bdr)
+        end
+        if is_dark ~= 0 then
+            blit.fill_round_rect_aa(_surf(ctx), x, y, smath.pack_wh(tw, th), r, 0xFF101C36)
+            blit.vgrad_rect(_surf(ctx), x + 2, y + 2, smath.pack_wh(tw - 4, th - 4), 0xFF1A2D54, 0xFF0A162E)
+            blit.fill_round_rect_aa(_surf(ctx), x + dth.S(ctx, 6), y + (th >> 1), smath.pack_wh(tw >> 1, th >> 2), 4, 0xFF283A5E)
+            blit.fill_rect(_surf(ctx), x + 2, y + 2, tw - 4, dth.S(ctx, 5), 0xFF1C1E26)
+            blit.fill_round_rect_aa(_surf(ctx), x + (tw >> 2), y + (th >> 2), smath.pack_wh(tw - (tw >> 1), th - (th >> 2) - 4), 3, 0xFF2B2D34)
+            blit.fill_rect(_surf(ctx), x + (tw >> 2), y + (th >> 2), tw - (tw >> 1), dth.S(ctx, 6), 0xFF3E4048)
+        else
+            blit.fill_round_rect_aa(_surf(ctx), x, y, smath.pack_wh(tw, th), r, 0xFF5FA5E8)
+            blit.vgrad_rect(_surf(ctx), x + 2, y + 2, smath.pack_wh(tw - 4, th >> 1), 0xFF4A94E2, 0xFFB8DCF6)
+            blit.vgrad_rect(_surf(ctx), x + 2, y + (th >> 1), smath.pack_wh(tw - 4, th - (th >> 1) - 2), 0xFF2474A8, 0xFF0D3E72)
+            blit.fill_round_rect_aa(_surf(ctx), x + dth.S(ctx, 6), y + (th >> 1), smath.pack_wh(tw >> 1, th >> 2), 4, 0xFF9C8458)
+            blit.fill_rect(_surf(ctx), x + 2, y + 2, tw - 4, dth.S(ctx, 5), 0xFFF2F4F8)
+            blit.fill_round_rect_aa(_surf(ctx), x + (tw >> 2), y + (th >> 2), smath.pack_wh(tw - (tw >> 1), th - (th >> 2) - 4), 3, 0xFFFFFFFF)
+            blit.fill_rect(_surf(ctx), x + (tw >> 2), y + (th >> 2), tw - (tw >> 1), dth.S(ctx, 6), 0xFFE4E6EA)
+        end
+        local ly: i32 = y + (th >> 2) + dth.S(ctx, 2)
+        local lx0: i32 = x + (tw >> 2) + dth.S(ctx, 3)
+        local dp: i32 = dth.S_min1(ctx, 2)
+        blit.fill_rect(_surf(ctx), lx0, ly, dp, dp, 0xFFED6A5E)
+        blit.fill_rect(_surf(ctx), lx0 + dth.S(ctx, 4), ly, dp, dp, 0xFFF6BE4F)
+        blit.fill_rect(_surf(ctx), lx0 + dth.S(ctx, 8), ly, dp, dp, 0xFF62C454)
+    end
+
+    // Helper: draw right-aligned label at x_right
+    function _draw_label_r(ctx: *DeskCtx, x_right: i32, y: i32, s: *const u8, fg: u32)
+        local tw: i32 = dth.measure_cstr_styled(ctx, s, dt.STYLE_SANS_UI)
+        dth.draw_cstr_styled(ctx, x_right - tw, y, s, dt.STYLE_SANS_UI, fg)
+    end
+
+    // Helper: draw centered small text in [x0, x0 + cw]
+    function _draw_small_c(ctx: *DeskCtx, x0: i32, cw: i32, y: i32, s: *const u8, fg: u32)
+        local tw: i32 = dth.measure_cstr_styled(ctx, s, dt.STYLE_SANS_SMALL)
+        dth.draw_cstr_styled(ctx, x0 + ((cw - tw) >> 1), y, s, dt.STYLE_SANS_SMALL, fg)
+    end
+
+    // ---- 1. Unified 38pt Catalina Toolbar ----
+    function _paint_toolbar(ctx: *DeskCtx, w: *DeskWin, is_focus: u32)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + 1
+        local cw: i32 = w.w - 2
+        local tb_h: i32 = dth.S(ctx, PREFS_TB_H_PT)
+        local wr: u32 = ctx.win_rad
+        if wr < 4 then
+            wr = 4
+        end
+        local u_top: u32 = 0xFFE8E8E8
+        local u_bot: u32 = 0xFFD0D0D0
+        local u_line: u32 = 0xFFAFAFAF
+        local top_hi: u32 = 0x80FFFFFF
+        local title_col: u32 = 0xFF2B2B2D
+        if ctx.theme == wmsg.THEME_DARK then
+            if is_focus ~= 0 then
+                u_top = 0xFF424344
+                u_bot = 0xFF363738
+                title_col = 0xFFDFDFE1
+            else
+                u_top = 0xFF2E2F31
+                u_bot = 0xFF2D2E30
+                title_col = 0xFF8C8C8E
+            end
+            u_line = 0xFF19191B
+            top_hi = 0x24FFFFFF
+        else
+            if is_focus == 0 then
+                u_top = 0xFFF6F6F6
+                u_bot = 0xFFF2F2F2
+                u_line = 0xFFD4D4D8
+                title_col = 0xFF909092
+            end
+        end
+
+        blit.fill_round_rect_aa(_surf(ctx), cx, cy, smath.pack_wh(cw, tb_h + (wr as i32)), wr - 1, u_top)
+        blit.vgrad_rect(_surf(ctx), cx, cy + (wr as i32) - 1, smath.pack_wh(cw, tb_h - (wr as i32)), u_top, u_bot)
+        blit.blend_straight_rect(_surf(ctx), w.x + (wr as i32), cy, w.w - ((wr as i32) * 2), 1, top_hi)
+        blit.fill_rect(_surf(ctx), cx, w.y + tb_h - 1, cw, 1, u_line)
+
+        local by: i32 = w.y + dth.S(ctx, 8)
+        local bh: i32 = dth.S(ctx, 22)
+
+        // < | > Back / Forward segmented button (50x22pt at x=78pt)
+        local nav_x: i32 = w.x + dth.S(ctx, 78)
+        local nav_w: i32 = dth.S(ctx, 50)
+        local nav_hw: i32 = nav_w >> 1
+        dw.push_button(ctx, smath.pack_xy(nav_x, by), smath.pack_wh(nav_w, bh), 2, 0 as *const u8)
+        local div_c: u32 = 0x22000000
+        local act_g: u32 = 0xFF3E3E40
+        local dis_g: u32 = 0xFFB0B0B4
+        if ctx.theme == wmsg.THEME_DARK then
+            div_c = 0x48000000
+            act_g = 0xFFE2E2E4
+            dis_g = 0xFF78787C
+        end
+        blit.blend_straight_rect(_surf(ctx), nav_x + nav_hw, by + 1, 1, bh - 2, div_c)
+        local col_l: u32 = dis_g
+        if ctx.prefs_hist_pos > 0 then
+            col_l = act_g
+        end
+        local col_r: u32 = dis_g
+        if ctx.prefs_hist_pos + 1 < ctx.prefs_hist_len then
+            col_r = act_g
+        end
+        local gh_s: i32 = ctx.style_gh[dt.STYLE_SANS_SMALL] as i32
+        if ctx.has_assets == 0 then
+            gh_s = 14
+        end
+        local w_lt: i32 = dth.measure_cstr_styled(ctx, "<", dt.STYLE_SANS_SMALL)
+        local w_gt: i32 = dth.measure_cstr_styled(ctx, ">", dt.STYLE_SANS_SMALL)
+        dth.draw_cstr_styled(ctx, nav_x + ((nav_hw - w_lt) >> 1), by + ((bh - gh_s) >> 1), "<", dt.STYLE_SANS_SMALL, col_l)
+        dth.draw_cstr_styled(ctx, nav_x + nav_hw + (((nav_w - nav_hw) - w_gt) >> 1), by + ((bh - gh_s) >> 1), ">", dt.STYLE_SANS_SMALL, col_r)
+
+        // Show All 4x3 dot grid button (28x22pt at x=136pt)
+        local sa_x: i32 = w.x + dth.S(ctx, 136)
+        local sa_w: i32 = dth.S(ctx, 28)
+        dw.push_button(ctx, smath.pack_xy(sa_x, by), smath.pack_wh(sa_w, bh), 2, 0 as *const u8)
+        local dot_c: u32 = act_g
+        if ctx.prefs_pane == 0 then
+            dot_c = dis_g
+        end
+        local dot_sz: i32 = dth.S_min1(ctx, 2)
+        local dot_sp: i32 = dth.S(ctx, 4)
+        if dot_sp < dot_sz + 1 then
+            dot_sp = dot_sz + 1
+        end
+        local gw_dots: i32 = (dot_sp * 3) + dot_sz
+        local gh_dots: i32 = (dot_sp * 2) + dot_sz
+        local dx0: i32 = sa_x + ((sa_w - gw_dots) >> 1)
+        local dy0: i32 = by + ((bh - gh_dots) >> 1)
+        local dr: i32 = 0
+        while dr < 3 do
+            local dc: i32 = 0
+            while dc < 4 do
+                blit.fill_rect(_surf(ctx), dx0 + (dc * dot_sp), dy0 + (dr * dot_sp), dot_sz, dot_sz, dot_c)
+                dc = dc + 1
+            end
+            dr = dr + 1
+        end
+
+        // Centered Pane Title (13pt Regular centered on full 668pt window width)
+        local ptitle: *const u8 = prefs_pane_title(ctx.prefs_pane)
+        local tw_t: i32 = dth.measure_cstr_styled(ctx, ptitle, dt.STYLE_SANS_UI)
+        local gh_t: i32 = ctx.style_gh[dt.STYLE_SANS_UI] as i32
+        if ctx.has_assets == 0 then
+            gh_t = 16
+        end
+        dth.draw_cstr_styled(ctx, w.x + ((w.w - tw_t) >> 1), w.y + ((tb_h - gh_t) >> 1), ptitle, dt.STYLE_SANS_UI, title_col)
+
+        // Right-aligned live Search field (160x22pt at x = w.w - 170pt)
+        local sf_w: i32 = dth.S(ctx, 160)
+        local sf_x: i32 = w.x + w.w - dth.S(ctx, 170)
+        local sf_foc: u32 = 0
+        if (ctx.search_app == dt.APP_PREFS) and (is_focus ~= 0) then
+            sf_foc = 1
+        end
+        dw.search_field_live(ctx, smath.pack_xy(sf_x, by), smath.pack_wh(sf_w, bh), &ctx.prefs_q[0], ctx.prefs_qlen | (sf_foc << 16))
+    end
+
+    // ---- 2. Pane 0: Main Grid + Search Spotlight Overlay ----
+    function _paint_grid_tile(ctx: *DeskCtx, w: *DeskWin, pane: u32, l1: *const u8, l2: *const u8, fg: u32)
+        local cx: i32 = _grid_cell_x(ctx, w, pane)
+        local cy: i32 = _grid_cell_y(ctx, w, pane)
+        local cw: i32 = dth.S(ctx, 81)
+        local ico_sz: i32 = dth.S(ctx, 32)
+        _paint_pane_icon(ctx, cx + ((cw - ico_sz) >> 1), cy + dth.S(ctx, 8), pane, ico_sz)
+        _draw_small_c(ctx, cx, cw, cy + dth.S(ctx, 46), l1, fg)
+        if (l2 as u64) ~= 0 then
+            _draw_small_c(ctx, cx, cw, cy + dth.S(ctx, 60), l2, fg)
+        end
+    end
+
+    function _paint_spotlight_overlay(ctx: *DeskCtx, w: *DeskWin)
+        local x0: i32 = w.x + 1
+        local y0: i32 = w.y + dth.S(ctx, 128)
+        local x1: i32 = w.x + w.w - 1
+        local y1: i32 = w.y + w.h - 1
+        if x0 < ctx.surf.clip_x0 then
+            x0 = ctx.surf.clip_x0
+        end
+        if y0 < ctx.surf.clip_y0 then
+            y0 = ctx.surf.clip_y0
+        end
+        if x1 > ctx.surf.clip_x1 then
+            x1 = ctx.surf.clip_x1
+        end
+        if y1 > ctx.surf.clip_y1 then
+            y1 = ctx.surf.clip_y1
+        end
+        if (x0 >= x1) or (y0 >= y1) then
+            return
+        end
+
+        // Collect centers of all matching panes
+        local mcx: [8]i32
+        local mcy: [8]i32
+        local mcnt: u32 = 0
+        local cw: i32 = dth.S(ctx, 81)
+        local p: u32 = 1
+        while p <= 8 do
+            if _pane_matches_query(ctx, p) ~= 0 then
+                mcx[mcnt] = _grid_cell_x(ctx, w, p) + (cw >> 1)
+                mcy[mcnt] = _grid_cell_y(ctx, w, p) + dth.S(ctx, 28)
+                mcnt = mcnt + 1
+            end
+            p = p + 1
+        end
+
+        local veil_a: u32 = 115
+        if ctx.theme == wmsg.THEME_DARK then
+            veil_a = 155
+        end
+        if mcnt == 0 then
+            blit.blend_straight_rect(_surf(ctx), x0, y0, x1 - x0, y1 - y0, veil_a << 24)
+            return
+        end
+
+        local r_in: i32 = dth.S(ctx, 28)
+        local r_out: i32 = dth.S(ctx, 38)
+        local r_in2: i32 = r_in * r_in
+        local r_out2: i32 = r_out * r_out
+        local r_span: i32 = r_out2 - r_in2
+        if r_span < 1 then
+            r_span = 1
+        end
+        local stride: i32 = ctx.surf.stride_px as i32
+        local fb: *u32 = ctx.fb_va
+        local yy: i32 = y0
+        while yy < y1 do
+            local row_off: i32 = yy * stride
+            local xx: i32 = x0
+            while xx < x1 do
+                local min_d2: i32 = 0x3FFFFFFF
+                local mi: u32 = 0
+                while mi < mcnt do
+                    local dx: i32 = xx - mcx[mi]
+                    local dy: i32 = yy - mcy[mi]
+                    local d2: i32 = (dx * dx) + (dy * dy)
+                    if d2 < min_d2 then
+                        min_d2 = d2
+                    end
+                    mi = mi + 1
+                end
+                local a: u32 = veil_a
+                if min_d2 <= r_in2 then
+                    a = 0
+                elseif min_d2 < r_out2 then
+                    a = smath.udiv32(veil_a * ((min_d2 - r_in2) as u32), r_span as u32)
+                end
+                if a > 0 then
+                    local inv: u32 = 256 - a
+                    local dst: u32 = fb[row_off + xx]
+                    local dr: u32 = (((dst >> 16) & 0xFF) * inv) >> 8
+                    local dg: u32 = (((dst >> 8) & 0xFF) * inv) >> 8
+                    local db: u32 = ((dst & 0xFF) * inv) >> 8
+                    fb[row_off + xx] = 0xFF000000 | (dr << 16) | (dg << 8) | db
+                end
+                xx = xx + 1
+            end
+            yy = yy + 1
+        end
+    end
+
+    function _paint_pane_grid(ctx: *DeskCtx, w: *DeskWin)
+        local cx: i32 = w.x + 1
+        local cw: i32 = w.w - 2
+        local hdr_bg: u32 = 0xFFEFEFEF
+        local b1_bg: u32 = 0xFFF5F5F5
+        local b2_bg: u32 = 0xFFECECEC
+        local line_c: u32 = 0xFFD9D9DB
+        local fg: u32 = 0xFF1D1D1F
+        local sec: u32 = 0xFF636366
+        if ctx.theme == wmsg.THEME_DARK then
+            hdr_bg = 0xFF2C2D2E
+            b1_bg = 0xFF2B2B2B
+            b2_bg = 0xFF242424
+            line_c = 0xFF3E3F41
+            fg = 0xFFEBEBF0
+            sec = 0xFFA2A3A8
+        end
+
+        // Top Workstation Header (y = 38 .. 128pt, 90pt tall)
+        local y_hdr: i32 = w.y + dth.S(ctx, 38)
+        local h_hdr: i32 = dth.S(ctx, 90)
+        blit.fill_rect(_surf(ctx), cx, y_hdr, cw, h_hdr, hdr_bg)
+        blit.fill_rect(_surf(ctx), cx, y_hdr + h_hdr - 1, cw, 1, line_c)
+
+        // Left: 60pt Catalina OS medallion (center at x=54, y=83)
+        dw.paint_os_emblem(ctx, w.x + dth.S(ctx, 54), w.y + dth.S(ctx, 83), dth.S(ctx, 30))
+
+        // Workstation title + subtitle
+        dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 100), w.y + dth.S(ctx, 64), "Groudon Workstation", dt.STYLE_SANS_BOLD, fg)
+        dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 100), w.y + dth.S(ctx, 88), "Groudon OS 10.15  ·  Capability-Isolated SMP", dt.STYLE_SANS_SMALL, sec)
+
+        // Right quick badges: About (x=518) & Icons (x=592)
+        local q_ico: i32 = dth.S(ctx, 36)
+        local q_w: i32 = dth.S(ctx, 64)
+        local q_y: i32 = w.y + dth.S(ctx, 54)
+        da.blit_role_icon(ctx, w.x + dth.S(ctx, 518) + ((q_w - q_ico) >> 1), q_y, wmsg.ICON_ID_INFO, q_ico)
+        _draw_small_c(ctx, w.x + dth.S(ctx, 518), q_w, w.y + dth.S(ctx, 96), "About", fg)
+
+        da.blit_role_icon(ctx, w.x + dth.S(ctx, 592) + ((q_w - q_ico) >> 1), q_y, wmsg.ICON_ID_ICONS, q_ico)
+        _draw_small_c(ctx, w.x + dth.S(ctx, 592), q_w, w.y + dth.S(ctx, 96), "Icons", fg)
+
+        // Full 8-Column Catalina Icon Band (y = 128 .. bottom)
+        local y_b1: i32 = w.y + dth.S(ctx, 128)
+        local h_b1: i32 = (w.y + w.h - 1) - y_b1
+        if h_b1 > 0 then
+            blit.fill_rect(_surf(ctx), cx, y_b1, cw, h_b1, b1_bg)
+        end
+
+        // All 8 Groudon System Preference Panes evenly distributed across 8 columns
+        _paint_grid_tile(ctx, w, 1, "General", 0 as *const u8, fg)
+        _paint_grid_tile(ctx, w, 2, "Desktop &", "Icons", fg)
+        _paint_grid_tile(ctx, w, 3, "Dock", 0 as *const u8, fg)
+        _paint_grid_tile(ctx, w, 4, "Displays", 0 as *const u8, fg)
+        _paint_grid_tile(ctx, w, 5, "Network", 0 as *const u8, fg)
+        _paint_grid_tile(ctx, w, 6, "Security &", "Privacy", fg)
+        _paint_grid_tile(ctx, w, 7, "Date &", "Time", fg)
+        _paint_grid_tile(ctx, w, 8, "Startup", "Disk", fg)
+
+        // Live Search Spotlight Veil + Radial Holes!
+        if ctx.prefs_qlen > 0 then
+            _paint_spotlight_overlay(ctx, w)
+        end
+    end
+
+    // ---- 3. Pane 1: General ----
+    function _paint_pane_general(ctx: *DeskCtx, w: *DeskWin, ina_p: u32)
+        local fg: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_LABEL)
+        local sec: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_SECONDARY)
+        local line_c: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_HAIRLINE)
+        local xr: i32 = w.x + dth.S(ctx, 196)
+        local xc: i32 = w.x + dth.S(ctx, 208)
+
+        // Appearance: Light / Dark thumbnails (66x44pt)
+        _draw_label_r(ctx, xr, w.y + dth.S(ctx, 64), "Appearance:", fg)
+        local tw: i32 = dth.S(ctx, 66)
+        local th: i32 = dth.S(ctx, 44)
+        local ty: i32 = w.y + dth.S(ctx, 58)
+        local lx: i32 = xc
+        local dx: i32 = xc + tw + dth.S(ctx, 18)
+        local is_lt: u32 = 0
+        local is_dk: u32 = 0
+        if ctx.theme == wmsg.THEME_LIGHT then
+            is_lt = 1
+        else
+            is_dk = 1
+        end
+        _paint_appearance_thumb(ctx, smath.pack_xy(lx, ty), smath.pack_wh(tw, th), 0, is_lt)
+        _paint_appearance_thumb(ctx, smath.pack_xy(dx, ty), smath.pack_wh(tw, th), 1, is_dk)
+        _draw_small_c(ctx, lx, tw, ty + th + dth.S(ctx, 6), "Light", fg)
+        _draw_small_c(ctx, dx, tw, ty + th + dth.S(ctx, 6), "Dark", fg)
+
+        // Accent color: 8 swatches (16pt diameter, 22pt pitch) + selected name
+        _draw_label_r(ctx, xr, w.y + dth.S(ctx, 136), "Accent color:", fg)
+        local sw_x0: i32 = xc + dth.S(ctx, 8)
+        local sw_cy: i32 = w.y + dth.S(ctx, 144)
+        local sw_step: i32 = dth.S(ctx, 22)
+        local ai: u32 = 0
+        while ai < 8 do
+            dw.accent_swatch(ctx, sw_x0 + ((ai as i32) * sw_step), sw_cy, ai | 0x200)
+            ai = ai + 1
+        end
+        dth.draw_cstr_styled(ctx, xc, w.y + dth.S(ctx, 160), _accent_name(ctx.accent_id), dt.STYLE_SANS_SMALL, sec)
+
+        // Horizontal hairline
+        blit.fill_rect(_surf(ctx), w.x + dth.S(ctx, 24), w.y + dth.S(ctx, 186), w.w - dth.S(ctx, 48), 1, line_c)
+
+        // Sidebar style popup button
+        _draw_label_r(ctx, xr, w.y + dth.S(ctx, 204), "Sidebar style:", fg)
+        local pop_lbl: *const u8 = "Vibrant Glass"
+        if ctx.sidebar_style == 1 then
+            pop_lbl = "Tinted Accent"
+        elseif ctx.sidebar_style == 2 then
+            pop_lbl = "Classic Solid"
+        end
+        dw.popup_button(ctx, smath.pack_xy(xc, w.y + dth.S(ctx, 200)), smath.pack_wh(dth.S(ctx, 168), dth.S(ctx, 22)), ina_p, pop_lbl)
+
+        // Vibrant sidebars checkbox
+        dw.checkbox(ctx, xc, w.y + dth.S(ctx, 236), ctx.vibrant_sidebar, "Vibrant sidebars")
+
+        // Glass frost slider (200pt wide, 0..100%)
+        _draw_label_r(ctx, xr, w.y + dth.S(ctx, 270), "Glass frost:", fg)
+        local sl_w: i32 = dth.S(ctx, 200)
+        dw.slider(ctx, smath.pack_xy(xc, w.y + dth.S(ctx, 268)), sl_w, ctx.glass_frost, 0)
+        local ex_f: i32 = dth.draw_u32_styled(ctx, xc + sl_w + dth.S(ctx, 12), w.y + dth.S(ctx, 271), ctx.glass_frost, dt.STYLE_SANS_SMALL, sec)
+        dth.draw_cstr_styled(ctx, ex_f, w.y + dth.S(ctx, 271), "%", dt.STYLE_SANS_SMALL, sec)
+
+        // Horizontal hairline
+        blit.fill_rect(_surf(ctx), w.x + dth.S(ctx, 24), w.y + dth.S(ctx, 306), w.w - dth.S(ctx, 48), 1, line_c)
+
+        // Icon pack segmented control
+        _draw_label_r(ctx, xr, w.y + dth.S(ctx, 326), "Icon pack:", fg)
+        dw.cat_seg2(ctx, smath.pack_xy(xc, w.y + dth.S(ctx, 322)), smath.pack_wh(dth.S(ctx, 196), dth.S(ctx, 22)), "WhiteSur", "McMojave", ctx.icon_theme | 0x100 | ina_p)
+        dth.draw_cstr_styled(ctx, xc, w.y + dth.S(ctx, 352), "Instant zero-flash GVEC v2 vector icon switching", dt.STYLE_SANS_SMALL, sec)
+    end
+
+    // ---- 4. Pane 2: Desktop & Icons ----
+    function _paint_pane_desktop(ctx: *DeskCtx, w: *DeskWin, ina_p: u32)
+        local fg: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_LABEL)
+        local sec: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_SECONDARY)
+        local card: u32 = 0xFFF7F7F7
+        local bdr: u32 = 0xFFD5D5D5
+        if ctx.theme == wmsg.THEME_DARK then
+            card = 0xFF363738
+            bdr = 0xFF454648
+        end
+
+        // Inset group box (628x358pt at x=20, y=66) + straddling centered tab bar
+        local bx: i32 = w.x + dth.S(ctx, 20)
+        local by: i32 = w.y + dth.S(ctx, 66)
+        local bw: i32 = dth.S(ctx, 628)
+        local bh: i32 = dth.S(ctx, 358)
+        dw.group_box(ctx, smath.pack_xy(bx, by), smath.pack_wh(bw, bh))
+
+        local tab_w: i32 = dth.S(ctx, 240)
+        local tab_x: i32 = w.x + ((w.w - tab_w) >> 1)
+        local tab_y: i32 = w.y + dth.S(ctx, 55)
+        dw.cat_seg2(ctx, smath.pack_xy(tab_x, tab_y), smath.pack_wh(tab_w, dth.S(ctx, 22)), "Icons & Ledger", "Wallpaper", ctx.prefs_subtab | 0x100 | ina_p)
+
+        if ctx.prefs_subtab == 0 then
+            // Tab 0: Icons & Ledger (/icons.toml)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 36), w.y + dth.S(ctx, 88), "Icon pack:", dt.STYLE_SANS_UI, fg)
+            dw.cat_seg2(ctx, smath.pack_xy(w.x + dth.S(ctx, 112), w.y + dth.S(ctx, 84)), smath.pack_wh(dth.S(ctx, 184), dth.S(ctx, 22)), "WhiteSur", "McMojave", ctx.icon_theme | 0x100 | ina_p)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 312), w.y + dth.S(ctx, 89), "Live /icons.toml role overrides", dt.STYLE_SANS_SMALL, sec)
+
+            local gx0: i32 = w.x + dth.S(ctx, 32)
+            local gy0: i32 = w.y + dth.S(ctx, 118)
+            local gap_x: i32 = dth.S(ctx, 12)
+            local gap_y: i32 = dth.S(ctx, 8)
+            local col_w: i32 = dth.S(ctx, 296)
+            local row_h: i32 = dth.S(ctx, 56)
+            local ic_dim: i32 = dth.S(ctx, 32)
+            local seg_sw: i32 = dth.S(ctx, 48)
+            local seg_sh: i32 = dth.S(ctx, 22)
+
+            local s: u32 = 0
+            while s < 8 do
+                local r: i32 = (s >> 1) as i32
+                local c: i32 = (s & 1) as i32
+                local rx: i32 = gx0 + (c * (col_w + gap_x))
+                local ry: i32 = gy0 + (r * (row_h + gap_y))
+                blit.fill_round_rect_aa(_surf(ctx), rx, ry, smath.pack_wh(col_w, row_h), dth.S(ctx, 6) as u32, bdr)
+                blit.fill_round_rect_aa(_surf(ctx), rx + 1, ry + 1, smath.pack_wh(col_w - 2, row_h - 2), dth.S(ctx, 5) as u32, card)
+
+                local rid: u32 = prefs_role_id(s)
+                local mapped: u32 = da.resolve_role_icon(ctx, rid)
+                da.blit_role_icon(ctx, rx + dth.S(ctx, 10), ry + ((row_h - ic_dim) >> 1), rid, ic_dim)
+
+                local tx: i32 = rx + dth.S(ctx, 16) + ic_dim
+                dth.draw_cstr_styled(ctx, tx, ry + dth.S(ctx, 9), _prefs_role_title(s), dt.STYLE_SANS_BOLD, fg)
+                local mname: *const u8 = da.gvp_icon_name(ctx, mapped)
+                dth.draw_str_styled(ctx, tx, ry + dth.S(ctx, 29), mname, 14 | (dt.STYLE_MONO << 16), sec)
+
+                local bx_s: i32 = rx + col_w - dth.S(ctx, 10) - seg_sw
+                local by_s: i32 = ry + ((row_h - seg_sh) >> 1)
+                dw.draw_cat_btn(ctx, bx_s, by_s, smath.pack_wh((seg_sw >> 1) - 1, seg_sh), "<", 0)
+                dw.draw_cat_btn(ctx, bx_s + (seg_sw >> 1) + 1, by_s, smath.pack_wh((seg_sw >> 1) - 1, seg_sh), ">", 0)
+                s = s + 1
+            end
+
+            // Bottom-right Reset + Edit icons.toml... buttons (y = 388pt inside box bottom)
+            local btn_y: i32 = w.y + dth.S(ctx, 388)
+            local btn_h: i32 = dth.S(ctx, 22)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 34), w.y + dth.S(ctx, 392), "Edits apply live and save to GFS /icons.toml", dt.STYLE_SANS_SMALL, sec)
+            dw.draw_cat_btn(ctx, w.x + dth.S(ctx, 412), btn_y, smath.pack_wh(dth.S(ctx, 72), btn_h), "Reset", 0)
+            dw.draw_cat_btn(ctx, w.x + dth.S(ctx, 492), btn_y, smath.pack_wh(dth.S(ctx, 144), btn_h), "Edit icons.toml...", 1 | ina_p)
+        else
+            // Tab 1: Wallpaper
+            local is_dk: u32 = 0
+            if ctx.theme == wmsg.THEME_DARK then
+                is_dk = 1
+            end
+            // Large 192x120pt live preview card
+            _paint_appearance_thumb(ctx, smath.pack_xy(w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 96)), smath.pack_wh(dth.S(ctx, 192), dth.S(ctx, 120)), is_dk, 0)
+
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 256), w.y + dth.S(ctx, 102), "Catalina", dt.STYLE_SANS_BOLD, fg)
+            if is_dk ~= 0 then
+                dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 256), w.y + dth.S(ctx, 126), "Active: Catalina Night (Dark)", dt.STYLE_SANS_UI, fg)
+            else
+                dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 256), w.y + dth.S(ctx, 126), "Active: Catalina Day (Light)", dt.STYLE_SANS_UI, fg)
+            end
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 256), w.y + dth.S(ctx, 152), "Switching wallpaper updates desktop backdrop,", dt.STYLE_SANS_SMALL, sec)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 256), w.y + dth.S(ctx, 168), "menu bar vibrancy, and Dock glass strips live.", dt.STYLE_SANS_SMALL, sec)
+
+            // Two clickable thumbnails below
+            local tw_w: i32 = dth.S(ctx, 140)
+            local th_w: i32 = dth.S(ctx, 88)
+            local ty_w: i32 = w.y + dth.S(ctx, 252)
+            local tx_l: i32 = w.x + dth.S(ctx, 44)
+            local tx_d: i32 = w.x + dth.S(ctx, 210)
+            _paint_appearance_thumb(ctx, smath.pack_xy(tx_l, ty_w), smath.pack_wh(tw_w, th_w), 0, 1 - is_dk)
+            _paint_appearance_thumb(ctx, smath.pack_xy(tx_d, ty_w), smath.pack_wh(tw_w, th_w), 1, is_dk)
+            _draw_small_c(ctx, tx_l, tw_w, ty_w + th_w + dth.S(ctx, 8), "Catalina Day (Light)", fg)
+            _draw_small_c(ctx, tx_d, tw_w, ty_w + th_w + dth.S(ctx, 8), "Catalina Night (Dark)", fg)
+        end
+    end
+
+    // ---- 5. Pane 3: Dock ----
+    function _paint_pane_dock(ctx: *DeskCtx, w: *DeskWin)
+        local fg: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_LABEL)
+        local sec: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_SECONDARY)
+        local line_c: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_HAIRLINE)
+        local xr: i32 = w.x + dth.S(ctx, 196)
+        local xc: i32 = w.x + dth.S(ctx, 208)
+
+        local dsz: i32 = ctx.dock_size_pt
+        if dsz < 32 then
+            dsz = 32
+        elseif dsz > 64 then
+            dsz = 64
+        end
+        local pct: u32 = smath.udiv32(((dsz - 32) * 100) as u32, 32)
+        if pct > 100 then
+            pct = 100
+        end
+
+        _draw_label_r(ctx, xr, w.y + dth.S(ctx, 68), "Size:", fg)
+        local sl_w: i32 = dth.S(ctx, 220)
+        dw.slider(ctx, smath.pack_xy(xc, w.y + dth.S(ctx, 66)), sl_w, pct, 1)
+        dth.draw_cstr_styled(ctx, xc, w.y + dth.S(ctx, 90), "Small", dt.STYLE_SANS_SMALL, sec)
+        local lw_l: i32 = dth.measure_cstr_styled(ctx, "Large", dt.STYLE_SANS_SMALL)
+        dth.draw_cstr_styled(ctx, xc + sl_w - lw_l, w.y + dth.S(ctx, 90), "Large", dt.STYLE_SANS_SMALL, sec)
+
+        dw.checkbox(ctx, xc, w.y + dth.S(ctx, 130), ctx.dock_show_ind, "Show indicators for open applications")
+        dw.checkbox(ctx, xc, w.y + dth.S(ctx, 162), ctx.show_desk_icons, "Show desktop icons")
+
+        blit.fill_rect(_surf(ctx), w.x + dth.S(ctx, 24), w.y + dth.S(ctx, 204), w.w - dth.S(ctx, 48), 1, line_c)
+
+        local rx: i32 = dth.draw_cstr_styled(ctx, xc, w.y + dth.S(ctx, 224), "Dock icon size: ", dt.STYLE_SANS_SMALL, sec)
+        rx = dth.draw_u32_styled(ctx, rx, w.y + dth.S(ctx, 224), ctx.dock_icon as u32, dt.STYLE_SANS_SMALL, fg)
+        rx = dth.draw_cstr_styled(ctx, rx, w.y + dth.S(ctx, 224), " px  ·  Dock height: ", dt.STYLE_SANS_SMALL, sec)
+        rx = dth.draw_u32_styled(ctx, rx, w.y + dth.S(ctx, 224), ctx.dock_h as u32, dt.STYLE_SANS_SMALL, fg)
+        dth.draw_cstr_styled(ctx, rx, w.y + dth.S(ctx, 224), " px", dt.STYLE_SANS_SMALL, sec)
+    end
+
+    // ---- 6. Pane 4: Displays ----
+    function _scale_preset_q16(idx: u32): u32
+        if idx == 0 then
+            return 65536
+        elseif idx == 1 then
+            return 81920
+        elseif idx == 2 then
+            return 98304
+        elseif idx == 3 then
+            return 131072
+        end
+        return 163840
+    end
+
+    function _scale_preset_lbl(idx: u32): *const u8
+        if idx == 0 then
+            return "100%"
+        elseif idx == 1 then
+            return "125%"
+        elseif idx == 2 then
+            return "150%"
+        elseif idx == 3 then
+            return "200%"
+        end
+        return "250%"
+    end
+
+    function _paint_retina_display_art(ctx: *DeskCtx, x: i32, y: i32)
+        local dw_m: i32 = dth.S(ctx, 120)
+        local dh_m: i32 = dth.S(ctx, 84)
+        // Outer aluminum bezel & black glass display
+        blit.fill_round_rect_aa(_surf(ctx), x, y, smath.pack_wh(dw_m, dh_m), dth.S(ctx, 6) as u32, 0xFF8E9299)
+        blit.fill_round_rect_aa(_surf(ctx), x + 2, y + 2, smath.pack_wh(dw_m - 4, dh_m - 4), dth.S(ctx, 5) as u32, 0xFF141518)
+        local is_dk: u32 = 0
+        if ctx.theme == wmsg.THEME_DARK then
+            is_dk = 1
+        end
+        local pad: i32 = dth.S(ctx, 6)
+        local scr_h: i32 = dh_m - dth.S(ctx, 18)
+        _paint_appearance_thumb(ctx, smath.pack_xy(x + pad, y + pad), smath.pack_wh(dw_m - (pad * 2), scr_h), is_dk, 0)
+        // Mini Dock pill at bottom of screen
+        local md_w: i32 = dth.S(ctx, 48)
+        local md_h: i32 = dth.S(ctx, 7)
+        blit.fill_round_rect_aa(_surf(ctx), x + ((dw_m - md_w) >> 1), y + pad + scr_h - md_h - 2, smath.pack_wh(md_w, md_h), 3, 0xCCDFE2E8)
+        // Aluminum chin + tapered stand + base
+        local chin_y: i32 = y + dh_m - dth.S(ctx, 10)
+        blit.fill_rect(_surf(ctx), x + 2, chin_y, dw_m - 4, dth.S(ctx, 8), 0xFFD0D3D9)
+        local st_w: i32 = dth.S(ctx, 28)
+        blit.vgrad_rect(_surf(ctx), x + ((dw_m - st_w) >> 1), y + dh_m, smath.pack_wh(st_w, dth.S(ctx, 14)), 0xFFA4A8B0, 0xFFD8DBE0)
+        local bs_w: i32 = dth.S(ctx, 64)
+        blit.fill_round_rect_aa(_surf(ctx), x + ((dw_m - bs_w) >> 1), y + dh_m + dth.S(ctx, 12), smath.pack_wh(bs_w, dth.S(ctx, 5)), 2, 0xFFC2C6CE)
+    end
+
+    function _paint_pane_displays(ctx: *DeskCtx, w: *DeskWin, ina_p: u32)
+        local fg: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_LABEL)
+        local sec: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_SECONDARY)
+        local card: u32 = 0xFFFFFFFF
+        local bdr: u32 = 0xFFC8CACF
+        if ctx.theme == wmsg.THEME_DARK then
+            card = 0xFF3A3B3D
+            bdr = 0xFF505256
+        end
+
+        local bx: i32 = w.x + dth.S(ctx, 20)
+        local by: i32 = w.y + dth.S(ctx, 66)
+        local bw: i32 = dth.S(ctx, 628)
+        local bh: i32 = dth.S(ctx, 312)
+        dw.group_box(ctx, smath.pack_xy(bx, by), smath.pack_wh(bw, bh))
+
+        local tab_w: i32 = dth.S(ctx, 200)
+        local tab_x: i32 = w.x + ((w.w - tab_w) >> 1)
+        local tab_y: i32 = w.y + dth.S(ctx, 55)
+        dw.cat_seg2(ctx, smath.pack_xy(tab_x, tab_y), smath.pack_wh(tab_w, dth.S(ctx, 22)), "Display", "Color", ctx.prefs_subtab | 0x100 | ina_p)
+
+        if ctx.prefs_subtab == 0 then
+            // Left: 120x84pt Retina display art
+            _paint_retina_display_art(ctx, w.x + dth.S(ctx, 52), w.y + dth.S(ctx, 108))
+
+            // Right: Resolution radios
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 216), w.y + dth.S(ctx, 100), "Resolution:", dt.STYLE_SANS_UI, fg)
+            local is_def: u32 = 0
+            local is_scl: u32 = 0
+            if ctx.user_scale_q16 == 0 then
+                is_def = 1
+            else
+                is_scl = 1
+            end
+            dw.radio(ctx, w.x + dth.S(ctx, 304), w.y + dth.S(ctx, 98), is_def, "Default for display")
+            dw.radio(ctx, w.x + dth.S(ctx, 304), w.y + dth.S(ctx, 124), is_scl, "Scaled")
+
+            // 5 clickable Catalina scale preset cards (100%, 125%, 150%, 200%, 250%)
+            local cx0: i32 = w.x + dth.S(ctx, 216)
+            local cy0: i32 = w.y + dth.S(ctx, 164)
+            local cw_p: i32 = dth.S(ctx, 74)
+            local ch_p: i32 = dth.S(ctx, 46)
+            local step_p: i32 = dth.S(ctx, 80)
+            local pi: u32 = 0
+            while pi < 5 do
+                local px_c: i32 = cx0 + ((pi as i32) * step_p)
+                local pq: u32 = _scale_preset_q16(pi)
+                local active: u32 = 0
+                if (ctx.user_scale_q16 == pq) or ((ctx.user_scale_q16 == 0) and (ctx.scale_q16 == pq)) then
+                    active = 1
+                end
+                if active ~= 0 then
+                    blit.fill_round_rect_aa(_surf(ctx), px_c - 2, cy0 - 2, smath.pack_wh(cw_p + 4, ch_p + 4), dth.S(ctx, 7) as u32, dth.accent_swatch(ctx.theme, ctx.accent_id))
+                else
+                    blit.fill_round_rect_aa(_surf(ctx), px_c - 1, cy0 - 1, smath.pack_wh(cw_p + 2, ch_p + 2), dth.S(ctx, 6) as u32, bdr)
+                end
+                blit.fill_round_rect_aa(_surf(ctx), px_c, cy0, smath.pack_wh(cw_p, ch_p), dth.S(ctx, 5) as u32, card)
+                // Miniature text/UI density bars inside card
+                local bar_w: i32 = dth.S(ctx, 22 + ((pi as i32) * 7))
+                if bar_w > cw_p - dth.S(ctx, 14) then
+                    bar_w = cw_p - dth.S(ctx, 14)
+                end
+                blit.fill_rect(_surf(ctx), px_c + ((cw_p - bar_w) >> 1), cy0 + dth.S(ctx, 10), bar_w, dth.S_min1(ctx, 3), sec)
+                _draw_small_c(ctx, px_c, cw_p, cy0 + dth.S(ctx, 22), _scale_preset_lbl(pi), fg)
+                pi = pi + 1
+            end
+
+            // Fine - / + buttons (+-12.5%)
+            local fy: i32 = w.y + dth.S(ctx, 226)
+            dw.draw_cat_btn(ctx, cx0, fy, smath.pack_wh(dth.S(ctx, 28), dth.S(ctx, 22)), "-", 0)
+            dw.draw_cat_btn(ctx, cx0 + dth.S(ctx, 34), fy, smath.pack_wh(dth.S(ctx, 28), dth.S(ctx, 22)), "+", 0)
+            dth.draw_cstr_styled(ctx, cx0 + dth.S(ctx, 72), fy + dth.S(ctx, 4), "Fine scale step (±12.5%)", dt.STYLE_SANS_SMALL, sec)
+
+            // Live logical & physical pixel readout
+            local sq: u32 = ctx.scale_q16
+            if sq == 0 then
+                sq = smath.SCALE_1X
+            end
+            local lw_log: u32 = smath.px_to_pt(ctx.scr_w, sq) as u32
+            local lh_log: u32 = smath.px_to_pt(ctx.scr_h, sq) as u32
+            local ry_r: i32 = w.y + dth.S(ctx, 272)
+            local rx: i32 = dth.draw_cstr_styled(ctx, cx0, ry_r, "Looks like ", dt.STYLE_SANS_UI, sec)
+            rx = dth.draw_u32_styled(ctx, rx, ry_r, lw_log, dt.STYLE_SANS_BOLD, fg)
+            rx = dth.draw_cstr_styled(ctx, rx, ry_r, " x ", dt.STYLE_SANS_UI, sec)
+            rx = dth.draw_u32_styled(ctx, rx, ry_r, lh_log, dt.STYLE_SANS_BOLD, fg)
+            rx = dth.draw_cstr_styled(ctx, rx, ry_r, "  ·  Renders ", dt.STYLE_SANS_UI, sec)
+            rx = dth.draw_u32_styled(ctx, rx, ry_r, ctx.scr_w as u32, dt.STYLE_SANS_BOLD, fg)
+            rx = dth.draw_cstr_styled(ctx, rx, ry_r, " x ", dt.STYLE_SANS_UI, sec)
+            dth.draw_u32_styled(ctx, rx, ry_r, ctx.scr_h as u32, dt.STYLE_SANS_BOLD, fg)
+        else
+            // Tab 1: Color Pipeline Profile
+            local lx: i32 = w.x + dth.S(ctx, 44)
+            local vx: i32 = w.x + dth.S(ctx, 210)
+            dth.draw_cstr_styled(ctx, lx, w.y + dth.S(ctx, 102), "Groudon Display Color Pipeline", dt.STYLE_SANS_BOLD, fg)
+            dth.draw_cstr_styled(ctx, lx, w.y + dth.S(ctx, 138), "Color Profile:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 138), "IEC 61966-2-1 12-bit Linear Gamma", dt.STYLE_SANS_UI, fg)
+
+            dth.draw_cstr_styled(ctx, lx, w.y + dth.S(ctx, 174), "Typography:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 174), "ClearType 3x RGB LCD + 48px MTSDF", dt.STYLE_SANS_UI, fg)
+
+            dth.draw_cstr_styled(ctx, lx, w.y + dth.S(ctx, 210), "Vector Rasterizer:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 210), "GVEC v2 Q32.16 Linear-Light", dt.STYLE_SANS_UI, fg)
+
+            dth.draw_cstr_styled(ctx, lx, w.y + dth.S(ctx, 246), "Compositor Format:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 246), "XRGB8888 / Premultiplied ARGB8888", dt.STYLE_SANS_UI, fg)
+        end
+    end
+
+    // ---- 7. Panes 5..8: Network, Security & Privacy, Date & Time, Startup Disk ----
+    function _paint_pane_info(ctx: *DeskCtx, w: *DeskWin, pane: u32, ina_p: u32)
+        local fg: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_LABEL)
+        local sec: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_SECONDARY)
+        local line_c: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_HAIRLINE)
+
+        local bx: i32 = w.x + dth.S(ctx, 20)
+        local by: i32 = w.y + dth.S(ctx, 56)
+        local bw: i32 = dth.S(ctx, 628)
+        local bh: i32 = dth.S(ctx, 256)
+        dw.group_box(ctx, smath.pack_xy(bx, by), smath.pack_wh(bw, bh))
+
+        _paint_pane_icon(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 78), pane, dth.S(ctx, 48))
+
+        local tx: i32 = w.x + dth.S(ctx, 110)
+        local vx: i32 = w.x + dth.S(ctx, 250)
+        dth.draw_cstr_styled(ctx, tx, w.y + dth.S(ctx, 80), prefs_pane_title(pane), dt.STYLE_SANS_BOLD, fg)
+        blit.fill_rect(_surf(ctx), w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 140), bw - dth.S(ctx, 48), 1, line_c)
+
+        if pane == 5 then
+            dth.draw_cstr_styled(ctx, tx, w.y + dth.S(ctx, 102), "Isolated userspace netd stack (TCP/IP + TLS 1.3)", dt.STYLE_SANS_SMALL, sec)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 160), "Interface:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 160), "virtio-net0 (Connected)", dt.STYLE_SANS_UI, fg)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 192), "Transport:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 192), "Zero-Copy Hydro TCP + TLS 1.3 HTTPS", dt.STYLE_SANS_UI, fg)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 224), "Isolation:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 224), "Ring-3/EL0 netd service (capability-scoped)", dt.STYLE_SANS_UI, fg)
+        elseif pane == 6 then
+            dth.draw_cstr_styled(ctx, tx, w.y + dth.S(ctx, 102), "Hardware-enforced W^X & capability isolation", dt.STYLE_SANS_SMALL, sec)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 160), "Memory Protection:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 160), "Strict W^X GEX1 + SMEP / SMAP / NX", dt.STYLE_SANS_UI, fg)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 192), "Process Model:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 192), "Unforgeable Capability Handles (No Ambient POSIX)", dt.STYLE_SANS_UI, fg)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 224), "Verification:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 224), "Kyogre SMT Contract-Checked Dual-Arch", dt.STYLE_SANS_UI, fg)
+        elseif pane == 7 then
+            dth.draw_cstr_styled(ctx, tx, w.y + dth.S(ctx, 102), "Monotonic kernel timer & live compositor clock", dt.STYLE_SANS_SMALL, sec)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 160), "System Uptime:", dt.STYLE_SANS_UI, sec)
+            local ux: i32 = dth.draw_u32_styled(ctx, vx, w.y + dth.S(ctx, 160), ctx.uptime_sec, dt.STYLE_SANS_BOLD, fg)
+            dth.draw_cstr_styled(ctx, ux, w.y + dth.S(ctx, 160), " seconds", dt.STYLE_SANS_UI, fg)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 192), "Clock Source:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 192), "1 Hz Port Timer (KEY_CLOCK_TIMER)", dt.STYLE_SANS_UI, fg)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 224), "Frames Composited:", dt.STYLE_SANS_UI, sec)
+            dth.draw_u32_styled(ctx, vx, w.y + dth.S(ctx, 224), ctx.frames_total as u32, dt.STYLE_SANS_UI, fg)
+        else
+            dth.draw_cstr_styled(ctx, tx, w.y + dth.S(ctx, 102), "Groudon HD persistent GFS filesystem & boot image", dt.STYLE_SANS_SMALL, sec)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 160), "Startup Volume:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 160), "Groudon HD (virtio-blk GFS)", dt.STYLE_SANS_UI, fg)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 192), "Icon Ledger:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 192), "/icons.toml (live persistent TOML)", dt.STYLE_SANS_UI, fg)
+            dth.draw_cstr_styled(ctx, w.x + dth.S(ctx, 44), w.y + dth.S(ctx, 224), "Boot Format:", dt.STYLE_SANS_UI, sec)
+            dth.draw_cstr_styled(ctx, vx, w.y + dth.S(ctx, 224), "GRD1 Initrd + Strict W^X GEX1", dt.STYLE_SANS_UI, fg)
+            dw.draw_cat_btn(ctx, w.x + dth.S(ctx, 480), w.y + dth.S(ctx, 272), smath.pack_wh(dth.S(ctx, 148), dth.S(ctx, 22)), "Edit icons.toml...", 1 | ina_p)
+        end
+    end
+
+    // ---- Main Paint Entrypoint ----
+    export function paint_prefs_content(ctx: *DeskCtx, w: *DeskWin)
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + 1
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - 2
+        local bg: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_WINDOW_BG)
+        blit.fill_rect(_surf(ctx), cx, cy, cw, ch, bg)
+
+        local is_focus: u32 = 0
+        if ctx.focused_win >= 0 then
+            if ctx:win_ptr(ctx.focused_win as u32) == w then
+                is_focus = 1
+            end
+        end
+        local ina_p: u32 = 0
+        if is_focus == 0 then
+            ina_p = dt.UI_ST_INACTIVE
+        end
+
+        _paint_toolbar(ctx, w, is_focus)
+
+        if ctx.prefs_pane == 0 then
+            _paint_pane_grid(ctx, w)
+        elseif ctx.prefs_pane == 1 then
+            _paint_pane_general(ctx, w, ina_p)
+        elseif ctx.prefs_pane == 2 then
+            _paint_pane_desktop(ctx, w, ina_p)
+        elseif ctx.prefs_pane == 3 then
+            _paint_pane_dock(ctx, w)
+        elseif ctx.prefs_pane == 4 then
+            _paint_pane_displays(ctx, w, ina_p)
+        else
+            _paint_pane_info(ctx, w, ctx.prefs_pane, ina_p)
+        end
+    end
+
+    // ---- Interactive Click Router (Zero-Drift Shared Coordinates) ----
+    export function prefs_on_click(ctx: *DeskCtx, w: *DeskWin, win_idx: i32, px: i32, py: i32): u32
+        local tb_h: i32 = dth.S(ctx, PREFS_TB_H_PT)
+        local by: i32 = w.y + dth.S(ctx, 8)
+        local bh: i32 = dth.S(ctx, 22)
+
+        // 1. Unified 38pt Toolbar Controls
+        if (py >= w.y) and (py < w.y + tb_h) then
+            // Search field (160x22pt at w.w - 170pt)
+            local sf_w: i32 = dth.S(ctx, 160)
+            local sf_x: i32 = w.x + w.w - dth.S(ctx, 170)
+            if (py >= by) and (py < by + bh) then
+                if (px >= sf_x) and (px < sf_x + sf_w) then
+                    // Clear 'x' badge on right edge if query non-empty
+                    if (ctx.prefs_qlen > 0) and (px >= sf_x + sf_w - dth.S(ctx, 20)) then
+                        ctx.prefs_qlen = 0
+                        da.damage_win(ctx, w)
+                        return PREFS_ACT_HANDLED
+                    end
+                    ctx.search_app = dt.APP_PREFS
+                    da.damage_win(ctx, w)
+                    return PREFS_ACT_HANDLED
+                end
+                // < | > Back / Forward (50x22pt at x=78pt)
+                local nav_x: i32 = w.x + dth.S(ctx, 78)
+                local nav_w: i32 = dth.S(ctx, 50)
+                if (px >= nav_x) and (px < nav_x + (nav_w >> 1)) then
+                    ctx.search_app = 0
+                    prefs_go_back(ctx, w)
+                    return PREFS_ACT_HANDLED
+                elseif (px >= nav_x + (nav_w >> 1)) and (px < nav_x + nav_w) then
+                    ctx.search_app = 0
+                    prefs_go_forward(ctx, w)
+                    return PREFS_ACT_HANDLED
+                end
+                // Show All 4x3 dot grid button (28x22pt at x=136pt)
+                local sa_x: i32 = w.x + dth.S(ctx, 136)
+                local sa_w: i32 = dth.S(ctx, 28)
+                if (px >= sa_x) and (px < sa_x + sa_w) then
+                    ctx.search_app = 0
+                    if ctx.prefs_pane ~= 0 then
+                        prefs_open_pane(ctx, w, 0)
+                    end
+                    return PREFS_ACT_HANDLED
+                end
+            end
+            // Blank toolbar space -> return 0 so desktop_core starts window drag!
+            return PREFS_ACT_NONE
+        end
+
+        // Clicking body unfocuses search field
+        if ctx.search_app == dt.APP_PREFS then
+            ctx.search_app = 0
+            da.damage_win(ctx, w)
+        end
+
+        // 2. Pane 0: Main Grid
+        if ctx.prefs_pane == 0 then
+            // Top-right quick badges: About (x=518) & Icons (x=592)
+            local q_w: i32 = dth.S(ctx, 64)
+            if (py >= w.y + dth.S(ctx, 48)) and (py < w.y + dth.S(ctx, 118)) then
+                if (px >= w.x + dth.S(ctx, 518)) and (px < w.x + dth.S(ctx, 518) + q_w) then
+                    return PREFS_ACT_OPEN_ABOUT
+                end
+                if (px >= w.x + dth.S(ctx, 592)) and (px < w.x + dth.S(ctx, 592) + q_w) then
+                    return PREFS_ACT_OPEN_ICONS
+                end
+            end
+            // 8 Pane Tiles (81x84pt cells across 8 columns)
+            local cw_g: i32 = dth.S(ctx, 81)
+            local ch_g: i32 = dth.S(ctx, 84)
+            local p: u32 = 1
+            while p <= 8 do
+                local gx: i32 = _grid_cell_x(ctx, w, p)
+                local gy: i32 = _grid_cell_y(ctx, w, p)
+                if (px >= gx) and (px < gx + cw_g) and (py >= gy) and (py < gy + ch_g) then
+                    ctx.prefs_qlen = 0
+                    prefs_open_pane(ctx, w, p)
+                    return PREFS_ACT_HANDLED
+                end
+                p = p + 1
+            end
+            return PREFS_ACT_HANDLED
+        end
+
+        // 3. Pane 1: General
+        if ctx.prefs_pane == 1 then
+            local xc: i32 = w.x + dth.S(ctx, 208)
+            local tw: i32 = dth.S(ctx, 66)
+            local th: i32 = dth.S(ctx, 44)
+            local ty: i32 = w.y + dth.S(ctx, 58)
+            local lx: i32 = xc
+            local dx: i32 = xc + tw + dth.S(ctx, 18)
+            // Appearance Light / Dark
+            if (py >= ty - 4) and (py < ty + th + dth.S(ctx, 22)) then
+                if (px >= lx - 4) and (px < lx + tw + 4) then
+                    if ctx.theme ~= wmsg.THEME_LIGHT then
+                        return PREFS_ACT_TOGGLE_THEME
+                    end
+                    return PREFS_ACT_HANDLED
+                end
+                if (px >= dx - 4) and (px < dx + tw + 4) then
+                    if ctx.theme ~= wmsg.THEME_DARK then
+                        return PREFS_ACT_TOGGLE_THEME
+                    end
+                    return PREFS_ACT_HANDLED
+                end
+            end
+            // 8 Accent Swatches
+            local sw_x0: i32 = xc + dth.S(ctx, 8)
+            local sw_cy: i32 = w.y + dth.S(ctx, 144)
+            local sw_step: i32 = dth.S(ctx, 22)
+            if (py >= sw_cy - dth.S(ctx, 10)) and (py <= sw_cy + dth.S(ctx, 10)) then
+                local ai: u32 = 0
+                while ai < 8 do
+                    local dcx: i32 = sw_x0 + ((ai as i32) * sw_step)
+                    if (px >= dcx - dth.S(ctx, 10)) and (px <= dcx + dth.S(ctx, 10)) then
+                        ctx.accent_id = ai
+                        da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                        ctx:log_reset()
+                        ctx:log_cstr("[screen] accent: ")
+                        ctx:log_u32(ai)
+                        ctx:log_byte(10)
+                        return PREFS_ACT_HANDLED
+                    end
+                    ai = ai + 1
+                end
+            end
+            // Sidebar style popup button (168x22pt at y=200)
+            if (py >= w.y + dth.S(ctx, 198)) and (py < w.y + dth.S(ctx, 224)) and (px >= xc) and (px < xc + dth.S(ctx, 168)) then
+                ctx.popup_open = 1
+                ctx.popup_x = xc
+                ctx.popup_y = w.y + dth.S(ctx, 224)
+                ctx.popup_w = dth.S(ctx, 168)
+                ctx.popup_hover = ctx.sidebar_style as i32
+                da.add_damage(ctx, ctx.popup_x - 24, ctx.popup_y - 24, ctx.popup_w + 48, dth.S(ctx, 104) + 48)
+                return PREFS_ACT_HANDLED
+            end
+            // Vibrant sidebars checkbox
+            if (py >= w.y + dth.S(ctx, 232)) and (py < w.y + dth.S(ctx, 256)) and (px >= xc) and (px < xc + dth.S(ctx, 190)) then
+                ctx.vibrant_sidebar = 1 - ctx.vibrant_sidebar
+                da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                return PREFS_ACT_HANDLED
+            end
+            // Glass frost slider (200pt wide at y=268)
+            local sl_w: i32 = dth.S(ctx, 200)
+            if (py >= w.y + dth.S(ctx, 260)) and (py < w.y + dth.S(ctx, 290)) and (px >= xc - dth.S(ctx, 8)) and (px <= xc + sl_w + dth.S(ctx, 8)) then
+                local pct: i32 = smath.sdiv32((px - xc) * 100, sl_w)
+                if pct < 0 then
+                    pct = 0
+                elseif pct > 100 then
+                    pct = 100
+                end
+                ctx.glass_frost = pct as u32
+                ctx.drag_mode = dt.DRAG_SLIDER
+                ctx.drag_win = win_idx
+                ctx.pressed_ctrl = dt.CTRL_PREFS_SLIDER
+                ctx.slider_x = xc
+                ctx.slider_w = sl_w
+                da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                return PREFS_ACT_HANDLED
+            end
+            // Icon pack segmented control (196x22pt at y=322)
+            local seg_w: i32 = dth.S(ctx, 196)
+            if (py >= w.y + dth.S(ctx, 320)) and (py < w.y + dth.S(ctx, 346)) then
+                if (px >= xc) and (px < xc + (seg_w >> 1)) then
+                    if ctx.icon_theme ~= wmsg.ICON_THEME_WHITESUR then
+                        return PREFS_ACT_TOGGLE_ICONS
+                    end
+                    return PREFS_ACT_HANDLED
+                elseif (px >= xc + (seg_w >> 1)) and (px < xc + seg_w) then
+                    if ctx.icon_theme ~= wmsg.ICON_THEME_MCMOJAVE then
+                        return PREFS_ACT_TOGGLE_ICONS
+                    end
+                    return PREFS_ACT_HANDLED
+                end
+            end
+            return PREFS_ACT_HANDLED
+        end
+
+        // 4. Pane 2: Desktop & Icons
+        if ctx.prefs_pane == 2 then
+            // Sub-tab bar [ Icons & Ledger | Wallpaper ]
+            local tab_w: i32 = dth.S(ctx, 240)
+            local tab_x: i32 = w.x + ((w.w - tab_w) >> 1)
+            local tab_y: i32 = w.y + dth.S(ctx, 55)
+            if (py >= tab_y) and (py < tab_y + dth.S(ctx, 22)) then
+                if (px >= tab_x) and (px < tab_x + (tab_w >> 1)) then
+                    ctx.prefs_subtab = 0
+                    da.damage_win(ctx, w)
+                    return PREFS_ACT_HANDLED
+                elseif (px >= tab_x + (tab_w >> 1)) and (px < tab_x + tab_w) then
+                    ctx.prefs_subtab = 1
+                    da.damage_win(ctx, w)
+                    return PREFS_ACT_HANDLED
+                end
+            end
+
+            if ctx.prefs_subtab == 0 then
+                // Icon pack segmented control at x=112, y=84, w=184
+                local ix0: i32 = w.x + dth.S(ctx, 112)
+                local iw0: i32 = dth.S(ctx, 184)
+                if (py >= w.y + dth.S(ctx, 82)) and (py < w.y + dth.S(ctx, 108)) then
+                    if (px >= ix0) and (px < ix0 + (iw0 >> 1)) then
+                        if ctx.icon_theme ~= wmsg.ICON_THEME_WHITESUR then
+                            return PREFS_ACT_TOGGLE_ICONS
+                        end
+                        return PREFS_ACT_HANDLED
+                    elseif (px >= ix0 + (iw0 >> 1)) and (px < ix0 + iw0) then
+                        if ctx.icon_theme ~= wmsg.ICON_THEME_MCMOJAVE then
+                            return PREFS_ACT_TOGGLE_ICONS
+                        end
+                        return PREFS_ACT_HANDLED
+                    end
+                end
+
+                // 8 role cards < | > steppers
+                local gx0: i32 = w.x + dth.S(ctx, 32)
+                local gy0: i32 = w.y + dth.S(ctx, 118)
+                local gap_x: i32 = dth.S(ctx, 12)
+                local gap_y: i32 = dth.S(ctx, 8)
+                local col_w: i32 = dth.S(ctx, 296)
+                local row_h: i32 = dth.S(ctx, 56)
+                local seg_sw: i32 = dth.S(ctx, 48)
+                local seg_sh: i32 = dth.S(ctx, 22)
+                local s: u32 = 0
+                while s < 8 do
+                    local r: i32 = (s >> 1) as i32
+                    local c: i32 = (s & 1) as i32
+                    local rx: i32 = gx0 + (c * (col_w + gap_x))
+                    local ry: i32 = gy0 + (r * (row_h + gap_y))
+                    local bx_s: i32 = rx + col_w - dth.S(ctx, 10) - seg_sw
+                    local by_s: i32 = ry + ((row_h - seg_sh) >> 1)
+                    if (py >= by_s) and (py < by_s + seg_sh) then
+                        local delta: i32 = 0
+                        if (px >= bx_s) and (px < bx_s + (seg_sw >> 1)) then
+                            delta = -1
+                        elseif (px >= bx_s + (seg_sw >> 1)) and (px < bx_s + seg_sw) then
+                            delta = 1
+                        end
+                        if delta ~= 0 then
+                            local rid: u32 = prefs_role_id(s)
+                            local cur_id: u32 = da.resolve_role_icon(ctx, rid)
+                            local max_id: u32 = ctx.gvp_num_ids
+                            if max_id < 2 then
+                                max_id = 2
+                            end
+                            local nxt: u32 = cur_id
+                            if delta > 0 then
+                                nxt = cur_id + 1
+                                if nxt >= max_id then
+                                    nxt = 1
+                                end
+                            else
+                                if cur_id <= 1 then
+                                    nxt = max_id - 1
+                                else
+                                    nxt = cur_id - 1
+                                end
+                            end
+                            ctx.role_map[rid] = nxt
+                            da.ledger_serialize_toml(ctx)
+                            ctx.ledger_dirty = 0
+                            ctx.ledger_status = 1
+                            ctx.ledger_save_req = 1
+                            da.damage_icons_no_flash(ctx)
+                            ctx:log_reset()
+                            ctx:log_cstr("[screen] ledger updated: ")
+                            ctx:log_cstr(prefs_role_label(s))
+                            ctx:log_byte(61)
+                            ctx:log_cstr(da.gvp_icon_name(ctx, nxt))
+                            ctx:log_byte(10)
+                            return PREFS_ACT_HANDLED
+                        end
+                    end
+                    s = s + 1
+                end
+
+                // Reset & Edit icons.toml... buttons (y = 388pt)
+                local btn_y: i32 = w.y + dth.S(ctx, 388)
+                local btn_h: i32 = dth.S(ctx, 22)
+                if (py >= btn_y) and (py < btn_y + btn_h) then
+                    if (px >= w.x + dth.S(ctx, 412)) and (px < w.x + dth.S(ctx, 484)) then
+                        da.ledger_reset_defaults(ctx)
+                        da.ledger_serialize_toml(ctx)
+                        ctx.ledger_dirty = 0
+                        ctx.ledger_status = 1
+                        ctx.ledger_save_req = 1
+                        da.damage_icons_no_flash(ctx)
+                        ctx:log_reset()
+                        ctx:log_cstr("[screen] ledger reset to defaults\n")
+                        return PREFS_ACT_HANDLED
+                    end
+                    if (px >= w.x + dth.S(ctx, 492)) and (px < w.x + dth.S(ctx, 636)) then
+                        return PREFS_ACT_OPEN_EDITOR
+                    end
+                end
+            else
+                // Tab 1: Wallpaper Day / Night thumbnails
+                local tw_w: i32 = dth.S(ctx, 140)
+                local th_w: i32 = dth.S(ctx, 88)
+                local ty_w: i32 = w.y + dth.S(ctx, 252)
+                local tx_l: i32 = w.x + dth.S(ctx, 44)
+                local tx_d: i32 = w.x + dth.S(ctx, 210)
+                if (py >= ty_w - 4) and (py < ty_w + th_w + dth.S(ctx, 24)) then
+                    if (px >= tx_l - 4) and (px < tx_l + tw_w + 4) then
+                        if ctx.theme ~= wmsg.THEME_LIGHT then
+                            return PREFS_ACT_TOGGLE_THEME
+                        end
+                        return PREFS_ACT_HANDLED
+                    end
+                    if (px >= tx_d - 4) and (px < tx_d + tw_w + 4) then
+                        if ctx.theme ~= wmsg.THEME_DARK then
+                            return PREFS_ACT_TOGGLE_THEME
+                        end
+                        return PREFS_ACT_HANDLED
+                    end
+                end
+            end
+            return PREFS_ACT_HANDLED
+        end
+
+        // 5. Pane 3: Dock
+        if ctx.prefs_pane == 3 then
+            local xc: i32 = w.x + dth.S(ctx, 208)
+            local sl_w: i32 = dth.S(ctx, 220)
+            // Dock size slider (32..64pt)
+            if (py >= w.y + dth.S(ctx, 58)) and (py < w.y + dth.S(ctx, 92)) and (px >= xc - dth.S(ctx, 8)) and (px <= xc + sl_w + dth.S(ctx, 8)) then
+                local dsz: i32 = 32 + smath.sdiv32((px - xc) * 32, sl_w)
+                if dsz < 32 then
+                    dsz = 32
+                elseif dsz > 64 then
+                    dsz = 64
+                end
+                ctx.dock_size_pt = dsz
+                ctx.drag_mode = dt.DRAG_SLIDER
+                ctx.drag_win = win_idx
+                ctx.pressed_ctrl = dt.CTRL_PREFS_DOCK_SLIDER
+                ctx.slider_x = xc
+                ctx.slider_w = sl_w
+                return PREFS_ACT_DOCK_CHANGED
+            end
+            // Show indicators checkbox
+            if (py >= w.y + dth.S(ctx, 126)) and (py < w.y + dth.S(ctx, 152)) and (px >= xc) and (px < xc + dth.S(ctx, 280)) then
+                ctx.dock_show_ind = 1 - ctx.dock_show_ind
+                da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                return PREFS_ACT_HANDLED
+            end
+            // Show desktop icons checkbox
+            if (py >= w.y + dth.S(ctx, 158)) and (py < w.y + dth.S(ctx, 184)) and (px >= xc) and (px < xc + dth.S(ctx, 220)) then
+                ctx.show_desk_icons = 1 - ctx.show_desk_icons
+                da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                return PREFS_ACT_HANDLED
+            end
+            return PREFS_ACT_HANDLED
+        end
+
+        // 6. Pane 4: Displays
+        if ctx.prefs_pane == 4 then
+            local tab_w: i32 = dth.S(ctx, 200)
+            local tab_x: i32 = w.x + ((w.w - tab_w) >> 1)
+            local tab_y: i32 = w.y + dth.S(ctx, 55)
+            if (py >= tab_y) and (py < tab_y + dth.S(ctx, 22)) then
+                if (px >= tab_x) and (px < tab_x + (tab_w >> 1)) then
+                    ctx.prefs_subtab = 0
+                    da.damage_win(ctx, w)
+                    return PREFS_ACT_HANDLED
+                elseif (px >= tab_x + (tab_w >> 1)) and (px < tab_x + tab_w) then
+                    ctx.prefs_subtab = 1
+                    da.damage_win(ctx, w)
+                    return PREFS_ACT_HANDLED
+                end
+            end
+
+            if ctx.prefs_subtab == 0 then
+                // Radios: Default for display / Scaled
+                if (px >= w.x + dth.S(ctx, 300)) and (px < w.x + dth.S(ctx, 500)) then
+                    if (py >= w.y + dth.S(ctx, 94)) and (py < w.y + dth.S(ctx, 118)) then
+                        ctx.last_ev_a = 0
+                        return PREFS_ACT_SET_SCALE
+                    elseif (py >= w.y + dth.S(ctx, 120)) and (py < w.y + dth.S(ctx, 144)) then
+                        local cur_s: u32 = ctx.scale_q16
+                        if cur_s == 0 then
+                            cur_s = smath.SCALE_1X
+                        end
+                        ctx.last_ev_a = cur_s
+                        return PREFS_ACT_SET_SCALE
+                    end
+                end
+                // 5 Scale preset cards
+                local cx0: i32 = w.x + dth.S(ctx, 216)
+                local cy0: i32 = w.y + dth.S(ctx, 164)
+                local cw_p: i32 = dth.S(ctx, 74)
+                local ch_p: i32 = dth.S(ctx, 46)
+                local step_p: i32 = dth.S(ctx, 80)
+                if (py >= cy0) and (py < cy0 + ch_p) then
+                    local pi: u32 = 0
+                    while pi < 5 do
+                        local px_c: i32 = cx0 + ((pi as i32) * step_p)
+                        if (px >= px_c) and (px < px_c + cw_p) then
+                            ctx.last_ev_a = _scale_preset_q16(pi)
+                            return PREFS_ACT_SET_SCALE
+                        end
+                        pi = pi + 1
+                    end
+                end
+                // Fine - / + buttons (+-12.5% = +-8192 in Q16.16)
+                local fy: i32 = w.y + dth.S(ctx, 226)
+                if (py >= fy) and (py < fy + dth.S(ctx, 22)) then
+                    local cur_q: u32 = ctx.user_scale_q16
+                    if cur_q == 0 then
+                        cur_q = ctx.scale_q16
+                    end
+                    if cur_q == 0 then
+                        cur_q = smath.SCALE_1X
+                    end
+                    if (px >= cx0) and (px < cx0 + dth.S(ctx, 28)) then
+                        local nxt_dn: u32 = 32768
+                        if cur_q > 40960 then
+                            nxt_dn = cur_q - 8192
+                        end
+                        ctx.last_ev_a = nxt_dn
+                        return PREFS_ACT_SET_SCALE
+                    elseif (px >= cx0 + dth.S(ctx, 34)) and (px < cx0 + dth.S(ctx, 62)) then
+                        local nxt_up: u32 = cur_q + 8192
+                        if nxt_up > 262144 then
+                            nxt_up = 262144
+                        end
+                        ctx.last_ev_a = nxt_up
+                        return PREFS_ACT_SET_SCALE
+                    end
+                end
+            end
+            return PREFS_ACT_HANDLED
+        end
+
+        // 7. Pane 8: Startup Disk (Edit icons.toml... button)
+        if ctx.prefs_pane == 8 then
+            if (py >= w.y + dth.S(ctx, 272)) and (py < w.y + dth.S(ctx, 294)) and (px >= w.x + dth.S(ctx, 480)) and (px < w.x + dth.S(ctx, 628)) then
+                return PREFS_ACT_OPEN_EDITOR
+            end
+        end
+
+        return PREFS_ACT_HANDLED
+    end
+
+    // ---- Live Slider Drag Handler (Glass Frost & Dock Size) ----
+    // Returns 1 if Dock size changed (caller must recompute_metrics + rebuild_glass_strips), 0 otherwise.
+    export function prefs_on_drag_slider(ctx: *DeskCtx, px: i32): u32
+        if ctx.pressed_ctrl == dt.CTRL_PREFS_DOCK_SLIDER then
+            local dsz: i32 = 32 + smath.sdiv32((px - ctx.slider_x) * 32, ctx.slider_w)
+            if dsz < 32 then
+                dsz = 32
+            elseif dsz > 64 then
+                dsz = 64
+            end
+            if dsz ~= ctx.dock_size_pt then
+                ctx.dock_size_pt = dsz
+                return 1
+            end
+            return 0
+        end
+        local pct: i32 = smath.sdiv32((px - ctx.slider_x) * 100, ctx.slider_w)
+        if pct < 0 then
+            pct = 0
+        elseif pct > 100 then
+            pct = 100
+        end
+        if (pct as u32) ~= ctx.glass_frost then
+            ctx.glass_frost = pct as u32
+            da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+        end
+        return 0
+    end
+
+    // ---- Live Search Keyboard Handler ----
+    export function prefs_on_key(ctx: *DeskCtx, w: *DeskWin, hid: u32): u32
+        if hid == 41 then
+            // Escape: clear search query first, then unfocus
+            if ctx.prefs_qlen > 0 then
+                ctx.prefs_qlen = 0
+            else
+                ctx.search_app = 0
+            end
+            da.damage_win(ctx, w)
+            return 1
+        elseif hid == 40 then
+            // Enter: jump to first matching pane!
+            if ctx.prefs_qlen > 0 then
+                local mp: u32 = _first_matching_pane(ctx)
+                if mp > 0 then
+                    ctx.prefs_qlen = 0
+                    ctx.search_app = 0
+                    prefs_open_pane(ctx, w, mp)
+                    return 1
+                end
+            end
+            return 1
+        elseif hid == 42 then
+            // Backspace
+            if ctx.prefs_qlen > 0 then
+                ctx.prefs_qlen = ctx.prefs_qlen - 1
+            end
+            da.damage_win(ctx, w)
+            return 1
+        elseif (hid >= 4) and (hid <= 29) then
+            // a..z
+            if ctx.prefs_qlen < 63 then
+                ctx.prefs_q[ctx.prefs_qlen] = (97 + (hid - 4)) as u8
+                ctx.prefs_qlen = ctx.prefs_qlen + 1
+            end
+            if ctx.prefs_pane ~= 0 then
+                prefs_open_pane(ctx, w, 0)
+            else
+                da.damage_win(ctx, w)
+            end
+            return 1
+        elseif (hid >= 30) and (hid <= 39) then
+            // 1..9, 0
+            local ch_d: u8 = 48
+            if hid <= 38 then
+                ch_d = (49 + (hid - 30)) as u8
+            end
+            if ctx.prefs_qlen < 63 then
+                ctx.prefs_q[ctx.prefs_qlen] = ch_d
+                ctx.prefs_qlen = ctx.prefs_qlen + 1
+            end
+            if ctx.prefs_pane ~= 0 then
+                prefs_open_pane(ctx, w, 0)
+            else
+                da.damage_win(ctx, w)
+            end
+            return 1
+        elseif hid == 44 then
+            // Space
+            if ctx.prefs_qlen < 63 then
+                ctx.prefs_q[ctx.prefs_qlen] = 32
+                ctx.prefs_qlen = ctx.prefs_qlen + 1
+            end
+            da.damage_win(ctx, w)
+            return 1
+        elseif hid == 55 then
+            // '.'
+            if ctx.prefs_qlen < 63 then
+                ctx.prefs_q[ctx.prefs_qlen] = 46
+                ctx.prefs_qlen = ctx.prefs_qlen + 1
+            end
+            da.damage_win(ctx, w)
+            return 1
+        end
+        return 0
+    end
+
+end

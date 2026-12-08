@@ -480,32 +480,38 @@ def test_ledger_prefs_editor_persistence(td: str) -> str:
         qmp = QmpClient(qmp_sock)
         _, click = make_clicker(qmp, b["w"], b["h"])
 
-        # Open System Preferences via Dock icon 6
+        # Open System Preferences via Dock icon 6 (opens at Main Grid, 668pt wide centered)
         pos = len(out)
         click(b["dock_cx"](6), b["dock_cy"])
         ok, out = read_since(fd, pos, "[screen] opened System Preferences", out, timeout=5.0)
         if not ok:
             raise RuntimeError("Dock icon 6 did not open System Preferences")
 
-        # Click `>` stepper on `terminal` role -> live ledger update!
-        px0 = S(140) + 1
-        py0 = b["mb"] + S(32) + b["title_h"]
-        cw = S(540) - 2
-        pad_x = S(12)
-        gap = S(8)
-        col_w = (cw - pad_x * 2 - gap) >> 1
-        row_h = S(50)
-        seg_sw = S(48)
-        gy0 = py0 + S(34) + S(10) + S(84) + S(26)
+        wx = max(S(12), (b["w"] - S(668)) >> 1)
+        wy = b["mb"] + S(32)
+
+        # Click `Desktop & Icons` tile (Band 1, Col 1) -> switches to Desktop & Icons pane!
         pos = len(out)
-        click(px0 + pad_x + col_w - S(8) - seg_sw // 4, gy0 + row_h // 2)
+        click(wx + S(12 + 83 + 41), wy + S(135 + 42))
+        ok, out = read_since(fd, pos, "[screen] prefs pane: Desktop & Icons", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("System Preferences Desktop & Icons tile did not open Desktop & Icons pane")
+
+        # Click `>` stepper on `terminal` role (Row 0, Col 0 inside Icons & Ledger tab) -> live ledger update!
+        gx0 = wx + S(32)
+        gy0 = wy + S(118)
+        col_w = S(296)
+        row_h = S(56)
+        seg_sw = S(48)
+        pos = len(out)
+        click(gx0 + col_w - S(10) - seg_sw // 4, gy0 + row_h // 2)
         ok, out = read_since(fd, pos, "[screen] ledger updated: terminal=", out, timeout=5.0)
         if not ok:
             raise RuntimeError("System Preferences stepper did not update ledger live")
 
-        # Click `Edit icons.toml` -> opens built-in Catalina TextEdit TOML Editor!
+        # Click `Edit icons.toml...` -> opens built-in Catalina TextEdit TOML Editor!
         pos = len(out)
-        click(px0 + cw - S(212) + S(57), py0 + S(34) + S(10) + S(46) + S(12))
+        click(wx + S(492 + 72), wy + S(388 + 11))
         ok, out = read_since(fd, pos, "[screen] opened icons.toml", out, timeout=5.0)
         if not ok:
             raise RuntimeError("Edit icons.toml button did not open built-in TOML Editor")
@@ -558,15 +564,16 @@ def test_ledger_prefs_editor_persistence(td: str) -> str:
         b2 = parse_beacon(out2)
         qmp2 = QmpClient(qmp_sock)
         _, click2 = make_clicker(qmp2, b2["w"], b2["h"])
-        # Open System Preferences & click WhiteSur segment -> must log whitesur (proving Boot 2 auto-loaded mcmojave!)
+        # Open System Preferences -> Desktop & Icons -> click WhiteSur segment -> must log whitesur (proving Boot 2 auto-loaded mcmojave!)
         S2 = b2["S"]
         click2(b2["dock_cx"](6), b2["dock_cy"])
         time.sleep(0.15)
-        px2 = S2(140) + 1
-        py2 = b2["mb"] + S2(32) + b2["title_h"]
-        cw2 = S2(540) - 2
+        wx2 = max(S2(12), (b2["w"] - S2(668)) >> 1)
+        wy2 = b2["mb"] + S2(32)
+        click2(wx2 + S2(12 + 83 + 41), wy2 + S2(135 + 42))
+        time.sleep(0.15)
         pos = len(out2)
-        click2(px2 + cw2 - S2(212) + S2(45), py2 + S2(34) + S2(10) + S2(24))
+        click2(wx2 + S2(112 + 46), wy2 + S2(84 + 11))
         ok, out2 = read_since(fd2, pos, "[screen] icon theme: whitesur", out2, timeout=6.0)
         if not ok:
             raise RuntimeError("Boot 2 did not auto-load persisted theme=\"mcmojave\" from /icons.toml")
