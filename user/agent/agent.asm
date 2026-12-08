@@ -18,6 +18,7 @@ import "user/lib/agent_messages.asm" as pag
 import "user/lib/network_messages.asm" as pnet
 import "user/lib/tls_stream.asm" as tlss
 import "user/lib/tls_roots.asm" as tlsr
+import "user/agent/json_util.asm" as jutil
 import "user/agent/sse.asm" as sse
 import "user/agent/agent_core.asm" as core
 
@@ -41,12 +42,13 @@ NET_ST_SEND    = 3
 NET_ST_READ    = 4
 NET_ST_TLS_HS  = 5
 
-HTTP_IDLE_TIMEOUT_MS = 120000
+NET_RX_BUF_CAP       = 4096
 BUILD_UNIX_EPOCH     = 1796600000
 
 region rodata, alloc, align=16
     emit tlss.rodata
     emit tlsr.rodata
+    emit sse.rodata
     emit core.rodata
 end
 
@@ -74,14 +76,14 @@ region bss, write, nobits, align=16
     tls_seed32:          reserve u8[32]
     tls_root_ptrs:       reserve u64[16]
     tls_root_lens:       reserve u64[16]
-    tls_wire_rx_buf:     reserve u8[4096]
+    tls_wire_rx_buf:     reserve u8[NET_RX_BUF_CAP]
 
     ev_buf:              reserve u8[ipc.PortEvent.SIZE]
     chan_desc:           reserve u8[ipc.ChanMsgDesc.SIZE]
     chan_h_rx:           reserve u64[8]
-    rx_frame:            reserve u8[4096]
-    net_rx_buf:          reserve u8[2048]
-    net_req_buf:         reserve u8[256]
+    rx_frame:            reserve u8[pag.AgentFrameHdr.SIZE + pag.AGENT_MAX_PAYLOAD]
+    net_rx_buf:          reserve u8[NET_RX_BUF_CAP]
+    net_req_buf:         reserve u8[pnet.NetReqHdr.SIZE + core.SCR_HOST_CAP]
     net_resp_buf:        reserve u8[64]
     sse_consumed:        reserve u64
     sse_out_len:         reserve u64
@@ -89,18 +91,18 @@ region bss, write, nobits, align=16
     agent_st:            reserve u8[core.AgentState.SIZE]
     sse_st:              reserve u8[sse.SseParser.SIZE]
     tls_st:              reserve u8[tlss.TlsStream.SIZE]
-    ctx_entries:         reserve u8[512]
-    ctx_arena:           reserve u8[65536]
-    tx_slots:            reserve u8[32768]
-    tx_lens:             reserve u64[8]
+    ctx_entries:         reserve u8[core.CTX_MAX_ENTRIES * core.ContextEntry.SIZE]
+    ctx_arena:           reserve u8[core.CTX_ARENA_CAP]
+    tx_slots:            reserve u8[core.TX_SLOTS * core.TX_SLOT_STRIDE]
+    tx_lens:             reserve u64[core.TX_SLOTS]
     http_req_buf:        reserve u8[core.HTTP_REQ_CAP]
-    scratch_buf:         reserve u8[4096]
+    scratch_buf:         reserve u8[core.SCRATCH_CAP]
 
     sse_hdr_buf:         reserve u8[sse.SSE_HDR_CAP]
     sse_line_buf:        reserve u8[sse.SSE_LINE_CAP]
     sse_data_buf:        reserve u8[sse.SSE_DATA_CAP]
-    sse_out_buf:         reserve u8[4096]
-    sse_tool_buf:        reserve u8[2176]
+    sse_out_buf:         reserve u8[sse.SSE_OUT_CAP]
+    sse_tool_buf:        reserve u8[sse.SSE_ID_CAP + sse.SSE_NAME_CAP + sse.SSE_ARGS_CAP]
 end
 
 region text, exec, align=16
@@ -322,7 +324,7 @@ region text, exec, align=16
                     r0 = 0
                     goto .done
                 end
-                if hlen >u 128 then
+                if hlen >u core.SCR_HOST_CAP then
                     r0 = 0
                     goto .done
                 end
@@ -354,7 +356,7 @@ region text, exec, align=16
                 addr @a1, scratch_buf
                 a1 += core.SCR_HOST_OFF
                 a2 := hlen
-                invoke core.ac_memcpy
+                invoke jutil.memcpy
 
                 // Send on H_AGENT_NETD
                 addr @t0, chan_desc
@@ -570,7 +572,7 @@ region text, exec, align=16
                 cnt = 0
                 while cnt <u 9 do
                     a0 := ns
-                    invoke core.ac_udiv10
+                    invoke core.udiv10
                     ns := r0
                     cnt += 1
                 end
@@ -705,7 +707,7 @@ region text, exec, align=16
                     a0 = sc.SYS_STREAM_READ
                     a1 := sh
                     addr @a2, tls_wire_rx_buf
-                    movi @a3, 4096
+                    movi @a3, NET_RX_BUF_CAP
                     invoke usys.u_syscall5
                     t1 = err.ERR_AGAIN
                     if r1 == t1 then
@@ -724,7 +726,7 @@ region text, exec, align=16
                     addr @t0, tls_wire_len
                     mem64[t0] = wlen
 
-                    movi @a0, HTTP_IDLE_TIMEOUT_MS
+                    movi @a0, core.HTTP_IDLE_TIMEOUT_MS
                     invoke arm_timer_ms
                 end
 
@@ -783,7 +785,7 @@ region text, exec, align=16
                         addr @t0, net_state
                         mem32[t0] = t1:32
                     end
-                    movi @a0, HTTP_IDLE_TIMEOUT_MS
+                    movi @a0, core.HTTP_IDLE_TIMEOUT_MS
                     invoke arm_timer_ms
                     goto .done
                 end
@@ -909,7 +911,7 @@ region text, exec, align=16
 
     // try_tcp_send() — NET_ST_SEND: writes http_req_buf[http_tx_off..http_tx_len) (or TLS ciphertext) without blocking
     // On ERR_AGAIN: stops immediately and waits for next KEY_TCP SIG_WRITABLE.
-    // Once all bytes are flushed: transitions to NET_ST_READ and resets 30s idle timer!
+    // Once all bytes are flushed: transitions to NET_ST_READ and resets 120s idle timer!
     align 4
     try_tcp_send:
         do
@@ -945,7 +947,7 @@ region text, exec, align=16
                         t1 = NET_ST_READ
                         addr @t0, net_state
                         mem32[t0] = t1:32
-                        movi @a0, HTTP_IDLE_TIMEOUT_MS
+                        movi @a0, core.HTTP_IDLE_TIMEOUT_MS
                         invoke arm_timer_ms
                     end
                     goto .done
@@ -964,7 +966,7 @@ region text, exec, align=16
                     t1 = NET_ST_READ
                     addr @t0, net_state
                     mem32[t0] = t1:32
-                    movi @a0, HTTP_IDLE_TIMEOUT_MS
+                    movi @a0, core.HTTP_IDLE_TIMEOUT_MS
                     invoke arm_timer_ms
                     goto .done
                 end
@@ -1001,7 +1003,7 @@ region text, exec, align=16
             ret
         end
 
-    // drain_tcp_read() — NET_ST_READ: reads chunks from tcp_stream (plain HTTP or TLS 1.3), feeds sse_step, resets 30s timer
+    // drain_tcp_read() — NET_ST_READ: reads chunks from tcp_stream (plain HTTP or TLS 1.3), feeds sse_step, resets 120s timer
     // Pauses immediately whenever shell_tx_blocked != 0 (or TX ring is near full) for end-to-end backpressure!
     align 4
     drain_tcp_read:
@@ -1037,7 +1039,7 @@ region text, exec, align=16
                 end
                 addr @t0, agent_st
                 t1 = mem32[t0 + core.AgentState.tx_count]
-                if t1 >=u 7 then
+                if t1 >=u (core.TX_SLOTS - 1) then
                     goto .done
                 end
 
@@ -1054,7 +1056,7 @@ region text, exec, align=16
                     // Drain already-decrypted plaintext first (preserves backpressure across 16 KiB TLS records!)
                     addr @a0, tls_st
                     addr @a1, net_rx_buf
-                    movi @a2, 2048
+                    movi @a2, NET_RX_BUF_CAP
                     invoke tlss.tls_stream_read_plain
                     if r0 >u 0 then
                         nread := r0
@@ -1082,7 +1084,7 @@ region text, exec, align=16
                         a0 = sc.SYS_STREAM_READ
                         a1 := sh
                         addr @a2, tls_wire_rx_buf
-                        movi @a3, 4096
+                        movi @a3, NET_RX_BUF_CAP
                         invoke usys.u_syscall5
                         t1 = err.ERR_AGAIN
                         if r1 == t1 then
@@ -1101,8 +1103,8 @@ region text, exec, align=16
                         addr @t0, tls_wire_len
                         mem64[t0] = t1
 
-                        // Reset 30 s idle timer on every received wire chunk!
-                        movi @a0, HTTP_IDLE_TIMEOUT_MS
+                        // Reset 120 s idle timer on every received wire chunk!
+                        movi @a0, core.HTTP_IDLE_TIMEOUT_MS
                         invoke arm_timer_ms
                     end
 
@@ -1135,7 +1137,7 @@ region text, exec, align=16
                 a0 = sc.SYS_STREAM_READ
                 a1 := sh
                 addr @a2, net_rx_buf
-                movi @a3, 2048
+                movi @a3, NET_RX_BUF_CAP
                 invoke usys.u_syscall5
                 t1 = err.ERR_AGAIN
                 if r1 == t1 then
@@ -1155,8 +1157,8 @@ region text, exec, align=16
                 addr @t0, tcp_rx_len
                 mem64[t0] = nread
 
-                // Reset 30 s idle timer on every received TCP chunk!
-                movi @a0, HTTP_IDLE_TIMEOUT_MS
+                // Reset 120 s idle timer on every received TCP chunk!
+                movi @a0, core.HTTP_IDLE_TIMEOUT_MS
                 invoke arm_timer_ms
 
             .sse_lp:
@@ -1184,7 +1186,7 @@ region text, exec, align=16
                 end
                 addr @t0, agent_st
                 t1 = mem32[t0 + core.AgentState.tx_count]
-                if t1 >=u 7 then
+                if t1 >=u (core.TX_SLOTS - 1) then
                     addr @t0, tcp_rx_pos
                     mem64[t0] = pos
                     addr @t0, tcp_rx_len
@@ -1208,7 +1210,7 @@ region text, exec, align=16
                 addr @t0, tcp_rx_pos
                 mem64[t0] = pos
 
-                if ev ~= sse.SSE_EV_NEED_MORE then
+                if ev ~= sse.SseEvent__NeedMore then
                     addr @a0, agent_st
                     a1 := ev
                     addr @a2, sse_out_buf
@@ -1393,7 +1395,7 @@ region text, exec, align=16
                         invoke core.agent_on_net_connect_err
                         invoke flush_actions
                     else
-                        movi @a0, HTTP_IDLE_TIMEOUT_MS
+                        movi @a0, core.HTTP_IDLE_TIMEOUT_MS
                         invoke arm_timer_ms
                     end
                     goto .lp
@@ -1557,7 +1559,7 @@ region text, exec, align=16
                         t1 = NET_ST_TLS_HS
                         addr @t0, net_state
                         mem32[t0] = t1:32
-                        movi @a0, HTTP_IDLE_TIMEOUT_MS
+                        movi @a0, core.HTTP_IDLE_TIMEOUT_MS
                         invoke arm_timer_ms
 
                         // Immediately flush ClientHello & pump any available handshake bytes
@@ -1575,7 +1577,7 @@ region text, exec, align=16
                     addr @t0, net_state
                     mem32[t0] = t1:32
 
-                    movi @a0, HTTP_IDLE_TIMEOUT_MS
+                    movi @a0, core.HTTP_IDLE_TIMEOUT_MS
                     invoke arm_timer_ms
 
                     // Immediately write non-blocking as much as tcp_stream accepts
@@ -1614,7 +1616,7 @@ region text, exec, align=16
                 addr @t0, chan_desc
                 addr @t1, rx_frame
                 mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
-                movi @t1, 4096
+                movi @t1, pag.AgentFrameHdr.SIZE + pag.AGENT_MAX_PAYLOAD
                 mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
                 addr @t1, chan_h_rx
                 mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
@@ -1712,7 +1714,7 @@ _start:
                     a1 := map_va
                     a1 += 8
                     a2 = 64
-                    invoke core.ac_memcpy
+                    invoke jutil.memcpy
                     t1 = 1
                     addr @t0, has_entropy_v
                     mem64[t0] = t1
@@ -1912,6 +1914,7 @@ _start:
     end
 
 emit usys.text
+emit jutil.text
 emit sse.text
 emit core.text
 emit tlss.text

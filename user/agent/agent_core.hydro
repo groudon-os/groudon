@@ -1,98 +1,95 @@
 // user/agent/agent_core.hydro — Groudon Isolated AI Agent Core State Machine (v2)
-// Pure freestanding portable Hydro v0 (zero syscalls, zero heap, dual-arch sysv_x64 & aapcs64).
+// Pure freestanding portable Hydro (zero syscalls, zero heap, dual-arch sysv_x64 & aapcs64).
 // Implements:
 //   - Bounded 32-turn / 64 KiB Conversation Context Ring with automatic 75% compaction + disclosure marker
 //   - Framed AgentFrameHdr (user/lib/agent_messages.asm v2) encoder/decoder with strict monotonic seq
 //   - Backpressure-safe peek-before-pop TX ring with reserved last slot for terminal frames (TURN_DONE/ERROR)
-//   - Deterministic Mock Provider (pane.snapshot, fs.read, fs.apply tool-call loops + 3-chunk streaming)
-//   - Validated SET_CONFIG (mode/url/model/key) + secret-free CONFIG_ACK
-//   - Real HTTP/1.1 + OpenAI Chat Completions JSON request builder (Host: host:port, Accept, optional Bearer)
+//   - Deterministic Mock Provider (read_pane, read_file, write_file tool-call loops + 3-chunk streaming)
+//   - Validated SET_CONFIG (mode/url/model/key/sni/unix_now) + secret-free CONFIG_ACK
+//   - Real HTTP/1.1 + OpenAI Chat Completions JSON request builder (Host, Accept, optional Bearer)
 //   - Non-2xx HTTP error & premature-EOF error handling (never falsely emitting TURN_DONE)
 //   - Mid-turn cancellation discarding late timer/network events cleanly
 
-const AGENT_PROTO_MAGIC: u32    = 0x41474E54
-const AGENT_MAX_PAYLOAD: u64    = 4080
-const AGENT_FRAME_HDR_SIZE: u64 = 16
+import "user/lib/agent_messages.asm" as pag
+import "user/agent/json_util.hydro" as jutil
+import "user/agent/sse.hydro" as sse
 
-const AGENT_MSG_PROMPT: u16      = 1
-const AGENT_MSG_TEXT_DELTA: u16  = 2
-const AGENT_MSG_TOOL_CALL: u16   = 3
-const AGENT_MSG_TOOL_RESULT: u16 = 4
-const AGENT_MSG_TURN_DONE: u16   = 5
-const AGENT_MSG_CANCEL: u16      = 6
-const AGENT_MSG_ERROR: u16       = 7
-const AGENT_MSG_SET_CONFIG: u16  = 8
-const AGENT_MSG_CONFIG_ACK: u16  = 9
+type AgentFrameHdr = pag.AgentFrameHdr
 
-const ROLE_USER: u8        = 1
-const ROLE_ASSISTANT: u8   = 2
-const ROLE_TOOL_CALL: u8   = 3
-const ROLE_TOOL_RESULT: u8 = 4
-const ROLE_SYSTEM: u8      = 5
+export enum Role: u8
+    User       = 1
+    Assistant  = 2
+    ToolCall   = 3
+    ToolResult = 4
+    System     = 5
+end
 
-const CTX_MAX_ENTRIES: u32     = 32
-const CTX_ARENA_CAP: u32       = 65536
-const CTX_COMPACT_BYTES: u32   = 49152
-const CTX_COMPACT_ENTRIES: u32 = 24
-const CTX_ENTRY_SIZE: u64      = 16
+export enum Provider: u32
+    Mock = 0
+    Http = 1
+end
 
-const PROVIDER_MOCK: u32 = 0
-const PROVIDER_HTTP: u32 = 1
+export enum MockMode: u32
+    None = 0
+    Chat = 1
+    Pane = 2
+    Read = 3
+    Edit = 4
+end
 
-const MOCK_NONE: u32 = 0
-const MOCK_CHAT: u32 = 1
-const MOCK_PANE: u32 = 2
-const MOCK_READ: u32 = 3
-const MOCK_EDIT: u32 = 4
+export const CTX_MAX_ENTRIES: u32      = 32
+export const CTX_ARENA_CAP: u32        = 65536
+export const CTX_COMPACT_BYTES: u32    = 49152
+export const CTX_COMPACT_ENTRIES: u32  = 24
+export const CTX_MSG_MAX_CAP: u32      = 8192
 
-const TX_SLOTS: u32         = 8
-const TX_SLOT_STRIDE: u64   = 4096
-const HTTP_REQ_CAP: u64     = 65536
-const HTTP_HDR_RESERVE: u64 = 2048
+export const TX_SLOTS: u32             = 8
+export const TX_SLOT_STRIDE: u64       = sizeof(AgentFrameHdr) + pag.AGENT_MAX_PAYLOAD
+export const HTTP_REQ_CAP: u64         = 65536
+export const HTTP_HDR_RESERVE: u64     = 2048
+export const HTTP_IDLE_TIMEOUT_MS: u64 = 120000
 
-const SSE_EV_NEED_MORE: i32  = 0
-const SSE_EV_TEXT_DELTA: i32 = 1
-const SSE_EV_TOOL_CALL: i32  = 2
-const SSE_EV_DONE: i32       = 3
-const SSE_EV_ERR: i32        = -1
+const CTX_COMPACT_STAGE_CAP: u64       = HTTP_REQ_CAP - HTTP_HDR_RESERVE
 
-// Scratch buffer layout (4096 B total):
-//   [0..64)      model_buf     (64 B)
-//   [64..192)    host_buf      (128 B)
-//   [192..320)   path_buf      (128 B)
-//   [320..576)   key_buf       (256 B)
-//   [576..832)   sni_buf       (256 B: optional TLS SNI & Host override)
-//   [832..1024)  tool_preview  (192 B)
-//   [1024..2816) asst_accum    (1792 B)
-//   [2816..4096) cfg_tmp       (1280 B: disjoint staging for SET_CONFIG & CONFIG_ACK)
-const SCR_MODEL_OFF: u64   = 0
-const SCR_MODEL_CAP: u64   = 64
-const SCR_HOST_OFF: u64    = 64
-const SCR_HOST_CAP: u64    = 128
-const SCR_PATH_OFF: u64    = 192
-const SCR_PATH_CAP: u64    = 128
-const SCR_KEY_OFF: u64     = 320
-const SCR_KEY_CAP: u64     = 256
-const SCR_SNI_OFF: u64     = 576
-const SCR_SNI_CAP: u64     = 256
-const SCR_PREVIEW_OFF: u64 = 832
-const SCR_PREVIEW_CAP: u64 = 192
-const SCR_ASST_OFF: u64    = 1024
-const SCR_ASST_CAP: u64    = 1792
-const SCR_CFGTMP_OFF: u64  = 2816
+// Scratch buffer layout (SCRATCH_CAP = 11200 B total):
+//   model_buf    (128 B)
+//   host_buf     (256 B: RFC 1035 max hostname 253 B)
+//   path_buf     (256 B)
+//   key_buf      (256 B)
+//   sni_buf      (256 B: optional TLS SNI & Host override)
+//   tool_preview (192 B)
+//   asst_accum   (8192 B: matches CTX_MSG_MAX_CAP)
+//   cfg_tmp      (1664 B: disjoint staging for SET_CONFIG & CONFIG_ACK)
+export const SCR_MODEL_OFF: u64   = 0
+export const SCR_MODEL_CAP: u64   = 128
+export const SCR_HOST_OFF: u64    = SCR_MODEL_OFF + SCR_MODEL_CAP
+export const SCR_HOST_CAP: u64    = 256
+export const SCR_PATH_OFF: u64    = SCR_HOST_OFF + SCR_HOST_CAP
+export const SCR_PATH_CAP: u64    = 256
+export const SCR_KEY_OFF: u64     = SCR_PATH_OFF + SCR_PATH_CAP
+export const SCR_KEY_CAP: u64     = 256
+export const SCR_SNI_OFF: u64     = SCR_KEY_OFF + SCR_KEY_CAP
+export const SCR_SNI_CAP: u64     = 256
+export const SCR_PREVIEW_OFF: u64 = SCR_SNI_OFF + SCR_SNI_CAP
+export const SCR_PREVIEW_CAP: u64 = 192
+export const SCR_ASST_OFF: u64    = SCR_PREVIEW_OFF + SCR_PREVIEW_CAP
+export const SCR_ASST_CAP: u64    = 8192
+export const SCR_CFGTMP_OFF: u64  = SCR_ASST_OFF + SCR_ASST_CAP
 
-// Sub-offsets inside cfg_tmp (1280 B)
-const CFG_TMP_URL_OFF: u64   = 0      // 320 B (also used for ack/err formatting)
-const CFG_TMP_URL_CAP: u64   = 320
-const CFG_TMP_HOST_OFF: u64  = 320    // 128 B
-const CFG_TMP_PATH_OFF: u64  = 448    // 128 B
-const CFG_TMP_MODEL_OFF: u64 = 576    // 64 B
-const CFG_TMP_KEY_OFF: u64   = 640    // 256 B
-const CFG_TMP_SNI_OFF: u64   = 896    // 256 B
-const CFG_TMP_KBUF_OFF: u64  = 1152   // 128 B
+// Sub-offsets inside cfg_tmp (1664 B)
+const CFG_TMP_URL_OFF: u64   = 0
+const CFG_TMP_URL_CAP: u64   = 512
+const CFG_TMP_HOST_OFF: u64  = CFG_TMP_URL_OFF + CFG_TMP_URL_CAP
+const CFG_TMP_PATH_OFF: u64  = CFG_TMP_HOST_OFF + SCR_HOST_CAP
+const CFG_TMP_MODEL_OFF: u64 = CFG_TMP_PATH_OFF + SCR_PATH_CAP
+const CFG_TMP_KEY_OFF: u64   = CFG_TMP_MODEL_OFF + SCR_MODEL_CAP
+const CFG_TMP_SNI_OFF: u64   = CFG_TMP_KEY_OFF + SCR_KEY_CAP
+const CFG_TMP_SIZE: u64      = CFG_TMP_SNI_OFF + SCR_SNI_CAP
 
-struct ContextEntry
-    role:    u8
+export const SCRATCH_CAP: u64 = SCR_CFGTMP_OFF + CFG_TMP_SIZE
+
+export struct ContextEntry
+    role:    Role
     pad0:    u8
     pad1:    u16
     turn_id: u32
@@ -100,16 +97,8 @@ struct ContextEntry
     len:     u32
 end
 
-struct AgentFrameHdr
-    magic:   u32
-    kind:    u16
-    flags:   u16
-    turn_id: u32
-    seq:     u32
-end
-
-struct AgentState
-    provider:          u32
+export struct AgentState
+    provider:          Provider
     has_netd:          u32
     http_ipv4_be:      u32
     http_port:         u32
@@ -126,7 +115,7 @@ struct AgentState
     canceled:          u32
     http_active:       u32
     http_got_delta:    u32
-    mock_mode:         u32
+    mock_mode:         MockMode
     mock_step:         u32
     tool_preview_len:  u32
     asst_accum_len:    u32
@@ -150,67 +139,21 @@ struct AgentState
     scratch_ptr:       u64
 end
 
+const FRAME_HDR_SIZE: u64 = sizeof(AgentFrameHdr) as u64
+const CTX_ENTRY_SIZE: u64 = sizeof(ContextEntry) as u64
+
+const assert(sizeof(AgentFrameHdr) == 16)
+const assert(sizeof(ContextEntry) == 16)
+const assert(TX_SLOT_STRIDE == 4096)
+const assert(CTX_COMPACT_STAGE_CAP + 64 <= (CTX_ARENA_CAP as u64))
+const assert(CTX_COMPACT_STAGE_CAP <= HTTP_REQ_CAP)
+
 region text
 
-    // ---- Low-level Byte Helpers ----
+    // ---- Portable Arithmetic & Formatting Helpers ----
 
-    function ac_tolower(b: u8): u8
-        if b >= 65 then
-            if b <= 90 then
-                return b + 32
-            end
-        end
-        return b
-    end
-
-    function ac_hex_val(b: u8): u32
-        if b >= 48 then
-            if b <= 57 then
-                return (b - 48) as u32
-            end
-        end
-        local lc: u8 = ac_tolower(b)
-        if lc >= 97 then
-            if lc <= 102 then
-                return ((lc - 97) as u32) + 10
-            end
-        end
-        return 255
-    end
-
-    function ac_memcpy(dst: *u8, src: *u8, n: u64): u64
-        local i: u64 = 0
-        while i < n do
-            dst[i] = src[i]
-            i = i + 1
-        end
-        return n
-    end
-
-    function ac_buf_push_byte(dst: *u8, pos: u64, cap: u64, ch: u8): u64
-        if pos < cap then
-            dst[pos] = ch
-            return pos + 1
-        end
-        return pos
-    end
-
-    function ac_buf_push_slice(dst: *u8, pos: u64, cap: u64, src: *u8, n: u64): u64
-        local i: u64 = 0
-        local p: u64 = pos
-        while i < n do
-            if p >= cap then
-                break
-            end
-            dst[p] = src[i]
-            p = p + 1
-            i = i + 1
-        end
-        return p
-    end
-
-    // Unsigned integer division by 10 (portable, zero-dependency)
-    function ac_udiv10(n: u64): u64
+    // Unsigned integer division by 10 (portable, zero-dependency; also used by agent.asm)
+    export function udiv10(n: u64): u64
         local q: u64 = (n >> 1) + (n >> 2)
         q = q + (q >> 4)
         q = q + (q >> 8)
@@ -219,128 +162,146 @@ region text
         q = q >> 3
         local r: u64 = n - (((q << 2) + q) << 1)
         if r >= 10 then
-            q = q + 1
+            q += 1
         end
         return q
     end
 
-    // Append unsigned decimal u64 to buffer
-    function ac_buf_push_u64(dst: *u8, pos: u64, cap: u64, val: u64): u64
-        if val == 0 then
-            return ac_buf_push_byte(dst, pos, cap, 48)
+    namespace fmt
+        // Append unsigned decimal u64 to buffer
+        function push_u64(dst: *u8, pos: u64, cap: u64, val: u64): u64
+            if val == 0 then
+                return jutil.buf_push_byte(dst, pos, cap, '0')
+            end
+            local tmp: u64 = val
+            local start: u64 = pos
+            local p: u64 = pos
+            while tmp > 0 do
+                local q: u64 = udiv10(tmp)
+                local rem: u64 = tmp - (q * 10)
+                p = jutil.buf_push_byte(dst, p, cap, ('0' + rem) as u8)
+                tmp = q
+            end
+            // Reverse written digits in-place
+            local lo: u64 = start
+            local hi: u64 = p - 1
+            while lo < hi do
+                local a: u8 = dst[lo]
+                local b: u8 = dst[hi]
+                dst[lo] = b
+                dst[hi] = a
+                lo += 1
+                hi -= 1
+            end
+            return p
         end
-        local tmp: u64 = val
-        local start: u64 = pos
-        local p: u64 = pos
-        while tmp > 0 do
-            local q: u64 = ac_udiv10(tmp)
-            local rem: u64 = tmp - (q * 10)
-            p = ac_buf_push_byte(dst, p, cap, (48 + rem) as u8)
-            tmp = q
-        end
-        // Reverse written digits in-place
-        local lo: u64 = start
-        local hi: u64 = p - 1
-        while lo < hi do
-            local a: u8 = dst[lo]
-            local b: u8 = dst[hi]
-            dst[lo] = b
-            dst[hi] = a
-            lo = lo + 1
-            hi = hi - 1
-        end
-        return p
-    end
 
-    // Append RFC 8259 JSON-escaped string contents (without surrounding quotes)
-    function ac_buf_push_json_esc(dst: *u8, pos: u64, cap: u64, src: *u8, n: u64): u64
-        local i: u64 = 0
-        local p: u64 = pos
-        while i < n do
-            local c: u8 = src[i]
-            if c == 34 then
-                p = ac_buf_push_byte(dst, p, cap, 92)
-                p = ac_buf_push_byte(dst, p, cap, 34)
-            elseif c == 92 then
-                p = ac_buf_push_byte(dst, p, cap, 92)
-                p = ac_buf_push_byte(dst, p, cap, 92)
-            elseif c == 10 then
-                p = ac_buf_push_byte(dst, p, cap, 92)
-                p = ac_buf_push_byte(dst, p, cap, 110)
-            elseif c == 13 then
-                p = ac_buf_push_byte(dst, p, cap, 92)
-                p = ac_buf_push_byte(dst, p, cap, 114)
-            elseif c == 9 then
-                p = ac_buf_push_byte(dst, p, cap, 92)
-                p = ac_buf_push_byte(dst, p, cap, 116)
-            elseif c == 8 then
-                p = ac_buf_push_byte(dst, p, cap, 92)
-                p = ac_buf_push_byte(dst, p, cap, 98)
-            elseif c == 12 then
-                p = ac_buf_push_byte(dst, p, cap, 92)
-                p = ac_buf_push_byte(dst, p, cap, 102)
-            elseif c < 32 then
-                // skip other control chars
-            else
-                p = ac_buf_push_byte(dst, p, cap, c)
-            end
-            i = i + 1
-        end
-        return p
-    end
-
-    // Case-insensitive substring search for up to 8-byte ASCII pattern packed little-endian in pat
-    function ac_contains_packed(buf: *u8, len: u64, pat: u64, plen: u64): u32
-        if len < plen then
-            return 0
-        end
-        local i: u64 = 0
-        while i + plen <= len do
-            local ok: u32 = 1
-            local k: u64 = 0
-            local cur: u64 = pat
-            while k < plen do
-                local want: u8 = (cur & 255) as u8
-                if ac_tolower(buf[i + k]) ~= want then
-                    ok = 0
-                    break
-                end
-                k = k + 1
-                cur = cur >> 8
-            end
-            if ok == 1 then
-                return 1
-            end
-            i = i + 1
-        end
-        return 0
-    end
-
-    // Check for forbidden CR (0x0d), LF (0x0a), control chars (< 0x20), DEL (0x7f), and optional space (0x20)
-    function ac_has_bad_chars(buf: *u8, len: u64, forbid_space: u32): u32
-        local i: u64 = 0
-        while i < len do
-            local c: u8 = buf[i]
-            if c < 32 then
-                return 1
-            end
-            if c == 127 then
-                return 1
-            end
-            if forbid_space ~= 0 then
-                if c == 32 then
-                    return 1
+        // Append RFC 8259 JSON-escaped string contents (without surrounding quotes)
+        function push_json_esc(dst: *u8, pos: u64, cap: u64, src: *const u8, n: u64): u64
+            local p: u64 = pos
+            for i in 0 ..< n do
+                local c: u8 = src[i]
+                if c == '"' then
+                    p = jutil.buf_push_cstr(dst, p, cap, "\\\"")
+                elseif c == '\\' then
+                    p = jutil.buf_push_cstr(dst, p, cap, "\\\\")
+                elseif c == 10 then
+                    p = jutil.buf_push_cstr(dst, p, cap, "\\n")
+                elseif c == 13 then
+                    p = jutil.buf_push_cstr(dst, p, cap, "\\r")
+                elseif c == 9 then
+                    p = jutil.buf_push_cstr(dst, p, cap, "\\t")
+                elseif c == 8 then
+                    p = jutil.buf_push_cstr(dst, p, cap, "\\b")
+                elseif c == 12 then
+                    p = jutil.buf_push_cstr(dst, p, cap, "\\f")
+                elseif c < 32 then
+                    // skip other control chars
+                else
+                    p = jutil.buf_push_byte(dst, p, cap, c)
                 end
             end
-            i = i + 1
+            return p
         end
-        return 0
+
+        // Append one OpenAI-compliant function tool schema (description + parameter schema)
+        function push_tool_schema(dst: *u8, pos: u64, cap: u64, name: *const u8, desc: *const u8, params: *const u8): u64
+            local p: u64 = pos
+            p = jutil.buf_push_cstr(dst, p, cap, "{\"type\":\"function\",\"function\":{\"name\":\"")
+            p = jutil.buf_push_cstr(dst, p, cap, name)
+            p = jutil.buf_push_cstr(dst, p, cap, "\",\"description\":\"")
+            p = jutil.buf_push_cstr(dst, p, cap, desc)
+            p = jutil.buf_push_cstr(dst, p, cap, "\",\"parameters\":")
+            p = jutil.buf_push_cstr(dst, p, cap, params)
+            p = jutil.buf_push_cstr(dst, p, cap, "}}")
+            return p
+        end
+    end
+
+    namespace cfg
+        // Check for forbidden CR (0x0d), LF (0x0a), control chars (< 0x20), DEL (0x7f), and optional space (0x20)
+        function has_bad_chars(buf: *const u8, len: u64, forbid_space: bool): bool
+            for i in 0 ..< len do
+                local c: u8 = buf[i]
+                if c < 32 or c == 127 then
+                    return true
+                end
+                if forbid_space and c == ' ' then
+                    return true
+                end
+            end
+            return false
+        end
+
+        // Strict dotted-quad IPv4 parser: "A.B.C.D" -> network byte order LE u32, or 0 if not a pure IPv4 literal
+        function parse_ipv4_be(buf: *const u8, len: u64): u32
+            if len < 7 or len > 15 then
+                return 0
+            end
+            local oct: u32 = 0
+            local val: u32 = 0
+            local res: u32 = 0
+            local has_dig: bool = false
+            for i in 0 ..< len do
+                local c: u8 = buf[i]
+                if c >= '0' and c <= '9' then
+                    val = (val * 10) + ((c - '0') as u32)
+                    if val > 255 then return 0 end
+                    has_dig = true
+                elseif c == '.' then
+                    if not has_dig then return 0 end
+                    match oct
+                    when 0 then
+                        res = res | val
+                    when 1 then
+                        res = res | (val << 8)
+                    when 2 then
+                        res = res | (val << 16)
+                    else
+                        return 0
+                    end
+                    oct += 1
+                    val = 0
+                    has_dig = false
+                else
+                    return 0
+                end
+            end
+            if oct ~= 3 or (not has_dig) then
+                return 0
+            end
+            return res | (val << 24)
+        end
+
+        function write_default_path(dst: *u8): u32
+            return jutil.buf_push_cstr(dst, 0, SCR_PATH_CAP, "/v1/chat/completions") as u32
+        end
     end
 
     // ---- Initialization ----
 
-    function agent_init(st: *AgentState, has_netd: u32, entries_p: *u8, arena_p: *u8, tx_p: *u8, tx_lens_p: *u8): u64
-        st.provider = PROVIDER_MOCK
+    export function agent_init(st: *AgentState, has_netd: u32, entries_p: *u8, arena_p: *u8, tx_p: *u8, tx_lens_p: *u8): u64
+        st.provider = .Mock
         st.has_netd = has_netd
         st.http_ipv4_be = 0x0202000a // 10.0.2.2 in network byte order (LE u32)
         st.http_port = 8080
@@ -357,7 +318,7 @@ region text
         st.canceled = 0
         st.http_active = 0
         st.http_got_delta = 0
-        st.mock_mode = MOCK_NONE
+        st.mock_mode = .None
         st.mock_step = 0
         st.tool_preview_len = 0
         st.asst_accum_len = 0
@@ -380,50 +341,29 @@ region text
         return 0
     end
 
-    function ac_write_default_path(dst: *u8): u32
-        // "/v1/chat/completions" (20 B)
-        dst[0] = 47  dst[1] = 118 dst[2] = 49  dst[3] = 47  dst[4] = 99
-        dst[5] = 104 dst[6] = 97  dst[7] = 116 dst[8] = 47  dst[9] = 99
-        dst[10] = 111 dst[11] = 109 dst[12] = 112 dst[13] = 108 dst[14] = 101
-        dst[15] = 116 dst[16] = 105 dst[17] = 111 dst[18] = 110 dst[19] = 115
-        return 20
-    end
-
-    function agent_init_bufs(st: *AgentState, http_req_p: *u8, scratch_p: *u8): u64
+    export function agent_init_bufs(st: *AgentState, http_req_p: *u8, scratch_p: *u8): u64
         st.http_req_ptr = http_req_p as u64
         st.scratch_ptr = scratch_p as u64
-        // Default model: "gpt-4o-mini" (11 bytes)
+
         local mb: *u8 = (st.scratch_ptr + SCR_MODEL_OFF) as *u8
-        mb[0] = 103  mb[1] = 112  mb[2] = 116  mb[3] = 45   mb[4] = 52
-        mb[5] = 111  mb[6] = 45   mb[7] = 109  mb[8] = 105  mb[9] = 110
-        mb[10] = 105
-        st.model_len = 11
+        st.model_len = jutil.buf_push_cstr(mb, 0, SCR_MODEL_CAP, "gpt-4o-mini") as u32
 
-        // Default host: "10.0.2.2" (8 bytes)
         local hb: *u8 = (st.scratch_ptr + SCR_HOST_OFF) as *u8
-        hb[0] = 49   hb[1] = 48   hb[2] = 46   hb[3] = 48
-        hb[4] = 46   hb[5] = 50   hb[6] = 46   hb[7] = 50
-        st.host_len = 8
+        st.host_len = jutil.buf_push_cstr(hb, 0, SCR_HOST_CAP, "10.0.2.2") as u32
 
-        // Default path: "/v1/chat/completions" (20 bytes)
         local pb: *u8 = (st.scratch_ptr + SCR_PATH_OFF) as *u8
-        st.path_len = ac_write_default_path(pb)
+        st.path_len = cfg.write_default_path(pb)
         st.key_len = 0
         return 0
     end
 
     // ---- Outbox Frame Queue (Peek-Before-Pop + Reserved Terminal Slot) ----
 
-    function agent_emit_frame(st: *AgentState, kind: u16, turn_id: u32, pay_ptr: *u8, pay_len: u64): u32
-        local is_term: u32 = 0
-        if kind == AGENT_MSG_TURN_DONE then
-            is_term = 1
-        elseif kind == AGENT_MSG_ERROR then
-            is_term = 1
-        end
+    export function agent_emit_frame(st: *AgentState, kind: u16, turn_id: u32, pay_ptr: *const u8, pay_len: u64): u32
+        local is_term: bool = (kind == (pag.AGENT_MSG_TURN_DONE as u16)) or (kind == (pag.AGENT_MSG_ERROR as u16))
 
         // Reserve the last slot of TX ring exclusively for terminal frames (TURN_DONE / ERROR)!
-        if is_term == 0 then
+        if not is_term then
             if st.tx_count >= (TX_SLOTS - 1) then
                 return 0
             end
@@ -434,13 +374,13 @@ region text
         end
 
         local clamped: u64 = pay_len
-        if clamped > AGENT_MAX_PAYLOAD then
-            clamped = AGENT_MAX_PAYLOAD
+        if clamped > pag.AGENT_MAX_PAYLOAD then
+            clamped = pag.AGENT_MAX_PAYLOAD
         end
         local slot: u32 = st.tx_tail
         local dst_addr: u64 = st.tx_slots_ptr + ((slot as u64) * TX_SLOT_STRIDE)
         local hdr: *AgentFrameHdr = dst_addr as *AgentFrameHdr
-        hdr.magic = AGENT_PROTO_MAGIC
+        hdr.magic = pag.AGENT_PROTO_MAGIC as u32
         hdr.kind = kind
         hdr.flags = 0
         hdr.turn_id = turn_id
@@ -448,41 +388,40 @@ region text
             hdr.seq = 0
         else
             hdr.seq = st.turn_seq
-            st.turn_seq = st.turn_seq + 1
+            st.turn_seq += 1
         end
 
         if clamped > 0 then
-            local dst_pay: *u8 = (dst_addr + AGENT_FRAME_HDR_SIZE) as *u8
-            ac_memcpy(dst_pay, pay_ptr, clamped)
+            local dst_pay: *u8 = (dst_addr + FRAME_HDR_SIZE) as *u8
+            jutil.memcpy(dst_pay, pay_ptr, clamped)
         end
 
         local lens: *u64 = st.tx_lens_ptr as *u64
-        lens[slot] = AGENT_FRAME_HDR_SIZE + clamped
+        lens[slot] = FRAME_HDR_SIZE + clamped
 
         local next_tail: u32 = slot + 1
         if next_tail >= TX_SLOTS then
             next_tail = 0
         end
         st.tx_tail = next_tail
-        st.tx_count = st.tx_count + 1
+        st.tx_count += 1
         return 1
     end
 
     // Peek head outbound frame WITHOUT removing it (backpressure-safe!)
     // Returns (ptr, len); (0, 0) if empty.
-    function agent_peek_tx_frame(st: *AgentState): (u64, u64)
+    export function agent_peek_tx_frame(st: *AgentState): (u64, u64)
         if st.tx_count == 0 then
             return 0, 0
         end
         local slot: u32 = st.tx_head
         local ptr: u64 = st.tx_slots_ptr + ((slot as u64) * TX_SLOT_STRIDE)
         local lens: *u64 = st.tx_lens_ptr as *u64
-        local flen: u64 = lens[slot]
-        return ptr, flen
+        return ptr, lens[slot]
     end
 
     // Commit pop of head outbound frame ONLY after SYS_CHAN_SEND returns OK!
-    function agent_commit_tx_pop(st: *AgentState): u64
+    export function agent_commit_tx_pop(st: *AgentState): u64
         if st.tx_count == 0 then
             return 0
         end
@@ -491,12 +430,12 @@ region text
             next_head = 0
         end
         st.tx_head = next_head
-        st.tx_count = st.tx_count - 1
+        st.tx_count -= 1
         return st.tx_count as u64
     end
 
     // Pop next outbound frame (convenience for host unit tests).
-    function agent_pop_tx_frame(st: *AgentState): (u64, u64)
+    export function agent_pop_tx_frame(st: *AgentState): (u64, u64)
         if st.tx_count == 0 then
             return 0, 0
         end
@@ -510,29 +449,14 @@ region text
             next_head = 0
         end
         st.tx_head = next_head
-        st.tx_count = st.tx_count - 1
+        st.tx_count -= 1
         return ptr, flen
     end
 
     // ---- Conversation Context Ring Manager (32 turns, 64 KiB, 75% auto-compaction) ----
 
-    // Write compaction disclosure marker into dst[0..43)
-    function ctx_write_disclosure(dst: *u8): u32
-        // "[context compacted: older turns summarized]" (43 bytes)
-        dst[0] = 91   dst[1] = 99   dst[2] = 111  dst[3] = 110  dst[4] = 116
-        dst[5] = 101  dst[6] = 120  dst[7] = 116  dst[8] = 32   dst[9] = 99
-        dst[10] = 111 dst[11] = 109 dst[12] = 112 dst[13] = 97  dst[14] = 99
-        dst[15] = 116 dst[16] = 101 dst[17] = 100 dst[18] = 58  dst[19] = 32
-        dst[20] = 111 dst[21] = 108 dst[22] = 100 dst[23] = 101 dst[24] = 114
-        dst[25] = 32  dst[26] = 116 dst[27] = 117 dst[28] = 114 dst[29] = 110
-        dst[30] = 115 dst[31] = 32  dst[32] = 115 dst[33] = 117 dst[34] = 109
-        dst[35] = 109 dst[36] = 97  dst[37] = 114 dst[38] = 105 dst[39] = 122
-        dst[40] = 101 dst[41] = 100 dst[42] = 93
-        return 43
-    end
-
-    // Compact context ring: keep newest up to 8 entries fitting within 15 KiB,
-    // prepend disclosure marker at slot 0, update arena_used & compact_count.
+    // Compact context ring: keep newest up to 8 entries fitting within CTX_COMPACT_STAGE_CAP
+    // (HTTP_REQ_CAP - HTTP_HDR_RESERVE), prepend disclosure marker at slot 0, update arena_used & compact_count.
     function ctx_compact(st: *AgentState): u32
         local cnt: u32 = st.ctx_count
         local keep_max: u32 = 8
@@ -541,18 +465,18 @@ region text
             keep_start = cnt - keep_max
         end
 
-        // Ensure retained entries fit in HTTP_REQ_CAP (16 KiB) staging buffer
-        local total_keep_bytes: u32 = 0
+        // Ensure retained entries fit in http_req_ptr staging buffer (HTTP_REQ_CAP - HTTP_HDR_RESERVE)
+        local total_keep_bytes: u64 = 0
         local idx: u32 = cnt
         local final_start: u32 = cnt
         while idx > keep_start do
-            idx = idx - 1
+            idx -= 1
             local e_addr: u64 = st.ctx_entries_ptr + ((idx as u64) * CTX_ENTRY_SIZE)
             local ent: *ContextEntry = e_addr as *ContextEntry
-            if total_keep_bytes + ent.len > 15360 then
+            if total_keep_bytes + (ent.len as u64) > CTX_COMPACT_STAGE_CAP then
                 break
             end
-            total_keep_bytes = total_keep_bytes + ent.len
+            total_keep_bytes += ent.len as u64
             final_start = idx
         end
 
@@ -563,17 +487,17 @@ region text
         while k < cnt do
             local e2_addr: u64 = st.ctx_entries_ptr + ((k as u64) * CTX_ENTRY_SIZE)
             local ent2: *ContextEntry = e2_addr as *ContextEntry
-            local src_p: *u8 = (st.ctx_arena_ptr + (ent2.off as u64)) as *u8
+            local src_p: *const u8 = (st.ctx_arena_ptr + (ent2.off as u64)) as *const u8
             local dst_p: *u8 = (st.http_req_ptr + (stage_pos as u64)) as *u8
-            ac_memcpy(dst_p, src_p, ent2.len as u64)
-            stage_pos = stage_pos + ent2.len
-            k = k + 1
+            jutil.memcpy(dst_p, src_p, ent2.len as u64)
+            stage_pos += ent2.len
+            k += 1
         end
 
         // Write disclosure marker at arena[0..43) and slot 0
-        local dlen: u32 = ctx_write_disclosure(arena)
+        local dlen: u32 = jutil.buf_push_cstr(arena, 0, CTX_ARENA_CAP as u64, "[context compacted: older turns summarized]") as u32
         local slot0: *ContextEntry = st.ctx_entries_ptr as *ContextEntry
-        slot0.role = ROLE_SYSTEM
+        slot0.role = .System
         slot0.pad0 = 0
         slot0.pad1 = 0
         slot0.turn_id = 0
@@ -588,7 +512,7 @@ region text
         while r < cnt do
             local src_e_addr: u64 = st.ctx_entries_ptr + ((r as u64) * CTX_ENTRY_SIZE)
             local src_e: *ContextEntry = src_e_addr as *ContextEntry
-            local s_role: u8 = src_e.role
+            local s_role: Role = src_e.role
             local s_tid: u32 = src_e.turn_id
             local s_len: u32 = src_e.len
 
@@ -602,26 +526,26 @@ region text
             dst_e.len = s_len
 
             local a_dst: *u8 = (st.ctx_arena_ptr + (new_used as u64)) as *u8
-            local s_src: *u8 = (st.http_req_ptr + (st_off as u64)) as *u8
-            ac_memcpy(a_dst, s_src, s_len as u64)
+            local s_src: *const u8 = (st.http_req_ptr + (st_off as u64)) as *const u8
+            jutil.memcpy(a_dst, s_src, s_len as u64)
 
-            new_used = new_used + s_len
-            st_off = st_off + s_len
-            new_cnt = new_cnt + 1
-            r = r + 1
+            new_used += s_len
+            st_off += s_len
+            new_cnt += 1
+            r += 1
         end
 
         st.ctx_count = new_cnt
         st.ctx_arena_used = new_used
-        st.ctx_compact_count = st.ctx_compact_count + 1
+        st.ctx_compact_count += 1
         return new_cnt
     end
 
     // Append message to bounded context ring; auto-compacts if >= 75% full!
-    function ctx_append(st: *AgentState, role: u8, turn_id: u32, ptr: *u8, len: u32): u32
+    export function ctx_append(st: *AgentState, role: Role, turn_id: u32, ptr: *const u8, len: u32): u32
         local clamped: u32 = len
-        if clamped > 8192 then
-            clamped = 8192
+        if clamped > CTX_MSG_MAX_CAP then
+            clamped = CTX_MSG_MAX_CAP
         end
 
         // Trigger automatic compaction when > 75% byte capacity OR >= 75% entry capacity
@@ -651,589 +575,274 @@ region text
 
         if clamped > 0 then
             local dst_p: *u8 = (st.ctx_arena_ptr + (st.ctx_arena_used as u64)) as *u8
-            ac_memcpy(dst_p, ptr, clamped as u64)
+            jutil.memcpy(dst_p, ptr, clamped as u64)
         end
 
-        st.ctx_arena_used = st.ctx_arena_used + clamped
+        st.ctx_arena_used += clamped
         st.ctx_count = idx + 1
         return st.ctx_count
     end
 
-    // ---- JSON Key / String Parser & IPv4 / URL Parser (AGENT_MSG_SET_CONFIG) ----
+    // ---- Validated SET_CONFIG Handler ----
 
-    // Strict dotted-quad IPv4 parser: "A.B.C.D" -> network byte order LE u32, or 0 if not a pure IPv4 literal
-    function ac_parse_ipv4_be(buf: *u8, len: u64): u32
-        if len < 7 then
-            return 0
-        end
-        if len > 15 then
-            return 0
-        end
-        local oct: u32 = 0
-        local val: u32 = 0
-        local res: u32 = 0
-        local i: u64 = 0
-        local has_dig: u32 = 0
-        while i < len do
-            local c: u8 = buf[i]
-            if c >= 48 then
-                if c <= 57 then
-                    val = (val * 10) + ((c - 48) as u32)
-                    if val > 255 then return 0 end
-                    has_dig = 1
-                else
-                    return 0
-                end
-            elseif c == 46 then
-                if has_dig == 0 then return 0 end
-                if oct == 0 then
-                    res = res | val
-                elseif oct == 1 then
-                    res = res | (val << 8)
-                elseif oct == 2 then
-                    res = res | (val << 16)
-                else
-                    return 0
-                end
-                oct = oct + 1
-                val = 0
-                has_dig = 0
-            else
-                return 0
-            end
-            i = i + 1
-        end
-        if oct ~= 3 then return 0 end
-        if has_dig == 0 then return 0 end
-        res = res | (val << 24)
-        return res
-    end
-
-    // Exact string-aware JSON key finder: finds `"<key>"` followed by `:` inside src[0..src_len).
-    // Returns byte offset of first non-whitespace byte of value, or -1 if absent.
-    function ac_find_json_key(src: *u8, src_len: u64, key: *u8, key_len: u64): i64
-        local i: u64 = 0
-        while i < src_len do
-            local ch: u8 = src[i]
-            if ch == 34 then
-                local s_start: u64 = i + 1
-                local j: u64 = s_start
-                while j < src_len do
-                    local c: u8 = src[j]
-                    if c == 92 then
-                        j = j + 2
-                    elseif c == 34 then
-                        break
-                    else
-                        j = j + 1
-                    end
-                end
-                if j >= src_len then
-                    return -1
-                end
-                local slen: u64 = j - s_start
-                local after_q: u64 = j + 1
-                local k: u64 = after_q
-                while k < src_len do
-                    local ws: u8 = src[k]
-                    if ws == 32 then
-                        k = k + 1
-                    elseif ws == 9 then
-                        k = k + 1
-                    elseif ws == 10 then
-                        k = k + 1
-                    elseif ws == 13 then
-                        k = k + 1
-                    else
-                        break
-                    end
-                end
-                if k < src_len then
-                    if src[k] == 58 then
-                        if slen == key_len then
-                            local eq: u32 = 1
-                            local m: u64 = 0
-                            while m < key_len do
-                                if src[s_start + m] ~= key[m] then
-                                    eq = 0
-                                    break
-                                end
-                                m = m + 1
-                            end
-                            if eq == 1 then
-                                local v: u64 = k + 1
-                                while v < src_len do
-                                    local ws2: u8 = src[v]
-                                    if ws2 == 32 then
-                                        v = v + 1
-                                    elseif ws2 == 9 then
-                                        v = v + 1
-                                    elseif ws2 == 10 then
-                                        v = v + 1
-                                    elseif ws2 == 13 then
-                                        v = v + 1
-                                    else
-                                        break
-                                    end
-                                end
-                                if v < src_len then
-                                    return v as i64
-                                end
-                                return -1
-                            end
-                        end
-                    end
-                end
-                i = after_q
-            else
-                i = i + 1
-            end
-        end
-        return -1
-    end
-
-    // Decode JSON string at src[pos] (must be '"') into dst[0..dst_cap).
-    // Returns decoded length >= 0, or -1 if malformed or exceeds dst_cap.
-    function ac_decode_json_str(src: *u8, src_len: u64, pos: u64, dst: *u8, dst_cap: u64): i64
-        if pos >= src_len then
-            return -1
-        end
-        if src[pos] ~= 34 then
-            return -1
-        end
-        local i: u64 = pos + 1
-        local out_n: u64 = 0
-        while i < src_len do
-            local ch: u8 = src[i]
-            if ch == 34 then
-                return out_n as i64
-            elseif ch == 92 then
-                i = i + 1
-                if i >= src_len then
-                    return -1
-                end
-                local esc: u8 = src[i]
-                i = i + 1
-                if esc == 117 then
-                    if i + 4 > src_len then
-                        return -1
-                    end
-                    local h0: u32 = ac_hex_val(src[i])
-                    local h1: u32 = ac_hex_val(src[i + 1])
-                    local h2: u32 = ac_hex_val(src[i + 2])
-                    local h3: u32 = ac_hex_val(src[i + 3])
-                    if h0 >= 16 then return -1 end
-                    if h1 >= 16 then return -1 end
-                    if h2 >= 16 then return -1 end
-                    if h3 >= 16 then return -1 end
-                    local cp: u32 = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
-                    i = i + 4
-                    if cp < 128 then
-                        if out_n >= dst_cap then return -1 end
-                        dst[out_n] = cp as u8
-                        out_n = out_n + 1
-                    elseif cp < 2048 then
-                        if out_n + 2 > dst_cap then return -1 end
-                        dst[out_n] = (192 | (cp >> 6)) as u8
-                        dst[out_n + 1] = (128 | (cp & 63)) as u8
-                        out_n = out_n + 2
-                    else
-                        if out_n + 3 > dst_cap then return -1 end
-                        dst[out_n] = (224 | (cp >> 12)) as u8
-                        dst[out_n + 1] = (128 | ((cp >> 6) & 63)) as u8
-                        dst[out_n + 2] = (128 | (cp & 63)) as u8
-                        out_n = out_n + 3
-                    end
-                else
-                    local dec: u8 = esc
-                    if esc == 110 then
-                        dec = 10
-                    elseif esc == 114 then
-                        dec = 13
-                    elseif esc == 116 then
-                        dec = 9
-                    elseif esc == 98 then
-                        dec = 8
-                    elseif esc == 102 then
-                        dec = 12
-                    end
-                    if out_n >= dst_cap then return -1 end
-                    dst[out_n] = dec
-                    out_n = out_n + 1
-                end
-            else
-                if out_n >= dst_cap then return -1 end
-                dst[out_n] = ch
-                out_n = out_n + 1
-                i = i + 1
-            end
-        end
-        return -1
-    end
-
-    function ac_emit_invalid_cfg(st: *AgentState): u32
-        local eb: *u8 = (st.scratch_ptr + SCR_CFGTMP_OFF + CFG_TMP_URL_OFF) as *u8
-        // "invalid config" (14 B) — NEVER leaks secret key or raw input!
-        eb[0] = 105 eb[1] = 110 eb[2] = 118 eb[3] = 97  eb[4] = 108
-        eb[5] = 105 eb[6] = 100 eb[7] = 32  eb[8] = 99  eb[9] = 111
-        eb[10] = 110 eb[11] = 102 eb[12] = 105 eb[13] = 103
-        agent_emit_frame(st, AGENT_MSG_ERROR, 0, eb, 14)
+    function emit_invalid_cfg(st: *AgentState): u32
+        // NEVER leaks secret key or raw input!
+        agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, 0, "invalid config", 14)
         return 0
     end
 
-    function ac_emit_https_dns_err(st: *AgentState): u32
-        local eb: *u8 = (st.scratch_ptr + SCR_CFGTMP_OFF + CFG_TMP_URL_OFF) as *u8
-        // "https requires DNS hostname" (27 B) — fail closed on bare IPv4 HTTPS without SNI!
-        eb[0] = 104  eb[1] = 116  eb[2] = 116  eb[3] = 112  eb[4] = 115  eb[5] = 32
-        eb[6] = 114  eb[7] = 101  eb[8] = 113  eb[9] = 117  eb[10] = 105 eb[11] = 114
-        eb[12] = 101 eb[13] = 115 eb[14] = 32  eb[15] = 68  eb[16] = 78  eb[17] = 83
-        eb[18] = 32  eb[19] = 104 eb[20] = 111 eb[21] = 115 eb[22] = 116 eb[23] = 110
-        eb[24] = 97  eb[25] = 109 eb[26] = 101
-        agent_emit_frame(st, AGENT_MSG_ERROR, 0, eb, 27)
+    function emit_https_dns_err(st: *AgentState): u32
+        // Fail closed on bare IPv4 HTTPS without SNI!
+        agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, 0, "https requires DNS hostname", 27)
         return 0
     end
 
-    function agent_handle_config(st: *AgentState, pay: *u8, plen: u64): u32
-        local tmp_base: u64 = st.scratch_ptr + SCR_CFGTMP_OFF
+    function handle_config(st: *AgentState, pay: *const u8, plen: u64): u32
+        local tmp_base: u64  = st.scratch_ptr + SCR_CFGTMP_OFF
         local tmp_url: *u8   = (tmp_base + CFG_TMP_URL_OFF) as *u8
         local tmp_host: *u8  = (tmp_base + CFG_TMP_HOST_OFF) as *u8
         local tmp_path: *u8  = (tmp_base + CFG_TMP_PATH_OFF) as *u8
         local tmp_model: *u8 = (tmp_base + CFG_TMP_MODEL_OFF) as *u8
         local tmp_key: *u8   = (tmp_base + CFG_TMP_KEY_OFF) as *u8
         local tmp_sni: *u8   = (tmp_base + CFG_TMP_SNI_OFF) as *u8
-        local kbuf: *u8      = (tmp_base + CFG_TMP_KBUF_OFF) as *u8
 
         // Start candidate config from current active config (key/sni/unix_now reset to 0 unless supplied)
-        local cand_prov: u32 = st.provider
-        local cand_tls: u32  = st.use_tls
-        local cand_ipv4: u32 = st.http_ipv4_be
-        local cand_port: u32 = st.http_port
-        local cand_hlen: u32 = st.host_len
-        local cand_plen: u32 = st.path_len
-        local cand_mlen: u32 = st.model_len
-        local cand_klen: u32 = 0
-        local cand_sni_len: u32 = 0
-        local cand_unix_now: i64 = 0
-        local mode_explicit_tls: u32 = 0
+        local cand_prov: Provider = st.provider
+        local cand_tls: u32       = st.use_tls
+        local cand_ipv4: u32      = st.http_ipv4_be
+        local cand_port: u32      = st.http_port
+        local cand_hlen: u32      = st.host_len
+        local cand_plen: u32      = st.path_len
+        local cand_mlen: u32      = st.model_len
+        local cand_klen: u32      = 0
+        local cand_sni_len: u32   = 0
+        local cand_unix_now: i64  = 0
+        local mode_explicit_tls: bool = false
 
         if cand_hlen > 0 then
-            ac_memcpy(tmp_host, (st.scratch_ptr + SCR_HOST_OFF) as *u8, cand_hlen as u64)
+            jutil.memcpy(tmp_host, (st.scratch_ptr + SCR_HOST_OFF) as *const u8, cand_hlen as u64)
         end
         if cand_plen > 0 then
-            ac_memcpy(tmp_path, (st.scratch_ptr + SCR_PATH_OFF) as *u8, cand_plen as u64)
+            jutil.memcpy(tmp_path, (st.scratch_ptr + SCR_PATH_OFF) as *const u8, cand_plen as u64)
         end
         if cand_mlen > 0 then
-            ac_memcpy(tmp_model, (st.scratch_ptr + SCR_MODEL_OFF) as *u8, cand_mlen as u64)
+            jutil.memcpy(tmp_model, (st.scratch_ptr + SCR_MODEL_OFF) as *const u8, cand_mlen as u64)
         end
 
         // 1. Parse "mode" ("http" | "https" | "mock") or legacy "provider"
-        kbuf[0] = 109 kbuf[1] = 111 kbuf[2] = 100 kbuf[3] = 101 // "mode"
-        local mv: i64 = ac_find_json_key(pay, plen, kbuf, 4)
+        local mv: i64 = jutil.find_json_key(pay, plen, "mode", 4)
         if mv < 0 then
-            kbuf[0] = 112 kbuf[1] = 114 kbuf[2] = 111 kbuf[3] = 118
-            kbuf[4] = 105 kbuf[5] = 100 kbuf[6] = 101 kbuf[7] = 114 // "provider"
-            mv = ac_find_json_key(pay, plen, kbuf, 8)
+            mv = jutil.find_json_key(pay, plen, "provider", 8)
         end
         if mv >= 0 then
-            local md_n: i64 = ac_decode_json_str(pay, plen, mv as u64, tmp_url, 16)
-            if md_n == 4 then
-                if tmp_url[0] == 104 then
-                    if tmp_url[1] == 116 then
-                        if tmp_url[2] == 116 then
-                            if tmp_url[3] == 112 then
-                                cand_prov = PROVIDER_HTTP
-                                cand_tls = 0
-                            else
-                                return ac_emit_invalid_cfg(st)
-                            end
-                        else
-                            return ac_emit_invalid_cfg(st)
-                        end
-                    else
-                        return ac_emit_invalid_cfg(st)
-                    end
-                elseif tmp_url[0] == 109 then
-                    if tmp_url[1] == 111 then
-                        if tmp_url[2] == 99 then
-                            if tmp_url[3] == 107 then
-                                cand_prov = PROVIDER_MOCK
-                                cand_tls = 0
-                            else
-                                return ac_emit_invalid_cfg(st)
-                            end
-                        else
-                            return ac_emit_invalid_cfg(st)
-                        end
-                    else
-                        return ac_emit_invalid_cfg(st)
-                    end
-                else
-                    return ac_emit_invalid_cfg(st)
-                end
-            elseif md_n == 5 then
-                if tmp_url[0] == 104 then
-                    if tmp_url[1] == 116 then
-                        if tmp_url[2] == 116 then
-                            if tmp_url[3] == 112 then
-                                if tmp_url[4] == 115 then
-                                    cand_prov = PROVIDER_HTTP
-                                    cand_tls = 1
-                                    mode_explicit_tls = 1
-                                else
-                                    return ac_emit_invalid_cfg(st)
-                                end
-                            else
-                                return ac_emit_invalid_cfg(st)
-                            end
-                        else
-                            return ac_emit_invalid_cfg(st)
-                        end
-                    else
-                        return ac_emit_invalid_cfg(st)
-                    end
-                else
-                    return ac_emit_invalid_cfg(st)
-                end
+            local md_n: i64 = jutil.decode_json_str(pay, plen, mv as u64, tmp_url, 16, true)
+            if md_n == 4 and jutil.eq_bytes(tmp_url, "http", 4) then
+                cand_prov = .Http
+                cand_tls = 0
+            elseif md_n == 4 and jutil.eq_bytes(tmp_url, "mock", 4) then
+                cand_prov = .Mock
+                cand_tls = 0
+            elseif md_n == 5 and jutil.eq_bytes(tmp_url, "https", 5) then
+                cand_prov = .Http
+                cand_tls = 1
+                mode_explicit_tls = true
             else
-                return ac_emit_invalid_cfg(st)
+                return emit_invalid_cfg(st)
             end
         end
 
         // 2. Parse "url" ("http://..." or "https://...") or legacy "host" + "port"
-        kbuf[0] = 117 kbuf[1] = 114 kbuf[2] = 108 // "url"
-        local uv: i64 = ac_find_json_key(pay, plen, kbuf, 3)
+        local uv: i64 = jutil.find_json_key(pay, plen, "url", 3)
         if uv >= 0 then
-            local un: i64 = ac_decode_json_str(pay, plen, uv as u64, tmp_url, CFG_TMP_URL_CAP)
+            local un: i64 = jutil.decode_json_str(pay, plen, uv as u64, tmp_url, CFG_TMP_URL_CAP, true)
             if un <= 7 then
-                return ac_emit_invalid_cfg(st)
+                return emit_invalid_cfg(st)
             end
             local ulen: u64 = un as u64
-            // Validate scheme "http://" (7 B) or "https://" (8 B)
-            if ac_tolower(tmp_url[0]) ~= 104 then return ac_emit_invalid_cfg(st) end // h
-            if ac_tolower(tmp_url[1]) ~= 116 then return ac_emit_invalid_cfg(st) end // t
-            if ac_tolower(tmp_url[2]) ~= 116 then return ac_emit_invalid_cfg(st) end // t
-            if ac_tolower(tmp_url[3]) ~= 112 then return ac_emit_invalid_cfg(st) end // p
 
             local scheme_len: u64 = 7
-            if tmp_url[4] == 58 then
-                // "http://"
-                if tmp_url[5] ~= 47 then return ac_emit_invalid_cfg(st) end
-                if tmp_url[6] ~= 47 then return ac_emit_invalid_cfg(st) end
-                if mode_explicit_tls == 1 then
-                    return ac_emit_invalid_cfg(st)
+            if jutil.eq_ascii_ci(tmp_url, "http://", 7) then
+                if mode_explicit_tls then
+                    return emit_invalid_cfg(st)
                 end
                 scheme_len = 7
                 cand_tls = 0
                 cand_port = 80
-            elseif ac_tolower(tmp_url[4]) == 115 then
-                // "https://"
-                if ulen <= 8 then return ac_emit_invalid_cfg(st) end
-                if tmp_url[5] ~= 58 then return ac_emit_invalid_cfg(st) end
-                if tmp_url[6] ~= 47 then return ac_emit_invalid_cfg(st) end
-                if tmp_url[7] ~= 47 then return ac_emit_invalid_cfg(st) end
+            elseif ulen > 8 and jutil.eq_ascii_ci(tmp_url, "https://", 8) then
                 scheme_len = 8
                 cand_tls = 1
                 cand_port = 443
             else
-                return ac_emit_invalid_cfg(st)
+                return emit_invalid_cfg(st)
             end
 
             // Scan host until ':' or '/' or end
             local hi: u64 = scheme_len
             while hi < ulen do
                 local hc: u8 = tmp_url[hi]
-                if hc == 58 then break end // :
-                if hc == 47 then break end // /
-                hi = hi + 1
+                if hc == ':' or hc == '/' then break end
+                hi += 1
             end
             local hlen: u64 = hi - scheme_len
-            if hlen == 0 then
-                return ac_emit_invalid_cfg(st)
+            if hlen == 0 or hlen > SCR_HOST_CAP then
+                return emit_invalid_cfg(st)
             end
-            if hlen > SCR_HOST_CAP then
-                return ac_emit_invalid_cfg(st)
-            end
-            ac_memcpy(tmp_host, ((tmp_url as u64) + scheme_len) as *u8, hlen)
-            if ac_has_bad_chars(tmp_host, hlen, 1) ~= 0 then
-                return ac_emit_invalid_cfg(st)
+            jutil.memcpy(tmp_host, ((tmp_url as u64) + scheme_len) as *const u8, hlen)
+            if cfg.has_bad_chars(tmp_host, hlen, true) then
+                return emit_invalid_cfg(st)
             end
             cand_hlen = hlen as u32
-            cand_ipv4 = ac_parse_ipv4_be(tmp_host, hlen)
+            cand_ipv4 = cfg.parse_ipv4_be(tmp_host, hlen)
 
             // Parse optional :port (default 80 for http, 443 for https)
             local idx: u64 = hi
-            if idx < ulen then
-                if tmp_url[idx] == 58 then
-                    idx = idx + 1
-                    local pv_num: u32 = 0
-                    local any_p: u32 = 0
-                    while idx < ulen do
-                        local pc: u8 = tmp_url[idx]
-                        if pc == 47 then
-                            break
-                        end
-                        if pc < 48 then return ac_emit_invalid_cfg(st) end
-                        if pc > 57 then return ac_emit_invalid_cfg(st) end
-                        pv_num = (pv_num * 10) + ((pc - 48) as u32)
-                        if pv_num > 65535 then return ac_emit_invalid_cfg(st) end
-                        any_p = 1
-                        idx = idx + 1
+            if idx < ulen and tmp_url[idx] == ':' then
+                idx += 1
+                local pv_num: u32 = 0
+                local any_p: bool = false
+                while idx < ulen do
+                    local pc: u8 = tmp_url[idx]
+                    if pc == '/' then
+                        break
                     end
-                    if any_p == 0 then return ac_emit_invalid_cfg(st) end
-                    if pv_num == 0 then return ac_emit_invalid_cfg(st) end
-                    cand_port = pv_num
+                    if pc < '0' or pc > '9' then return emit_invalid_cfg(st) end
+                    pv_num = (pv_num * 10) + ((pc - '0') as u32)
+                    if pv_num > 65535 then return emit_invalid_cfg(st) end
+                    any_p = true
+                    idx += 1
                 end
+                if (not any_p) or pv_num == 0 then return emit_invalid_cfg(st) end
+                cand_port = pv_num
             end
 
             // Parse optional /path (default "/v1/chat/completions")
             if idx < ulen then
-                if tmp_url[idx] ~= 47 then
-                    return ac_emit_invalid_cfg(st)
+                if tmp_url[idx] ~= '/' then
+                    return emit_invalid_cfg(st)
                 end
                 local path_n: u64 = ulen - idx
                 if path_n > SCR_PATH_CAP then
-                    return ac_emit_invalid_cfg(st)
+                    return emit_invalid_cfg(st)
                 end
-                ac_memcpy(tmp_path, ((tmp_url as u64) + idx) as *u8, path_n)
-                if ac_has_bad_chars(tmp_path, path_n, 1) ~= 0 then
-                    return ac_emit_invalid_cfg(st)
+                jutil.memcpy(tmp_path, ((tmp_url as u64) + idx) as *const u8, path_n)
+                if cfg.has_bad_chars(tmp_path, path_n, true) then
+                    return emit_invalid_cfg(st)
                 end
                 cand_plen = path_n as u32
             else
-                cand_plen = ac_write_default_path(tmp_path)
+                cand_plen = cfg.write_default_path(tmp_path)
             end
         else
-            // Legacy "host" + "port" fields (keeps existing Test 5 working!)
-            kbuf[0] = 104 kbuf[1] = 111 kbuf[2] = 115 kbuf[3] = 116 // "host"
-            local hv: i64 = ac_find_json_key(pay, plen, kbuf, 4)
+            // Legacy "host" + "port" fields
+            local hv: i64 = jutil.find_json_key(pay, plen, "host", 4)
             if hv >= 0 then
-                local hn: i64 = ac_decode_json_str(pay, plen, hv as u64, tmp_host, SCR_HOST_CAP)
+                local hn: i64 = jutil.decode_json_str(pay, plen, hv as u64, tmp_host, SCR_HOST_CAP, true)
                 if hn <= 0 then
-                    return ac_emit_invalid_cfg(st)
+                    return emit_invalid_cfg(st)
                 end
-                if ac_has_bad_chars(tmp_host, hn as u64, 1) ~= 0 then
-                    return ac_emit_invalid_cfg(st)
+                if cfg.has_bad_chars(tmp_host, hn as u64, true) then
+                    return emit_invalid_cfg(st)
                 end
                 cand_hlen = hn as u32
-                cand_ipv4 = ac_parse_ipv4_be(tmp_host, hn as u64)
+                cand_ipv4 = cfg.parse_ipv4_be(tmp_host, hn as u64)
             end
 
-            kbuf[0] = 112 kbuf[1] = 111 kbuf[2] = 114 kbuf[3] = 116 // "port"
-            local ptv: i64 = ac_find_json_key(pay, plen, kbuf, 4)
+            local ptv: i64 = jutil.find_json_key(pay, plen, "port", 4)
             if ptv >= 0 then
                 local po: u64 = ptv as u64
                 local port_v: u32 = 0
-                local any_d: u32 = 0
+                local any_d: bool = false
                 while po < plen do
                     local dc: u8 = pay[po]
-                    if dc >= 48 then
-                        if dc <= 57 then
-                            port_v = (port_v * 10) + ((dc - 48) as u32)
-                            if port_v > 65535 then return ac_emit_invalid_cfg(st) end
-                            any_d = 1
-                        else
-                            break
-                        end
+                    if dc >= '0' and dc <= '9' then
+                        port_v = (port_v * 10) + ((dc - '0') as u32)
+                        if port_v > 65535 then return emit_invalid_cfg(st) end
+                        any_d = true
                     else
                         break
                     end
-                    po = po + 1
+                    po += 1
                 end
-                if any_d == 0 then return ac_emit_invalid_cfg(st) end
-                if port_v == 0 then return ac_emit_invalid_cfg(st) end
+                if (not any_d) or port_v == 0 then return emit_invalid_cfg(st) end
                 cand_port = port_v
             end
         end
 
         // 3. Parse "model"
-        kbuf[0] = 109 kbuf[1] = 111 kbuf[2] = 100 kbuf[3] = 101 kbuf[4] = 108 // "model"
-        local modv: i64 = ac_find_json_key(pay, plen, kbuf, 5)
+        local modv: i64 = jutil.find_json_key(pay, plen, "model", 5)
         if modv >= 0 then
-            local mn: i64 = ac_decode_json_str(pay, plen, modv as u64, tmp_model, SCR_MODEL_CAP)
+            local mn: i64 = jutil.decode_json_str(pay, plen, modv as u64, tmp_model, SCR_MODEL_CAP, true)
             if mn <= 0 then
-                return ac_emit_invalid_cfg(st)
+                return emit_invalid_cfg(st)
             end
-            if ac_has_bad_chars(tmp_model, mn as u64, 0) ~= 0 then
-                return ac_emit_invalid_cfg(st)
+            if cfg.has_bad_chars(tmp_model, mn as u64, false) then
+                return emit_invalid_cfg(st)
             end
             cand_mlen = mn as u32
         end
 
         // 4. Parse optional "key" (NEVER echoed in CONFIG_ACK or any error!)
-        kbuf[0] = 107 kbuf[1] = 101 kbuf[2] = 121 // "key"
-        local kv: i64 = ac_find_json_key(pay, plen, kbuf, 3)
+        local kv: i64 = jutil.find_json_key(pay, plen, "key", 3)
         if kv >= 0 then
-            local kn: i64 = ac_decode_json_str(pay, plen, kv as u64, tmp_key, SCR_KEY_CAP)
+            local kn: i64 = jutil.decode_json_str(pay, plen, kv as u64, tmp_key, SCR_KEY_CAP, true)
             if kn < 0 then
-                return ac_emit_invalid_cfg(st)
+                return emit_invalid_cfg(st)
             end
-            if kn > 0 then
-                if ac_has_bad_chars(tmp_key, kn as u64, 0) ~= 0 then
-                    return ac_emit_invalid_cfg(st)
-                end
+            if kn > 0 and cfg.has_bad_chars(tmp_key, kn as u64, false) then
+                return emit_invalid_cfg(st)
             end
             cand_klen = kn as u32
         end
 
         // 5. Parse optional "sni" (TLS SNI & Host header name; reject CR/LF/control/space; max 255 B)
-        kbuf[0] = 115 kbuf[1] = 110 kbuf[2] = 105 // "sni"
-        local sv: i64 = ac_find_json_key(pay, plen, kbuf, 3)
+        local sv: i64 = jutil.find_json_key(pay, plen, "sni", 3)
         if sv >= 0 then
-            local sn: i64 = ac_decode_json_str(pay, plen, sv as u64, tmp_sni, 255)
+            local sn: i64 = jutil.decode_json_str(pay, plen, sv as u64, tmp_sni, 255, true)
             if sn < 0 then
-                return ac_emit_invalid_cfg(st)
+                return emit_invalid_cfg(st)
             end
-            if sn > 0 then
-                if ac_has_bad_chars(tmp_sni, sn as u64, 1) ~= 0 then
-                    return ac_emit_invalid_cfg(st)
-                end
+            if sn > 0 and cfg.has_bad_chars(tmp_sni, sn as u64, true) then
+                return emit_invalid_cfg(st)
             end
             cand_sni_len = sn as u32
         end
 
         // 6. Parse optional "unix_now" integer override (for X.509 time validation testing)
-        kbuf[0] = 117 kbuf[1] = 110 kbuf[2] = 105 kbuf[3] = 120
-        kbuf[4] = 95  kbuf[5] = 110 kbuf[6] = 111 kbuf[7] = 119 // "unix_now"
-        local unv: i64 = ac_find_json_key(pay, plen, kbuf, 8)
+        local unv: i64 = jutil.find_json_key(pay, plen, "unix_now", 8)
         if unv >= 0 then
             local uo: u64 = unv as u64
             local uv_num: u64 = 0
-            local any_u: u32 = 0
+            local any_u: bool = false
             while uo < plen do
                 local uc: u8 = pay[uo]
-                if uc >= 48 then
-                    if uc <= 57 then
-                        if uv_num > 900000000000000000 then
-                            return ac_emit_invalid_cfg(st)
-                        end
-                        uv_num = (uv_num * 10) + ((uc - 48) as u64)
-                        any_u = 1
-                    else
-                        break
+                if uc >= '0' and uc <= '9' then
+                    if uv_num > 900000000000000000 then
+                        return emit_invalid_cfg(st)
                     end
+                    uv_num = (uv_num * 10) + ((uc - '0') as u64)
+                    any_u = true
                 else
                     break
                 end
-                uo = uo + 1
+                uo += 1
             end
-            if any_u == 0 then return ac_emit_invalid_cfg(st) end
-            if uv_num == 0 then return ac_emit_invalid_cfg(st) end
+            if (not any_u) or uv_num == 0 then return emit_invalid_cfg(st) end
             cand_unix_now = uv_num as i64
         end
 
-        if cand_prov == PROVIDER_HTTP then
+        if cand_prov == .Http then
             if cand_hlen == 0 then
-                return ac_emit_invalid_cfg(st)
+                return emit_invalid_cfg(st)
             end
             // Fail closed: HTTPS requires a DNS hostname (either in host or explicit "sni")!
             if cand_tls == 1 then
                 if cand_sni_len == 0 then
                     if cand_ipv4 ~= 0 then
-                        return ac_emit_https_dns_err(st)
+                        return emit_https_dns_err(st)
                     end
                 else
-                    if ac_parse_ipv4_be(tmp_sni, cand_sni_len as u64) ~= 0 then
-                        return ac_emit_https_dns_err(st)
+                    if cfg.parse_ipv4_be(tmp_sni, cand_sni_len as u64) ~= 0 then
+                        return emit_https_dns_err(st)
                     end
                 end
             end
@@ -1252,389 +861,212 @@ region text
         st.key_len = cand_klen
 
         if cand_hlen > 0 then
-            ac_memcpy((st.scratch_ptr + SCR_HOST_OFF) as *u8, tmp_host, cand_hlen as u64)
+            jutil.memcpy((st.scratch_ptr + SCR_HOST_OFF) as *u8, tmp_host, cand_hlen as u64)
         end
         if cand_plen > 0 then
-            ac_memcpy((st.scratch_ptr + SCR_PATH_OFF) as *u8, tmp_path, cand_plen as u64)
+            jutil.memcpy((st.scratch_ptr + SCR_PATH_OFF) as *u8, tmp_path, cand_plen as u64)
         end
         if cand_mlen > 0 then
-            ac_memcpy((st.scratch_ptr + SCR_MODEL_OFF) as *u8, tmp_model, cand_mlen as u64)
+            jutil.memcpy((st.scratch_ptr + SCR_MODEL_OFF) as *u8, tmp_model, cand_mlen as u64)
         end
         if cand_klen > 0 then
-            ac_memcpy((st.scratch_ptr + SCR_KEY_OFF) as *u8, tmp_key, cand_klen as u64)
+            jutil.memcpy((st.scratch_ptr + SCR_KEY_OFF) as *u8, tmp_key, cand_klen as u64)
         end
         if cand_sni_len > 0 then
-            ac_memcpy((st.scratch_ptr + SCR_SNI_OFF) as *u8, tmp_sni, cand_sni_len as u64)
+            jutil.memcpy((st.scratch_ptr + SCR_SNI_OFF) as *u8, tmp_sni, cand_sni_len as u64)
         end
 
         // Build safe CONFIG_ACK summary (NEVER includes API key!)
         local ack: *u8 = tmp_url
         local ap: u64 = 0
-        if cand_prov == PROVIDER_MOCK then
-            // "mode=mock" (9 B)
-            ack[0] = 109 ack[1] = 111 ack[2] = 100 ack[3] = 101 ack[4] = 61
-            ack[5] = 109 ack[6] = 111 ack[7] = 99  ack[8] = 107
-            ap = 9
+        if cand_prov == .Mock then
+            ap = jutil.buf_push_cstr(ack, 0, CFG_TMP_URL_CAP, "mode=mock")
         else
             if cand_tls == 1 then
-                // "mode=https host=" (16 B)
-                ack[0] = 109  ack[1] = 111  ack[2] = 100  ack[3] = 101  ack[4] = 61
-                ack[5] = 104  ack[6] = 116  ack[7] = 116  ack[8] = 112  ack[9] = 115
-                ack[10] = 32  ack[11] = 104 ack[12] = 111 ack[13] = 115 ack[14] = 116
-                ack[15] = 61
-                ap = 16
+                ap = jutil.buf_push_cstr(ack, 0, CFG_TMP_URL_CAP, "mode=https host=")
             else
-                // "mode=http host=" (15 B)
-                ack[0] = 109 ack[1] = 111 ack[2] = 100 ack[3] = 101 ack[4] = 61
-                ack[5] = 104 ack[6] = 116 ack[7] = 116 ack[8] = 112 ack[9] = 32
-                ack[10] = 104 ack[11] = 111 ack[12] = 115 ack[13] = 116 ack[14] = 61
-                ap = 15
+                ap = jutil.buf_push_cstr(ack, 0, CFG_TMP_URL_CAP, "mode=http host=")
             end
-            ap = ac_buf_push_slice(ack, ap, CFG_TMP_URL_CAP, (st.scratch_ptr + SCR_HOST_OFF) as *u8, cand_hlen as u64)
-            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 58) // :
-            ap = ac_buf_push_u64(ack, ap, CFG_TMP_URL_CAP, cand_port as u64)
-            // " model=" (7 B)
-            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 32)
-            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 109)
-            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 111)
-            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 100)
-            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 101)
-            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 108)
-            ap = ac_buf_push_byte(ack, ap, CFG_TMP_URL_CAP, 61)
-            ap = ac_buf_push_slice(ack, ap, CFG_TMP_URL_CAP, (st.scratch_ptr + SCR_MODEL_OFF) as *u8, cand_mlen as u64)
+            ap = jutil.buf_push_slice(ack, ap, CFG_TMP_URL_CAP, (st.scratch_ptr + SCR_HOST_OFF) as *const u8, cand_hlen as u64)
+            ap = jutil.buf_push_byte(ack, ap, CFG_TMP_URL_CAP, ':')
+            ap = fmt.push_u64(ack, ap, CFG_TMP_URL_CAP, cand_port as u64)
+            ap = jutil.buf_push_cstr(ack, ap, CFG_TMP_URL_CAP, " model=")
+            ap = jutil.buf_push_slice(ack, ap, CFG_TMP_URL_CAP, (st.scratch_ptr + SCR_MODEL_OFF) as *const u8, cand_mlen as u64)
         end
 
-        agent_emit_frame(st, AGENT_MSG_CONFIG_ACK, 0, ack, ap)
+        agent_emit_frame(st, pag.AGENT_MSG_CONFIG_ACK as u16, 0, ack, ap)
         return 1
     end
 
     // ---- Mock Provider Engine ----
 
-    function agent_emit_mock_tool(st: *AgentState, mode: u32): u32
-        local buf: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-        local n: u64 = 0
-        if mode == MOCK_PANE then
-            local s: *u8 = "{\"id\":\"t1\",\"name\":\"read_pane\",\"args\":{\"pane\":0}}" as *u8
-            n = ac_push_cstr(buf, 0, 256, s)
-        elseif mode == MOCK_READ then
-            local s: *u8 = "{\"id\":\"t2\",\"name\":\"read_file\",\"args\":{\"path\":\"startup.lua\"}}" as *u8
-            n = ac_push_cstr(buf, 0, 256, s)
-        else
-            local s: *u8 = "{\"id\":\"t3\",\"name\":\"write_file\",\"args\":{\"path\":\"note.txt\",\"content\":\"hello from groudon ai\\n\"}}" as *u8
-            n = ac_push_cstr(buf, 0, 256, s)
-        end
-        ctx_append(st, ROLE_TOOL_CALL, st.active_turn_id, buf, n as u32)
-        agent_emit_frame(st, AGENT_MSG_TOOL_CALL, st.active_turn_id, buf, n)
-        st.waiting_tool = 1
-        return 1
-    end
-
-    function agent_start_mock_turn(st: *AgentState, prompt: *u8, plen: u64): u32
-        // Route prompt to deterministic mock script (little-endian packed ASCII)
-        if ac_contains_packed(prompt, plen, 0x656e6170, 4) == 1 then // "pane"
-            st.mock_mode = MOCK_PANE
-            st.mock_step = 0
-            return agent_emit_mock_tool(st, MOCK_PANE)
-        elseif ac_contains_packed(prompt, plen, 0x6e6565726373, 6) == 1 then // "screen"
-            st.mock_mode = MOCK_PANE
-            st.mock_step = 0
-            return agent_emit_mock_tool(st, MOCK_PANE)
-        elseif ac_contains_packed(prompt, plen, 0x64616572, 4) == 1 then // "read"
-            st.mock_mode = MOCK_READ
-            st.mock_step = 0
-            return agent_emit_mock_tool(st, MOCK_READ)
-        elseif ac_contains_packed(prompt, plen, 0x656c6966, 4) == 1 then // "file"
-            st.mock_mode = MOCK_READ
-            st.mock_step = 0
-            return agent_emit_mock_tool(st, MOCK_READ)
-        elseif ac_contains_packed(prompt, plen, 0x74696465, 4) == 1 then // "edit"
-            st.mock_mode = MOCK_EDIT
-            st.mock_step = 0
-            return agent_emit_mock_tool(st, MOCK_EDIT)
-        elseif ac_contains_packed(prompt, plen, 0x6574697277, 5) == 1 then // "write"
-            st.mock_mode = MOCK_EDIT
-            st.mock_step = 0
-            return agent_emit_mock_tool(st, MOCK_EDIT)
+    namespace mock
+        function emit_tool(st: *AgentState, mode: MockMode): u32
+            local buf: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+            local n: u64 = 0
+            match mode
+            when .Pane then
+                n = jutil.buf_push_cstr(buf, 0, 256, "{\"id\":\"t1\",\"name\":\"read_pane\",\"args\":{\"pane\":0}}")
+            when .Read then
+                n = jutil.buf_push_cstr(buf, 0, 256, "{\"id\":\"t2\",\"name\":\"read_file\",\"args\":{\"path\":\"startup.lua\"}}")
+            else
+                n = jutil.buf_push_cstr(buf, 0, 256, "{\"id\":\"t3\",\"name\":\"write_file\",\"args\":{\"path\":\"note.txt\",\"content\":\"hello from groudon ai\\n\"}}")
+            end
+            ctx_append(st, .ToolCall, st.active_turn_id, buf, n as u32)
+            agent_emit_frame(st, pag.AGENT_MSG_TOOL_CALL as u16, st.active_turn_id, buf, n)
+            st.waiting_tool = 1
+            return 1
         end
 
-        // Default multi-chunk chat response (3 TEXT_DELTA chunks + TURN_DONE via timer ticks)
-        st.mock_mode = MOCK_CHAT
-        st.mock_step = 1
-        st.want_timer_ms = 5
-        return 1
-    end
+        function start_turn(st: *AgentState, prompt: *const u8, plen: u64): u32
+            if jutil.contains_ascii_ci(prompt, plen, "pane", 4) or jutil.contains_ascii_ci(prompt, plen, "screen", 6) then
+                st.mock_mode = .Pane
+                st.mock_step = 0
+                return emit_tool(st, .Pane)
+            elseif jutil.contains_ascii_ci(prompt, plen, "read", 4) or jutil.contains_ascii_ci(prompt, plen, "file", 4) then
+                st.mock_mode = .Read
+                st.mock_step = 0
+                return emit_tool(st, .Read)
+            elseif jutil.contains_ascii_ci(prompt, plen, "edit", 4) or jutil.contains_ascii_ci(prompt, plen, "write", 5) then
+                st.mock_mode = .Edit
+                st.mock_step = 0
+                return emit_tool(st, .Edit)
+            end
 
-    // Append one OpenAI-compliant function tool schema (description + parameter schema)
-    function ac_push_cstr(dst: *u8, pos: u64, cap: u64, s: *u8): u64
-        local p: u64 = pos
-        local i: u64 = 0
-        while s[i] ~= 0 do
-            if p >= cap then break end
-            dst[p] = s[i]
-            p = p + 1
-            i = i + 1
+            // Default multi-chunk chat response (3 TEXT_DELTA chunks + TURN_DONE via timer ticks)
+            st.mock_mode = .Chat
+            st.mock_step = 1
+            st.want_timer_ms = 5
+            return 1
         end
-        return p
-    end
-
-    function ac_push_tool_schema(dst: *u8, pos: u64, cap: u64, name: *u8, desc: *u8, params: *u8): u64
-        local p: u64 = pos
-        p = ac_push_cstr(dst, p, cap, "{\"type\":\"function\",\"function\":{\"name\":\"" as *u8)
-        p = ac_push_cstr(dst, p, cap, name)
-        p = ac_push_cstr(dst, p, cap, "\",\"description\":\"" as *u8)
-        p = ac_push_cstr(dst, p, cap, desc)
-        p = ac_push_cstr(dst, p, cap, "\",\"parameters\":" as *u8)
-        p = ac_push_cstr(dst, p, cap, params)
-        p = ac_push_cstr(dst, p, cap, "}}" as *u8)
-        return p
     end
 
     // ---- Real HTTP/1.1 + OpenAI JSON Request Builder ----
 
-    function agent_build_http_req(st: *AgentState): u64
-        // Build JSON body in http_req_ptr + HTTP_HDR_RESERVE (1024), then prepend HTTP/1.1 headers with exact Content-Length!
+    function build_http_req(st: *AgentState): u64
+        // Build JSON body in http_req_ptr + HTTP_HDR_RESERVE (2048), then prepend HTTP/1.1 headers with exact Content-Length!
         local req: *u8 = st.http_req_ptr as *u8
         local body: *u8 = (st.http_req_ptr + HTTP_HDR_RESERVE) as *u8
         local bcap: u64 = HTTP_REQ_CAP - HTTP_HDR_RESERVE
         local bp: u64 = 0
 
-        // {"model":"
-        body[0] = 123 body[1] = 34  body[2] = 109 body[3] = 111 body[4] = 100
-        body[5] = 101 body[6] = 108 body[7] = 34  body[8] = 58  body[9] = 34
-        bp = 10
-        bp = ac_buf_push_json_esc(body, bp, bcap, (st.scratch_ptr + SCR_MODEL_OFF) as *u8, st.model_len as u64)
-
-        // ","stream":true,"messages":[
-        if bp + 28 < bcap then
-            body[bp] = 34      body[bp + 1] = 44  body[bp + 2] = 34  body[bp + 3] = 115
-            body[bp + 4] = 116 body[bp + 5] = 114 body[bp + 6] = 101 body[bp + 7] = 97
-            body[bp + 8] = 109 body[bp + 9] = 34  body[bp + 10] = 58 body[bp + 11] = 116
-            body[bp + 12] = 114 body[bp + 13] = 117 body[bp + 14] = 101 body[bp + 15] = 44
-            body[bp + 16] = 34 body[bp + 17] = 109 body[bp + 18] = 101 body[bp + 19] = 115
-            body[bp + 20] = 115 body[bp + 21] = 97 body[bp + 22] = 103 body[bp + 23] = 101
-            body[bp + 24] = 115 body[bp + 25] = 34 body[bp + 26] = 58 body[bp + 27] = 91
-            bp = bp + 28
-        end
+        bp = jutil.buf_push_cstr(body, bp, bcap, "{\"model\":\"")
+        bp = fmt.push_json_esc(body, bp, bcap, (st.scratch_ptr + SCR_MODEL_OFF) as *const u8, st.model_len as u64)
+        bp = jutil.buf_push_cstr(body, bp, bcap, "\",\"stream\":true,\"messages\":[")
 
         // Serialize context ring entries as OpenAI chat messages
-        local ci: u32 = 0
         local cnt: u32 = st.ctx_count
-        while ci < cnt do
+        for ci in 0 ..< cnt do
             if ci > 0 then
-                bp = ac_buf_push_byte(body, bp, bcap, 44) // ,
+                bp = jutil.buf_push_byte(body, bp, bcap, ',')
             end
             local ea: u64 = st.ctx_entries_ptr + ((ci as u64) * CTX_ENTRY_SIZE)
             local ent: *ContextEntry = ea as *ContextEntry
-            local erole: u8 = ent.role
 
-            // {"role":"
-            if bp + 9 < bcap then
-                body[bp] = 123    body[bp + 1] = 34 body[bp + 2] = 114 body[bp + 3] = 111
-                body[bp + 4] = 108 body[bp + 5] = 101 body[bp + 6] = 34 body[bp + 7] = 58
-                body[bp + 8] = 34
-                bp = bp + 9
-            end
-            if erole == ROLE_USER then
-                bp = ac_buf_push_byte(body, bp, bcap, 117)
-                bp = ac_buf_push_byte(body, bp, bcap, 115)
-                bp = ac_buf_push_byte(body, bp, bcap, 101)
-                bp = ac_buf_push_byte(body, bp, bcap, 114)
-            elseif erole == ROLE_SYSTEM then
-                bp = ac_buf_push_byte(body, bp, bcap, 115)
-                bp = ac_buf_push_byte(body, bp, bcap, 121)
-                bp = ac_buf_push_byte(body, bp, bcap, 115)
-                bp = ac_buf_push_byte(body, bp, bcap, 116)
-                bp = ac_buf_push_byte(body, bp, bcap, 101)
-                bp = ac_buf_push_byte(body, bp, bcap, 109)
-            elseif erole == ROLE_TOOL_RESULT then
-                bp = ac_buf_push_byte(body, bp, bcap, 117)
-                bp = ac_buf_push_byte(body, bp, bcap, 115)
-                bp = ac_buf_push_byte(body, bp, bcap, 101)
-                bp = ac_buf_push_byte(body, bp, bcap, 114)
+            bp = jutil.buf_push_cstr(body, bp, bcap, "{\"role\":\"")
+            match ent.role
+            when .User, .ToolResult then
+                bp = jutil.buf_push_cstr(body, bp, bcap, "user")
+            when .System then
+                bp = jutil.buf_push_cstr(body, bp, bcap, "system")
             else
-                bp = ac_buf_push_byte(body, bp, bcap, 97)
-                bp = ac_buf_push_byte(body, bp, bcap, 115)
-                bp = ac_buf_push_byte(body, bp, bcap, 115)
-                bp = ac_buf_push_byte(body, bp, bcap, 105)
-                bp = ac_buf_push_byte(body, bp, bcap, 115)
-                bp = ac_buf_push_byte(body, bp, bcap, 116)
-                bp = ac_buf_push_byte(body, bp, bcap, 97)
-                bp = ac_buf_push_byte(body, bp, bcap, 110)
-                bp = ac_buf_push_byte(body, bp, bcap, 116)
+                bp = jutil.buf_push_cstr(body, bp, bcap, "assistant")
             end
 
-            // ","content":"
-            if bp + 13 < bcap then
-                body[bp] = 34     body[bp + 1] = 44  body[bp + 2] = 34  body[bp + 3] = 99
-                body[bp + 4] = 111 body[bp + 5] = 110 body[bp + 6] = 116 body[bp + 7] = 101
-                body[bp + 8] = 110 body[bp + 9] = 116 body[bp + 10] = 34 body[bp + 11] = 58
-                body[bp + 12] = 34
-                bp = bp + 13
-            end
-            local msg_p: *u8 = (st.ctx_arena_ptr + (ent.off as u64)) as *u8
-            bp = ac_buf_push_json_esc(body, bp, bcap, msg_p, ent.len as u64)
-
-            // "}
-            bp = ac_buf_push_byte(body, bp, bcap, 34)
-            bp = ac_buf_push_byte(body, bp, bcap, 125)
-            ci = ci + 1
+            bp = jutil.buf_push_cstr(body, bp, bcap, "\",\"content\":\"")
+            local msg_p: *const u8 = (st.ctx_arena_ptr + (ent.off as u64)) as *const u8
+            bp = fmt.push_json_esc(body, bp, bcap, msg_p, ent.len as u64)
+            bp = jutil.buf_push_cstr(body, bp, bcap, "\"}")
         end
 
-        // ],"tools":[
-        bp = ac_push_cstr(body, bp, bcap, "],\"tools\":[" as *u8)
-        bp = ac_push_tool_schema(body, bp, bcap, "read_pane" as *u8, "Read recent text from a workspace pane" as *u8, "{\"type\":\"object\",\"properties\":{\"pane\":{\"type\":\"integer\"}},\"required\":[\"pane\"]}" as *u8)
-        bp = ac_buf_push_byte(body, bp, bcap, 44)
-        bp = ac_push_tool_schema(body, bp, bcap, "list_files" as *u8, "List files in a folder" as *u8, "{\"type\":\"object\",\"properties\":{\"folder\":{\"type\":\"string\"}}}" as *u8)
-        bp = ac_buf_push_byte(body, bp, bcap, 44)
-        bp = ac_push_tool_schema(body, bp, bcap, "read_file" as *u8, "Read text from a file" as *u8, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}" as *u8)
-        bp = ac_buf_push_byte(body, bp, bcap, 44)
-        bp = ac_push_tool_schema(body, bp, bcap, "write_file" as *u8, "Save text to a file (asks the user first)" as *u8, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}" as *u8)
-        // ]}
-        bp = ac_buf_push_byte(body, bp, bcap, 93)
-        bp = ac_buf_push_byte(body, bp, bcap, 125)
+        bp = jutil.buf_push_cstr(body, bp, bcap, "],\"tools\":[")
+        bp = fmt.push_tool_schema(body, bp, bcap, "read_pane", "Read recent text from a workspace pane", "{\"type\":\"object\",\"properties\":{\"pane\":{\"type\":\"integer\"}},\"required\":[\"pane\"]}")
+        bp = jutil.buf_push_byte(body, bp, bcap, ',')
+        bp = fmt.push_tool_schema(body, bp, bcap, "list_files", "List files in a folder", "{\"type\":\"object\",\"properties\":{\"folder\":{\"type\":\"string\"}}}")
+        bp = jutil.buf_push_byte(body, bp, bcap, ',')
+        bp = fmt.push_tool_schema(body, bp, bcap, "read_file", "Read text from a file", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}")
+        bp = jutil.buf_push_byte(body, bp, bcap, ',')
+        bp = fmt.push_tool_schema(body, bp, bcap, "write_file", "Save text to a file (asks the user first)", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}")
+        bp = jutil.buf_push_cstr(body, bp, bcap, "]}")
 
         // Build HTTP/1.1 header at req[0..HTTP_HDR_RESERVE)
         local hcap: u64 = HTTP_HDR_RESERVE - 4
         local hp: u64 = 0
 
-        // "POST "
-        req[0] = 80 req[1] = 79 req[2] = 83 req[3] = 84 req[4] = 32
-        hp = 5
-        hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_PATH_OFF) as *u8, st.path_len as u64)
-        // " HTTP/1.1\r\n" (11 B)
-        if hp + 11 <= hcap then
-            req[hp] = 32    req[hp+1] = 72  req[hp+2] = 84  req[hp+3] = 84
-            req[hp+4] = 80  req[hp+5] = 47  req[hp+6] = 49  req[hp+7] = 46
-            req[hp+8] = 49  req[hp+9] = 13  req[hp+10] = 10
-            hp = hp + 11
-        end
+        hp = jutil.buf_push_cstr(req, hp, hcap, "POST ")
+        hp = jutil.buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_PATH_OFF) as *const u8, st.path_len as u64)
+        hp = jutil.buf_push_cstr(req, hp, hcap, " HTTP/1.1\r\nHost: ")
 
-        // "Host: <sni-or-host>[:<port>]\r\n"
-        if hp + 6 <= hcap then
-            req[hp] = 72 req[hp+1] = 111 req[hp+2] = 115 req[hp+3] = 116 req[hp+4] = 58 req[hp+5] = 32
-            hp = hp + 6
-        end
         if st.use_tls == 1 then
             if st.sni_len > 0 then
-                hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_SNI_OFF) as *u8, st.sni_len as u64)
+                hp = jutil.buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_SNI_OFF) as *const u8, st.sni_len as u64)
             else
-                hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_HOST_OFF) as *u8, st.host_len as u64)
+                hp = jutil.buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_HOST_OFF) as *const u8, st.host_len as u64)
             end
             if st.http_port ~= 443 then
-                hp = ac_buf_push_byte(req, hp, hcap, 58) // :
-                hp = ac_buf_push_u64(req, hp, hcap, st.http_port as u64)
+                hp = jutil.buf_push_byte(req, hp, hcap, ':')
+                hp = fmt.push_u64(req, hp, hcap, st.http_port as u64)
             end
         else
-            hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_HOST_OFF) as *u8, st.host_len as u64)
-            hp = ac_buf_push_byte(req, hp, hcap, 58) // :
-            hp = ac_buf_push_u64(req, hp, hcap, st.http_port as u64)
+            hp = jutil.buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_HOST_OFF) as *const u8, st.host_len as u64)
+            hp = jutil.buf_push_byte(req, hp, hcap, ':')
+            hp = fmt.push_u64(req, hp, hcap, st.http_port as u64)
         end
-        hp = ac_buf_push_byte(req, hp, hcap, 13)
-        hp = ac_buf_push_byte(req, hp, hcap, 10)
-
-        // "Content-Type: application/json\r\n" (32 B)
-        if hp + 32 <= hcap then
-            req[hp] = 67    req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 116 req[hp+4] = 101 req[hp+5] = 110
-            req[hp+6] = 116 req[hp+7] = 45  req[hp+8] = 84  req[hp+9] = 121 req[hp+10] = 112 req[hp+11] = 101
-            req[hp+12] = 58 req[hp+13] = 32 req[hp+14] = 97 req[hp+15] = 112 req[hp+16] = 112 req[hp+17] = 108
-            req[hp+18] = 105 req[hp+19] = 99 req[hp+20] = 97 req[hp+21] = 116 req[hp+22] = 105 req[hp+23] = 111
-            req[hp+24] = 110 req[hp+25] = 47 req[hp+26] = 106 req[hp+27] = 115 req[hp+28] = 111 req[hp+29] = 110
-            req[hp+30] = 13 req[hp+31] = 10
-            hp = hp + 32
-        end
-
-        // "Accept: text/event-stream\r\n" (27 B)
-        if hp + 27 <= hcap then
-            req[hp] = 65    req[hp+1] = 99  req[hp+2] = 99  req[hp+3] = 101 req[hp+4] = 112 req[hp+5] = 116
-            req[hp+6] = 58  req[hp+7] = 32  req[hp+8] = 116 req[hp+9] = 101 req[hp+10] = 120 req[hp+11] = 116
-            req[hp+12] = 47 req[hp+13] = 101 req[hp+14] = 118 req[hp+15] = 101 req[hp+16] = 110 req[hp+17] = 116
-            req[hp+18] = 45 req[hp+19] = 115 req[hp+20] = 116 req[hp+21] = 114 req[hp+22] = 101 req[hp+23] = 97
-            req[hp+24] = 109 req[hp+25] = 13 req[hp+26] = 10
-            hp = hp + 27
-        end
+        hp = jutil.buf_push_cstr(req, hp, hcap, "\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\n")
 
         // "Authorization: Bearer <key>\r\n" (ONLY when key_len > 0)
         if st.key_len > 0 then
-            if hp + 22 <= hcap then
-                req[hp] = 65    req[hp+1] = 117 req[hp+2] = 116 req[hp+3] = 104 req[hp+4] = 111 req[hp+5] = 114
-                req[hp+6] = 105 req[hp+7] = 122 req[hp+8] = 97  req[hp+9] = 116 req[hp+10] = 105 req[hp+11] = 111
-                req[hp+12] = 110 req[hp+13] = 58 req[hp+14] = 32 req[hp+15] = 66 req[hp+16] = 101 req[hp+17] = 97
-                req[hp+18] = 114 req[hp+19] = 101 req[hp+20] = 114 req[hp+21] = 32
-                hp = hp + 22
-            end
-            hp = ac_buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_KEY_OFF) as *u8, st.key_len as u64)
-            hp = ac_buf_push_byte(req, hp, hcap, 13)
-            hp = ac_buf_push_byte(req, hp, hcap, 10)
+            hp = jutil.buf_push_cstr(req, hp, hcap, "Authorization: Bearer ")
+            hp = jutil.buf_push_slice(req, hp, hcap, (st.scratch_ptr + SCR_KEY_OFF) as *const u8, st.key_len as u64)
+            hp = jutil.buf_push_cstr(req, hp, hcap, "\r\n")
         end
 
-        // "Connection: close\r\n" (19 B)
-        if hp + 19 <= hcap then
-            req[hp] = 67    req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 110 req[hp+4] = 101 req[hp+5] = 99
-            req[hp+6] = 116 req[hp+7] = 105 req[hp+8] = 111 req[hp+9] = 110 req[hp+10] = 58 req[hp+11] = 32
-            req[hp+12] = 99 req[hp+13] = 108 req[hp+14] = 111 req[hp+15] = 115 req[hp+16] = 101 req[hp+17] = 13
-            req[hp+18] = 10
-            hp = hp + 19
-        end
-
-        // "Content-Length: <bp>\r\n\r\n"
-        if hp + 16 <= hcap then
-            req[hp] = 67    req[hp+1] = 111 req[hp+2] = 110 req[hp+3] = 116 req[hp+4] = 101 req[hp+5] = 110
-            req[hp+6] = 116 req[hp+7] = 45  req[hp+8] = 76  req[hp+9] = 101 req[hp+10] = 110 req[hp+11] = 103
-            req[hp+12] = 116 req[hp+13] = 104 req[hp+14] = 58 req[hp+15] = 32
-            hp = hp + 16
-        end
-
-        hp = ac_buf_push_u64(req, hp, hcap, bp)
+        hp = jutil.buf_push_cstr(req, hp, hcap, "Connection: close\r\nContent-Length: ")
+        hp = fmt.push_u64(req, hp, hcap, bp)
         req[hp] = 13
         req[hp + 1] = 10
         req[hp + 2] = 13
         req[hp + 3] = 10
-        hp = hp + 4
+        hp += 4
 
-        // Shift body right after headers (hp <= HTTP_HDR_RESERVE = 1024 -> always non-overlapping!)
-        ac_memcpy((st.http_req_ptr + hp) as *u8, body, bp)
+        // Shift body right after headers (hp <= HTTP_HDR_RESERVE = 2048 -> always forward-copy safe!)
+        jutil.memcpy((st.http_req_ptr + hp) as *u8, body, bp)
         st.http_req_len = hp + bp
         return st.http_req_len
     end
 
-    function agent_start_http_turn(st: *AgentState): u32
-        agent_build_http_req(st)
+    function start_http_turn(st: *AgentState): u32
+        build_http_req(st)
         st.http_active = 1
         st.http_got_delta = 0
         st.asst_accum_len = 0
         st.want_net_connect = 1
-        st.want_timer_ms = 30000
+        st.want_timer_ms = HTTP_IDLE_TIMEOUT_MS
         return 1
     end
 
     // ---- Main Protocol Dispatch (shell -> agent) ----
 
-    function agent_on_shell_frame(st: *AgentState, frame_ptr: *u8, frame_len: u64): u32
-        if frame_len < AGENT_FRAME_HDR_SIZE then
+    export function agent_on_shell_frame(st: *AgentState, frame_ptr: *const u8, frame_len: u64): u32
+        if frame_len < FRAME_HDR_SIZE then
             return 0
         end
-        local hdr: *AgentFrameHdr = frame_ptr as *AgentFrameHdr
-        if hdr.magic ~= AGENT_PROTO_MAGIC then
+        local hdr: *const AgentFrameHdr = frame_ptr as *const AgentFrameHdr
+        if hdr.magic ~= (pag.AGENT_PROTO_MAGIC as u32) then
             return 0
         end
         local kind: u16 = hdr.kind
         local tid: u32 = hdr.turn_id
-        local pay: *u8 = ((frame_ptr as u64) + AGENT_FRAME_HDR_SIZE) as *u8
-        local plen: u64 = frame_len - AGENT_FRAME_HDR_SIZE
+        local pay: *const u8 = ((frame_ptr as u64) + FRAME_HDR_SIZE) as *const u8
+        local plen: u64 = frame_len - FRAME_HDR_SIZE
 
-        if kind == AGENT_MSG_SET_CONFIG then
-            return agent_handle_config(st, pay, plen)
+        if kind == (pag.AGENT_MSG_SET_CONFIG as u16) then
+            return handle_config(st, pay, plen)
         end
 
-        if kind == AGENT_MSG_CANCEL then
+        if kind == (pag.AGENT_MSG_CANCEL as u16) then
             if st.turn_active == 1 then
-                local tid_ok: u32 = 0
-                if tid == 0 then
-                    tid_ok = 1
-                elseif tid == st.active_turn_id then
-                    tid_ok = 1
-                end
-                if tid_ok == 1 then
+                if tid == 0 or tid == st.active_turn_id then
                     local cancel_tid: u32 = st.active_turn_id
                     st.turn_active = 0
                     st.canceled = 1
@@ -1646,16 +1078,13 @@ region text
                         st.want_net_abort = 1
                     end
                     // Emit single terminal AGENT_MSG_ERROR with "canceled" and matching turn_id
-                    local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-                    eb[0] = 99  eb[1] = 97  eb[2] = 110 eb[3] = 99
-                    eb[4] = 101 eb[5] = 108 eb[6] = 101 eb[7] = 100
-                    agent_emit_frame(st, AGENT_MSG_ERROR, cancel_tid, eb, 8)
+                    agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, cancel_tid, "canceled", 8)
                 end
             end
             return 1
         end
 
-        if kind == AGENT_MSG_PROMPT then
+        if kind == (pag.AGENT_MSG_PROMPT as u16) then
             // Abort any previous active turn cleanly
             if st.http_active == 1 then
                 st.http_active = 0
@@ -1669,30 +1098,23 @@ region text
             st.waiting_tool = 0
             st.asst_accum_len = 0
 
-            ctx_append(st, ROLE_USER, tid, pay, plen as u32)
+            ctx_append(st, .User, tid, pay, plen as u32)
 
-            if st.provider == PROVIDER_HTTP then
-                if st.has_netd == 1 then
-                    return agent_start_http_turn(st)
-                end
+            if st.provider == .Http and st.has_netd == 1 then
+                return start_http_turn(st)
             end
-            return agent_start_mock_turn(st, pay, plen)
+            return mock.start_turn(st, pay, plen)
         end
 
-        if kind == AGENT_MSG_TOOL_RESULT then
-            if st.turn_active == 0 then
+        if kind == (pag.AGENT_MSG_TOOL_RESULT as u16) then
+            if st.turn_active == 0 or tid ~= st.active_turn_id then
                 return 0
             end
-            if tid ~= st.active_turn_id then
-                return 0
-            end
-            ctx_append(st, ROLE_TOOL_RESULT, tid, pay, plen as u32)
+            ctx_append(st, .ToolResult, tid, pay, plen as u32)
             st.waiting_tool = 0
 
-            if st.provider == PROVIDER_HTTP then
-                if st.has_netd == 1 then
-                    return agent_start_http_turn(st)
-                end
+            if st.provider == .Http and st.has_netd == 1 then
+                return start_http_turn(st)
             end
 
             // Mock provider: stash preview of tool result and schedule summary delta
@@ -1701,7 +1123,7 @@ region text
                 pcopy = SCR_PREVIEW_CAP
             end
             if pcopy > 0 then
-                ac_memcpy((st.scratch_ptr + SCR_PREVIEW_OFF) as *u8, pay, pcopy)
+                jutil.memcpy((st.scratch_ptr + SCR_PREVIEW_OFF) as *u8, pay, pcopy)
             end
             st.tool_preview_len = pcopy as u32
             st.mock_step = 10
@@ -1714,12 +1136,9 @@ region text
 
     // ---- Timer Tick Handler (Mock streaming & HTTP timeout) ----
 
-    function agent_on_timer(st: *AgentState): u32
+    export function agent_on_timer(st: *AgentState): u32
         // Discard late timer ticks after cancel or turn end!
-        if st.turn_active == 0 then
-            return 0
-        end
-        if st.canceled == 1 then
+        if st.turn_active == 0 or st.canceled == 1 then
             return 0
         end
 
@@ -1728,142 +1147,110 @@ region text
             st.http_active = 0
             st.turn_active = 0
             st.want_net_abort = 1
-            local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-            // "http timeout" (12 B)
-            eb[0] = 104 eb[1] = 116 eb[2] = 116 eb[3] = 112 eb[4] = 32  eb[5] = 116
-            eb[6] = 105 eb[7] = 109 eb[8] = 101 eb[9] = 111 eb[10] = 117 eb[11] = 116
-            agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 12)
+            agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, st.active_turn_id, "http timeout", 12)
             return 1
         end
 
-        local buf: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-        local step: u32 = st.mock_step
-
-        if step == 1 then
-            // Chunk 1: "Groudon agent: " (15 B)
-            buf[0] = 71  buf[1] = 114 buf[2] = 111 buf[3] = 117 buf[4] = 100
-            buf[5] = 111 buf[6] = 110 buf[7] = 32  buf[8] = 97  buf[9] = 103
-            buf[10] = 101 buf[11] = 110 buf[12] = 116 buf[13] = 58 buf[14] = 32
-            agent_emit_frame(st, AGENT_MSG_TEXT_DELTA, st.active_turn_id, buf, 15)
+        match st.mock_step
+        when 1 then
+            agent_emit_frame(st, pag.AGENT_MSG_TEXT_DELTA as u16, st.active_turn_id, "Groudon agent: ", 15)
             st.mock_step = 2
             st.want_timer_ms = 5
             return 1
-        elseif step == 2 then
-            // Chunk 2: "mock provider " (14 B)
-            buf[0] = 109 buf[1] = 111 buf[2] = 99  buf[3] = 107 buf[4] = 32
-            buf[5] = 112 buf[6] = 114 buf[7] = 111 buf[8] = 118 buf[9] = 105
-            buf[10] = 100 buf[11] = 101 buf[12] = 114 buf[13] = 32
-            agent_emit_frame(st, AGENT_MSG_TEXT_DELTA, st.active_turn_id, buf, 14)
+        when 2 then
+            agent_emit_frame(st, pag.AGENT_MSG_TEXT_DELTA as u16, st.active_turn_id, "mock provider ", 14)
             st.mock_step = 3
             st.want_timer_ms = 5
             return 1
-        elseif step == 3 then
-            // Chunk 3: "ready." (6 B) + TURN_DONE
-            buf[0] = 114 buf[1] = 101 buf[2] = 97 buf[3] = 100 buf[4] = 121 buf[5] = 46
-            agent_emit_frame(st, AGENT_MSG_TEXT_DELTA, st.active_turn_id, buf, 6)
-            ctx_append(st, ROLE_ASSISTANT, st.active_turn_id, buf, 6)
-            agent_emit_frame(st, AGENT_MSG_TURN_DONE, st.active_turn_id, buf, 0)
+        when 3 then
+            agent_emit_frame(st, pag.AGENT_MSG_TEXT_DELTA as u16, st.active_turn_id, "ready.", 6)
+            ctx_append(st, .Assistant, st.active_turn_id, "ready.", 6)
+            agent_emit_frame(st, pag.AGENT_MSG_TURN_DONE as u16, st.active_turn_id, nil, 0)
             st.mock_step = 0
             st.turn_active = 0
             return 1
-        elseif step == 10 then
+        when 10 then
             // Post-tool summary referencing received tool result!
-            local pos: u64 = 0
-            // "Tool result: " (13 B)
-            buf[0] = 84  buf[1] = 111 buf[2] = 111 buf[3] = 108 buf[4] = 32
-            buf[5] = 114 buf[6] = 101 buf[7] = 115 buf[8] = 117 buf[9] = 108
-            buf[10] = 116 buf[11] = 58 buf[12] = 32
-            pos = 13
+            local buf: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+            local pos: u64 = jutil.buf_push_cstr(buf, 0, SCR_ASST_CAP, "Tool result: ")
             if st.tool_preview_len > 0 then
-                pos = ac_buf_push_slice(buf, pos, SCR_ASST_CAP, (st.scratch_ptr + SCR_PREVIEW_OFF) as *u8, st.tool_preview_len as u64)
+                pos = jutil.buf_push_slice(buf, pos, SCR_ASST_CAP, (st.scratch_ptr + SCR_PREVIEW_OFF) as *const u8, st.tool_preview_len as u64)
             end
-            agent_emit_frame(st, AGENT_MSG_TEXT_DELTA, st.active_turn_id, buf, pos)
-            ctx_append(st, ROLE_ASSISTANT, st.active_turn_id, buf, pos as u32)
-            agent_emit_frame(st, AGENT_MSG_TURN_DONE, st.active_turn_id, buf, 0)
+            agent_emit_frame(st, pag.AGENT_MSG_TEXT_DELTA as u16, st.active_turn_id, buf, pos)
+            ctx_append(st, .Assistant, st.active_turn_id, buf, pos as u32)
+            agent_emit_frame(st, pag.AGENT_MSG_TURN_DONE as u16, st.active_turn_id, nil, 0)
             st.mock_step = 0
             st.turn_active = 0
             return 1
+        else
+            return 0
         end
-
-        return 0
     end
 
     // ---- HTTP/SSE Event Handlers ----
 
-    function agent_on_sse_event(st: *AgentState, ev_kind: i32, out_ptr: *u8, out_len: u64): u32
+    export function agent_on_sse_event(st: *AgentState, ev_kind: sse.SseEvent, out_ptr: *const u8, out_len: u64): u32
         // Discard late network events after cancel or turn end!
-        if st.turn_active == 0 then
-            return 0
-        end
-        if st.canceled == 1 then
-            return 0
-        end
-        if st.http_active == 0 then
+        if st.turn_active == 0 or st.canceled == 1 or st.http_active == 0 then
             return 0
         end
 
-        if ev_kind == SSE_EV_TEXT_DELTA then
+        match ev_kind
+        when .TextDelta then
             st.http_got_delta = 1
             local accum: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-            local new_len: u64 = ac_buf_push_slice(accum, st.asst_accum_len as u64, SCR_ASST_CAP, out_ptr, out_len)
+            local new_len: u64 = jutil.buf_push_slice(accum, st.asst_accum_len as u64, SCR_ASST_CAP, out_ptr, out_len)
             st.asst_accum_len = new_len as u32
-            agent_emit_frame(st, AGENT_MSG_TEXT_DELTA, st.active_turn_id, out_ptr, out_len)
+            agent_emit_frame(st, pag.AGENT_MSG_TEXT_DELTA as u16, st.active_turn_id, out_ptr, out_len)
             return 1
-        elseif ev_kind == SSE_EV_TOOL_CALL then
-            ctx_append(st, ROLE_TOOL_CALL, st.active_turn_id, out_ptr, out_len as u32)
-            agent_emit_frame(st, AGENT_MSG_TOOL_CALL, st.active_turn_id, out_ptr, out_len)
+
+        when .ToolCall then
+            ctx_append(st, .ToolCall, st.active_turn_id, out_ptr, out_len as u32)
+            agent_emit_frame(st, pag.AGENT_MSG_TOOL_CALL as u16, st.active_turn_id, out_ptr, out_len)
             st.waiting_tool = 1
             st.http_active = 0
             st.want_net_abort = 1
             st.want_timer_cancel = 1
             return 1
-        elseif ev_kind == SSE_EV_DONE then
+
+        when .Done then
             if st.asst_accum_len > 0 then
-                ctx_append(st, ROLE_ASSISTANT, st.active_turn_id, (st.scratch_ptr + SCR_ASST_OFF) as *u8, st.asst_accum_len)
+                ctx_append(st, .Assistant, st.active_turn_id, (st.scratch_ptr + SCR_ASST_OFF) as *const u8, st.asst_accum_len)
             end
-            agent_emit_frame(st, AGENT_MSG_TURN_DONE, st.active_turn_id, out_ptr, 0)
+            agent_emit_frame(st, pag.AGENT_MSG_TURN_DONE as u16, st.active_turn_id, nil, 0)
             st.http_active = 0
             st.turn_active = 0
             st.want_net_abort = 1
             st.want_timer_cancel = 1
             return 1
-        elseif ev_kind == SSE_EV_ERR then
-            local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+
+        when .Err then
             if out_len >= 100 then
                 // Non-2xx HTTP status: "HTTP error <status>"
-                eb[0] = 72  eb[1] = 84  eb[2] = 84  eb[3] = 80  eb[4] = 32
-                eb[5] = 101 eb[6] = 114 eb[7] = 114 eb[8] = 111 eb[9] = 114
-                eb[10] = 32
-                local elen: u64 = ac_buf_push_u64(eb, 11, 64, out_len)
-                agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, elen)
+                local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
+                local p: u64 = jutil.buf_push_cstr(eb, 0, 64, "HTTP error ")
+                local elen: u64 = fmt.push_u64(eb, p, 64, out_len)
+                agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, st.active_turn_id, eb, elen)
             elseif out_len == 1 then
-                // Premature chunked EOF before [DONE]: "premature EOF" (13 B)
-                eb[0] = 112 eb[1] = 114 eb[2] = 101 eb[3] = 109 eb[4] = 97  eb[5] = 116
-                eb[6] = 117 eb[7] = 114 eb[8] = 101 eb[9] = 32  eb[10] = 69 eb[11] = 79
-                eb[12] = 70
-                agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 13)
+                // Premature chunked EOF before [DONE]
+                agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, st.active_turn_id, "premature EOF", 13)
             else
-                // "http sse error" (14 B)
-                eb[0] = 104 eb[1] = 116 eb[2] = 116 eb[3] = 112 eb[4] = 32  eb[5] = 115
-                eb[6] = 115 eb[7] = 101 eb[8] = 32  eb[9] = 101 eb[10] = 114 eb[11] = 114
-                eb[12] = 111 eb[13] = 114
-                agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 14)
+                agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, st.active_turn_id, "http sse error", 14)
             end
             st.http_active = 0
             st.turn_active = 0
             st.want_net_abort = 1
             st.want_timer_cancel = 1
             return 1
+
+        else
+            return 0
         end
-        return 0
     end
 
     // Premature EOF on TCP stream before [DONE]: ALWAYS emit AGENT_MSG_ERROR("premature EOF"), NEVER TURN_DONE!
-    function agent_on_net_eof(st: *AgentState): u32
-        if st.turn_active == 0 then
-            return 0
-        end
-        if st.http_active == 0 then
+    export function agent_on_net_eof(st: *AgentState): u32
+        if st.turn_active == 0 or st.http_active == 0 then
             return 0
         end
         st.http_active = 0
@@ -1872,51 +1259,34 @@ region text
         if st.waiting_tool == 1 then
             return 0
         end
-        local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-        // "premature EOF" (13 B)
-        eb[0] = 112 eb[1] = 114 eb[2] = 101 eb[3] = 109 eb[4] = 97  eb[5] = 116
-        eb[6] = 117 eb[7] = 114 eb[8] = 101 eb[9] = 32  eb[10] = 69 eb[11] = 79
-        eb[12] = 70
-        agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 13)
+        agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, st.active_turn_id, "premature EOF", 13)
         st.turn_active = 0
         return 1
     end
 
-    function agent_on_net_dns_err(st: *AgentState): u32
+    export function agent_on_net_dns_err(st: *AgentState): u32
         if st.turn_active == 0 then
             return 0
         end
         st.http_active = 0
         st.turn_active = 0
         st.want_timer_cancel = 1
-        local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-        // "dns resolve failed" (18 B)
-        eb[0] = 100 eb[1] = 110 eb[2] = 115 eb[3] = 32  eb[4] = 114
-        eb[5] = 101 eb[6] = 115 eb[7] = 111 eb[8] = 108 eb[9] = 118
-        eb[10] = 101 eb[11] = 32 eb[12] = 102 eb[13] = 97 eb[14] = 105
-        eb[15] = 108 eb[16] = 101 eb[17] = 100
-        agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 18)
+        agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, st.active_turn_id, "dns resolve failed", 18)
         return 1
     end
 
-    function agent_on_net_connect_err(st: *AgentState): u32
+    export function agent_on_net_connect_err(st: *AgentState): u32
         if st.turn_active == 0 then
             return 0
         end
         st.http_active = 0
         st.turn_active = 0
         st.want_timer_cancel = 1
-        local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-        // "netd connect failed" (19 B)
-        eb[0] = 110 eb[1] = 101 eb[2] = 116 eb[3] = 100 eb[4] = 32
-        eb[5] = 99  eb[6] = 111 eb[7] = 110 eb[8] = 110 eb[9] = 101
-        eb[10] = 99 eb[11] = 116 eb[12] = 32 eb[13] = 102 eb[14] = 97
-        eb[15] = 105 eb[16] = 108 eb[17] = 101 eb[18] = 100
-        agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 19)
+        agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, st.active_turn_id, "netd connect failed", 19)
         return 1
     end
 
-    function agent_on_net_tls_err(st: *AgentState): u32
+    export function agent_on_net_tls_err(st: *AgentState): u32
         if st.turn_active == 0 then
             return 0
         end
@@ -1924,32 +1294,18 @@ region text
         st.turn_active = 0
         st.want_net_abort = 1
         st.want_timer_cancel = 1
-        local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-        // "TLS handshake/record error" (26 B)
-        eb[0] = 84   eb[1] = 76   eb[2] = 83   eb[3] = 32   eb[4] = 104  eb[5] = 97
-        eb[6] = 110  eb[7] = 100  eb[8] = 115  eb[9] = 104  eb[10] = 97  eb[11] = 107
-        eb[12] = 101 eb[13] = 47  eb[14] = 114 eb[15] = 101 eb[16] = 99  eb[17] = 111
-        eb[18] = 114 eb[19] = 100 eb[20] = 32  eb[21] = 101 eb[22] = 114 eb[23] = 114
-        eb[24] = 111 eb[25] = 114
-        agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 26)
+        agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, st.active_turn_id, "TLS handshake/record error", 26)
         return 1
     end
 
-    function agent_on_net_no_entropy(st: *AgentState): u32
+    export function agent_on_net_no_entropy(st: *AgentState): u32
         if st.turn_active == 0 then
             return 0
         end
         st.http_active = 0
         st.turn_active = 0
         st.want_timer_cancel = 1
-        local eb: *u8 = (st.scratch_ptr + SCR_ASST_OFF) as *u8
-        // "TLS requires hardware entropy" (29 B)
-        eb[0] = 84   eb[1] = 76   eb[2] = 83   eb[3] = 32   eb[4] = 114  eb[5] = 101
-        eb[6] = 113  eb[7] = 117  eb[8] = 105  eb[9] = 114  eb[10] = 101 eb[11] = 115
-        eb[12] = 32  eb[13] = 104 eb[14] = 97  eb[15] = 114 eb[16] = 100 eb[17] = 119
-        eb[18] = 97  eb[19] = 114 eb[20] = 101 eb[21] = 32  eb[22] = 101 eb[23] = 110
-        eb[24] = 116 eb[25] = 114 eb[26] = 111 eb[27] = 112 eb[28] = 121
-        agent_emit_frame(st, AGENT_MSG_ERROR, st.active_turn_id, eb, 29)
+        agent_emit_frame(st, pag.AGENT_MSG_ERROR as u16, st.active_turn_id, "TLS requires hardware entropy", 29)
         return 1
     end
 

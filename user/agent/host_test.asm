@@ -7,6 +7,7 @@
 //   5. AGENT_MSG_SET_CONFIG + HTTP/1.1 POST request builder verification
 
 import "user/lib/agent_messages.asm" as pag
+import "user/agent/json_util.asm" as jutil
 import "user/agent/sse.asm" as sse
 import "user/agent/agent_core.asm" as core
 
@@ -22,7 +23,8 @@ region rodata, alloc, align=8
     s_t6_ok:   byte "[PASS] Test 6: SET_CONFIG v2 (url/key/CONFIG_ACK/no-leak/CR-LF reject/HTTP hdrs/peek-pop)\n", 0
     s_t7_ok:   byte "[PASS] Test 7: HTTP non-2xx error + premature EOF before [DONE] -> ERROR (not TURN_DONE)\n", 0
     s_t8_ok:   byte "[PASS] Test 8: HTTPS URL/SNI config, bare-IP fail-closed, Host: sni:port, TLS/entropy errors\n", 0
-    s_all_ok:  byte "[AGENT-TEST] ALL 8 TESTS PASSED!\n", 0
+    s_t9_ok:   byte "[PASS] Test 9: Exact finish_reason=='tool_calls', 120s HTTP timer, lifted host/model/args caps\n", 0
+    s_all_ok:  byte "[AGENT-TEST] ALL 9 TESTS PASSED!\n", 0
     s_fail:    byte "[FAIL] Agent unit test failed at checkpoint!\n", 0
 
     // Test 1A: HTTP/1.1 200 OK chunked SSE response
@@ -173,27 +175,64 @@ region rodata, alloc, align=8
     t8_exp_tls_err_end:
     t8_exp_no_ent:    byte "TLS requires hardware entropy"
     t8_exp_no_ent_end:
+
+    // Test 9A payloads: false-positive 10-byte finish_reason "t123_c678s" (matches old 3-byte [0]=='t',[4]=='_',[9]=='s'!)
+    // must NOT emit tool call, followed by real "tool_calls" which MUST emit tool call.
+    t9a_part1:
+        byte "HTTP/1.1 200 OK", 13, 10
+        byte "Content-Type: text/event-stream", 13, 10
+        byte 13, 10
+        byte "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c9\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"k\\\":\\\"v\\\"}\"}}]},\"finish_reason\":\"t123_c678s\"}]}", 10, 10
+    t9a_part1_end:
+    t9a_part2:
+        byte "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}", 10, 10
+    t9a_part2_end:
+    t9a_exp_tc: byte "{\"id\":\"c9\",\"name\":\"write_file\",\"args\":{\"k\":\"v\"}}"
+    t9a_exp_tc_end:
+
+    // Test 9B: Long hostname (160 B > old 128 B cap) + long model (90 B > old 64 B cap)
+    t9b_cfg:
+        byte "{\"mode\":\"http\",\"url\":\"http://"
+        byte "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccccccccccc.dddddddddddddddddddddddddddddd.eeeeeeeeeeeeeeeeeeeeeeeeee.example.com"
+        byte ":8080/v1/chat/completions\",\"model\":\""
+        byte "model-name-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789012"
+        byte "\"}"
+    t9b_cfg_end:
+
+    // Test 9C: Large tool_calls arguments (> old 2048 B cap, fits in lifted 4080 B SSE_ARGS_CAP)
+    t9c_hdr:
+        byte "HTTP/1.1 200 OK", 13, 10
+        byte "Content-Type: text/event-stream", 13, 10
+        byte 13, 10
+        byte "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"big\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"data\\\":\\\""
+    t9c_hdr_end:
+    t9c_tail:
+        byte "\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}", 10, 10
+    t9c_tail_end:
+
+    emit sse.rodata
     emit core.rodata
 end
 
 region bss, alloc, write, nobits, align=16
     agent_st:     reserve u8[core.AgentState.SIZE]
     sse_st:       reserve u8[sse.SseParser.SIZE]
-    ctx_entries:  reserve u8[512]
-    ctx_arena:    reserve u8[65536]
-    tx_slots:     reserve u8[32768]
-    tx_lens:      reserve u64[8]
+    ctx_entries:  reserve u8[core.CTX_MAX_ENTRIES * core.ContextEntry.SIZE]
+    ctx_arena:    reserve u8[core.CTX_ARENA_CAP]
+    tx_slots:     reserve u8[core.TX_SLOTS * core.TX_SLOT_STRIDE]
+    tx_lens:      reserve u64[core.TX_SLOTS]
     http_req_buf: reserve u8[core.HTTP_REQ_CAP]
-    scratch_buf:  reserve u8[4096]
+    scratch_buf:  reserve u8[core.SCRATCH_CAP]
 
     sse_hdr_buf:  reserve u8[sse.SSE_HDR_CAP]
     sse_line_buf: reserve u8[sse.SSE_LINE_CAP]
     sse_data_buf: reserve u8[sse.SSE_DATA_CAP]
-    sse_out_buf:  reserve u8[4096]
-    sse_tool_buf: reserve u8[2176]
+    sse_out_buf:  reserve u8[sse.SSE_OUT_CAP]
+    sse_tool_buf: reserve u8[sse.SSE_ID_CAP + sse.SSE_NAME_CAP + sse.SSE_ARGS_CAP]
 
-    in_frame:     reserve u8[4096]
+    in_frame:     reserve u8[pag.AgentFrameHdr.SIZE + pag.AGENT_MAX_PAYLOAD]
     big_msg:      reserve u8[2500]
+    t9c_sse_buf:  reserve u8[4096]
     consumed_v:   reserve u64
     out_len_v:    reserve u64
     ev_count:     reserve u64
@@ -361,11 +400,11 @@ _start:
     add r14, rax
     sub r15, rax
 
-    cmp ebx, sse.SSE_EV_NEED_MORE
+    cmp ebx, sse.SseEvent__NeedMore
     je .t1a_step_lp
-    cmp ebx, sse.SSE_EV_DONE
+    cmp ebx, sse.SseEvent__Done
     je .t1a_got_done
-    cmp ebx, sse.SSE_EV_TEXT_DELTA
+    cmp ebx, sse.SseEvent__TextDelta
     jne .fail_1a
 
     inc qword [rel ev_count]
@@ -449,11 +488,11 @@ _start:
     add r14, rax
     sub r15, rax
 
-    cmp ebx, sse.SSE_EV_NEED_MORE
+    cmp ebx, sse.SseEvent__NeedMore
     je .t1b_step_lp
-    cmp ebx, sse.SSE_EV_DONE
+    cmp ebx, sse.SseEvent__Done
     je .t1b_got_done
-    cmp ebx, sse.SSE_EV_TOOL_CALL
+    cmp ebx, sse.SseEvent__ToolCall
     jne .fail_1b
 
     inc qword [rel ev_count]
@@ -686,7 +725,7 @@ _start:
     lea rdi, [rel agent_st]
     call core.agent_on_timer
     lea rdi, [rel agent_st]
-    mov rsi, sse.SSE_EV_TEXT_DELTA
+    mov rsi, sse.SseEvent__TextDelta
     lea rdx, [rel t2_prompt_chat]
     mov rcx, 5
     call core.agent_on_sse_event
@@ -727,7 +766,7 @@ _start:
     cmp r14, 26
     ja .t4_verify
     lea rdi, [rel agent_st]
-    mov rsi, core.ROLE_USER
+    mov rsi, core.Role__User
     mov rdx, r14
     lea rcx, [rel big_msg]
     mov r8,  2500
@@ -745,7 +784,7 @@ _start:
     jae .fail_4
     // Slot 0 must be ROLE_SYSTEM disclosure marker "[context compacted:"
     lea r13, [rel ctx_entries]
-    cmp byte [r13 + core.ContextEntry.role], core.ROLE_SYSTEM
+    cmp byte [r13 + core.ContextEntry.role], core.Role__System
     jne .fail_4
     cmp dword [r13 + core.ContextEntry.turn_id], 0
     jne .fail_4
@@ -756,8 +795,11 @@ _start:
     call mem_eq
     cmp rax, 1
     jne .fail_4
-    // Latest entry must be turn_id == 26
+    // Latest entry must be turn_id == 26, and all 8 kept entries + disclosure + 7 post-compaction msgs = 16 entries
+    // (proves lifted compaction staging cap HTTP_REQ_CAP - HTTP_HDR_RESERVE vs old stale 15360!)
     mov eax, dword [r12 + core.AgentState.ctx_count]
+    cmp eax, 16
+    jne .fail_4
     dec eax
     shl eax, 4                  // * 16 (ContextEntry.SIZE)
     cmp dword [r13 + rax + core.ContextEntry.turn_id], 26
@@ -790,7 +832,7 @@ _start:
     call core.agent_on_shell_frame
 
     lea r12, [rel agent_st]
-    cmp dword [r12 + core.AgentState.provider], core.PROVIDER_HTTP
+    cmp dword [r12 + core.AgentState.provider], core.Provider__Http
     jne .fail_5
     cmp dword [r12 + core.AgentState.http_ipv4_be], 0x0202000a
     jne .fail_5
@@ -812,6 +854,8 @@ _start:
     call core.agent_on_shell_frame
 
     cmp dword [r12 + core.AgentState.want_net_connect], 1
+    jne .fail_5
+    cmp qword [r12 + core.AgentState.want_timer_ms], core.HTTP_IDLE_TIMEOUT_MS
     jne .fail_5
     cmp qword [r12 + core.AgentState.http_req_len], 150
     jb .fail_5
@@ -1013,7 +1057,7 @@ _start:
     call reset_agent
     xor r14, r14
 .t6_fill_tx:
-    cmp r14, 7
+    cmp r14, core.TX_SLOTS - 1
     jae .t6_chk_rsv
     lea rdi, [rel agent_st]
     mov rsi, pag.AGENT_MSG_TEXT_DELTA
@@ -1101,7 +1145,7 @@ _start:
     lea rcx, [rel consumed_v]
     lea r8,  [rel out_len_v]
     call sse.sse_step
-    cmp eax, sse.SSE_EV_ERR
+    cmp eax, sse.SseEvent__Err
     jne .fail_7
     cmp qword [rel out_len_v], 401
     jne .fail_7
@@ -1166,7 +1210,7 @@ _start:
     lea rcx, [rel consumed_v]
     lea r8,  [rel out_len_v]
     call sse.sse_step
-    cmp eax, sse.SSE_EV_TEXT_DELTA
+    cmp eax, sse.SseEvent__TextDelta
     jne .fail_7
 
     // Deliver the partial delta to agent_core
@@ -1240,7 +1284,7 @@ _start:
     lea rcx, [rel consumed_v]
     lea r8,  [rel out_len_v]
     call sse.sse_step
-    cmp eax, sse.SSE_EV_TEXT_DELTA
+    cmp eax, sse.SseEvent__TextDelta
     jne .fail_7
     add r14, qword [rel consumed_v]
     lea rdi, [rel agent_st]
@@ -1263,7 +1307,7 @@ _start:
     lea rcx, [rel consumed_v]
     lea r8,  [rel out_len_v]
     call sse.sse_step
-    cmp eax, sse.SSE_EV_ERR
+    cmp eax, sse.SseEvent__Err
     jne .fail_7
     cmp qword [rel out_len_v], 1
     jne .fail_7
@@ -1322,7 +1366,7 @@ _start:
     jne .fail_8
 
     lea r12, [rel agent_st]
-    cmp dword [r12 + core.AgentState.provider], core.PROVIDER_HTTP
+    cmp dword [r12 + core.AgentState.provider], core.Provider__Http
     jne .fail_8
     cmp dword [r12 + core.AgentState.use_tls], 1
     jne .fail_8
@@ -1585,6 +1629,159 @@ _start:
 
     lea rdi, [rel s_t8_ok]
     call linux_write_cstr
+    jmp .test9
+
+.fail_8:
+    mov rdi, 80
+    call linux_fail
+
+    // ========================================================================
+    // TEST 9: Exact finish_reason=="tool_calls", 120s HTTP timer, lifted caps
+    // ========================================================================
+.test9:
+    // 9A. False-positive 10-byte finish_reason "t___c____s" MUST NOT trigger SseEvent__ToolCall!
+    lea rdi, [rel sse_st]
+    lea rsi, [rel sse_hdr_buf]
+    lea rdx, [rel sse_line_buf]
+    lea rcx, [rel sse_data_buf]
+    lea r8,  [rel sse_out_buf]
+    lea r9,  [rel sse_tool_buf]
+    call sse.sse_init
+
+    lea rdi, [rel sse_st]
+    lea rsi, [rel t9a_part1]
+    lea rdx, [rel t9a_part1_end]
+    sub rdx, rsi
+    lea rcx, [rel consumed_v]
+    lea r8,  [rel out_len_v]
+    call sse.sse_step
+    cmp eax, sse.SseEvent__NeedMore
+    jne .fail_9
+
+    // Follow up with exact "finish_reason":"tool_calls" -> MUST now emit SseEvent__ToolCall!
+    lea rdi, [rel sse_st]
+    lea rsi, [rel t9a_part2]
+    lea rdx, [rel t9a_part2_end]
+    sub rdx, rsi
+    lea rcx, [rel consumed_v]
+    lea r8,  [rel out_len_v]
+    call sse.sse_step
+    cmp eax, sse.SseEvent__ToolCall
+    jne .fail_9
+    lea rsi, [rel t9a_exp_tc]
+    lea rdx, [rel t9a_exp_tc_end]
+    sub rdx, rsi
+    cmp qword [rel out_len_v], rdx
+    jne .fail_9
+    lea rdi, [rel sse_out_buf]
+    call mem_eq
+    cmp rax, 1
+    jne .fail_9
+
+    // 9B. Lifted SCR_HOST_CAP (162 B > old 128 B) & SCR_MODEL_CAP (90 B > old 64 B) + 120000 ms timer
+    mov rdi, 1
+    call reset_agent
+    mov rdi, pag.AGENT_MSG_SET_CONFIG
+    mov rsi, 0
+    lea rdx, [rel t9b_cfg]
+    lea rcx, [rel t9b_cfg_end]
+    sub rcx, rdx
+    call make_frame
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+    cmp rax, 1
+    jne .fail_9
+
+    lea r12, [rel agent_st]
+    cmp dword [r12 + core.AgentState.host_len], 162
+    jne .fail_9
+    cmp dword [r12 + core.AgentState.model_len], 90
+    jne .fail_9
+
+    // Pop CONFIG_ACK, start HTTP turn, verify want_timer_ms == 120000
+    lea rdi, [rel agent_st]
+    call core.agent_pop_tx_frame
+    test rax, rax
+    jz .fail_9
+    cmp word [rax + pag.AgentFrameHdr.kind], pag.AGENT_MSG_CONFIG_ACK
+    jne .fail_9
+
+    mov rdi, pag.AGENT_MSG_PROMPT
+    mov rsi, 501
+    lea rdx, [rel t5_prompt]
+    mov rcx, 2
+    call make_frame
+    lea rdi, [rel agent_st]
+    lea rsi, [rel in_frame]
+    mov rdx, rax
+    call core.agent_on_shell_frame
+    lea r12, [rel agent_st]
+    cmp qword [r12 + core.AgentState.want_timer_ms], 120000
+    jne .fail_9
+
+    // 9C. Lifted SSE_ARGS_CAP (4080 B > old 2048 B): 2500-byte tool arguments must not truncate!
+    lea rdi, [rel t9c_sse_buf]
+    lea rsi, [rel t9c_hdr]
+    lea rdx, [rel t9c_hdr_end]
+    sub rdx, rsi
+    xor rcx, rcx
+.t9c_cp1:
+    cmp rcx, rdx
+    jae .t9c_fill_arg
+    mov al, byte [rsi + rcx]
+    mov byte [rdi + rcx], al
+    inc rcx
+    jmp .t9c_cp1
+.t9c_fill_arg:
+    mov r8, rcx
+    xor r9, r9
+.t9c_fill_lp:
+    cmp r9, 2500
+    jae .t9c_cp2
+    mov byte [rdi + r8], 'X'
+    inc r8
+    inc r9
+    jmp .t9c_fill_lp
+.t9c_cp2:
+    lea rsi, [rel t9c_tail]
+    lea rdx, [rel t9c_tail_end]
+    sub rdx, rsi
+    xor rcx, rcx
+.t9c_cp2_lp:
+    cmp rcx, rdx
+    jae .t9c_run
+    mov al, byte [rsi + rcx]
+    mov byte [rdi + r8], al
+    inc r8
+    inc rcx
+    jmp .t9c_cp2_lp
+.t9c_run:
+    // r8 = total length of synthetic SSE response with 2500-byte argument value
+    push r8
+    lea rdi, [rel sse_st]
+    lea rsi, [rel sse_hdr_buf]
+    lea rdx, [rel sse_line_buf]
+    lea rcx, [rel sse_data_buf]
+    lea r8,  [rel sse_out_buf]
+    lea r9,  [rel sse_tool_buf]
+    call sse.sse_init
+    pop rdx
+
+    lea rdi, [rel sse_st]
+    lea rsi, [rel t9c_sse_buf]
+    lea rcx, [rel consumed_v]
+    lea r8,  [rel out_len_v]
+    call sse.sse_step
+    cmp eax, sse.SseEvent__ToolCall
+    jne .fail_9
+    // Decoded tool JSON is {"id":"big","name":"write_file","args":{"data":"XXX...2500...XXX"}} -> 2551 bytes (> old 2048!)
+    cmp qword [rel out_len_v], 2551
+    jne .fail_9
+
+    lea rdi, [rel s_t9_ok]
+    call linux_write_cstr
     lea rdi, [rel s_all_ok]
     call linux_write_cstr
 
@@ -1592,10 +1789,11 @@ _start:
     xor rdi, rdi
     syscall
 
-.fail_8:
-    mov rdi, 80
+.fail_9:
+    mov rdi, 90
     call linux_fail
 
+emit jutil.text
 emit sse.text
 emit core.text
 end
