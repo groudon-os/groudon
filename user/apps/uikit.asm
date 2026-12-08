@@ -117,7 +117,7 @@ region rodata, alloc, align=8
     str_t_11:      byte "11pt Subheadline - Sidebar & Small Controls", 0
     str_t_10:      byte "10pt Footnote / Tertiary Caption - Status & Metadata", 0
     str_t_serif:   byte "14pt IBM Plex Serif - Notes & Editorial Reading", 0
-    str_t_mono:    byte "11pt IBM Plex Mono - 0xFF2F7CF6  1920x1080  60 FPS", 0
+    str_t_mono:    byte "11pt IBM Plex Mono - 0123456789  ABCDEF  monospace", 0
     str_t_cols:    byte "Semantic Theme Palette & Vector Icons:", 0
 
     str_footer:    byte "Click any control, swatch, dropdown, slider, stepper, or tab to test live Groudon UI Kit behavior.", 0

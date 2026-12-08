@@ -19,11 +19,11 @@ region bss, nobits, align=16
 end
 
 region text
-    // syspage_init(arg0=zeroed_page_pa, arg1=cpu_count, arg2=cpu_features) -> ret0=clock_flags
+    // syspage_init(arg0=zeroed_page_pa, arg1=cpu_count, arg2=cpu_features, arg3=mem_total_bytes) -> ret0=clock_flags
     // Populates immutable Cache Line 0 and SeqLock-guarded Cache Line 1 on the dedicated 4 KiB SysPage.
     align 4
     contract syspage_init
-        inputs    abi.arg0, abi.arg1, abi.arg2
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 112
@@ -31,7 +31,7 @@ region text
     end
     syspage_init:
         do
-            let in_pa @ abi.arg0, in_cpus @ abi.arg1, in_feat @ abi.arg2
+            let in_pa @ abi.arg0, in_cpus @ abi.arg1, in_feat @ abi.arg2, in_mem @ abi.arg3
             let va @ abi.s0, cflags @ abi.s1
             let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
@@ -55,6 +55,7 @@ region text
                 mem32[va + spg.GroudonSysPage.page_shift] = t0:32
                 mem32[va + spg.GroudonSysPage.cpu_count] = in_cpus:32
                 mem64[va + spg.GroudonSysPage.cpu_features] = in_feat
+                mem64[va + spg.GroudonSysPage.mem_total_bytes] = in_mem
 
                 // Calibrate fast-path userspace clock (TSC / CNTVCT)
                 addr @a0, syspage_cal_tmp

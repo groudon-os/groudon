@@ -308,10 +308,14 @@ region text
                     goto .mm_fail
                 end
                 mem64[stack + frame.p0] = r0
+                invoke pmm.pmm_get_total_pages
+                r0 <<= 12
+                mem64[stack + frame.p1] = r0
                 invoke smp_core.smp_online_count
                 a1 := r0
                 a0 = mem64[stack + frame.p0]
                 a2 = 0
+                a3 = mem64[stack + frame.p1]
                 invoke sysp.syspage_init
 
                 r0 := bflags

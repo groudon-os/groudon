@@ -1030,6 +1030,23 @@ region text
             ret
         end
 
+    // pmm_get_total_pages() -> ret0=pmm_total_pages (usable physical RAM pages)
+    align 4
+    contract pmm_get_total_pages
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.ret0
+        stack_max 0
+        stack_net 0
+    end
+    pmm_get_total_pages:
+        do
+            let p @ abi.arg0, r0 @ abi.ret0
+            addr @p, pmm_total_pages
+            r0 = mem64[p]
+            ret
+        end
+
     // pmm_stats() -> (ret0=total_free_pages [buddy + all per-CPU magazines], ret1=admissible_free)
     align 4
     contract pmm_stats

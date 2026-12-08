@@ -15,7 +15,8 @@ struct GroudonSysPage
     cpu_count:       u32
     pad0:            u32
     cpu_features:    u64
-    reserved0:       u8[24]
+    mem_total_bytes: u64
+    reserved0:       u8[16]
     // Cache Line 1 (0x40..0x7F): SeqLock-guarded monotonic clock calibration
     clock_seq:       u32
     clock_flags:     u32
@@ -33,6 +34,7 @@ assert GroudonSysPage.page_size == 0x10
 assert GroudonSysPage.page_shift == 0x14
 assert GroudonSysPage.cpu_count == 0x18
 assert GroudonSysPage.cpu_features == 0x20
+assert GroudonSysPage.mem_total_bytes == 0x28
 assert GroudonSysPage.clock_seq == 0x40
 assert GroudonSysPage.clock_flags == 0x44
 assert GroudonSysPage.tsc_or_cnt_base == 0x48

@@ -8314,42 +8314,42 @@ region text
         local vis_a: i32 = 0
         local ri: u32 = 0
         while ri < 6 do
-            local pname: *const u8 = "screen.gex (Desktop)"
+            local pname: *const u8 = "Window Server"
             local pcpu: *const u8 = "3.2%"
             local pmem: *const u8 = "18.6 MB"
             local pthr: *const u8 = "2"
             local pvmo: *const u8 = "FB+GVP"
             local ppid: *const u8 = "4"
             if ri == 1 then
-                pname = "kernel (W^X SMP)"
+                pname = "Groudon Kernel"
                 pcpu = "1.4%"
                 pmem = "14.2 MB"
                 pthr = "4"
-                pvmo = "W^X"
+                pvmo = "Core"
                 ppid = "0"
             elseif ri == 2 then
-                pname = "shell.gex (Kahlua)"
+                pname = "Terminal Shell"
                 pcpu = "0.2%"
                 pmem = "3.1 MB"
                 pthr = "1"
                 pvmo = "TTY"
                 ppid = "2"
             elseif ri == 3 then
-                pname = "supervisor.gex"
+                pname = "System Supervisor"
                 pcpu = "0.1%"
                 pmem = "2.4 MB"
                 pthr = "1"
                 pvmo = "GFS"
                 ppid = "1"
             elseif ri == 4 then
-                pname = "agent.gex (Isolated)"
+                pname = "Assistant"
                 pcpu = "0.0%"
                 pmem = "2.1 MB"
                 pthr = "1"
-                pvmo = "ZeroFS"
+                pvmo = "IPC"
                 ppid = "5"
             elseif ri == 5 then
-                pname = "network.gex (TLS)"
+                pname = "Network Service"
                 pcpu = "0.0%"
                 pmem = "1.8 MB"
                 pthr = "1"
@@ -8793,7 +8793,11 @@ region text
             py = py + _S(ctx, 24)
             _draw_cstr_styled(ctx, px, py, "IBM Plex SemiBold for titles & active menus.", STYLE_SANS_BOLD, accent_col)
             py = py + _S(ctx, 26)
-            _draw_cstr_styled(ctx, px, py, "IBM Plex Mono: 1920x1080 Groudon 0.1.0 OK", STYLE_MONO, sec)
+            local nx_d: i32 = _draw_cstr_styled(ctx, px, py, "Display: ", STYLE_MONO, sec)
+            nx_d = _draw_u32_styled(ctx, nx_d, py, ctx.scr_w as u32, STYLE_MONO, sec)
+            nx_d = _draw_cstr_styled(ctx, nx_d, py, "x", STYLE_MONO, sec)
+            nx_d = _draw_u32_styled(ctx, nx_d, py, ctx.scr_h as u32, STYLE_MONO, sec)
+            _draw_cstr_styled(ctx, nx_d, py, " - Groudon 0.1.0", STYLE_MONO, sec)
         elseif ctx.notes_sel == 1 then
             _draw_cstr_styled(ctx, px, py, "Live Icon Ledger", STYLE_SERIF, fg)
             py = py + _S(ctx, 28)
