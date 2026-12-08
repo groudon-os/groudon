@@ -92,6 +92,7 @@ str_verb_spawn_bin: byte "start /apps/", 0
 str_verb_open_pfx:  byte "open ", 0
 str_verb_open_about: byte "open about", 0
 str_verb_open_uikit: byte "open uikit", 0
+str_verb_open_canvas: byte "open canvas", 0
 str_verb_open_bin:  byte "open /apps/", 0
 str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "network.gex", 0
@@ -104,6 +105,7 @@ str_clock_gex:  byte "clock.gex", 0
 str_kahlua_gex: byte "lua.gex", 0
 str_about_gex:  byte "about.gex", 0
 str_uikit_gex:  byte "uikit.gex", 0
+str_canvas_gex: byte "canvas.gex", 0
 str_fbterm_gex: byte "screen.gex", 0
 msg_k_agent:    byte "[supervisor] AI helper ready (no file or screen access)\n", 0
 msg_k_netd:     byte "[supervisor] network ready\n", 0
@@ -221,6 +223,7 @@ region bss, write, nobits, align=16
     k_fbterm_img_h: reserve u64
     k_about_img_h:  reserve u64
     k_uikit_img_h:  reserve u64
+    k_canvas_img_h: reserve u64
     k_screen_ctl_h: reserve u64
     k_open_hdr:     reserve u8[16]
     k_disp_dev_h:   reserve u64
@@ -6766,7 +6769,7 @@ _start:
                     goto .fail
                 end
 
-                // Resolve image: "open about" -> k_about_img_h, "open uikit" -> k_uikit_img_h, or "open /apps/<name>.gex" -> GFS
+                // Resolve image: "open about" / "open uikit" / "open canvas" (initrd) or "open /apps/<name>.gex" (GFS)
                 addr @a0, k_msg_buf
                 a1 := mlen
                 addr @a2, str_verb_open_about
@@ -6784,22 +6787,32 @@ _start:
                         addr @t0, k_uikit_img_h
                         t0 = mem64[t0]
                         mem64[stack + frame.img_h] = t0
-                    elseif mlen >=u 16 then
-                        if mlen <=u 240 then
-                            addr @a0, k_msg_buf
-                            a1 = 11
-                            addr @a2, str_verb_open_bin
-                            invoke overseer_streq
-                            if r0 ~= 0 then
+                    else
+                        addr @a0, k_msg_buf
+                        a1 := mlen
+                        addr @a2, str_verb_open_canvas
+                        invoke overseer_streq
+                        if r0 ~= 0 then
+                            addr @t0, k_canvas_img_h
+                            t0 = mem64[t0]
+                            mem64[stack + frame.img_h] = t0
+                        elseif mlen >=u 16 then
+                            if mlen <=u 240 then
                                 addr @a0, k_msg_buf
-                                a0 += 6                         // "apps/<name>.gex"
-                                a1 := mlen
-                                a1 -= 6
-                                invoke overseer_load_gfs_gex
+                                a1 = 11
+                                addr @a2, str_verb_open_bin
+                                invoke overseer_streq
                                 if r0 ~= 0 then
-                                    mem64[stack + frame.img_h] = r0
-                                    t0 = 1
-                                    mem64[stack + frame.img_owned] = t0
+                                    addr @a0, k_msg_buf
+                                    a0 += 6                         // "apps/<name>.gex"
+                                    a1 := mlen
+                                    a1 -= 6
+                                    invoke overseer_load_gfs_gex
+                                    if r0 ~= 0 then
+                                        mem64[stack + frame.img_h] = r0
+                                        t0 = 1
+                                        mem64[stack + frame.img_owned] = t0
+                                    end
                                 end
                             end
                         end
@@ -7110,6 +7123,11 @@ _start:
                 addr @a0, str_uikit_gex
                 invoke overseer_load_initrd_gex
                 addr @t0, k_uikit_img_h
+                mem64[t0] = r0
+
+                addr @a0, str_canvas_gex
+                invoke overseer_load_initrd_gex
+                addr @t0, k_canvas_img_h
                 mem64[t0] = r0
 
                 // Open DEV_KIND_BLK ONCE with flags = 0 (non-exclusive; NEVER auto-format!)

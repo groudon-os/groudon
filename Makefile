@@ -52,6 +52,8 @@ ABOUT_X64        := $(BUILD_DIR)/x64/about.gex
 ABOUT_ARM64      := $(BUILD_DIR)/arm64/about.gex
 UIKIT_X64        := $(BUILD_DIR)/x64/uikit.gex
 UIKIT_ARM64      := $(BUILD_DIR)/arm64/uikit.gex
+CANVAS_X64       := $(BUILD_DIR)/x64/canvas.gex
+CANVAS_ARM64     := $(BUILD_DIR)/arm64/canvas.gex
 INITRD_X64       := $(BUILD_DIR)/initrd-x64.img
 INITRD_ARM64     := $(BUILD_DIR)/initrd-arm64.img
 DISK_IMG_X64     := $(BUILD_DIR)/groudon_disk.img
@@ -99,7 +101,7 @@ export KYOGRE HYDRO OVMF_CODE OVMF_VARS AAVMF_CODE AAVMF_VARS QEMU_X64 QEMU_ARM6
 
 KAHLUA_SENTINEL  := user/kahlua/kahlua/kahlua_lib.asm
 
-.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui icons fonts test-gvec test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-screen test-input test-desktop test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui icons fonts test-gvec test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-screen test-input test-desktop test-csd-retina test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
@@ -166,7 +168,7 @@ define BUILD_USER_ARM64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 endef
 
-user: $(SUPERVISOR_X64) $(SUPERVISOR_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(SCREEN_X64) $(SCREEN_ARM64) $(ABOUT_X64) $(ABOUT_ARM64) $(UIKIT_X64) $(UIKIT_ARM64) $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
+user: $(SUPERVISOR_X64) $(SUPERVISOR_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(SCREEN_X64) $(SCREEN_ARM64) $(ABOUT_X64) $(ABOUT_ARM64) $(UIKIT_X64) $(UIKIT_ARM64) $(CANVAS_X64) $(CANVAS_ARM64) $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
 # ---- Userspace Hydro -> Portable Kyogre .asm Modules ----
 user/network/tcp_core.asm: user/network/tcp_core.hydro
@@ -293,6 +295,12 @@ $(UIKIT_X64): user/apps/uikit.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_a
 $(UIKIT_ARM64): user/apps/uikit.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
+$(CANVAS_X64): user/apps/canvas.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_X64)
+
+$(CANVAS_ARM64): user/apps/canvas.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_ARM64)
+
 DESKTOP_GRD := $(BUILD_DIR)/desktop.grd
 DESKTOP_ASSETS := $(wildcard assets/desktop/*.ttf assets/desktop/wall_*.png) assets/desktop/core_fonts.gfnt assets/icons/core_icons.gvp assets/icons/icons.toml
 
@@ -309,7 +317,7 @@ $(DESKTOP_GRD): $(DESKTOP_ASSETS) tools/mkinitrd.py | $(BUILD_DIR)
 
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(SUPERVISOR_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(SCREEN_X64) $(ABOUT_X64) $(UIKIT_X64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
+$(INITRD_X64): $(SUPERVISOR_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(SCREEN_X64) $(ABOUT_X64) $(UIKIT_X64) $(CANVAS_X64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SUPERVISOR_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETWORK_X64)
@@ -320,9 +328,10 @@ $(INITRD_X64): $(SUPERVISOR_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGEN
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SCREEN_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(ABOUT_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(UIKIT_X64)
-	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) screen.gex=$(SCREEN_X64) about.gex=$(ABOUT_X64) uikit.gex=$(UIKIT_X64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(CANVAS_X64)
+	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) screen.gex=$(SCREEN_X64) about.gex=$(ABOUT_X64) uikit.gex=$(UIKIT_X64) canvas.gex=$(CANVAS_X64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
 
-$(INITRD_ARM64): $(SUPERVISOR_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(SCREEN_ARM64) $(ABOUT_ARM64) $(UIKIT_ARM64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
+$(INITRD_ARM64): $(SUPERVISOR_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(SCREEN_ARM64) $(ABOUT_ARM64) $(UIKIT_ARM64) $(CANVAS_ARM64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SUPERVISOR_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETWORK_ARM64)
@@ -333,7 +342,8 @@ $(INITRD_ARM64): $(SUPERVISOR_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SCREEN_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(ABOUT_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(UIKIT_ARM64)
-	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) screen.gex=$(SCREEN_ARM64) about.gex=$(ABOUT_ARM64) uikit.gex=$(UIKIT_ARM64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(CANVAS_ARM64)
+	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) screen.gex=$(SCREEN_ARM64) about.gex=$(ABOUT_ARM64) uikit.gex=$(UIKIT_ARM64) canvas.gex=$(CANVAS_ARM64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -533,6 +543,9 @@ test-gvec:
 
 test-desktop: check direct initrd $(DISK_IMG_X64)
 	$(PYTHON) tools/ci/test_desktop_e2e.py
+
+test-csd-retina: check direct initrd
+	$(PYTHON) tools/ci/test_csd_retina_e2e.py
 
 test-reclaim: check direct initrd
 	$(PYTHON) tools/ci/test_reclaim_e2e.py
