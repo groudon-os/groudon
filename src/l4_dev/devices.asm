@@ -334,8 +334,8 @@ region bss, nobits, align=64
 end
 
 region text
-    // ---- PCI Bus 0 Config Space Access (x86_64 0xCF8/0xCFC; aarch64 ECAM MMIO) ----
-    // pci_cfg_read32(arg0=dev, arg1=reg) -> ret0=u32
+    // ---- PCI Config Space Access (arg0 = bdf = (bus<<8)|(dev<<3)|fn; x86_64 0xCF8/0xCFC, aarch64 ECAM) ----
+    // pci_cfg_read32(arg0=bdf, arg1=reg) -> ret0=u32
     align 4
     contract pci_cfg_read32
         inputs    abi.arg0, abi.arg1
@@ -350,7 +350,7 @@ if_arch x86
             let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0
             frame save abi.lr, align 16
                 t0 = a0
-                t0 <<= 11
+                t0 <<= 8
                 a1 &= 0xfc
                 t0 |= a1
                 movi @a1, 0x80000000
@@ -372,7 +372,7 @@ elseif_arch aarch64
                 if t0 == 0 then
                     movi @r0, 0xffffffff
                 else
-                    a0 <<= 15
+                    a0 <<= 12
                     a1 &= 0xffc
                     t0 += a0
                     t0 += a1
@@ -384,7 +384,7 @@ elseif_arch aarch64
         end
 end
 
-    // pci_cfg_write32(arg0=dev, arg1=reg, arg2=val)
+    // pci_cfg_write32(arg0=bdf, arg1=reg, arg2=val)
     align 4
     contract pci_cfg_write32
         inputs    abi.arg0, abi.arg1, abi.arg2
@@ -400,7 +400,7 @@ if_arch x86
             frame save abi.lr, align 16
                 t1 := a2
                 t0 = a0
-                t0 <<= 11
+                t0 <<= 8
                 a1 &= 0xfc
                 t0 |= a1
                 movi @a1, 0x80000000
@@ -421,7 +421,7 @@ elseif_arch aarch64
                 addr @t0, pci_ecam_va
                 t0 = mem64[t0]
                 if t0 ~= 0 then
-                    a0 <<= 15
+                    a0 <<= 12
                     a1 &= 0xffc
                     t0 += a0
                     t0 += a1
@@ -455,7 +455,7 @@ end
                 r1 = err.ERR_INVAL
                 ret
             end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(orig_cmd: u64), align 16
                 dev = in_d
                 bidx = in_b
                 addr @t0, probe_bar_va
@@ -496,7 +496,19 @@ end
                     pa |= t0
                 end
 
-                // Always probe BAR size (disable MEM decode briefly while sizing)
+                // Disable MEM & I/O decode (Command bits 1:0) safely before sizing BAR
+                a0 := dev
+                a1 = 0x04
+                invoke pci_cfg_read32
+                mem64[stack + frame.orig_cmd] = r0
+                a2 := r0
+                movi @t0, 0xfffffffc
+                a2 &= t0
+                a0 := dev
+                a1 = 0x04
+                invoke pci_cfg_write32
+
+                // Probe BAR size
                 a0 := dev
                 a1 := breg
                 movi @a2, 0xffffffff
@@ -519,9 +531,9 @@ end
                     if bsz <u t0 then
                         bsz := t0
                     end
-                    movi @t0, 0x100000
+                    movi @t0, 0x04000000
                     if bsz >u t0 then
-                        bsz = t0                        // cap MMIO map window at 1 MiB
+                        bsz = t0                        // cap single BAR MMIO window at 64 MiB
                     end
                 end
 
@@ -562,11 +574,8 @@ end
                     invoke pci_cfg_write32
                 end
 
-                // Enable MEM_SPACE (1<<1) | BUS_MASTER (1<<2) | INTX_DISABLE (1<<10)
-                a0 := dev
-                a1 = 0x04
-                invoke pci_cfg_read32
-                a2 := r0
+                // Restore Command register with MEM_SPACE (1<<1) | BUS_MASTER (1<<2) | INTX_DISABLE (1<<10)
+                a2 = mem64[stack + frame.orig_cmd]
                 a2 |= 0x06
                 a2 |= (1 << 10)
                 a0 := dev
@@ -1088,9 +1097,7 @@ end
                 mem32[dr + DevRec.kind] = dkind:32
                 t0 = mem64[stack + frame.vd_s]
                 mem32[dr + DevRec.vendor_dev] = t0:32
-                t0 = pdev
-                t0 <<= 3
-                mem32[dr + DevRec.bdf] = t0:32
+                mem32[dr + DevRec.bdf] = pdev:32
                 t0 = 1
                 mem64[dr + DevRec.lease_epoch] = t0
 
@@ -1312,16 +1319,16 @@ end
         inputs    abi.arg0, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 512
+        stack_max 576
         stack_net 0
     end
     dev_init:
         do
             let in_boot @ abi.arg0
-            let boot @ abi.s0, pdev @ abi.s1, vd @ abi.s2
+            let boot @ abi.s0, pdev @ abi.s1, vd @ abi.s2, bus_i @ abi.s3, fn_lim @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fn_i: u64, bdf_s: u64), align 16
                 boot = in_boot
                 addr @a0, dev_lock
                 invoke lck.lock_init
@@ -1330,10 +1337,10 @@ end
                 addr @t1, pci_mmio_bump
                 mem64[t1] = t0
 
-                // On aarch64 virt, map ECAM bus 0 (1 MiB @ 0x40_1000_0000) UC (arch-neutral guard!)
+                // On aarch64 virt, map ECAM buses 0..7 (8 MiB @ 0x40_1000_0000) UC (uses 4x 2 MiB leaves!)
                 movi @a0, A64_ECAM_BASE_PA
                 if a0 ~= 0 then
-                    movi @a1, 0x100000
+                    movi @a1, 0x800000
                     a2 = typ.MEM_ATTR_UC
                     invoke vmm.vmm_map_mmio
                     if r1 == err.OK then
@@ -1342,60 +1349,101 @@ end
                     end
                 end
 
-                // Scan PCI bus 0 devices 0..31
-                pdev = 0
-                while pdev <u 32 do
-                    a0 := pdev
-                    a1 = 0x00
-                    invoke pci_cfg_read32
-                    vd := r0
-                    t0 = vd
-                    t0 &= 0xffff
-                    movi @t1, PCI_VENDOR_VIRTIO
-                    if t0 == t1 then
-                        t1 = vd
-                        t1 >>= 16
-                        t1 &= 0xffff
-                        a1 = 0
-                        movi @t0, PCI_DEV_BLK_MODERN
-                        if t1 == t0 then
-                            a1 = devt.DEV_KIND_BLK
+                // Scan PCI buses 0..7, devices 0..31, functions 0..7 (checking Header Type multi-function bit 7)
+                bus_i = 0
+                while bus_i <u 8 do
+                    pdev = 0
+                    while pdev <u 32 do
+                        fn_lim = 1
+                        t0 = 0
+                        mem64[stack + frame.fn_i] = t0
+                        while t0 <u fn_lim do
+                            a0 = bus_i
+                            a0 <<= 8
+                            t1 = pdev
+                            t1 <<= 3
+                            a0 |= t1
+                            a0 |= t0
+                            mem64[stack + frame.bdf_s] = a0
+                            a1 = 0x00
+                            invoke pci_cfg_read32
+                            vd := r0
+                            t0 = vd
+                            t0 &= 0xffff
+                            movi @t1, 0xffff
+                            if t0 == t1 then
+                                t0 = mem64[stack + frame.fn_i]
+                                if t0 == 0 then
+                                    break
+                                end
+                                goto .next_fn
+                            end
+                            // On function 0, inspect Header Type (+0x0E) bit 7 for multi-function devices
+                            t1 = mem64[stack + frame.fn_i]
+                            if t1 == 0 then
+                                a0 = mem64[stack + frame.bdf_s]
+                                a1 = 0x0c
+                                invoke pci_cfg_read32
+                                r0 >>= 16
+                                r0 &= 0x80
+                                if r0 ~= 0 then
+                                    fn_lim = 8
+                                end
+                            end
+                            t0 = vd
+                            t0 &= 0xffff
+                            movi @t1, PCI_VENDOR_VIRTIO
+                            if t0 == t1 then
+                                t1 = vd
+                                t1 >>= 16
+                                t1 &= 0xffff
+                                a1 = 0
+                                movi @t0, PCI_DEV_BLK_MODERN
+                                if t1 == t0 then
+                                    a1 = devt.DEV_KIND_BLK
+                                end
+                                movi @t0, PCI_DEV_BLK_LEGACY
+                                if t1 == t0 then
+                                    a1 = devt.DEV_KIND_BLK
+                                end
+                                movi @t0, PCI_DEV_RNG_MODERN
+                                if t1 == t0 then
+                                    a1 = devt.DEV_KIND_RNG
+                                end
+                                movi @t0, PCI_DEV_RNG_LEGACY
+                                if t1 == t0 then
+                                    a1 = devt.DEV_KIND_RNG
+                                end
+                                movi @t0, PCI_DEV_NET_MODERN
+                                if t1 == t0 then
+                                    a1 = devt.DEV_KIND_NET
+                                end
+                                movi @t0, PCI_DEV_NET_LEGACY
+                                if t1 == t0 then
+                                    a1 = devt.DEV_KIND_NET
+                                end
+                                movi @t0, PCI_DEV_GPU_MODERN
+                                if t1 == t0 then
+                                    a1 = devt.DEV_KIND_DISPLAY
+                                end
+                                movi @t0, PCI_DEV_INPUT_MODERN
+                                if t1 == t0 then
+                                    a1 = devt.DEV_KIND_INPUT
+                                end
+                                if a1 ~= 0 then
+                                    a0 = mem64[stack + frame.bdf_s]
+                                    a2 := vd
+                                    invoke virtio_probe_pci
+                                end
+                            end
+                        .next_fn:
+                            t0 = mem64[stack + frame.fn_i]
+                            t0 += 1
+                            mem64[stack + frame.fn_i] = t0
                         end
-                        movi @t0, PCI_DEV_BLK_LEGACY
-                        if t1 == t0 then
-                            a1 = devt.DEV_KIND_BLK
-                        end
-                        movi @t0, PCI_DEV_RNG_MODERN
-                        if t1 == t0 then
-                            a1 = devt.DEV_KIND_RNG
-                        end
-                        movi @t0, PCI_DEV_RNG_LEGACY
-                        if t1 == t0 then
-                            a1 = devt.DEV_KIND_RNG
-                        end
-                        movi @t0, PCI_DEV_NET_MODERN
-                        if t1 == t0 then
-                            a1 = devt.DEV_KIND_NET
-                        end
-                        movi @t0, PCI_DEV_NET_LEGACY
-                        if t1 == t0 then
-                            a1 = devt.DEV_KIND_NET
-                        end
-                        movi @t0, PCI_DEV_GPU_MODERN
-                        if t1 == t0 then
-                            a1 = devt.DEV_KIND_DISPLAY
-                        end
-                        movi @t0, PCI_DEV_INPUT_MODERN
-                        if t1 == t0 then
-                            a1 = devt.DEV_KIND_INPUT
-                        end
-                        if a1 ~= 0 then
-                            a0 := pdev
-                            a2 := vd
-                            invoke virtio_probe_pci
-                        end
+                        pdev += 1
                     end
-                    pdev += 1
+                    bus_i += 1
                 end
 
                 // Register UEFI GOP linear framebuffer as DEV_KIND_DISPLAY if present & no VirtIO-GPU
