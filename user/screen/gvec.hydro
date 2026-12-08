@@ -1,0 +1,4081 @@
+// user/screen/gvec.hydro — Native Portable GVEC 2 Vector Graphics Engine
+// Implements docs/spec/GVEC-v2-draft.md:
+//   - Direct UTF-8 .gvec text parser & lossless GV2B binary decoder sharing one logical engine
+//   - Pure-integer Q32.16 (64-bit overflow-safe, zero FPU, dual-arch x86_64 + aarch64)
+//   - Exact analytic signed-area rasterizer (nonzero + evenodd, zero edge-count cap)
+//   - Linear-light premultiplied 16-bit RGBA compositing (source-over, multiply, screen)
+//   - Core + Extended profile: paths (M/L/Q/C/A/Z), primitives, squircle, strokes (caps/joins/miter/dash),
+//     linear/radial/conic gradients (linear & space srgb), nested clip/unclip, isolated layer,
+//     mask..content..end, define/draw, separable box blur, drop shadow, bilinear PNG raster images.
+
+import "std/gfx/png.asm" as png
+import "user/screen/gvec_lut.asm" as lut
+
+const GVEC_Q16_ONE:   i64 = 65536
+const GVEC_Q16_HALF:  i64 = 32768
+const GVEC_MAX_CANVAS: i64 = 65536 * 65536
+const GVEC_MAX_COORD:  i64 = 1048576 * 65536
+const GVEC_MAX_CTM:    i64 = 4096 * 65536
+
+const GVEC_WIND_NONZERO: u32 = 0
+const GVEC_WIND_EVENODD: u32 = 1
+
+const GVEC_CAP_BUTT:   u32 = 0
+const GVEC_CAP_ROUND:  u32 = 1
+const GVEC_CAP_SQUARE: u32 = 2
+
+const GVEC_JOIN_MITER: u32 = 0
+const GVEC_JOIN_ROUND: u32 = 1
+const GVEC_JOIN_BEVEL: u32 = 2
+
+const GVEC_BLEND_OVER:     u32 = 0
+const GVEC_BLEND_MULTIPLY: u32 = 1
+const GVEC_BLEND_SCREEN:   u32 = 2
+
+const GVEC_PAINT_NONE:  u32 = 0
+const GVEC_PAINT_COLOR: u32 = 1
+const GVEC_PAINT_GRAD:  u32 = 2
+
+const GVEC_GRAD_LINEAR: u32 = 0
+const GVEC_GRAD_RADIAL: u32 = 1
+const GVEC_GRAD_CONIC:  u32 = 2
+
+const GVEC_SPACE_LINEAR: u32 = 0
+const GVEC_SPACE_SRGB:   u32 = 1
+
+const GVEC_VERB_MOVE:  u8 = 0
+const GVEC_VERB_LINE:  u8 = 1
+const GVEC_VERB_QUAD:  u8 = 2
+const GVEC_VERB_CUBIC: u8 = 3
+const GVEC_VERB_ARC:   u8 = 4
+const GVEC_VERB_CLOSE: u8 = 5
+
+const GVEC_MAX_DEPTH:   u32 = 32
+const GVEC_MAX_GRADS:   u32 = 256
+const GVEC_MAX_STOPS:   u32 = 2048
+const GVEC_MAX_RASTERS: u32 = 64
+const GVEC_MAX_DEFINES: u32 = 64
+const GVEC_MAX_SYMS:    u32 = 512
+const GVEC_MAX_POLY_PT: u32 = 24576
+const GVEC_MAX_POLYS:   u32 = 2048
+const GVEC_MAX_ST_PT:   u32 = 24576
+const GVEC_MAX_ST_POLY: u32 = 4096
+const GVEC_MAX_DASH:    u32 = 32
+const GVEC_MAX_BLUR:    i32 = 128
+
+const GVEC_ERR_OK:          u32 = 0
+const GVEC_ERR_SYNTAX:      u32 = 1
+const GVEC_ERR_UNSUPPORTED: u32 = 2
+const GVEC_ERR_RANGE:       u32 = 3
+const GVEC_ERR_RESOURCE:    u32 = 4
+
+// GV2B binary opcodes (must match tools/gvec.py)
+const OP_END_STREAM:   u8 = 0x00
+const OP_FILL_NONE:    u8 = 0x01
+const OP_FILL_COLOR:   u8 = 0x02
+const OP_FILL_GRAD:    u8 = 0x03
+const OP_STROKE_NONE:  u8 = 0x04
+const OP_STROKE_COLOR: u8 = 0x05
+const OP_STROKE_GRAD:  u8 = 0x06
+const OP_WIDTH:        u8 = 0x07
+const OP_CAP:          u8 = 0x08
+const OP_JOIN:         u8 = 0x09
+const OP_MITER:        u8 = 0x0A
+const OP_DASH:         u8 = 0x0B
+const OP_WINDING:      u8 = 0x0C
+const OP_OPACITY:      u8 = 0x0D
+const OP_TRANSLATE:    u8 = 0x0E
+const OP_ROTATE:       u8 = 0x0F
+const OP_SCALE:        u8 = 0x10
+const OP_MATRIX:       u8 = 0x11
+const OP_PUSH:         u8 = 0x12
+const OP_POP:          u8 = 0x13
+const OP_RECT:         u8 = 0x14
+const OP_ROUNDRECT:    u8 = 0x15
+const OP_CIRCLE:       u8 = 0x16
+const OP_ELLIPSE:      u8 = 0x17
+const OP_POLYGON:      u8 = 0x18
+const OP_PATH:         u8 = 0x19
+const OP_SQUIRCLE:     u8 = 0x1A
+const OP_CLIP:         u8 = 0x1B
+const OP_UNCLIP:       u8 = 0x1C
+const OP_LAYER_BEGIN:  u8 = 0x1D
+const OP_LAYER_END:    u8 = 0x1E
+const OP_DRAW_DEF:     u8 = 0x1F
+const OP_SHADOW:       u8 = 0x20
+const OP_BLUR:         u8 = 0x21
+const OP_BLEND:        u8 = 0x22
+const OP_MASK_BEGIN:   u8 = 0x23
+const OP_MASK_CONTENT: u8 = 0x24
+const OP_MASK_END:     u8 = 0x25
+const OP_IMAGE:        u8 = 0x26
+const OP_DEF_GRAD:     u8 = 0x30
+const OP_DEF_RASTER:   u8 = 0x31
+const OP_DEF_BEGIN:    u8 = 0x32
+
+struct GvecRenderReq
+    src:          *const u8
+    src_len:      u64
+    dst:          *u32
+    scratch:      *u8
+    scratch_cap:  u64
+    pack_va:      *const u8
+    pack_len:     u64
+    blob_dir_off: u32
+    num_blobs:    u32
+    width:        u32
+    height:       u32
+    flags:        u32
+    err_code:     u32
+    err_line:     u32
+    _pad0:        u32
+end
+const assert(sizeof(GvecRenderReq) == 88)
+
+struct GvecMat
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+    e: i64
+    f: i64
+end
+const assert(sizeof(GvecMat) == 48)
+
+struct GvecGrad
+    p0:         i64
+    p1:         i64
+    p2:         i64
+    p3:         i64
+    stop_start: u32
+    stop_cnt:   u32
+    kind:       u32
+    space:      u32
+end
+const assert(sizeof(GvecGrad) == 48)
+
+struct GvecStop
+    off:  i64
+    rgba: u32
+    _pad: u32
+end
+const assert(sizeof(GvecStop) == 16)
+
+struct GvecRaster
+    data_ptr: *const u8
+    lin_ptr:  *u16
+    data_len: u32
+    blob_id:  u32
+    w:        u32
+    h:        u32
+    mode:     u32
+    decoded:  u32
+end
+const assert(sizeof(GvecRaster) == 40)
+
+struct GvecDefine
+    ptr: *const u8
+    len: u32
+    _p0: u32
+end
+const assert(sizeof(GvecDefine) == 16)
+
+struct GvecSym
+    name: [64]u8
+    len:  u32
+    kind: u16
+    idx:  u16
+end
+const assert(sizeof(GvecSym) == 72)
+
+struct GvecPolyMeta
+    start:  u32
+    cnt:    u32
+    closed: u32
+    _pad:   u32
+end
+const assert(sizeof(GvecPolyMeta) == 16)
+
+struct GvecState
+    fill_kind:   u32
+    fill_val:    u32
+    stroke_kind: u32
+    stroke_val:  u32
+    width:       i64
+    miter:       i64
+    opacity:     i64
+    blur:        i64
+    sh_dx:       i64
+    sh_dy:       i64
+    sh_r:        i64
+    sh_rgba:     u32
+    sh_en:       u32
+    cap:         u32
+    join:        u32
+    winding:     u32
+    blend:       u32
+    dash_off:    i64
+    dash_cnt:    u32
+    clip_base:   u32
+    dash_lens:   [32]i64
+    ctm:         GvecMat
+end
+
+struct GvecSurf
+    px:   *u16
+    w:    i32
+    h:    i32
+    ox:   i32
+    oy:   i32
+end
+
+struct GvecCtx
+    req:         *GvecRenderReq
+    s2l:         *const u16
+    l2s:         *const u8
+    sin_tbl:     *const i32
+    atan_tbl:    *const i32
+    arena_base:  u64
+    arena_pos:   u64
+    arena_end:   u64
+    png_raw:     *u8
+    png_sc_va:   u64
+
+    canvas_w:    i64
+    canvas_h:    i64
+    c2d:         GvecMat
+
+    grads:       *GvecGrad
+    stops:       *GvecStop
+    rasters:     *GvecRaster
+    defines:     *GvecDefine
+    syms:        *GvecSym
+    n_grads:     u32
+    n_stops:     u32
+    n_rasters:   u32
+    n_defines:   u32
+    n_syms:      u32
+    err_code:    u32
+    err_line:    u32
+    cmd_cnt:     u32
+
+    poly_x:      *i64
+    poly_y:      *i64
+    poly_meta:   *GvecPolyMeta
+    n_poly_pts:  u32
+    n_polys:     u32
+
+    st_x:        *i64
+    st_y:        *i64
+    st_meta:     *GvecPolyMeta
+    n_st_pts:    u32
+    n_st_polys:  u32
+
+    area_buf:    *i32
+    cover_buf:   *i32
+    cov16_buf:   *u16
+    rast_cap_px: u32
+    _pad_r:      u32
+
+    st_stack:    *GvecState
+    st_top:      u32
+    clip_top:    u32
+    clip_masks:  [32]*u16
+    cur_surf:    GvecSurf
+    depth:       u32
+    _pad_d:      u32
+end
+
+// export: function gvec_render(req: *GvecRenderReq): u32
+
+region text
+
+    // =========================================================================
+    // Pure-Integer 64-bit / Q32.16 Math (Zero FPU, Overflow-Safe)
+    // =========================================================================
+
+    function _udiv64(num: u64, den: u64): u64
+        if den == 0 then
+            return 0
+        end
+        if num < den then
+            return 0
+        end
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u64 = 64
+        while i > 0 do
+            i = i - 1
+            r = (r << 1) | ((num >> i) & 1)
+            if r >= den then
+                r = r - den
+                q = q | ((1 as u64) << i)
+            end
+        end
+        return q
+    end
+
+    function _sdiv64(num: i64, den: i64): i64
+        if den == 0 then
+            return 0
+        end
+        local neg: u32 = 0
+        local un: u64 = num as u64
+        local ud: u64 = den as u64
+        if num < 0 then
+            neg = neg ^ 1
+            un = (-num) as u64
+        end
+        if den < 0 then
+            neg = neg ^ 1
+            ud = (-den) as u64
+        end
+        local q: u64 = _udiv64(un, ud)
+        if neg ~= 0 then
+            return -(q as i64)
+        end
+        return q as i64
+    end
+
+    function _isqrt64(n: u64): u64
+        if n == 0 then
+            return 0
+        end
+        local bit: u64 = (1 as u64) << 62
+        while bit > n do
+            bit = bit >> 2
+        end
+        local res: u64 = 0
+        local rem: u64 = n
+        while bit ~= 0 do
+            local t: u64 = res + bit
+            if rem >= t then
+                rem = rem - t
+                res = (res >> 1) + bit
+            else
+                res = res >> 1
+            end
+            bit = bit >> 2
+        end
+        return res
+    end
+
+    // Exact overflow-safe Q32.16 multiply: round((a * b) / 65536)
+    function _qmul(a: i64, b: i64): i64
+        local neg: u32 = 0
+        local ua: u64 = a as u64
+        local ub: u64 = b as u64
+        if a < 0 then
+            neg = neg ^ 1
+            ua = (-a) as u64
+        end
+        if b < 0 then
+            neg = neg ^ 1
+            ub = (-b) as u64
+        end
+        local ah: u64 = ua >> 16
+        local al: u64 = ua & 0xFFFF
+        local bh: u64 = ub >> 16
+        local bl: u64 = ub & 0xFFFF
+        local r: u64 = ((ah * bh) << 16) + (ah * bl) + (al * bh) + (((al * bl) + 32768) >> 16)
+        if neg ~= 0 then
+            return -(r as i64)
+        end
+        return r as i64
+    end
+
+    // Exact overflow-safe Q32.16 divide: round((a * 65536) / b)
+    function _qdiv(a: i64, b: i64): i64
+        if b == 0 then
+            return 0
+        end
+        local neg: u32 = 0
+        local ua: u64 = a as u64
+        local ub: u64 = b as u64
+        if a < 0 then
+            neg = neg ^ 1
+            ua = (-a) as u64
+        end
+        if b < 0 then
+            neg = neg ^ 1
+            ub = (-b) as u64
+        end
+        local q: u64 = _udiv64(ua, ub)
+        local rem: u64 = ua - (q * ub)
+        local frac: u64 = 0
+        if rem < ((1 as u64) << 47) then
+            frac = _udiv64((rem << 16) + (ub >> 1), ub)
+        else
+            // Scale down both rem and ub to avoid shift overflow
+            local sh: u64 = 0
+            local r2: u64 = rem
+            local d2: u64 = ub
+            while r2 >= ((1 as u64) << 47) do
+                r2 = r2 >> 1
+                d2 = d2 >> 1
+                sh = sh + 1
+            end
+            if d2 == 0 then
+                d2 = 1
+            end
+            frac = _udiv64((r2 << 16) + (d2 >> 1), d2)
+        end
+        local res: u64 = (q << 16) + frac
+        if neg ~= 0 then
+            return -(res as i64)
+        end
+        return res as i64
+    end
+
+    function _qabs(v: i64): i64
+        if v < 0 then
+            return -v
+        end
+        return v
+    end
+
+    function _qhypot(dx: i64, dy: i64): i64
+        local ax: u64 = _qabs(dx) as u64
+        local ay: u64 = _qabs(dy) as u64
+        local sh: u64 = 0
+        while (ax > 0x7FFFFFFF) or (ay > 0x7FFFFFFF) do
+            ax = ax >> 1
+            ay = ay >> 1
+            sh = sh + 1
+        end
+        local h: u64 = _isqrt64((ax * ax) + (ay * ay))
+        return (h << sh) as i64
+    end
+
+    function _qsin(gc: *GvecCtx, deg_q16: i64): i64
+        local period: i64 = 360 * GVEC_Q16_ONE
+        local d: i64 = deg_q16
+        if (d < 0) or (d >= period) then
+            local q: i64 = _sdiv64(d, period)
+            d = d - (q * period)
+            if d < 0 then
+                d = d + period
+            end
+        end
+        local idx: u32 = (d >> 16) as u32
+        local frac: i64 = d & 0xFFFF
+        if idx >= 360 then
+            idx = 0
+        end
+        local s0: i64 = gc.sin_tbl[idx] as i64
+        local s1: i64 = gc.sin_tbl[idx + 1] as i64
+        return s0 + (((s1 - s0) * frac) >> 16)
+    end
+
+    function _qcos(gc: *GvecCtx, deg_q16: i64): i64
+        return _qsin(gc, deg_q16 + (90 * GVEC_Q16_ONE))
+    end
+
+    // Returns angle in degrees Q32.16 in [0 .. 360*65536) clockwise from +X (y-down)
+    function _qatan2_deg(gc: *GvecCtx, y: i64, x: i64): i64
+        if (x == 0) and (y == 0) then
+            return 0
+        end
+        local ax: u64 = _qabs(x) as u64
+        local ay: u64 = _qabs(y) as u64
+        local ang: i64 = 0
+        if ay <= ax then
+            local idx_q8: u64 = _udiv64(ay << 16, ax)
+            local i0: u32 = (idx_q8 >> 8) as u32
+            if i0 > 255 then
+                i0 = 255
+            end
+            local fr: i64 = (idx_q8 & 255) as i64
+            local a0: i64 = gc.atan_tbl[i0] as i64
+            local a1: i64 = gc.atan_tbl[i0 + 1] as i64
+            ang = a0 + (((a1 - a0) * fr) >> 8)
+        else
+            local idx_q8: u64 = _udiv64(ax << 16, ay)
+            local i0: u32 = (idx_q8 >> 8) as u32
+            if i0 > 255 then
+                i0 = 255
+            end
+            local fr: i64 = (idx_q8 & 255) as i64
+            local a0: i64 = gc.atan_tbl[i0] as i64
+            local a1: i64 = gc.atan_tbl[i0 + 1] as i64
+            ang = (90 * GVEC_Q16_ONE) - (a0 + (((a1 - a0) * fr) >> 8))
+        end
+        if x < 0 then
+            if y >= 0 then
+                return (180 * GVEC_Q16_ONE) - ang
+            else
+                return (180 * GVEC_Q16_ONE) + ang
+            end
+        else
+            if y >= 0 then
+                return ang
+            else
+                local r: i64 = (360 * GVEC_Q16_ONE) - ang
+                if r >= (360 * GVEC_Q16_ONE) then
+                    r = 0
+                end
+                return r
+            end
+        end
+    end
+
+    // ---- Matrix helpers (Q32.16) ----
+
+    function _mat_id(m: *GvecMat)
+        m.a = GVEC_Q16_ONE
+        m.b = 0
+        m.c = 0
+        m.d = GVEC_Q16_ONE
+        m.e = 0
+        m.f = 0
+    end
+
+    function _mat_mul(out: *GvecMat, m1: *const GvecMat, m2: *const GvecMat)
+        local a: i64 = _qmul(m1.a, m2.a) + _qmul(m1.c, m2.b)
+        local b: i64 = _qmul(m1.b, m2.a) + _qmul(m1.d, m2.b)
+        local c: i64 = _qmul(m1.a, m2.c) + _qmul(m1.c, m2.d)
+        local d: i64 = _qmul(m1.b, m2.c) + _qmul(m1.d, m2.d)
+        local e: i64 = _qmul(m1.a, m2.e) + _qmul(m1.c, m2.f) + m1.e
+        local f: i64 = _qmul(m1.b, m2.e) + _qmul(m1.d, m2.f) + m1.f
+        out.a = a
+        out.b = b
+        out.c = c
+        out.d = d
+        out.e = e
+        out.f = f
+    end
+
+    function _mat_inv(out: *GvecMat, m: *const GvecMat): u32
+        local det: i64 = _qmul(m.a, m.d) - _qmul(m.b, m.c)
+        if det == 0 then
+            return 0
+        end
+        out.a = _qdiv(m.d, det)
+        out.b = _qdiv(-m.b, det)
+        out.c = _qdiv(-m.c, det)
+        out.d = _qdiv(m.a, det)
+        local cf_de: i64 = _qmul(m.c, m.f) - _qmul(m.d, m.e)
+        local be_af: i64 = _qmul(m.b, m.e) - _qmul(m.a, m.f)
+        out.e = _qdiv(cf_de, det)
+        out.f = _qdiv(be_af, det)
+        return 1
+    end
+
+    // Largest singular value of 2x2 [[a,c],[b,d]] in Q32.16
+    function _mat_max_sv(m: *const GvecMat): i64
+        // Scale down if large so squares fit in u64
+        local a: i64 = m.a
+        local b: i64 = m.b
+        local c: i64 = m.c
+        local d: i64 = m.d
+        local sh: u64 = 0
+        while (_qabs(a) > 0x7FFFFFF) or (_qabs(b) > 0x7FFFFFF) or (_qabs(c) > 0x7FFFFFF) or (_qabs(d) > 0x7FFFFFF) do
+            a = a >> 1
+            b = b >> 1
+            c = c >> 1
+            d = d >> 1
+            sh = sh + 1
+        end
+        local s1: u64 = ((a * a) + (b * b) + (c * c) + (d * d)) as u64
+        local det: i64 = (a * d) - (b * c)
+        local det2: u64 = (det as u64)
+        if det < 0 then
+            det2 = (-det) as u64
+        end
+        // s1^2 - 4*det^2 can exceed u64 if s1 > 2^31 -> shift s1 & det2 by 16 before squaring
+        local s1_r: u64 = s1 >> 16
+        local d2_r: u64 = det2 >> 16
+        local disc: u64 = 0
+        if (s1_r * s1_r) > (4 * d2_r * d2_r) then
+            disc = _isqrt64((s1_r * s1_r) - (4 * d2_r * d2_r)) << 16
+        end
+        local v: u64 = _isqrt64((s1 + disc) >> 1)
+        return (v << sh) as i64
+    end
+
+    // ---- Little-endian binary readers ----
+
+    function _le16u(p: *const u8, off: u64): u32
+        return (p[off] as u32) | ((p[off + 1] as u32) << 8)
+    end
+
+    function _le32u(p: *const u8, off: u64): u32
+        return (p[off] as u32) | ((p[off + 1] as u32) << 8) | ((p[off + 2] as u32) << 16) | ((p[off + 3] as u32) << 24)
+    end
+
+    function _le64s(p: *const u8, off: u64): i64
+        local lo: u64 = _le32u(p, off) as u64
+        local hi: u64 = _le32u(p, off + 4) as u64
+        return (lo | (hi << 32)) as i64
+    end
+
+    // ---- Scratch Bump Allocator ----
+
+    function _arena_alloc(gc: *GvecCtx, nbytes: u64): u64
+        local aligned: u64 = (nbytes + 15) & (~(15 as u64))
+        if gc.arena_pos + aligned > gc.arena_end then
+            gc.err_code = GVEC_ERR_RESOURCE
+            return 0
+        end
+        local ptr: u64 = gc.arena_pos
+        gc.arena_pos = gc.arena_pos + aligned
+        return ptr
+    end
+
+    function _zero_mem64(va: u64, nbytes: u64)
+        local p: *u64 = va as *u64
+        local n8: u64 = nbytes >> 3
+        local i: u64 = 0
+        while i < n8 do
+            p[i] = 0
+            i = i + 1
+        end
+        local b: *u8 = va as *u8
+        local j: u64 = n8 << 3
+        while j < nbytes do
+            b[j] = 0
+            j = j + 1
+        end
+    end
+
+    // =========================================================================
+    // Linear-16 Premultiplied Surface & Exact Box Blur (§9, §10)
+    // =========================================================================
+
+    function _mul65535(a: u32, b: u32): u32
+        local t: u64 = ((a as u64) * (b as u64)) + 32768
+        return ((t + (t >> 16)) >> 16) as u32
+    end
+
+    function _div65535_unpremul(c: u32, a: u32): u32
+        if a == 0 then
+            return 0
+        end
+        local v: u64 = _udiv64(((c as u64) * 65535) + ((a >> 1) as u64), a as u64)
+        if v > 65535 then
+            v = 65535
+        end
+        return v as u32
+    end
+
+    // Composite premultiplied linear-16 (sr,sg,sb,sa) onto surf->px[idx*4]
+    function _surf_blend_px(surf: *GvecSurf, idx: u32, rg: u64, ba: u64, mode: u32)
+        local sa: u32 = (ba & 0xFFFF) as u32
+        if sa == 0 then
+            return
+        end
+        local sr: u32 = ((rg >> 16) & 0xFFFF) as u32
+        local sg: u32 = (rg & 0xFFFF) as u32
+        local sb: u32 = ((ba >> 16) & 0xFFFF) as u32
+        local o: u32 = idx << 2
+        local da: u32 = surf.px[o + 3] as u32
+        if (mode == GVEC_BLEND_OVER) or (da == 0) then
+            if da == 0 then
+                surf.px[o] = sr as u16
+                surf.px[o + 1] = sg as u16
+                surf.px[o + 2] = sb as u16
+                surf.px[o + 3] = sa as u16
+                return
+            end
+            local inv: u32 = 65535 - sa
+            local oa: u32 = sa + _mul65535(da, inv)
+            local or_: u32 = sr + _mul65535(surf.px[o] as u32, inv)
+            local og: u32 = sg + _mul65535(surf.px[o + 1] as u32, inv)
+            local ob: u32 = sb + _mul65535(surf.px[o + 2] as u32, inv)
+            if oa > 65535 then
+                oa = 65535
+            end
+            if or_ > 65535 then
+                or_ = 65535
+            end
+            if og > 65535 then
+                og = 65535
+            end
+            if ob > 65535 then
+                ob = 65535
+            end
+            surf.px[o] = or_ as u16
+            surf.px[o + 1] = og as u16
+            surf.px[o + 2] = ob as u16
+            surf.px[o + 3] = oa as u16
+            return
+        end
+        local dr: u32 = surf.px[o] as u32
+        local dg: u32 = surf.px[o + 1] as u32
+        local db: u32 = surf.px[o + 2] as u32
+        local csr: u32 = _div65535_unpremul(sr, sa)
+        local csg: u32 = _div65535_unpremul(sg, sa)
+        local csb: u32 = _div65535_unpremul(sb, sa)
+        local cbr: u32 = _div65535_unpremul(dr, da)
+        local cbg: u32 = _div65535_unpremul(dg, da)
+        local cbb: u32 = _div65535_unpremul(db, da)
+        local br: u32 = 0
+        local bg: u32 = 0
+        local bb: u32 = 0
+        if mode == GVEC_BLEND_MULTIPLY then
+            br = _mul65535(cbr, csr)
+            bg = _mul65535(cbg, csg)
+            bb = _mul65535(cbb, csb)
+        else
+            br = (cbr + csr) - _mul65535(cbr, csr)
+            bg = (cbg + csg) - _mul65535(cbg, csg)
+            bb = (cbb + csb) - _mul65535(cbb, csb)
+        end
+        local inv_sa: u32 = 65535 - sa
+        local inv_da: u32 = 65535 - da
+        local sada: u32 = _mul65535(sa, da)
+        local oa2: u32 = sa + _mul65535(da, inv_sa)
+        local or2: u32 = _mul65535(sr, inv_da) + _mul65535(dr, inv_sa) + _mul65535(br, sada)
+        local og2: u32 = _mul65535(sg, inv_da) + _mul65535(dg, inv_sa) + _mul65535(bg, sada)
+        local ob2: u32 = _mul65535(sb, inv_da) + _mul65535(db, inv_sa) + _mul65535(bb, sada)
+        if oa2 > 65535 then
+            oa2 = 65535
+        end
+        if or2 > 65535 then
+            or2 = 65535
+        end
+        if og2 > 65535 then
+            og2 = 65535
+        end
+        if ob2 > 65535 then
+            ob2 = 65535
+        end
+        surf.px[o] = or2 as u16
+        surf.px[o + 1] = og2 as u16
+        surf.px[o + 2] = ob2 as u16
+        surf.px[o + 3] = oa2 as u16
+    end
+
+    // Exact separable 2D box filter on 4-channel u16 surface (transparent outside, / (2r+1))
+    function _surf_box_blur(gc: *GvecCtx, surf: *GvecSurf, rad: i32)
+        if rad <= 0 then
+            return
+        end
+        local w: i32 = surf.w
+        local h: i32 = surf.h
+        local nbytes: u64 = ((w * h) as u64) * 8
+        local save_pos: u64 = gc.arena_pos
+        local tmp_va: u64 = _arena_alloc(gc, nbytes)
+        if tmp_va == 0 then
+            return
+        end
+        local tmp: *u16 = tmp_va as *u16
+        local diam: u64 = ((rad * 2) + 1) as u64
+        local half: u64 = diam >> 1
+
+        // Horizontal pass
+        local y: i32 = 0
+        while y < h do
+            local ro: i32 = y * w
+            local ch: i32 = 0
+            while ch < 4 do
+                local s: u64 = 0
+                local k: i32 = 0
+                local kend: i32 = rad + 1
+                if kend > w then
+                    kend = w
+                end
+                while k < kend do
+                    s = s + (surf.px[((ro + k) << 2) + ch] as u64)
+                    k = k + 1
+                end
+                local x: i32 = 0
+                while x < w do
+                    local v: u64 = _udiv64(s + half, diam)
+                    if v > 65535 then
+                        v = 65535
+                    end
+                    tmp[((ro + x) << 2) + ch] = v as u16
+                    local lx: i32 = x - rad
+                    if lx >= 0 then
+                        if lx < w then
+                            s = s - (surf.px[((ro + lx) << 2) + ch] as u64)
+                        end
+                    end
+                    local rx: i32 = x + rad + 1
+                    if rx >= 0 then
+                        if rx < w then
+                            s = s + (surf.px[((ro + rx) << 2) + ch] as u64)
+                        end
+                    end
+                    x = x + 1
+                end
+                ch = ch + 1
+            end
+            y = y + 1
+        end
+
+        // Vertical pass
+        local x: i32 = 0
+        while x < w do
+            local ch: i32 = 0
+            while ch < 4 do
+                local s: u64 = 0
+                local k: i32 = 0
+                local kend: i32 = rad + 1
+                if kend > h then
+                    kend = h
+                end
+                while k < kend do
+                    s = s + (tmp[(((k * w) + x) << 2) + ch] as u64)
+                    k = k + 1
+                end
+                local yy: i32 = 0
+                while yy < h do
+                    local v: u64 = _udiv64(s + half, diam)
+                    if v > 65535 then
+                        v = 65535
+                    end
+                    surf.px[(((yy * w) + x) << 2) + ch] = v as u16
+                    local ty: i32 = yy - rad
+                    if ty >= 0 then
+                        if ty < h then
+                            s = s - (tmp[(((ty * w) + x) << 2) + ch] as u64)
+                        end
+                    end
+                    local by: i32 = yy + rad + 1
+                    if by >= 0 then
+                        if by < h then
+                            s = s + (tmp[(((by * w) + x) << 2) + ch] as u64)
+                        end
+                    end
+                    yy = yy + 1
+                end
+                ch = ch + 1
+            end
+            x = x + 1
+        end
+
+        gc.arena_pos = save_pos
+    end
+
+    // Convert linear-16 premul RGBA surface -> premul sRGB 0xAARRGGBB into caller dst
+    function _surf_publish_srgb(gc: *GvecCtx, surf: *GvecSurf, dst: *u32)
+        local n: u32 = (surf.w * surf.h) as u32
+        local i: u32 = 0
+        while i < n do
+            local o: u32 = i << 2
+            local a16: u32 = surf.px[o + 3] as u32
+            if a16 == 0 then
+                dst[i] = 0
+            else
+                local lr: u32 = _div65535_unpremul(surf.px[o] as u32, a16)
+                local lg: u32 = _div65535_unpremul(surf.px[o + 1] as u32, a16)
+                local lb: u32 = _div65535_unpremul(surf.px[o + 2] as u32, a16)
+                local ir: u32 = ((((lr as u64) * 4095) + 32767) >> 16) as u32
+                local ig: u32 = ((((lg as u64) * 4095) + 32767) >> 16) as u32
+                local ib: u32 = ((((lb as u64) * 4095) + 32767) >> 16) as u32
+                if ir > 4095 then
+                    ir = 4095
+                end
+                if ig > 4095 then
+                    ig = 4095
+                end
+                if ib > 4095 then
+                    ib = 4095
+                end
+                local sr: u32 = gc.l2s[ir] as u32
+                local sg: u32 = gc.l2s[ig] as u32
+                local sb: u32 = gc.l2s[ib] as u32
+                local a8: u32 = _udiv64(((a16 as u64) * 255) + 32767, 65535) as u32
+                if a8 > 255 then
+                    a8 = 255
+                end
+                local pr: u32 = (((sr * a8) + 128) + (((sr * a8) + 128) >> 8)) >> 8
+                local pg: u32 = (((sg * a8) + 128) + (((sg * a8) + 128) >> 8)) >> 8
+                local pb: u32 = (((sb * a8) + 128) + (((sb * a8) + 128) >> 8)) >> 8
+                dst[i] = (a8 << 24) | (pr << 16) | (pg << 8) | pb
+            end
+            i = i + 1
+        end
+    end
+
+    // =========================================================================
+    // Exact Analytic Signed-Area Rasterizer (ftgrays 26.6 subpixels)
+    // =========================================================================
+
+    function _area_add_cell(gc: *GvecCtx, roff: i32, ix: i32, fx_sum: i32, cdy: i32, cols: i32)
+        if cdy == 0 then
+            return
+        end
+        if ix < 0 then
+            gc.cover_buf[roff] = gc.cover_buf[roff] + cdy
+            return
+        end
+        if ix >= cols then
+            return
+        end
+        gc.area_buf[roff + ix] = gc.area_buf[roff + ix] + (cdy * (128 - fx_sum))
+        gc.cover_buf[roff + ix] = gc.cover_buf[roff + ix] + cdy
+    end
+
+    function _area_emit_row_seg(gc: *GvecCtx, row: i32, p0: u64, p1: u64, cols: i32)
+        local sx0: i32 = ((p0 >> 32) & 0xFFFFFFFF) as i32
+        local sy0: i32 = (p0 & 0xFFFFFFFF) as i32
+        local sx1: i32 = ((p1 >> 32) & 0xFFFFFFFF) as i32
+        local sy1: i32 = (p1 & 0xFFFFFFFF) as i32
+        local dy: i32 = sy1 - sy0
+        if dy == 0 then
+            return
+        end
+        local roff: i32 = row * (cols + 1)
+        local c0: i32 = sx0 >> 6
+        local c1: i32 = sx1 >> 6
+        if c0 == c1 then
+            _area_add_cell(gc, roff, c0, (sx0 - (c0 << 6)) + (sx1 - (c1 << 6)), dy, cols)
+            return
+        end
+        local dx: i32 = sx1 - sx0
+        local step: i32 = 1
+        if dx < 0 then
+            step = -1
+        end
+        local cur_x: i32 = sx0
+        local cur_y: i32 = sy0
+        local col: i32 = c0
+        while col ~= c1 do
+            local edge_x: i32 = 0
+            local fx_end: i32 = 0
+            if step > 0 then
+                edge_x = (col + 1) << 6
+                fx_end = 64
+            else
+                edge_x = col << 6
+                fx_end = 0
+            end
+            local ny: i32 = sy0 + (_sdiv64(((edge_x - sx0) as i64) * (dy as i64), dx as i64) as i32)
+            _area_add_cell(gc, roff, col, (cur_x - (col << 6)) + fx_end, ny - cur_y, cols)
+            cur_x = edge_x
+            cur_y = ny
+            col = col + step
+        end
+        _area_add_cell(gc, roff, c1, (cur_x - (c1 << 6)) + (sx1 - (c1 << 6)), sy1 - cur_y, cols)
+    end
+
+    function _area_emit_line(gc: *GvecCtx, x0: i32, y0: i32, x1: i32, y1: i32, wh: u64)
+        if y0 == y1 then
+            return
+        end
+        local cols: i32 = ((wh >> 32) & 0xFFFFFFFF) as i32
+        local rows: i32 = (wh & 0xFFFFFFFF) as i32
+        local max_y: i32 = rows << 6
+        if y0 <= 0 then
+            if y1 <= 0 then
+                return
+            end
+        end
+        if y0 >= max_y then
+            if y1 >= max_y then
+                return
+            end
+        end
+        local dy: i32 = y1 - y0
+        local dx: i32 = x1 - x0
+        local r0: i32 = y0 >> 6
+        local r1: i32 = y1 >> 6
+        if r0 == r1 then
+            if r0 >= 0 then
+                if r0 < rows then
+                    local p0: u64 = (((x0 as u32) as u64) << 32) | ((y0 as u32) as u64)
+                    local p1: u64 = (((x1 as u32) as u64) << 32) | ((y1 as u32) as u64)
+                    _area_emit_row_seg(gc, r0, p0, p1, cols)
+                end
+            end
+            return
+        end
+        local step: i32 = 1
+        if dy < 0 then
+            step = -1
+        end
+        local cur_x: i32 = x0
+        local cur_y: i32 = y0
+        local row: i32 = r0
+        while row ~= r1 do
+            local edge_y: i32 = 0
+            if step > 0 then
+                edge_y = (row + 1) << 6
+            else
+                edge_y = row << 6
+            end
+            local nx: i32 = x0 + (_sdiv64(((edge_y - y0) as i64) * (dx as i64), dy as i64) as i32)
+            if row >= 0 then
+                if row < rows then
+                    local p0: u64 = (((cur_x as u32) as u64) << 32) | ((cur_y as u32) as u64)
+                    local p1: u64 = (((nx as u32) as u64) << 32) | ((edge_y as u32) as u64)
+                    _area_emit_row_seg(gc, row, p0, p1, cols)
+                end
+            end
+            cur_x = nx
+            cur_y = edge_y
+            row = row + step
+        end
+        if r1 >= 0 then
+            if r1 < rows then
+                local p0: u64 = (((cur_x as u32) as u64) << 32) | ((cur_y as u32) as u64)
+                local p1: u64 = (((x1 as u32) as u64) << 32) | ((y1 as u32) as u64)
+                _area_emit_row_seg(gc, r1, p0, p1, cols)
+            end
+        end
+    end
+
+    // Rasterize transformed polygon buffer (xs, ys, meta, n_polys) into gc.cov16_buf[w*h]
+    function _rasterize_polys(gc: *GvecCtx, is_stroke: u32, m_surf: *const GvecMat, rule: u32): u32
+        local w: i32 = gc.cur_surf.w
+        local h: i32 = gc.cur_surf.h
+        local stride: i32 = w + 1
+        local tot_ac: u64 = ((stride * h) as u64) * 4
+        if ((stride * h) as u32) > gc.rast_cap_px then
+            gc.err_code = GVEC_ERR_RESOURCE
+            return 0
+        end
+        _zero_mem64(gc.area_buf as u64, tot_ac)
+        _zero_mem64(gc.cover_buf as u64, tot_ac)
+        local wh: u64 = (((w as u32) as u64) << 32) | ((h as u32) as u64)
+
+        local xs: *i64 = gc.poly_x
+        local ys: *i64 = gc.poly_y
+        local metas: *GvecPolyMeta = gc.poly_meta
+        local np: u32 = gc.n_polys
+        if is_stroke ~= 0 then
+            xs = gc.st_x
+            ys = gc.st_y
+            metas = gc.st_meta
+            np = gc.n_st_polys
+        end
+
+        local pi: u32 = 0
+        while pi < np do
+            local st_i: u32 = metas[pi].start
+            local cnt: u32 = metas[pi].cnt
+            if cnt >= 3 then
+                local fx: i64 = _qmul(m_surf.a, xs[st_i]) + _qmul(m_surf.c, ys[st_i]) + m_surf.e
+                local fy: i64 = _qmul(m_surf.b, xs[st_i]) + _qmul(m_surf.d, ys[st_i]) + m_surf.f
+                local fx6: i32 = ((fx + 512) >> 10) as i32
+                local fy6: i32 = ((fy + 512) >> 10) as i32
+                local px6: i32 = fx6
+                local py6: i32 = fy6
+                local vi: u32 = 1
+                while vi <= cnt do
+                    local nx6: i32 = fx6
+                    local ny6: i32 = fy6
+                    if vi < cnt then
+                        local lx: i64 = xs[st_i + vi]
+                        local ly: i64 = ys[st_i + vi]
+                        local dx: i64 = _qmul(m_surf.a, lx) + _qmul(m_surf.c, ly) + m_surf.e
+                        local dy: i64 = _qmul(m_surf.b, lx) + _qmul(m_surf.d, ly) + m_surf.f
+                        nx6 = ((dx + 512) >> 10) as i32
+                        ny6 = ((dy + 512) >> 10) as i32
+                    end
+                    _area_emit_line(gc, px6, py6, nx6, ny6, wh)
+                    px6 = nx6
+                    py6 = ny6
+                    vi = vi + 1
+                end
+            end
+            pi = pi + 1
+        end
+
+        // Prefix sum into cov16_buf[w*h]
+        local any_nz: u32 = 0
+        local py: i32 = 0
+        while py < h do
+            local roff: i32 = py * stride
+            local doff: i32 = py * w
+            local acc: i32 = 0
+            local px: i32 = 0
+            while px < w do
+                local val: i32 = (acc << 7) + gc.area_buf[roff + px]
+                acc = acc + gc.cover_buf[roff + px]
+                local av: i32 = val
+                if av < 0 then
+                    av = -av
+                end
+                local c: i32 = 0
+                if rule == GVEC_WIND_EVENODD then
+                    local m: i32 = av & 16383
+                    if m > 8192 then
+                        c = 16384 - m
+                    else
+                        c = m
+                    end
+                else
+                    c = av
+                    if c > 8192 then
+                        c = 8192
+                    end
+                end
+                if c > 0 then
+                    gc.cov16_buf[doff + px] = ((((c as u64) * 65535) + 4096) >> 13) as u16
+                    any_nz = 1
+                else
+                    gc.cov16_buf[doff + px] = 0
+                end
+                px = px + 1
+            end
+            py = py + 1
+        end
+        return any_nz
+    end
+
+    // =========================================================================
+    // Polyline Builder & Adaptive Curve Flattening (Q32.16)
+    // =========================================================================
+
+    function _poly_reset(gc: *GvecCtx)
+        gc.n_poly_pts = 0
+        gc.n_polys = 0
+    end
+
+    function _poly_begin(gc: *GvecCtx, x: i64, y: i64)
+        if gc.n_polys >= GVEC_MAX_POLYS then
+            return
+        end
+        local idx: u32 = gc.n_polys
+        gc.poly_meta[idx].start = gc.n_poly_pts
+        gc.poly_meta[idx].cnt = 0
+        gc.poly_meta[idx].closed = 0
+        gc.n_polys = idx + 1
+        if gc.n_poly_pts < GVEC_MAX_POLY_PT then
+            gc.poly_x[gc.n_poly_pts] = x
+            gc.poly_y[gc.n_poly_pts] = y
+            gc.n_poly_pts = gc.n_poly_pts + 1
+            gc.poly_meta[idx].cnt = 1
+        end
+    end
+
+    function _poly_push(gc: *GvecCtx, x: i64, y: i64)
+        if gc.n_polys == 0 then
+            return
+        end
+        if gc.n_poly_pts >= GVEC_MAX_POLY_PT then
+            return
+        end
+        local idx: u32 = gc.n_polys - 1
+        gc.poly_x[gc.n_poly_pts] = x
+        gc.poly_y[gc.n_poly_pts] = y
+        gc.n_poly_pts = gc.n_poly_pts + 1
+        gc.poly_meta[idx].cnt = gc.poly_meta[idx].cnt + 1
+    end
+
+    function _poly_close(gc: *GvecCtx)
+        if gc.n_polys > 0 then
+            gc.poly_meta[gc.n_polys - 1].closed = 1
+        end
+    end
+
+    struct GvecQuadArgs
+        x0:  i64
+        y0:  i64
+        cx:  i64
+        cy:  i64
+        ex:  i64
+        ey:  i64
+        tol: i64
+    end
+
+    // Iterative explicit-stack quadratic Bezier flattener (avoids deep recursion!)
+    function _poly_quad(gc: *GvecCtx, qa: *const GvecQuadArgs)
+        local sx0: [24]i64
+        local sy0: [24]i64
+        local scx: [24]i64
+        local scy: [24]i64
+        local sex: [24]i64
+        local sey: [24]i64
+        local sdp: [24]u32
+        local top: u32 = 1
+        sx0[0] = qa.x0; sy0[0] = qa.y0; scx[0] = qa.cx; scy[0] = qa.cy; sex[0] = qa.ex; sey[0] = qa.ey; sdp[0] = 0
+        local tol4: i64 = qa.tol << 2
+        while top > 0 do
+            top = top - 1
+            local ax: i64 = sx0[top]; local ay: i64 = sy0[top]
+            local bx: i64 = scx[top]; local by: i64 = scy[top]
+            local px: i64 = sex[top]; local py: i64 = sey[top]
+            local dp: u32 = sdp[top]
+            local ddx: i64 = _qabs((ax - (bx << 1)) + px)
+            local ddy: i64 = _qabs((ay - (by << 1)) + py)
+            if (dp >= 10) or ((ddx <= tol4) and (ddy <= tol4)) or (top + 2 >= 24) then
+                _poly_push(gc, px, py)
+            else
+                local q0x: i64 = (ax + bx) >> 1; local q0y: i64 = (ay + by) >> 1
+                local q1x: i64 = (bx + px) >> 1; local q1y: i64 = (by + py) >> 1
+                local mx: i64 = (q0x + q1x) >> 1; local my: i64 = (q0y + q1y) >> 1
+                // Push right half first so left half pops first!
+                sx0[top] = mx; sy0[top] = my; scx[top] = q1x; scy[top] = q1y; sex[top] = px; sey[top] = py; sdp[top] = dp + 1
+                top = top + 1
+                sx0[top] = ax; sy0[top] = ay; scx[top] = q0x; scy[top] = q0y; sex[top] = mx; sey[top] = my; sdp[top] = dp + 1
+                top = top + 1
+            end
+        end
+    end
+
+    // Packed cubic arg helper struct to keep parameter count <= 6
+    struct GvecCubicArgs
+        x0:  i64
+        y0:  i64
+        c1x: i64
+        c1y: i64
+        c2x: i64
+        c2y: i64
+        ex:  i64
+        ey:  i64
+        tol: i64
+    end
+
+    function _poly_cubic(gc: *GvecCtx, ca: *const GvecCubicArgs)
+        local sx0: [24]i64; local sy0: [24]i64
+        local s1x: [24]i64; local s1y: [24]i64
+        local s2x: [24]i64; local s2y: [24]i64
+        local sex: [24]i64; local sey: [24]i64
+        local sdp: [24]u32
+        local top: u32 = 1
+        sx0[0] = ca.x0; sy0[0] = ca.y0
+        s1x[0] = ca.c1x; s1y[0] = ca.c1y
+        s2x[0] = ca.c2x; s2y[0] = ca.c2y
+        sex[0] = ca.ex; sey[0] = ca.ey
+        sdp[0] = 0
+        local tol4: i64 = ca.tol << 2
+        while top > 0 do
+            top = top - 1
+            local p0x: i64 = sx0[top]; local p0y: i64 = sy0[top]
+            local p1x: i64 = s1x[top]; local p1y: i64 = s1y[top]
+            local p2x: i64 = s2x[top]; local p2y: i64 = s2y[top]
+            local p3x: i64 = sex[top]; local p3y: i64 = sey[top]
+            local dp: u32 = sdp[top]
+            local d1x: i64 = _qabs((p1x * 3) - (p0x << 1) - p3x)
+            local d1y: i64 = _qabs((p1y * 3) - (p0y << 1) - p3y)
+            local d2x: i64 = _qabs((p2x * 3) - p0x - (p3x << 1))
+            local d2y: i64 = _qabs((p2y * 3) - p0y - (p3y << 1))
+            if (dp >= 10) or ((d1x <= tol4) and (d1y <= tol4) and (d2x <= tol4) and (d2y <= tol4)) or (top + 2 >= 24) then
+                _poly_push(gc, p3x, p3y)
+            else
+                local m01x: i64 = (p0x + p1x) >> 1; local m01y: i64 = (p0y + p1y) >> 1
+                local m12x: i64 = (p1x + p2x) >> 1; local m12y: i64 = (p1y + p2y) >> 1
+                local m23x: i64 = (p2x + p3x) >> 1; local m23y: i64 = (p2y + p3y) >> 1
+                local l2x: i64 = (m01x + m12x) >> 1; local l2y: i64 = (m01y + m12y) >> 1
+                local r1x: i64 = (m12x + m23x) >> 1; local r1y: i64 = (m12y + m23y) >> 1
+                local midx: i64 = (l2x + r1x) >> 1; local midy: i64 = (l2y + r1y) >> 1
+                sx0[top] = midx; sy0[top] = midy; s1x[top] = r1x; s1y[top] = r1y
+                s2x[top] = m23x; s2y[top] = m23y; sex[top] = p3x; sey[top] = p3y
+                sdp[top] = dp + 1
+                top = top + 1
+                sx0[top] = p0x; sy0[top] = p0y; s1x[top] = m01x; s1y[top] = m01y
+                s2x[top] = l2x; s2y[top] = l2y; sex[top] = midx; sey[top] = midy
+                sdp[top] = dp + 1
+                top = top + 1
+            end
+        end
+    end
+
+    struct GvecArcArgs
+        x1:    i64
+        y1:    i64
+        rx:    i64
+        ry:    i64
+        rot:   i64
+        large: u32
+        sweep: u32
+        x2:    i64
+        y2:    i64
+    end
+
+    // SVG endpoint elliptical arc -> sampled polyline points in Q32.16
+    function _poly_arc(gc: *GvecCtx, aa: *const GvecArcArgs)
+        if (aa.x1 == aa.x2) and (aa.y1 == aa.y2) then
+            return
+        end
+        if (aa.rx <= 0) or (aa.ry <= 0) then
+            _poly_push(gc, aa.x2, aa.y2)
+            return
+        end
+        local cp: i64 = _qcos(gc, aa.rot)
+        local sp: i64 = _qsin(gc, aa.rot)
+        local dx2: i64 = (aa.x1 - aa.x2) >> 1
+        local dy2: i64 = (aa.y1 - aa.y2) >> 1
+        local x1p: i64 = _qmul(cp, dx2) + _qmul(sp, dy2)
+        local y1p: i64 = _qmul(-sp, dx2) + _qmul(cp, dy2)
+        local rx: i64 = aa.rx
+        local ry: i64 = aa.ry
+        local ux: i64 = _qdiv(x1p, rx)
+        local uy: i64 = _qdiv(y1p, ry)
+        local lam: i64 = _qmul(ux, ux) + _qmul(uy, uy)
+        if lam > GVEC_Q16_ONE then
+            local sc: i64 = (_isqrt64((lam as u64) << 16)) as i64
+            rx = _qmul(rx, sc)
+            ry = _qmul(ry, sc)
+            ux = _qdiv(x1p, rx)
+            uy = _qdiv(y1p, ry)
+            lam = _qmul(ux, ux) + _qmul(uy, uy)
+        end
+        local coef: i64 = 0
+        if lam > 0 then
+            if lam < GVEC_Q16_ONE then
+                local rad_q16: i64 = _qdiv(GVEC_Q16_ONE - lam, lam)
+                if rad_q16 > 0 then
+                    coef = (_isqrt64((rad_q16 as u64) << 16)) as i64
+                end
+            end
+        end
+        if aa.large == aa.sweep then
+            coef = -coef
+        end
+        local cxp: i64 = _qmul(coef, _qmul(rx, uy))
+        local cyp: i64 = _qmul(coef, -_qmul(ry, ux))
+        local cx: i64 = _qmul(cp, cxp) - _qmul(sp, cyp) + ((aa.x1 + aa.x2) >> 1)
+        local cy: i64 = _qmul(sp, cxp) + _qmul(cp, cyp) + ((aa.y1 + aa.y2) >> 1)
+
+        local a1: i64 = _qatan2_deg(gc, _qdiv(y1p - cyp, ry), _qdiv(x1p - cxp, rx))
+        local a2: i64 = _qatan2_deg(gc, _qdiv((-y1p) - cyp, ry), _qdiv((-x1p) - cxp, rx))
+        local dt: i64 = a2 - a1
+        local p360: i64 = 360 * GVEC_Q16_ONE
+        if aa.sweep == 0 then
+            while dt > 0 do
+                dt = dt - p360
+            end
+        else
+            while dt < 0 do
+                dt = dt + p360
+            end
+        end
+        local nseg: i32 = ((_qabs(dt) >> 16) >> 3) as i32
+        if nseg < 8 then
+            nseg = 8
+        end
+        if nseg > 96 then
+            nseg = 96
+        end
+        local k: i32 = 1
+        while k <= nseg do
+            local ang: i64 = a1 + _sdiv64(dt * (k as i64), nseg as i64)
+            local ex: i64 = _qmul(rx, _qcos(gc, ang))
+            local ey: i64 = _qmul(ry, _qsin(gc, ang))
+            local px: i64 = _qmul(cp, ex) - _qmul(sp, ey) + cx
+            local py: i64 = _qmul(sp, ex) + _qmul(cp, ey) + cy
+            _poly_push(gc, px, py)
+            k = k + 1
+        end
+    end
+
+    // Build rect / roundrect / squircle / ellipse directly into poly buffers
+    function _shape_rect(gc: *GvecCtx, x: i64, y: i64, w: i64, h: i64)
+        _poly_reset(gc)
+        _poly_begin(gc, x, y)
+        _poly_push(gc, x + w, y)
+        _poly_push(gc, x + w, y + h)
+        _poly_push(gc, x, y + h)
+        _poly_close(gc)
+    end
+
+    function _shape_rrect(gc: *GvecCtx, x: i64, y: i64, w: i64, h: i64, r_sq: u64)
+        local r: i64 = (r_sq >> 1) as i64
+        local is_sq: u32 = (r_sq & 1) as u32
+        if r <= 0 then
+            _shape_rect(gc, x, y, w, h)
+            return
+        end
+        _poly_reset(gc)
+        local n: i32 = 12
+        local cxs: [4]i64
+        local cys: [4]i64
+        local a0s: [4]i64
+        cxs[0] = x + r;     cys[0] = y + r;     a0s[0] = 180 * GVEC_Q16_ONE
+        cxs[1] = x + w - r; cys[1] = y + r;     a0s[1] = 270 * GVEC_Q16_ONE
+        cxs[2] = x + w - r; cys[2] = y + h - r; a0s[2] = 0
+        cxs[3] = x + r;     cys[3] = y + h - r; a0s[3] = 90 * GVEC_Q16_ONE
+        local first: u32 = 1
+        local ci: i32 = 0
+        while ci < 4 do
+            local k: i32 = 0
+            while k <= n do
+                local ang: i64 = a0s[ci] + _sdiv64((90 * GVEC_Q16_ONE) * (k as i64), n as i64)
+                local ct: i64 = _qcos(gc, ang)
+                local st: i64 = _qsin(gc, ang)
+                if is_sq ~= 0 then
+                    local act: u64 = _qabs(ct) as u64
+                    local ast: u64 = _qabs(st) as u64
+                    local sct: i64 = _isqrt64(act << 16) as i64
+                    local sst: i64 = _isqrt64(ast << 16) as i64
+                    if ct < 0 then
+                        ct = -sct
+                    else
+                        ct = sct
+                    end
+                    if st < 0 then
+                        st = -sst
+                    else
+                        st = sst
+                    end
+                end
+                local px: i64 = cxs[ci] + _qmul(r, ct)
+                local py: i64 = cys[ci] + _qmul(r, st)
+                if first ~= 0 then
+                    _poly_begin(gc, px, py)
+                    first = 0
+                else
+                    _poly_push(gc, px, py)
+                end
+                k = k + 1
+            end
+            ci = ci + 1
+        end
+        _poly_close(gc)
+    end
+
+    function _shape_ellipse(gc: *GvecCtx, cx: i64, cy: i64, rx: i64, ry: i64)
+        _poly_reset(gc)
+        local n: i32 = 48
+        local k: i32 = 0
+        while k < n do
+            local ang: i64 = _sdiv64((360 * GVEC_Q16_ONE) * (k as i64), n as i64)
+            local px: i64 = cx + _qmul(rx, _qcos(gc, ang))
+            local py: i64 = cy + _qmul(ry, _qsin(gc, ang))
+            if k == 0 then
+                _poly_begin(gc, px, py)
+            else
+                _poly_push(gc, px, py)
+            end
+            k = k + 1
+        end
+        _poly_close(gc)
+    end
+
+    // =========================================================================
+    // Local-Space Stroke Expander (caps, joins, miter limit, dashes)
+    // =========================================================================
+
+    function _st_begin(gc: *GvecCtx)
+        if gc.n_st_polys >= GVEC_MAX_ST_POLY then
+            return
+        end
+        local idx: u32 = gc.n_st_polys
+        gc.st_meta[idx].start = gc.n_st_pts
+        gc.st_meta[idx].cnt = 0
+        gc.st_meta[idx].closed = 1
+        gc.n_st_polys = idx + 1
+    end
+
+    function _st_push(gc: *GvecCtx, x: i64, y: i64)
+        if gc.n_st_polys == 0 then
+            return
+        end
+        if gc.n_st_pts >= GVEC_MAX_ST_PT then
+            return
+        end
+        local idx: u32 = gc.n_st_polys - 1
+        gc.st_x[gc.n_st_pts] = x
+        gc.st_y[gc.n_st_pts] = y
+        gc.n_st_pts = gc.n_st_pts + 1
+        gc.st_meta[idx].cnt = gc.st_meta[idx].cnt + 1
+    end
+
+    function _st_emit_fan(gc: *GvecCtx, cx: i64, cy: i64, r: i64, a0: i64, da: i64)
+        _st_begin(gc)
+        _st_push(gc, cx, cy)
+        local n: i32 = 10
+        local k: i32 = 0
+        while k <= n do
+            local ang: i64 = a0 + _sdiv64(da * (k as i64), n as i64)
+            _st_push(gc, cx + _qmul(r, _qcos(gc, ang)), cy + _qmul(r, _qsin(gc, ang)))
+            k = k + 1
+        end
+    end
+
+    function _st_emit_subpath(gc: *GvecCtx, xs: *i64, ys: *i64, cnt: u32, closed: u32, st: *const GvecState)
+        local hw: i64 = st.width >> 1
+        if (hw <= 0) or (cnt == 0) then
+            return
+        end
+        if cnt == 1 then
+            if closed == 0 then
+                local cx: i64 = xs[0]
+                local cy: i64 = ys[0]
+                if st.cap == GVEC_CAP_ROUND then
+                    _st_begin(gc)
+                    local k: i32 = 0
+                    while k < 20 do
+                        local ang: i64 = _sdiv64((360 * GVEC_Q16_ONE) * (k as i64), 20)
+                        _st_push(gc, cx + _qmul(hw, _qcos(gc, ang)), cy + _qmul(hw, _qsin(gc, ang)))
+                        k = k + 1
+                    end
+                elseif st.cap == GVEC_CAP_SQUARE then
+                    _st_begin(gc)
+                    _st_push(gc, cx - hw, cy - hw)
+                    _st_push(gc, cx + hw, cy - hw)
+                    _st_push(gc, cx + hw, cy + hw)
+                    _st_push(gc, cx - hw, cy + hw)
+                end
+            end
+            return
+        end
+        local nseg: u32 = cnt - 1
+        if closed ~= 0 then
+            nseg = cnt
+        end
+        // Track first/prev valid segment for joins and caps
+        local has_prev: u32 = 0
+        local has_first: u32 = 0
+        local ft_x: i64 = 0; local ft_y: i64 = 0; local fn_x: i64 = 0; local fn_y: i64 = 0
+        local fp0_x: i64 = 0; local fp0_y: i64 = 0
+        local pt_x: i64 = 0; local pt_y: i64 = 0; local pn_x: i64 = 0; local pn_y: i64 = 0
+        local lp1_x: i64 = 0; local lp1_y: i64 = 0
+
+        local si: u32 = 0
+        while si < nseg do
+            local i0: u32 = si
+            local i1: u32 = si + 1
+            if i1 >= cnt then
+                i1 = 0
+            end
+            local x0: i64 = xs[i0]; local y0: i64 = ys[i0]
+            local x1: i64 = xs[i1]; local y1: i64 = ys[i1]
+            local dx: i64 = x1 - x0; local dy: i64 = y1 - y0
+            local ln: i64 = _qhypot(dx, dy)
+            if ln > 4 then
+                local tx: i64 = _qdiv(dx, ln)
+                local ty: i64 = _qdiv(dy, ln)
+                local nx: i64 = -ty
+                local ny: i64 = tx
+                local hnx: i64 = _qmul(nx, hw)
+                local hny: i64 = _qmul(ny, hw)
+                _st_begin(gc)
+                _st_push(gc, x0 + hnx, y0 + hny)
+                _st_push(gc, x1 + hnx, y1 + hny)
+                _st_push(gc, x1 - hnx, y1 - hny)
+                _st_push(gc, x0 - hnx, y0 - hny)
+
+                if has_first == 0 then
+                    ft_x = tx; ft_y = ty; fn_x = nx; fn_y = ny
+                    fp0_x = x0; fp0_y = y0
+                    has_first = 1
+                end
+                if has_prev ~= 0 then
+                    // Join at (x0, y0) between (pt, pn) and (tx, ty, nx, ny)
+                    local cross: i64 = _qmul(pt_x, ty) - _qmul(pt_y, tx)
+                    if _qabs(cross) > 4 then
+                        local o0x: i64 = pn_x; local o0y: i64 = pn_y
+                        local o1x: i64 = nx;   local o1y: i64 = ny
+                        if cross > 0 then
+                            o0x = -pn_x; o0y = -pn_y; o1x = -nx; o1y = -ny
+                        end
+                        local pax: i64 = x0 + _qmul(o0x, hw); local pay: i64 = y0 + _qmul(o0y, hw)
+                        local pbx: i64 = x0 + _qmul(o1x, hw); local pby: i64 = y0 + _qmul(o1y, hw)
+                        if st.join == GVEC_JOIN_BEVEL then
+                            _st_begin(gc); _st_push(gc, x0, y0); _st_push(gc, pax, pay); _st_push(gc, pbx, pby)
+                        elseif st.join == GVEC_JOIN_ROUND then
+                            local a0: i64 = _qatan2_deg(gc, o0y, o0x)
+                            local a1: i64 = _qatan2_deg(gc, o1y, o1x)
+                            local da: i64 = a1 - a0
+                            local p360: i64 = 360 * GVEC_Q16_ONE
+                            if cross > 0 then
+                                while da <= 0 do
+                                    da = da + p360
+                                end
+                            else
+                                while da >= 0 do
+                                    da = da - p360
+                                end
+                            end
+                            _st_emit_fan(gc, x0, y0, hw, a0, da)
+                        else
+                            local bx: i64 = o0x + o1x; local by: i64 = o0y + o1y
+                            local bl: i64 = _qhypot(bx, by)
+                            if bl > 64 then
+                                local ratio: i64 = _qdiv(2 * GVEC_Q16_ONE, bl)
+                                if ratio <= st.miter then
+                                    local ml: i64 = _qmul(hw, ratio)
+                                    local mx: i64 = x0 + _qmul(_qdiv(bx, bl), ml)
+                                    local my: i64 = y0 + _qmul(_qdiv(by, bl), ml)
+                                    _st_begin(gc); _st_push(gc, x0, y0); _st_push(gc, pax, pay); _st_push(gc, mx, my); _st_push(gc, pbx, pby)
+                                else
+                                    _st_begin(gc); _st_push(gc, x0, y0); _st_push(gc, pax, pay); _st_push(gc, pbx, pby)
+                                end
+                            else
+                                _st_begin(gc); _st_push(gc, x0, y0); _st_push(gc, pax, pay); _st_push(gc, pbx, pby)
+                            end
+                        end
+                    end
+                end
+                pt_x = tx; pt_y = ty; pn_x = nx; pn_y = ny
+                lp1_x = x1; lp1_y = y1
+                has_prev = 1
+            end
+            si = si + 1
+        end
+
+        if has_first == 0 then
+            // All segments were zero-length -> treat as isolated point
+            if closed == 0 then
+                _st_emit_subpath(gc, xs, ys, 1, 0, st)
+            end
+            return
+        end
+
+        if closed ~= 0 then
+            // Closing join between last segment and first segment at (fp0_x, fp0_y)
+            local cross: i64 = _qmul(pt_x, ft_y) - _qmul(pt_y, ft_x)
+            if _qabs(cross) > 4 then
+                local o0x: i64 = pn_x; local o0y: i64 = pn_y
+                local o1x: i64 = fn_x; local o1y: i64 = fn_y
+                if cross > 0 then
+                    o0x = -pn_x; o0y = -pn_y; o1x = -fn_x; o1y = -fn_y
+                end
+                local pax: i64 = fp0_x + _qmul(o0x, hw); local pay: i64 = fp0_y + _qmul(o0y, hw)
+                local pbx: i64 = fp0_x + _qmul(o1x, hw); local pby: i64 = fp0_y + _qmul(o1y, hw)
+                if st.join == GVEC_JOIN_ROUND then
+                    local a0: i64 = _qatan2_deg(gc, o0y, o0x)
+                    local a1: i64 = _qatan2_deg(gc, o1y, o1x)
+                    local da: i64 = a1 - a0
+                    local p360: i64 = 360 * GVEC_Q16_ONE
+                    if cross > 0 then
+                        while da <= 0 do
+                            da = da + p360
+                        end
+                    else
+                        while da >= 0 do
+                            da = da - p360
+                        end
+                    end
+                    _st_emit_fan(gc, fp0_x, fp0_y, hw, a0, da)
+                else
+                    _st_begin(gc); _st_push(gc, fp0_x, fp0_y); _st_push(gc, pax, pay); _st_push(gc, pbx, pby)
+                end
+            end
+        else
+            // Start & End caps
+            if st.cap == GVEC_CAP_SQUARE then
+                local hnx: i64 = _qmul(fn_x, hw); local hny: i64 = _qmul(fn_y, hw)
+                local htx: i64 = _qmul(ft_x, hw); local hty: i64 = _qmul(ft_y, hw)
+                _st_begin(gc)
+                _st_push(gc, fp0_x + hnx, fp0_y + hny)
+                _st_push(gc, fp0_x - hnx, fp0_y - hny)
+                _st_push(gc, fp0_x - hnx - htx, fp0_y - hny - hty)
+                _st_push(gc, fp0_x + hnx - htx, fp0_y + hny - hty)
+                hnx = _qmul(pn_x, hw); hny = _qmul(pn_y, hw)
+                htx = _qmul(pt_x, hw); hty = _qmul(pt_y, hw)
+                _st_begin(gc)
+                _st_push(gc, lp1_x + hnx, lp1_y + hny)
+                _st_push(gc, lp1_x + hnx + htx, lp1_y + hny + hty)
+                _st_push(gc, lp1_x - hnx + htx, lp1_y - hny + hty)
+                _st_push(gc, lp1_x - hnx, lp1_y - hny)
+            elseif st.cap == GVEC_CAP_ROUND then
+                local a0: i64 = _qatan2_deg(gc, fn_y, fn_x)
+                _st_emit_fan(gc, fp0_x, fp0_y, hw, a0, 180 * GVEC_Q16_ONE)
+                local a1: i64 = _qatan2_deg(gc, -pn_y, -pn_x)
+                _st_emit_fan(gc, lp1_x, lp1_y, hw, a1, 180 * GVEC_Q16_ONE)
+            end
+        end
+    end
+
+    function _stroke_expand_all(gc: *GvecCtx, st: *const GvecState)
+        gc.n_st_pts = 0
+        gc.n_st_polys = 0
+        local pi: u32 = 0
+        while pi < gc.n_polys do
+            local st_i: u32 = gc.poly_meta[pi].start
+            local cnt: u32 = gc.poly_meta[pi].cnt
+            local cl: u32 = gc.poly_meta[pi].closed
+            local px_ptr: *i64 = ((gc.poly_x as u64) + ((st_i as u64) * 8)) as *i64
+            local py_ptr: *i64 = ((gc.poly_y as u64) + ((st_i as u64) * 8)) as *i64
+            if st.dash_cnt == 0 then
+                _st_emit_subpath(gc, px_ptr, py_ptr, cnt, cl, st)
+            else
+                // Dash splitting into temporary subpaths
+                local period: i64 = 0
+                local dk: u32 = 0
+                while dk < st.dash_cnt do
+                    period = period + st.dash_lens[dk]
+                    dk = dk + 1
+                end
+                if period <= 0 then
+                    _st_emit_subpath(gc, px_ptr, py_ptr, cnt, cl, st)
+                else
+                    local off: i64 = st.dash_off
+                    local q: i64 = _sdiv64(off, period)
+                    off = off - (q * period)
+                    if off < 0 then
+                        off = off + period
+                    end
+                    local di: u32 = 0
+                    while off >= st.dash_lens[di] do
+                        off = off - st.dash_lens[di]
+                        di = di + 1
+                        if di >= st.dash_cnt then
+                            di = 0
+                        end
+                    end
+                    local drem: i64 = st.dash_lens[di] - off
+                    local on: u32 = (di & 1) ^ 1
+                    local dash_save: u64 = gc.arena_pos
+                    local dx_b: *i64 = _arena_alloc(gc, 2048) as *i64
+                    local dy_b: *i64 = _arena_alloc(gc, 2048) as *i64
+                    if ((dx_b as u64) == 0) or ((dy_b as u64) == 0) then
+                        gc.arena_pos = dash_save
+                        return
+                    end
+                    local dcnt: u32 = 0
+                    if (on ~= 0) and (cnt > 0) then
+                        dx_b[0] = px_ptr[0]; dy_b[0] = py_ptr[0]; dcnt = 1
+                    end
+                    local nseg: u32 = cnt - 1
+                    if cl ~= 0 then
+                        nseg = cnt
+                    end
+                    local si: u32 = 0
+                    while si < nseg do
+                        local i1: u32 = si + 1
+                        if i1 >= cnt then
+                            i1 = 0
+                        end
+                        local ax: i64 = px_ptr[si]; local ay: i64 = py_ptr[si]
+                        local bx: i64 = px_ptr[i1]; local by: i64 = py_ptr[i1]
+                        local sl: i64 = _qhypot(bx - ax, by - ay)
+                        if sl > 0 then
+                            local pos: i64 = 0
+                            while pos < sl do
+                                local step: i64 = sl - pos
+                                if drem < step then
+                                    step = drem
+                                end
+                                pos = pos + step
+                                local t: i64 = _qdiv(pos, sl)
+                                local cx: i64 = ax + _qmul(bx - ax, t)
+                                local cy: i64 = ay + _qmul(by - ay, t)
+                                if (on ~= 0) and (dcnt < 256) then
+                                    dx_b[dcnt] = cx; dy_b[dcnt] = cy; dcnt = dcnt + 1
+                                end
+                                drem = drem - step
+                                if drem <= 4 then
+                                    if (on ~= 0) and (dcnt > 0) then
+                                        _st_emit_subpath(gc, dx_b, dy_b, dcnt, 0, st)
+                                        dcnt = 0
+                                    end
+                                    di = di + 1
+                                    if di >= st.dash_cnt then
+                                        di = 0
+                                    end
+                                    on = (di & 1) ^ 1
+                                    drem = st.dash_lens[di]
+                                    if on ~= 0 then
+                                        dx_b[0] = cx; dy_b[0] = cy; dcnt = 1
+                                    end
+                                end
+                            end
+                        end
+                        si = si + 1
+                    end
+                    if (on ~= 0) and (dcnt > 0) then
+                        _st_emit_subpath(gc, dx_b, dy_b, dcnt, 0, st)
+                    end
+                    gc.arena_pos = dash_save
+                end
+            end
+            pi = pi + 1
+        end
+    end
+
+    // =========================================================================
+    // Gradient Evaluation, Shape Painting & Effects (§7, §9)
+    // =========================================================================
+
+    function _rgba_to_premul_lin16(gc: *GvecCtx, rgba: u32, out_rg: *u64, out_ba: *u64)
+        local r: u32 = rgba & 0xFF
+        local g: u32 = (rgba >> 8) & 0xFF
+        local b: u32 = (rgba >> 16) & 0xFF
+        local a: u32 = (rgba >> 24) & 0xFF
+        local a16: u32 = _udiv64(((a as u64) * 65535) + 127, 255) as u32
+        local lr: u32 = _mul65535(gc.s2l[r] as u32, a16)
+        local lg: u32 = _mul65535(gc.s2l[g] as u32, a16)
+        local lb: u32 = _mul65535(gc.s2l[b] as u32, a16)
+        out_rg[0] = ((lr as u64) << 16) | (lg as u64)
+        out_ba[0] = ((lb as u64) << 16) | (a16 as u64)
+    end
+
+    function _eval_grad_t(gc: *GvecCtx, gidx: u32, t_in: i64, out_rg: *u64, out_ba: *u64)
+        local g: *GvecGrad = &gc.grads[gidx]
+        local t: i64 = t_in
+        if t < 0 then
+            t = 0
+        end
+        if t > GVEC_Q16_ONE then
+            t = GVEC_Q16_ONE
+        end
+        local s0_idx: u32 = g.stop_start
+        local n: u32 = g.stop_cnt
+        local idx: u32 = 0
+        local k: u32 = 0
+        while k < n do
+            if gc.stops[s0_idx + k].off <= t then
+                idx = k
+            else
+                break
+            end
+            k = k + 1
+        end
+        if (idx + 1 >= n) or (gc.stops[s0_idx + idx].off == t) then
+            _rgba_to_premul_lin16(gc, gc.stops[s0_idx + idx].rgba, out_rg, out_ba)
+            return
+        end
+        local o0: i64 = gc.stops[s0_idx + idx].off
+        local o1: i64 = gc.stops[s0_idx + idx + 1].off
+        local c0: u32 = gc.stops[s0_idx + idx].rgba
+        local c1: u32 = gc.stops[s0_idx + idx + 1].rgba
+        local span: i64 = o1 - o0
+        if span <= 0 then
+            _rgba_to_premul_lin16(gc, c1, out_rg, out_ba)
+            return
+        end
+        local f: u32 = _udiv64((((t - o0) as u64) * 65535) + ((span >> 1) as u64), span as u64) as u32
+        local inv: u32 = 65535 - f
+        if g.space == GVEC_SPACE_SRGB then
+            local a0: u32 = _udiv64((((c0 >> 24) as u64) * 65535) + 127, 255) as u32
+            local a1: u32 = _udiv64((((c1 >> 24) as u64) * 65535) + 127, 255) as u32
+            local pa: u32 = _mul65535(a0, inv) + _mul65535(a1, f)
+            if pa == 0 then
+                out_rg[0] = 0
+                out_ba[0] = 0
+                return
+            end
+            local pr0: u32 = _udiv64(((c0 & 0xFF) as u64) * (a0 as u64) + 127, 255) as u32
+            local pg0: u32 = _udiv64((((c0 >> 8) & 0xFF) as u64) * (a0 as u64) + 127, 255) as u32
+            local pb0: u32 = _udiv64((((c0 >> 16) & 0xFF) as u64) * (a0 as u64) + 127, 255) as u32
+            local pr1: u32 = _udiv64(((c1 & 0xFF) as u64) * (a1 as u64) + 127, 255) as u32
+            local pg1: u32 = _udiv64((((c1 >> 8) & 0xFF) as u64) * (a1 as u64) + 127, 255) as u32
+            local pb1: u32 = _udiv64((((c1 >> 16) & 0xFF) as u64) * (a1 as u64) + 127, 255) as u32
+            local pr: u32 = _mul65535(pr0, inv) + _mul65535(pr1, f)
+            local pg: u32 = _mul65535(pg0, inv) + _mul65535(pg1, f)
+            local pb: u32 = _mul65535(pb0, inv) + _mul65535(pb1, f)
+            local sr: u32 = _udiv64(((pr as u64) * 255) + ((pa >> 1) as u64), pa as u64) as u32
+            local sg: u32 = _udiv64(((pg as u64) * 255) + ((pa >> 1) as u64), pa as u64) as u32
+            local sb: u32 = _udiv64(((pb as u64) * 255) + ((pa >> 1) as u64), pa as u64) as u32
+            if sr > 255 then
+                sr = 255
+            end
+            if sg > 255 then
+                sg = 255
+            end
+            if sb > 255 then
+                sb = 255
+            end
+            local lr: u32 = _mul65535(gc.s2l[sr] as u32, pa)
+            local lg: u32 = _mul65535(gc.s2l[sg] as u32, pa)
+            local lb: u32 = _mul65535(gc.s2l[sb] as u32, pa)
+            out_rg[0] = ((lr as u64) << 16) | (lg as u64)
+            out_ba[0] = ((lb as u64) << 16) | (pa as u64)
+        else
+            local rg0: u64 = 0; local ba0: u64 = 0
+            local rg1: u64 = 0; local ba1: u64 = 0
+            _rgba_to_premul_lin16(gc, c0, &rg0, &ba0)
+            _rgba_to_premul_lin16(gc, c1, &rg1, &ba1)
+            local lr: u32 = _mul65535((rg0 >> 16) as u32, inv) + _mul65535((rg1 >> 16) as u32, f)
+            local lg: u32 = _mul65535((rg0 & 0xFFFF) as u32, inv) + _mul65535((rg1 & 0xFFFF) as u32, f)
+            local lb: u32 = _mul65535((ba0 >> 16) as u32, inv) + _mul65535((ba1 >> 16) as u32, f)
+            local la: u32 = _mul65535((ba0 & 0xFFFF) as u32, inv) + _mul65535((ba1 & 0xFFFF) as u32, f)
+            out_rg[0] = ((lr as u64) << 16) | (lg as u64)
+            out_ba[0] = ((lb as u64) << 16) | (la as u64)
+        end
+    end
+
+    // Paint gc.cov16_buf onto target surface using solid or gradient paint
+    function _paint_cov_onto(gc: *GvecCtx, target: *GvecSurf, pkind_val: u64, op_blend: u64, use_clip: u32, m_surf: *const GvecMat)
+        local pkind: u32 = (pkind_val >> 32) as u32
+        local pval: u32 = (pkind_val & 0xFFFFFFFF) as u32
+        local op16: u32 = (op_blend >> 32) as u32
+        local blend: u32 = (op_blend & 0xFFFFFFFF) as u32
+        if (pkind == GVEC_PAINT_NONE) or (op16 == 0) then
+            return
+        end
+        local w: i32 = target.w
+        local h: i32 = target.h
+        local has_clip: u32 = 0
+        local clip_m: *u16 = 0 as *u16
+        if (use_clip ~= 0) and (gc.clip_top > 0) then
+            has_clip = 1
+            clip_m = gc.clip_masks[gc.clip_top - 1]
+        end
+
+        if pkind == GVEC_PAINT_COLOR then
+            local prg: u64 = 0; local pba: u64 = 0
+            _rgba_to_premul_lin16(gc, pval, &prg, &pba)
+            local pa: u32 = (pba & 0xFFFF) as u32
+            if pa == 0 then
+                return
+            end
+            local pr: u32 = (prg >> 16) as u32
+            local pg: u32 = (prg & 0xFFFF) as u32
+            local pb: u32 = (pba >> 16) as u32
+            local tot: u32 = (w * h) as u32
+            local i: u32 = 0
+            while i < tot do
+                local c: u32 = gc.cov16_buf[i] as u32
+                if c > 0 then
+                    if has_clip ~= 0 then
+                        c = _mul65535(c, clip_m[i] as u32)
+                    end
+                    local m16: u32 = _mul65535(c, op16)
+                    if m16 > 0 then
+                        local srg: u64 = ((_mul65535(pr, m16) as u64) << 16) | (_mul65535(pg, m16) as u64)
+                        local sba: u64 = ((_mul65535(pb, m16) as u64) << 16) | (_mul65535(pa, m16) as u64)
+                        _surf_blend_px(target, i, srg, sba, blend)
+                    end
+                end
+                i = i + 1
+            end
+            return
+        end
+
+        // Gradient paint in local CTM space!
+        if pval >= gc.n_grads then
+            return
+        end
+        local inv_m: GvecMat
+        if _mat_inv(&inv_m, m_surf) == 0 then
+            return
+        end
+        local g: *GvecGrad = &gc.grads[pval]
+        local dx: i64 = g.p2 - g.p0
+        local dy: i64 = g.p3 - g.p1
+        local den: i64 = 1
+        if g.kind == GVEC_GRAD_LINEAR then
+            den = _qmul(dx, dx) + _qmul(dy, dy)
+            if den <= 0 then
+                den = 1
+            end
+        end
+        local py: i32 = 0
+        while py < h do
+            local ro: i32 = py * w
+            local cy_q16: i64 = ((py as i64) << 16) + GVEC_Q16_HALF
+            local row_lx: i64 = _qmul(inv_m.c, cy_q16) + inv_m.e
+            local row_ly: i64 = _qmul(inv_m.d, cy_q16) + inv_m.f
+            local px: i32 = 0
+            while px < w do
+                local idx: u32 = (ro + px) as u32
+                local c: u32 = gc.cov16_buf[idx] as u32
+                if c > 0 then
+                    if has_clip ~= 0 then
+                        c = _mul65535(c, clip_m[idx] as u32)
+                    end
+                    local m16: u32 = _mul65535(c, op16)
+                    if m16 > 0 then
+                        local cx_q16: i64 = ((px as i64) << 16) + GVEC_Q16_HALF
+                        local lx: i64 = _qmul(inv_m.a, cx_q16) + row_lx
+                        local ly: i64 = _qmul(inv_m.b, cx_q16) + row_ly
+                        local t_q16: i64 = 0
+                        if g.kind == GVEC_GRAD_LINEAR then
+                            local num: i64 = _qmul(lx - g.p0, dx) + _qmul(ly - g.p1, dy)
+                            t_q16 = _qdiv(num, den)
+                        elseif g.kind == GVEC_GRAD_RADIAL then
+                            t_q16 = _qdiv(_qhypot(lx - g.p0, ly - g.p1), g.p2)
+                        else
+                            local vx: i64 = lx - g.p0
+                            local vy: i64 = ly - g.p1
+                            if (vx == 0) and (vy == 0) then
+                                t_q16 = 0
+                            else
+                                local ang: i64 = _qatan2_deg(gc, vy, vx) - g.p2
+                                local p360: i64 = 360 * GVEC_Q16_ONE
+                                local q: i64 = _sdiv64(ang, p360)
+                                ang = ang - (q * p360)
+                                if ang < 0 then
+                                    ang = ang + p360
+                                end
+                                t_q16 = _qdiv(ang, p360)
+                            end
+                        end
+                        local grg: u64 = 0; local gba: u64 = 0
+                        _eval_grad_t(gc, pval, t_q16, &grg, &gba)
+                        local ga: u32 = (gba & 0xFFFF) as u32
+                        if ga > 0 then
+                            local srg: u64 = ((_mul65535((grg >> 16) as u32, m16) as u64) << 16) | (_mul65535((grg & 0xFFFF) as u32, m16) as u64)
+                            local sba: u64 = ((_mul65535((gba >> 16) as u32, m16) as u64) << 16) | (_mul65535(ga, m16) as u64)
+                            _surf_blend_px(target, idx, srg, sba, blend)
+                        end
+                    end
+                end
+                px = px + 1
+            end
+            py = py + 1
+        end
+    end
+
+    // Paint currently built local polylines using current state (including shadow & blur!)
+    function _paint_current_shape(gc: *GvecCtx)
+        local st: *GvecState = &gc.st_stack[gc.st_top]
+        local has_fill: u32 = 0
+        if st.fill_kind ~= GVEC_PAINT_NONE then
+            has_fill = 1
+        end
+        local has_stroke: u32 = 0
+        if st.stroke_kind ~= GVEC_PAINT_NONE then
+            has_stroke = 1
+        end
+        if (has_fill == 0) and (has_stroke == 0) then
+            return
+        end
+        local op16: u32 = _udiv64(((st.opacity as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
+        if op16 == 0 then
+            return
+        end
+
+        local m_dev: GvecMat
+        _mat_mul(&m_dev, &gc.c2d, &st.ctm)
+        local m_surf: GvecMat
+        m_surf.a = m_dev.a; m_surf.b = m_dev.b
+        m_surf.c = m_dev.c; m_surf.d = m_dev.d
+        m_surf.e = m_dev.e - ((gc.cur_surf.ox as i64) << 16)
+        m_surf.f = m_dev.f - ((gc.cur_surf.oy as i64) << 16)
+
+        if has_stroke ~= 0 then
+            _stroke_expand_all(gc, st)
+        end
+
+        local has_eff: u32 = 0
+        if (st.blur > 0) or (st.sh_en ~= 0) then
+            has_eff = 1
+        end
+
+        if has_eff == 0 then
+            if has_fill ~= 0 then
+                if _rasterize_polys(gc, 0, &m_surf, st.winding) ~= 0 then
+                    local pv: u64 = ((st.fill_kind as u64) << 32) | (st.fill_val as u64)
+                    local ob: u64 = ((op16 as u64) << 32) | (st.blend as u64)
+                    _paint_cov_onto(gc, &gc.cur_surf, pv, ob, 1, &m_surf)
+                end
+            end
+            if has_stroke ~= 0 then
+                if _rasterize_polys(gc, 1, &m_surf, GVEC_WIND_NONZERO) ~= 0 then
+                    local pv: u64 = ((st.stroke_kind as u64) << 32) | (st.stroke_val as u64)
+                    local ob: u64 = ((op16 as u64) << 32) | (st.blend as u64)
+                    _paint_cov_onto(gc, &gc.cur_surf, pv, ob, 1, &m_surf)
+                end
+            end
+            return
+        end
+
+        // Effects path (§9): combined temp surface at opacity=1
+        local w: i32 = gc.cur_surf.w
+        local h: i32 = gc.cur_surf.h
+        local nbytes: u64 = ((w * h) as u64) * 8
+        local save_pos: u64 = gc.arena_pos
+        local tmp_va: u64 = _arena_alloc(gc, nbytes)
+        if tmp_va == 0 then
+            return
+        end
+        _zero_mem64(tmp_va, nbytes)
+        local tmp: GvecSurf
+        tmp.px = tmp_va as *u16
+        tmp.w = w; tmp.h = h; tmp.ox = gc.cur_surf.ox; tmp.oy = gc.cur_surf.oy
+
+        if has_fill ~= 0 then
+            if _rasterize_polys(gc, 0, &m_surf, st.winding) ~= 0 then
+                local pv: u64 = ((st.fill_kind as u64) << 32) | (st.fill_val as u64)
+                local ob: u64 = ((65535 as u64) << 32) | (GVEC_BLEND_OVER as u64)
+                _paint_cov_onto(gc, &tmp, pv, ob, 0, &m_surf)
+            end
+        end
+        if has_stroke ~= 0 then
+            if _rasterize_polys(gc, 1, &m_surf, GVEC_WIND_NONZERO) ~= 0 then
+                local pv: u64 = ((st.stroke_kind as u64) << 32) | (st.stroke_val as u64)
+                local ob: u64 = ((65535 as u64) << 32) | (GVEC_BLEND_OVER as u64)
+                _paint_cov_onto(gc, &tmp, pv, ob, 0, &m_surf)
+            end
+        end
+
+        local s_max: i64 = _mat_max_sv(&m_dev)
+        if s_max < 1 then
+            s_max = 1
+        end
+        local has_clip: u32 = 0
+        local clip_m: *u16 = 0 as *u16
+        if gc.clip_top > 0 then
+            has_clip = 1
+            clip_m = gc.clip_masks[gc.clip_top - 1]
+        end
+
+        // 1. Shadow first
+        if st.sh_en ~= 0 then
+            local sh_va: u64 = _arena_alloc(gc, nbytes)
+            if sh_va == 0 then
+                gc.arena_pos = save_pos
+                return
+            end
+            _zero_mem64(sh_va, nbytes)
+            local sh_s: GvecSurf
+            sh_s.px = sh_va as *u16; sh_s.w = w; sh_s.h = h; sh_s.ox = tmp.ox; sh_s.oy = tmp.oy
+            local tdx: i32 = ((_qmul(m_dev.a, st.sh_dx) + _qmul(m_dev.c, st.sh_dy) + GVEC_Q16_HALF) >> 16) as i32
+            local tdy: i32 = ((_qmul(m_dev.b, st.sh_dx) + _qmul(m_dev.d, st.sh_dy) + GVEC_Q16_HALF) >> 16) as i32
+            local y: i32 = 0
+            while y < h do
+                local sy: i32 = y - tdy
+                if (sy >= 0) and (sy < h) then
+                    local x: i32 = 0
+                    while x < w do
+                        local sx: i32 = x - tdx
+                        if (sx >= 0) and (sx < w) then
+                            sh_s.px[(((y * w) + x) << 2) + 3] = tmp.px[(((sy * w) + sx) << 2) + 3]
+                        end
+                        x = x + 1
+                    end
+                end
+                y = y + 1
+            end
+            if st.sh_r > 0 then
+                local sr_q16: i64 = _qmul(st.sh_r, s_max)
+                local srad: i32 = ((sr_q16 + 65535) >> 16) as i32
+                if srad > GVEC_MAX_BLUR then
+                    gc.err_code = GVEC_ERR_RESOURCE
+                    gc.arena_pos = save_pos
+                    return
+                end
+                _surf_box_blur(gc, &sh_s, srad)
+            end
+            local srg0: u64 = 0; local sba0: u64 = 0
+            _rgba_to_premul_lin16(gc, st.sh_rgba, &srg0, &sba0)
+            local spr: u32 = (srg0 >> 16) as u32
+            local spg: u32 = (srg0 & 0xFFFF) as u32
+            local spb: u32 = (sba0 >> 16) as u32
+            local spa: u32 = (sba0 & 0xFFFF) as u32
+            local tot: u32 = (w * h) as u32
+            local i: u32 = 0
+            while i < tot do
+                local sa: u32 = sh_s.px[(i << 2) + 3] as u32
+                if sa > 0 then
+                    if has_clip ~= 0 then
+                        sa = _mul65535(sa, clip_m[i] as u32)
+                    end
+                    local m16: u32 = _mul65535(sa, op16)
+                    if m16 > 0 then
+                        local srg: u64 = ((_mul65535(spr, m16) as u64) << 16) | (_mul65535(spg, m16) as u64)
+                        local sba: u64 = ((_mul65535(spb, m16) as u64) << 16) | (_mul65535(spa, m16) as u64)
+                        _surf_blend_px(&gc.cur_surf, i, srg, sba, st.blend)
+                    end
+                end
+                i = i + 1
+            end
+        end
+
+        // 2. Blurred or unblurred shape
+        if st.blur > 0 then
+            local br_q16: i64 = _qmul(st.blur, s_max)
+            local brad: i32 = ((br_q16 + 65535) >> 16) as i32
+            if brad > GVEC_MAX_BLUR then
+                gc.err_code = GVEC_ERR_RESOURCE
+                gc.arena_pos = save_pos
+                return
+            end
+            _surf_box_blur(gc, &tmp, brad)
+        end
+        local tot2: u32 = (w * h) as u32
+        local j: u32 = 0
+        while j < tot2 do
+            local o: u32 = j << 2
+            local sa: u32 = tmp.px[o + 3] as u32
+            if sa > 0 then
+                local m16: u32 = op16
+                if has_clip ~= 0 then
+                    m16 = _mul65535(m16, clip_m[j] as u32)
+                end
+                if m16 > 0 then
+                    local srg: u64 = ((_mul65535(tmp.px[o] as u32, m16) as u64) << 16) | (_mul65535(tmp.px[o + 1] as u32, m16) as u64)
+                    local sba: u64 = ((_mul65535(tmp.px[o + 2] as u32, m16) as u64) << 16) | (_mul65535(sa, m16) as u64)
+                    _surf_blend_px(&gc.cur_surf, j, srg, sba, st.blend)
+                end
+            end
+            j = j + 1
+        end
+        gc.arena_pos = save_pos
+    end
+
+    // =========================================================================
+    // Raster PNG Decode & Bilinear Linear-Premultiplied Blit (§9)
+    // =========================================================================
+
+    function _ensure_raster_decoded(gc: *GvecCtx, ridx: u32): u32
+        if ridx >= gc.n_rasters then
+            return 0
+        end
+        local r: *GvecRaster = &gc.rasters[ridx]
+        if r.decoded ~= 0 then
+            return 1
+        end
+        local pptr: *const u8 = r.data_ptr
+        local plen: u32 = r.data_len
+        if r.mode == 1 then
+            // Pack-local PNG blob lookup
+            if ((gc.req.pack_va as u64) == 0) or (r.blob_id >= gc.req.num_blobs) then
+                return 0
+            end
+            local bdo: u64 = (gc.req.blob_dir_off as u64) + ((r.blob_id as u64) * 8)
+            if bdo + 8 > gc.req.pack_len then
+                return 0
+            end
+            local boff: u64 = _le32u(gc.req.pack_va, bdo) as u64
+            plen = _le32u(gc.req.pack_va, bdo + 4)
+            if boff + (plen as u64) > gc.req.pack_len then
+                return 0
+            end
+            pptr = ((gc.req.pack_va as u64) + boff) as *const u8
+        end
+        local info: png.PngInfo
+        local sc: png.PngScratch
+        sc.buf = gc.png_sc_va
+        sc.cap = 1048576
+        local ok: bool = png.png_decode(pptr, plen as usize, gc.png_raw, 262144 as usize, &info, &sc as *const png.PngScratch)
+        if not ok then
+            return 0
+        end
+        if (info.width == 0) or (info.height == 0) then
+            return 0
+        end
+        local npx: u64 = (info.width as u64) * (info.height as u64)
+        local lin_va: u64 = _arena_alloc(gc, npx * 8)
+        if lin_va == 0 then
+            return 0
+        end
+        local lp: *u16 = lin_va as *u16
+        local i: u64 = 0
+        while i < npx do
+            local bi: u64 = i << 2
+            local a16: u32 = _udiv64(((gc.png_raw[bi + 3] as u64) * 65535) + 127, 255) as u32
+            lp[bi + 3] = a16 as u16
+            if a16 > 0 then
+                lp[bi] = _mul65535(gc.s2l[gc.png_raw[bi]] as u32, a16) as u16
+                lp[bi + 1] = _mul65535(gc.s2l[gc.png_raw[bi + 1]] as u32, a16) as u16
+                lp[bi + 2] = _mul65535(gc.s2l[gc.png_raw[bi + 2]] as u32, a16) as u16
+            else
+                lp[bi] = 0; lp[bi + 1] = 0; lp[bi + 2] = 0
+            end
+            i = i + 1
+        end
+        r.lin_ptr = lp
+        r.w = info.width
+        r.h = info.height
+        r.decoded = 1
+        return 1
+    end
+
+    function _draw_image(gc: *GvecCtx, ridx: u32, x: i64, y: i64, w: i64, h: i64)
+        local st: *GvecState = &gc.st_stack[gc.st_top]
+        local op16: u32 = _udiv64(((st.opacity as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
+        if op16 == 0 then
+            return
+        end
+        if _ensure_raster_decoded(gc, ridx) == 0 then
+            return
+        end
+        local r: *GvecRaster = &gc.rasters[ridx]
+        local m_dev: GvecMat
+        _mat_mul(&m_dev, &gc.c2d, &st.ctm)
+        local inv_m: GvecMat
+        if _mat_inv(&inv_m, &m_dev) == 0 then
+            return
+        end
+        local has_clip: u32 = 0
+        local clip_m: *u16 = 0 as *u16
+        if gc.clip_top > 0 then
+            has_clip = 1
+            clip_m = gc.clip_masks[gc.clip_top - 1]
+        end
+
+        local sw: i32 = gc.cur_surf.w
+        local sh: i32 = gc.cur_surf.h
+        local iw: i32 = r.w as i32
+        local ih: i32 = r.h as i32
+        local iw_q16: i64 = (iw as i64) << 16
+        local ih_q16: i64 = (ih as i64) << 16
+        local u_scale: i64 = _qdiv(iw_q16, w)
+        local v_scale: i64 = _qdiv(ih_q16, h)
+
+        local py: i32 = 0
+        while py < sh do
+            local dy_q16: i64 = (((py + gc.cur_surf.oy) as i64) << 16) + GVEC_Q16_HALF
+            local row_lx: i64 = _qmul(inv_m.c, dy_q16) + inv_m.e
+            local row_ly: i64 = _qmul(inv_m.d, dy_q16) + inv_m.f
+            local px: i32 = 0
+            while px < sw do
+                local dx_q16: i64 = (((px + gc.cur_surf.ox) as i64) << 16) + GVEC_Q16_HALF
+                local lx: i64 = _qmul(inv_m.a, dx_q16) + row_lx
+                local ly: i64 = _qmul(inv_m.b, dx_q16) + row_ly
+                if (lx >= x) and (lx < x + w) and (ly >= y) and (ly < y + h) then
+                    local u: i64 = _qmul(lx - x, u_scale) - GVEC_Q16_HALF
+                    local v: i64 = _qmul(ly - y, v_scale) - GVEC_Q16_HALF
+                    local ix0: i32 = (u >> 16) as i32
+                    local iy0: i32 = (v >> 16) as i32
+                    local fx: u32 = (u & 0xFFFF) as u32
+                    local fy: u32 = (v & 0xFFFF) as u32
+                    local ix1: i32 = ix0 + 1
+                    local iy1: i32 = iy0 + 1
+                    if ix0 < 0 then
+                        ix0 = 0
+                    end
+                    if ix0 >= iw then
+                        ix0 = iw - 1
+                    end
+                    if ix1 < 0 then
+                        ix1 = 0
+                    end
+                    if ix1 >= iw then
+                        ix1 = iw - 1
+                    end
+                    if iy0 < 0 then
+                        iy0 = 0
+                    end
+                    if iy0 >= ih then
+                        iy0 = ih - 1
+                    end
+                    if iy1 < 0 then
+                        iy1 = 0
+                    end
+                    if iy1 >= ih then
+                        iy1 = ih - 1
+                    end
+                    local ifx: u32 = 65536 - fx
+                    local ify: u32 = 65536 - fy
+                    local w00: u64 = ((ifx as u64) * (ify as u64)) >> 16
+                    local w10: u64 = ((fx as u64) * (ify as u64)) >> 16
+                    local w01: u64 = ((ifx as u64) * (fy as u64)) >> 16
+                    local w11: u64 = ((fx as u64) * (fy as u64)) >> 16
+                    local o00: u32 = (((iy0 * iw) + ix0) << 2) as u32
+                    local o10: u32 = (((iy0 * iw) + ix1) << 2) as u32
+                    local o01: u32 = (((iy1 * iw) + ix0) << 2) as u32
+                    local o11: u32 = (((iy1 * iw) + ix1) << 2) as u32
+                    local sa: u32 = ((((r.lin_ptr[o00 + 3] as u64) * w00) + ((r.lin_ptr[o10 + 3] as u64) * w10) + ((r.lin_ptr[o01 + 3] as u64) * w01) + ((r.lin_ptr[o11 + 3] as u64) * w11) + 32768) >> 16) as u32
+                    if sa > 0 then
+                        local sr: u32 = ((((r.lin_ptr[o00] as u64) * w00) + ((r.lin_ptr[o10] as u64) * w10) + ((r.lin_ptr[o01] as u64) * w01) + ((r.lin_ptr[o11] as u64) * w11) + 32768) >> 16) as u32
+                        local sg: u32 = ((((r.lin_ptr[o00 + 1] as u64) * w00) + ((r.lin_ptr[o10 + 1] as u64) * w10) + ((r.lin_ptr[o01 + 1] as u64) * w01) + ((r.lin_ptr[o11 + 1] as u64) * w11) + 32768) >> 16) as u32
+                        local sb: u32 = ((((r.lin_ptr[o00 + 2] as u64) * w00) + ((r.lin_ptr[o10 + 2] as u64) * w10) + ((r.lin_ptr[o01 + 2] as u64) * w01) + ((r.lin_ptr[o11 + 2] as u64) * w11) + 32768) >> 16) as u32
+                        local di: u32 = ((py * sw) + px) as u32
+                        local m16: u32 = op16
+                        if has_clip ~= 0 then
+                            m16 = _mul65535(m16, clip_m[di] as u32)
+                        end
+                        if m16 > 0 then
+                            local srg: u64 = ((_mul65535(sr, m16) as u64) << 16) | (_mul65535(sg, m16) as u64)
+                            local sba: u64 = ((_mul65535(sb, m16) as u64) << 16) | (_mul65535(sa, m16) as u64)
+                            _surf_blend_px(&gc.cur_surf, di, srg, sba, st.blend)
+                        end
+                    end
+                end
+                px = px + 1
+            end
+            py = py + 1
+        end
+    end
+
+    // ---- Clip push / pop ----
+
+    function _push_clip_current(gc: *GvecCtx, rule: u32)
+        if gc.clip_top >= GVEC_MAX_DEPTH then
+            gc.err_code = GVEC_ERR_RESOURCE
+            return
+        end
+        local st: *GvecState = &gc.st_stack[gc.st_top]
+        local m_dev: GvecMat
+        _mat_mul(&m_dev, &gc.c2d, &st.ctm)
+        local m_surf: GvecMat
+        m_surf.a = m_dev.a; m_surf.b = m_dev.b
+        m_surf.c = m_dev.c; m_surf.d = m_dev.d
+        m_surf.e = m_dev.e - ((gc.cur_surf.ox as i64) << 16)
+        m_surf.f = m_dev.f - ((gc.cur_surf.oy as i64) << 16)
+        _rasterize_polys(gc, 0, &m_surf, rule)
+        local n: u32 = (gc.cur_surf.w * gc.cur_surf.h) as u32
+        local mva: u64 = _arena_alloc(gc, (n as u64) * 2)
+        if mva == 0 then
+            return
+        end
+        local cm: *u16 = mva as *u16
+        if gc.clip_top > 0 then
+            local prev: *u16 = gc.clip_masks[gc.clip_top - 1]
+            local i: u32 = 0
+            while i < n do
+                cm[i] = _mul65535(gc.cov16_buf[i] as u32, prev[i] as u32) as u16
+                i = i + 1
+            end
+        else
+            local i: u32 = 0
+            while i < n do
+                cm[i] = gc.cov16_buf[i]
+                i = i + 1
+            end
+        end
+        gc.clip_masks[gc.clip_top] = cm
+        gc.clip_top = gc.clip_top + 1
+    end
+
+    // ---- State stack helpers ----
+
+    function _state_init_default(st: *GvecState)
+        st.fill_kind = GVEC_PAINT_COLOR
+        st.fill_val = 0xFF000000
+        st.stroke_kind = GVEC_PAINT_NONE
+        st.stroke_val = 0
+        st.width = GVEC_Q16_ONE
+        st.miter = 4 * GVEC_Q16_ONE
+        st.opacity = GVEC_Q16_ONE
+        st.blur = 0
+        st.sh_dx = 0; st.sh_dy = 0; st.sh_r = 0; st.sh_rgba = 0; st.sh_en = 0
+        st.cap = GVEC_CAP_BUTT
+        st.join = GVEC_JOIN_MITER
+        st.winding = GVEC_WIND_NONZERO
+        st.blend = GVEC_BLEND_OVER
+        st.dash_off = 0
+        st.dash_cnt = 0
+        st.clip_base = 0
+        _mat_id(&st.ctm)
+    end
+
+    function _state_copy(dst: *GvecState, src: *const GvecState)
+        local d: *u64 = dst as *u64
+        local s: *const u64 = src as *const u64
+        local n8: u64 = (sizeof(GvecState) as u64) >> 3
+        local i: u64 = 0
+        while i < n8 do
+            d[i] = s[i]
+            i = i + 1
+        end
+    end
+
+    function _state_push(gc: *GvecCtx): u32
+        if gc.st_top + 1 >= GVEC_MAX_DEPTH then
+            gc.err_code = GVEC_ERR_RESOURCE
+            return 0
+        end
+        _state_copy(&gc.st_stack[gc.st_top + 1], &gc.st_stack[gc.st_top])
+        gc.st_top = gc.st_top + 1
+        gc.st_stack[gc.st_top].clip_base = gc.clip_top
+        return 1
+    end
+
+    function _state_pop(gc: *GvecCtx): u32
+        if gc.st_top == 0 then
+            gc.err_code = GVEC_ERR_SYNTAX
+            return 0
+        end
+        gc.clip_top = gc.st_stack[gc.st_top].clip_base
+        gc.st_top = gc.st_top - 1
+        return 1
+    end
+
+    // Compute local curve tolerance <= 1/16 device px in Q32.16
+    function _local_tol(gc: *GvecCtx): i64
+        local st: *GvecState = &gc.st_stack[gc.st_top]
+        local m_dev: GvecMat
+        _mat_mul(&m_dev, &gc.c2d, &st.ctm)
+        local sv: i64 = _mat_max_sv(&m_dev)
+        if sv < 1 then
+            sv = 1
+        end
+        local tol: i64 = _qdiv(4096, sv)
+        if tol < 4 then
+            tol = 4
+        end
+        return tol
+    end
+
+    // =========================================================================
+    // GV2B Binary Decoder (Lossless 1:1 Wire Format)
+    // =========================================================================
+
+    function _gv2b_read_path(gc: *GvecCtx, p: *const u8, pos: u64, end_pos: u64): u64
+        if pos + 4 > end_pos then
+            gc.err_code = GVEC_ERR_SYNTAX
+            return end_pos
+        end
+        local nv: u32 = _le32u(p, pos)
+        pos = pos + 4
+        _poly_reset(gc)
+        local tol: i64 = _local_tol(gc)
+        local cx: i64 = 0; local cy: i64 = 0
+        local sx: i64 = 0; local sy: i64 = 0
+        local vi: u32 = 0
+        while vi < nv do
+            if pos >= end_pos then
+                gc.err_code = GVEC_ERR_SYNTAX
+                return end_pos
+            end
+            local vt: u8 = p[pos]
+            pos = pos + 1
+            if vt == GVEC_VERB_MOVE then
+                if pos + 16 > end_pos then
+                    gc.err_code = GVEC_ERR_SYNTAX
+                    return end_pos
+                end
+                cx = _le64s(p, pos); cy = _le64s(p, pos + 8); pos = pos + 16
+                sx = cx; sy = cy
+                _poly_begin(gc, cx, cy)
+            elseif vt == GVEC_VERB_LINE then
+                if pos + 16 > end_pos then
+                    gc.err_code = GVEC_ERR_SYNTAX
+                    return end_pos
+                end
+                cx = _le64s(p, pos); cy = _le64s(p, pos + 8); pos = pos + 16
+                _poly_push(gc, cx, cy)
+            elseif vt == GVEC_VERB_QUAD then
+                if pos + 32 > end_pos then
+                    gc.err_code = GVEC_ERR_SYNTAX
+                    return end_pos
+                end
+                local qa: GvecQuadArgs
+                qa.x0 = cx; qa.y0 = cy
+                qa.cx = _le64s(p, pos); qa.cy = _le64s(p, pos + 8)
+                qa.ex = _le64s(p, pos + 16); qa.ey = _le64s(p, pos + 24)
+                qa.tol = tol
+                pos = pos + 32
+                _poly_quad(gc, &qa)
+                cx = qa.ex; cy = qa.ey
+            elseif vt == GVEC_VERB_CUBIC then
+                if pos + 48 > end_pos then
+                    gc.err_code = GVEC_ERR_SYNTAX
+                    return end_pos
+                end
+                local ca: GvecCubicArgs
+                ca.x0 = cx; ca.y0 = cy
+                ca.c1x = _le64s(p, pos); ca.c1y = _le64s(p, pos + 8)
+                ca.c2x = _le64s(p, pos + 16); ca.c2y = _le64s(p, pos + 24)
+                ca.ex = _le64s(p, pos + 32); ca.ey = _le64s(p, pos + 40)
+                ca.tol = tol
+                pos = pos + 48
+                _poly_cubic(gc, &ca)
+                cx = ca.ex; cy = ca.ey
+            elseif vt == GVEC_VERB_ARC then
+                if pos + 42 > end_pos then
+                    gc.err_code = GVEC_ERR_SYNTAX
+                    return end_pos
+                end
+                local aa: GvecArcArgs
+                aa.x1 = cx; aa.y1 = cy
+                aa.rx = _le64s(p, pos); aa.ry = _le64s(p, pos + 8); aa.rot = _le64s(p, pos + 16)
+                aa.large = p[pos + 24] as u32; aa.sweep = p[pos + 25] as u32
+                aa.x2 = _le64s(p, pos + 26); aa.y2 = _le64s(p, pos + 34)
+                pos = pos + 42
+                _poly_arc(gc, &aa)
+                cx = aa.x2; cy = aa.y2
+            elseif vt == GVEC_VERB_CLOSE then
+                _poly_close(gc)
+                cx = sx; cy = sy
+            else
+                gc.err_code = GVEC_ERR_SYNTAX
+                return end_pos
+            end
+            vi = vi + 1
+        end
+        return pos
+    end
+
+    // Execute GV2B command stream until stop_op or end_pos; returns new pos
+    function _exec_gv2b_stream(gc: *GvecCtx, p: *const u8, pos_in: u64, end_pos: u64, stop_op: u32): u64
+        if gc.depth >= GVEC_MAX_DEPTH then
+            gc.err_code = GVEC_ERR_RESOURCE
+            return end_pos
+        end
+        local pos: u64 = pos_in
+        while (pos < end_pos) and (gc.err_code == GVEC_ERR_OK) do
+            local op: u8 = p[pos]
+            pos = pos + 1
+            if (op as u32) == stop_op then
+                return pos
+            end
+            if op == OP_END_STREAM then
+                return pos
+            end
+            local st: *GvecState = &gc.st_stack[gc.st_top]
+
+            if op == OP_DEF_GRAD then
+                if (pos + 36 > end_pos) or (gc.n_grads >= GVEC_MAX_GRADS) then
+                    gc.err_code = GVEC_ERR_RESOURCE
+                    return end_pos
+                end
+                local gi: u32 = gc.n_grads
+                gc.grads[gi].kind = p[pos] as u32
+                gc.grads[gi].space = p[pos + 1] as u32
+                gc.grads[gi].p0 = _le64s(p, pos + 2)
+                gc.grads[gi].p1 = _le64s(p, pos + 10)
+                gc.grads[gi].p2 = _le64s(p, pos + 18)
+                gc.grads[gi].p3 = _le64s(p, pos + 26)
+                local ns: u32 = _le16u(p, pos + 34)
+                pos = pos + 36
+                if (pos + ((ns as u64) * 12) > end_pos) or (gc.n_stops + ns > GVEC_MAX_STOPS) then
+                    gc.err_code = GVEC_ERR_RESOURCE
+                    return end_pos
+                end
+                gc.grads[gi].stop_start = gc.n_stops
+                gc.grads[gi].stop_cnt = ns
+                local k: u32 = 0
+                while k < ns do
+                    gc.stops[gc.n_stops].off = _le64s(p, pos)
+                    gc.stops[gc.n_stops].rgba = _le32u(p, pos + 8)
+                    gc.n_stops = gc.n_stops + 1
+                    pos = pos + 12
+                    k = k + 1
+                end
+                gc.n_grads = gi + 1
+            elseif op == OP_DEF_RASTER then
+                if (pos + 5 > end_pos) or (gc.n_rasters >= GVEC_MAX_RASTERS) then
+                    gc.err_code = GVEC_ERR_RESOURCE
+                    return end_pos
+                end
+                local rmode: u32 = p[pos] as u32
+                local rval: u32 = _le32u(p, pos + 1)
+                pos = pos + 5
+                local ri: u32 = gc.n_rasters
+                gc.rasters[ri].mode = rmode
+                gc.rasters[ri].decoded = 0
+                gc.rasters[ri].lin_ptr = 0 as *u16
+                if rmode == 0 then
+                    if pos + (rval as u64) > end_pos then
+                        gc.err_code = GVEC_ERR_SYNTAX
+                        return end_pos
+                    end
+                    gc.rasters[ri].data_ptr = ((p as u64) + pos) as *const u8
+                    gc.rasters[ri].data_len = rval
+                    gc.rasters[ri].blob_id = 0
+                    pos = pos + (rval as u64)
+                else
+                    gc.rasters[ri].data_ptr = 0 as *const u8
+                    gc.rasters[ri].data_len = 0
+                    gc.rasters[ri].blob_id = rval
+                end
+                gc.n_rasters = ri + 1
+            elseif op == OP_DEF_BEGIN then
+                if (pos + 4 > end_pos) or (gc.n_defines >= GVEC_MAX_DEFINES) then
+                    gc.err_code = GVEC_ERR_RESOURCE
+                    return end_pos
+                end
+                local blen: u32 = _le32u(p, pos)
+                pos = pos + 4
+                if pos + (blen as u64) > end_pos then
+                    gc.err_code = GVEC_ERR_SYNTAX
+                    return end_pos
+                end
+                local di: u32 = gc.n_defines
+                gc.defines[di].ptr = ((p as u64) + pos) as *const u8
+                gc.defines[di].len = blen
+                gc.n_defines = di + 1
+                pos = pos + (blen as u64)
+            elseif op == OP_FILL_NONE then
+                st.fill_kind = GVEC_PAINT_NONE
+            elseif op == OP_FILL_COLOR then
+                st.fill_kind = GVEC_PAINT_COLOR; st.fill_val = _le32u(p, pos); pos = pos + 4
+            elseif op == OP_FILL_GRAD then
+                st.fill_kind = GVEC_PAINT_GRAD; st.fill_val = _le16u(p, pos); pos = pos + 2
+            elseif op == OP_STROKE_NONE then
+                st.stroke_kind = GVEC_PAINT_NONE
+            elseif op == OP_STROKE_COLOR then
+                st.stroke_kind = GVEC_PAINT_COLOR; st.stroke_val = _le32u(p, pos); pos = pos + 4
+            elseif op == OP_STROKE_GRAD then
+                st.stroke_kind = GVEC_PAINT_GRAD; st.stroke_val = _le16u(p, pos); pos = pos + 2
+            elseif op == OP_WIDTH then
+                st.width = _le64s(p, pos); pos = pos + 8
+            elseif op == OP_CAP then
+                st.cap = p[pos] as u32; pos = pos + 1
+            elseif op == OP_JOIN then
+                st.join = p[pos] as u32; pos = pos + 1
+            elseif op == OP_MITER then
+                st.miter = _le64s(p, pos); pos = pos + 8
+            elseif op == OP_DASH then
+                local cnt: u32 = p[pos] as u32; pos = pos + 1
+                st.dash_cnt = cnt
+                if cnt > 0 then
+                    st.dash_off = _le64s(p, pos); pos = pos + 8
+                    local k: u32 = 0
+                    while k < cnt do
+                        if k < GVEC_MAX_DASH then
+                            st.dash_lens[k] = _le64s(p, pos)
+                        end
+                        pos = pos + 8
+                        k = k + 1
+                    end
+                end
+            elseif op == OP_WINDING then
+                st.winding = p[pos] as u32; pos = pos + 1
+            elseif op == OP_OPACITY then
+                st.opacity = _le64s(p, pos); pos = pos + 8
+            elseif op == OP_TRANSLATE then
+                local tm: GvecMat; _mat_id(&tm)
+                tm.e = _le64s(p, pos); tm.f = _le64s(p, pos + 8); pos = pos + 16
+                _mat_mul(&st.ctm, &st.ctm, &tm)
+            elseif op == OP_ROTATE then
+                local deg: i64 = _le64s(p, pos); pos = pos + 8
+                local tm: GvecMat; _mat_id(&tm)
+                local cs: i64 = _qcos(gc, deg); local sn: i64 = _qsin(gc, deg)
+                tm.a = cs; tm.b = sn; tm.c = -sn; tm.d = cs
+                _mat_mul(&st.ctm, &st.ctm, &tm)
+            elseif op == OP_SCALE then
+                local tm: GvecMat; _mat_id(&tm)
+                tm.a = _le64s(p, pos); tm.d = _le64s(p, pos + 8); pos = pos + 16
+                _mat_mul(&st.ctm, &st.ctm, &tm)
+            elseif op == OP_MATRIX then
+                local tm: GvecMat
+                tm.a = _le64s(p, pos); tm.b = _le64s(p, pos + 8)
+                tm.c = _le64s(p, pos + 16); tm.d = _le64s(p, pos + 24)
+                tm.e = _le64s(p, pos + 32); tm.f = _le64s(p, pos + 40)
+                pos = pos + 48
+                _mat_mul(&st.ctm, &st.ctm, &tm)
+            elseif op == OP_PUSH then
+                _state_push(gc)
+            elseif op == OP_POP then
+                _state_pop(gc)
+            elseif op == OP_RECT then
+                _shape_rect(gc, _le64s(p, pos), _le64s(p, pos + 8), _le64s(p, pos + 16), _le64s(p, pos + 24))
+                pos = pos + 32
+                _paint_current_shape(gc)
+            elseif op == OP_ROUNDRECT then
+                local r: i64 = _le64s(p, pos + 32)
+                _shape_rrect(gc, _le64s(p, pos), _le64s(p, pos + 8), _le64s(p, pos + 16), _le64s(p, pos + 24), (r as u64) << 1)
+                pos = pos + 40
+                _paint_current_shape(gc)
+            elseif op == OP_SQUIRCLE then
+                local r: i64 = _le64s(p, pos + 32)
+                _shape_rrect(gc, _le64s(p, pos), _le64s(p, pos + 8), _le64s(p, pos + 16), _le64s(p, pos + 24), ((r as u64) << 1) | 1)
+                pos = pos + 40
+                _paint_current_shape(gc)
+            elseif op == OP_CIRCLE then
+                local r: i64 = _le64s(p, pos + 16)
+                _shape_ellipse(gc, _le64s(p, pos), _le64s(p, pos + 8), r, r)
+                pos = pos + 24
+                _paint_current_shape(gc)
+            elseif op == OP_ELLIPSE then
+                _shape_ellipse(gc, _le64s(p, pos), _le64s(p, pos + 8), _le64s(p, pos + 16), _le64s(p, pos + 24))
+                pos = pos + 32
+                _paint_current_shape(gc)
+            elseif op == OP_POLYGON then
+                local npts: u32 = _le32u(p, pos); pos = pos + 4
+                _poly_reset(gc)
+                local k: u32 = 0
+                while k < npts do
+                    local px: i64 = _le64s(p, pos); local py: i64 = _le64s(p, pos + 8); pos = pos + 16
+                    if k == 0 then
+                        _poly_begin(gc, px, py)
+                    else
+                        _poly_push(gc, px, py)
+                    end
+                    k = k + 1
+                end
+                _poly_close(gc)
+                _paint_current_shape(gc)
+            elseif op == OP_PATH then
+                pos = _gv2b_read_path(gc, p, pos, end_pos)
+                if gc.err_code == GVEC_ERR_OK then
+                    _paint_current_shape(gc)
+                end
+            elseif op == OP_CLIP then
+                local rule: u32 = p[pos] as u32; pos = pos + 1
+                pos = _gv2b_read_path(gc, p, pos, end_pos)
+                if gc.err_code == GVEC_ERR_OK then
+                    _push_clip_current(gc, rule)
+                end
+            elseif op == OP_UNCLIP then
+                if gc.clip_top > 0 then
+                    gc.clip_top = gc.clip_top - 1
+                end
+            elseif op == OP_SHADOW then
+                local en: u32 = p[pos] as u32; pos = pos + 1
+                st.sh_en = en
+                if en ~= 0 then
+                    st.sh_dx = _le64s(p, pos); st.sh_dy = _le64s(p, pos + 8)
+                    st.sh_r = _le64s(p, pos + 16); st.sh_rgba = _le32u(p, pos + 24)
+                    pos = pos + 28
+                end
+            elseif op == OP_BLUR then
+                st.blur = _le64s(p, pos); pos = pos + 8
+            elseif op == OP_BLEND then
+                st.blend = p[pos] as u32; pos = pos + 1
+            elseif op == OP_IMAGE then
+                local ridx: u32 = _le16u(p, pos); pos = pos + 2
+                local ix: i64 = _le64s(p, pos); local iy: i64 = _le64s(p, pos + 8)
+                local iw: i64 = _le64s(p, pos + 16); local ih: i64 = _le64s(p, pos + 24)
+                pos = pos + 32
+                _draw_image(gc, ridx, ix, iy, iw, ih)
+            elseif op == OP_DRAW_DEF then
+                local didx: u32 = _le16u(p, pos); pos = pos + 2
+                if didx < gc.n_defines then
+                    if _state_push(gc) ~= 0 then
+                        gc.depth = gc.depth + 1
+                        _exec_gv2b_stream(gc, gc.defines[didx].ptr, 0, gc.defines[didx].len as u64, 0x100)
+                        gc.depth = gc.depth - 1
+                        _state_pop(gc)
+                    end
+                end
+            elseif op == OP_LAYER_BEGIN then
+                // Isolated surface with parent CTM/style, independent clip, alpha once
+                local la_q16: i64 = _le64s(p, pos + 32)
+                pos = pos + 40
+                local parent_px: *u16 = gc.cur_surf.px
+                local sw: i32 = gc.cur_surf.w
+                local sh: i32 = gc.cur_surf.h
+                local save_clip: u32 = gc.clip_top
+                local save_arena: u64 = gc.arena_pos
+                local nbytes: u64 = ((sw * sh) as u64) * 8
+                local lva: u64 = _arena_alloc(gc, nbytes)
+                if lva == 0 then
+                    return end_pos
+                end
+                _zero_mem64(lva, nbytes)
+                gc.cur_surf.px = lva as *u16
+                gc.clip_top = 0
+                if _state_push(gc) ~= 0 then
+                    gc.st_stack[gc.st_top].blend = GVEC_BLEND_OVER
+                    gc.depth = gc.depth + 1
+                    pos = _exec_gv2b_stream(gc, p, pos, end_pos, OP_LAYER_END as u32)
+                    gc.depth = gc.depth - 1
+                    _state_pop(gc)
+                end
+                local lpx: *u16 = lva as *u16
+                gc.cur_surf.px = parent_px
+                gc.clip_top = save_clip
+                local la16: u32 = _udiv64(((la_q16 as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
+                local pblend: u32 = gc.st_stack[gc.st_top].blend
+                local has_c: u32 = 0
+                local cm: *u16 = 0 as *u16
+                if gc.clip_top > 0 then
+                    has_c = 1; cm = gc.clip_masks[gc.clip_top - 1]
+                end
+                local tot: u32 = (sw * sh) as u32
+                local i: u32 = 0
+                while i < tot do
+                    local o: u32 = i << 2
+                    local sa: u32 = lpx[o + 3] as u32
+                    if sa > 0 then
+                        local m16: u32 = la16
+                        if has_c ~= 0 then
+                            m16 = _mul65535(m16, cm[i] as u32)
+                        end
+                        if m16 > 0 then
+                            local srg: u64 = ((_mul65535(lpx[o] as u32, m16) as u64) << 16) | (_mul65535(lpx[o + 1] as u32, m16) as u64)
+                            local sba: u64 = ((_mul65535(lpx[o + 2] as u32, m16) as u64) << 16) | (_mul65535(sa, m16) as u64)
+                            _surf_blend_px(&gc.cur_surf, i, srg, sba, pblend)
+                        end
+                    end
+                    i = i + 1
+                end
+                gc.arena_pos = save_arena
+            elseif op == OP_MASK_BEGIN then
+                pos = pos + 32
+                local parent_px: *u16 = gc.cur_surf.px
+                local sw: i32 = gc.cur_surf.w
+                local sh: i32 = gc.cur_surf.h
+                local save_clip: u32 = gc.clip_top
+                local save_arena: u64 = gc.arena_pos
+                local nbytes: u64 = ((sw * sh) as u64) * 8
+                local mva: u64 = _arena_alloc(gc, nbytes)
+                local cva: u64 = _arena_alloc(gc, nbytes)
+                if (mva == 0) or (cva == 0) then
+                    return end_pos
+                end
+                _zero_mem64(mva, nbytes)
+                _zero_mem64(cva, nbytes)
+                // Phase 1: mask
+                gc.cur_surf.px = mva as *u16
+                gc.clip_top = 0
+                if _state_push(gc) ~= 0 then
+                    gc.st_stack[gc.st_top].blend = GVEC_BLEND_OVER
+                    gc.depth = gc.depth + 1
+                    pos = _exec_gv2b_stream(gc, p, pos, end_pos, OP_MASK_CONTENT as u32)
+                    gc.depth = gc.depth - 1
+                    _state_pop(gc)
+                end
+                // Phase 2: content
+                gc.cur_surf.px = cva as *u16
+                gc.clip_top = 0
+                if _state_push(gc) ~= 0 then
+                    gc.st_stack[gc.st_top].blend = GVEC_BLEND_OVER
+                    gc.depth = gc.depth + 1
+                    pos = _exec_gv2b_stream(gc, p, pos, end_pos, OP_MASK_END as u32)
+                    gc.depth = gc.depth - 1
+                    _state_pop(gc)
+                end
+                gc.cur_surf.px = parent_px
+                gc.clip_top = save_clip
+                local mpx: *u16 = mva as *u16
+                local cpx: *u16 = cva as *u16
+                local pblend: u32 = gc.st_stack[gc.st_top].blend
+                local has_c: u32 = 0
+                local cm: *u16 = 0 as *u16
+                if gc.clip_top > 0 then
+                    has_c = 1; cm = gc.clip_masks[gc.clip_top - 1]
+                end
+                local tot: u32 = (sw * sh) as u32
+                local i: u32 = 0
+                while i < tot do
+                    local o: u32 = i << 2
+                    local ma: u32 = mpx[o + 3] as u32
+                    local ca: u32 = cpx[o + 3] as u32
+                    if (ma > 0) and (ca > 0) then
+                        local m16: u32 = ma
+                        if has_c ~= 0 then
+                            m16 = _mul65535(m16, cm[i] as u32)
+                        end
+                        if m16 > 0 then
+                            local srg: u64 = ((_mul65535(cpx[o] as u32, m16) as u64) << 16) | (_mul65535(cpx[o + 1] as u32, m16) as u64)
+                            local sba: u64 = ((_mul65535(cpx[o + 2] as u32, m16) as u64) << 16) | (_mul65535(ca, m16) as u64)
+                            _surf_blend_px(&gc.cur_surf, i, srg, sba, pblend)
+                        end
+                    end
+                    i = i + 1
+                end
+                gc.arena_pos = save_arena
+            else
+                gc.err_code = GVEC_ERR_SYNTAX
+                return end_pos
+            end
+        end
+        return pos
+    end
+
+    // =========================================================================
+    // Direct UTF-8 GVEC 2 Text Parser (Zero Heap Alloc, §4–§11)
+    // =========================================================================
+
+    struct GvecTok
+        off: u64
+        len: u32
+        _p0: u32
+    end
+
+    function _tok_eq(src: *const u8, t: *const GvecTok, lit: *const u8, l_len: u32): u32
+        if t.len ~= l_len then
+            return 0
+        end
+        local i: u32 = 0
+        while i < l_len do
+            if src[t.off + (i as u64)] ~= lit[i] then
+                return 0
+            end
+            i = i + 1
+        end
+        return 1
+    end
+
+    function _hex_val(ch: u8): i32
+        if (ch >= 48) and (ch <= 57) then
+            return (ch - 48) as i32
+        end
+        if (ch >= 65) and (ch <= 70) then
+            return (ch - 55) as i32
+        end
+        if (ch >= 97) and (ch <= 102) then
+            return (ch - 87) as i32
+        end
+        return -1
+    end
+
+    // Exact decimal -> Q32.16 round-to-nearest ties-to-even (§4, §5)
+    function _txt_parse_q16(src: *const u8, t: *const GvecTok, out_v: *i64): u32
+        if t.len == 0 then
+            return 0
+        end
+        local i: u32 = 0
+        local neg: u32 = 0
+        if src[t.off] == 45 then // '-'
+            neg = 1
+            i = 1
+        end
+        if i >= t.len then
+            return 0
+        end
+        local int_val: u64 = 0
+        local int_digs: u32 = 0
+        while i < t.len do
+            local ch: u8 = src[t.off + (i as u64)]
+            if ch == 46 then // '.'
+                break
+            end
+            if (ch < 48) or (ch > 57) then
+                return 0
+            end
+            int_val = (int_val * 10) + ((ch - 48) as u64)
+            int_digs = int_digs + 1
+            if int_digs > 10 then
+                return 0
+            end
+            i = i + 1
+        end
+        if int_digs == 0 then
+            return 0
+        end
+        local q: u64 = int_val << 16
+        if i < t.len then
+            i = i + 1 // skip '.'
+            local frac_val: u64 = 0
+            local frac_digs: u32 = 0
+            local scale: u64 = 1
+            while i < t.len do
+                local ch: u8 = src[t.off + (i as u64)]
+                if (ch < 48) or (ch > 57) then
+                    return 0
+                end
+                frac_val = (frac_val * 10) + ((ch - 48) as u64)
+                scale = scale * 10
+                frac_digs = frac_digs + 1
+                if frac_digs > 6 then
+                    return 0
+                end
+                i = i + 1
+            end
+            if frac_digs == 0 then
+                return 0
+            end
+            local num: u64 = frac_val << 16
+            local fq: u64 = _udiv64(num, scale)
+            local rem: u64 = num - (fq * scale)
+            local r2: u64 = rem << 1
+            if (r2 > scale) or ((r2 == scale) and ((fq & 1) ~= 0)) then
+                fq = fq + 1
+            end
+            q = q + fq
+        end
+        if q >= ((1 as u64) << 47) then
+            return 0
+        end
+        if neg ~= 0 then
+            out_v[0] = -(q as i64)
+        else
+            out_v[0] = q as i64
+        end
+        return 1
+    end
+
+    function _txt_parse_color(src: *const u8, t: *const GvecTok, out_rgba: *u32): u32
+        if (t.len ~= 7) and (t.len ~= 9) then
+            return 0
+        end
+        if src[t.off] ~= 35 then // '#'
+            return 0
+        end
+        local b: [4]u32
+        b[3] = 255
+        local pairs: u32 = 3
+        if t.len == 9 then
+            pairs = 4
+        end
+        local k: u32 = 0
+        while k < pairs do
+            local hi: i32 = _hex_val(src[t.off + 1 + ((k * 2) as u64)])
+            local lo: i32 = _hex_val(src[t.off + 2 + ((k * 2) as u64)])
+            if (hi < 0) or (lo < 0) then
+                return 0
+            end
+            b[k] = ((hi as u32) << 4) | (lo as u32)
+            k = k + 1
+        end
+        out_rgba[0] = b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)
+        return 1
+    end
+
+    function _sym_find(gc: *GvecCtx, src: *const u8, off: u64, len: u32, want_kind: u16): i32
+        local i: u32 = 0
+        while i < gc.n_syms do
+            if (gc.syms[i].len == len) and (gc.syms[i].kind == want_kind) then
+                local eq: u32 = 1
+                local k: u32 = 0
+                while k < len do
+                    if gc.syms[i].name[k] ~= src[off + (k as u64)] then
+                        eq = 0
+                        break
+                    end
+                    k = k + 1
+                end
+                if eq ~= 0 then
+                    return gc.syms[i].idx as i32
+                end
+            end
+            i = i + 1
+        end
+        return -1
+    end
+
+    function _sym_add(gc: *GvecCtx, src: *const u8, off: u64, len: u32, kind: u16, idx: u16): u32
+        if (len == 0) or (len > 63) or (gc.n_syms >= GVEC_MAX_SYMS) then
+            return 0
+        end
+        local i: u32 = 0
+        while i < gc.n_syms do
+            if gc.syms[i].len == len then
+                local eq: u32 = 1
+                local k: u32 = 0
+                while k < len do
+                    if gc.syms[i].name[k] ~= src[off + (k as u64)] then
+                        eq = 0
+                        break
+                    end
+                    k = k + 1
+                end
+                if eq ~= 0 then
+                    return 0
+                end
+            end
+            i = i + 1
+        end
+        local si: u32 = gc.n_syms
+        local k: u32 = 0
+        while k < len do
+            gc.syms[si].name[k] = src[off + (k as u64)]
+            k = k + 1
+        end
+        gc.syms[si].len = len
+        gc.syms[si].kind = kind
+        gc.syms[si].idx = idx
+        gc.n_syms = si + 1
+        return 1
+    end
+
+    // Read next logical line into toks[0..max_t], advance cursor[0], increment line_no[0]
+    function _txt_next_line(src: *const u8, slen: u64, cur: *u64, line_no: *u32, toks: *GvecTok, max_t: u32): i32
+        local p: u64 = cur[0]
+        if p >= slen then
+            return -1
+        end
+        local lstart: u64 = p
+        while p < slen do
+            local ch: u8 = src[p]
+            if ch == 10 then // LF
+                break
+            end
+            if ch == 13 then // CR
+                if (p + 1 >= slen) or (src[p + 1] ~= 10) then
+                    return -2 // bare CR error
+                end
+                break
+            end
+            p = p + 1
+        end
+        local lend: u64 = p
+        if p < slen then
+            if src[p] == 13 then
+                p = p + 2
+            else
+                p = p + 1
+            end
+        end
+        cur[0] = p
+        line_no[0] = line_no[0] + 1
+
+        local nt: u32 = 0
+        local q: u64 = lstart
+        while q < lend do
+            local ch: u8 = src[q]
+            if (ch == 32) or (ch == 9) then
+                q = q + 1
+            elseif (ch == 47) and (q + 1 < lend) and (src[q + 1] == 47) then
+                break
+            else
+                local ts: u64 = q
+                while q < lend do
+                    local c2: u8 = src[q]
+                    if (c2 == 32) or (c2 == 9) then
+                        break
+                    end
+                    q = q + 1
+                end
+                if nt < max_t then
+                    toks[nt].off = ts
+                    toks[nt].len = (q - ts) as u32
+                    nt = nt + 1
+                end
+            end
+        end
+        return nt as i32
+    end
+
+    function _txt_parse_paint(gc: *GvecCtx, src: *const u8, t: *const GvecTok, out_kind: *u32, out_val: *u32): u32
+        if _tok_eq(src, t, "none", 4) ~= 0 then
+            out_kind[0] = GVEC_PAINT_NONE
+            out_val[0] = 0
+            return 1
+        end
+        if src[t.off] == 35 then
+            local rgba: u32 = 0
+            if _txt_parse_color(src, t, &rgba) == 0 then
+                return 0
+            end
+            out_kind[0] = GVEC_PAINT_COLOR
+            out_val[0] = rgba
+            return 1
+        end
+        if (src[t.off] == 64) and (t.len > 1) then // '@'
+            local gi: i32 = _sym_find(gc, src, t.off + 1, t.len - 1, 1)
+            if gi < 0 then
+                return 0
+            end
+            out_kind[0] = GVEC_PAINT_GRAD
+            out_val[0] = gi as u32
+            return 1
+        end
+        return 0
+    end
+
+    function _txt_parse_path_block(gc: *GvecCtx, src: *const u8, slen: u64, cur: *u64, lno: *u32): u32
+        _poly_reset(gc)
+        local tol: i64 = _local_tol(gc)
+        local cx: i64 = 0; local cy: i64 = 0
+        local sx: i64 = 0; local sy: i64 = 0
+        local has_m: u32 = 0
+        local toks: [64]GvecTok
+        while true do
+            local nt: i32 = _txt_next_line(src, slen, cur, lno, &toks[0], 64)
+            if nt < 0 then
+                gc.err_code = GVEC_ERR_SYNTAX
+                return 0
+            end
+            if nt == 0 then
+                // blank line
+            else
+                if _tok_eq(src, &toks[0], "end", 3) ~= 0 then
+                    return 1
+                elseif (_tok_eq(src, &toks[0], "move", 4) ~= 0) or (_tok_eq(src, &toks[0], "M", 1) ~= 0) or (_tok_eq(src, &toks[0], "m", 1) ~= 0) then
+                    if nt ~= 3 then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    local nx: i64 = 0; local ny: i64 = 0
+                    if (_txt_parse_q16(src, &toks[1], &nx) == 0) or (_txt_parse_q16(src, &toks[2], &ny) == 0) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    if (toks[0].len == 1) and (src[toks[0].off] == 109) then
+                        nx = cx + nx; ny = cy + ny
+                    end
+                    cx = nx; cy = ny; sx = nx; sy = ny; has_m = 1
+                    _poly_begin(gc, cx, cy)
+                elseif (_tok_eq(src, &toks[0], "close", 5) ~= 0) or (_tok_eq(src, &toks[0], "Z", 1) ~= 0) or (_tok_eq(src, &toks[0], "z", 1) ~= 0) then
+                    if has_m == 0 then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    _poly_close(gc)
+                    cx = sx; cy = sy
+                elseif (_tok_eq(src, &toks[0], "line", 4) ~= 0) or (_tok_eq(src, &toks[0], "L", 1) ~= 0) or (_tok_eq(src, &toks[0], "l", 1) ~= 0) then
+                    if (has_m == 0) or (nt < 3) or (((nt - 1) & 1) ~= 0) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    local rel: u32 = 0
+                    if (toks[0].len == 1) and (src[toks[0].off] == 108) then
+                        rel = 1
+                    end
+                    local j: i32 = 1
+                    while j + 1 < nt do
+                        local nx: i64 = 0; local ny: i64 = 0
+                        if (_txt_parse_q16(src, &toks[j], &nx) == 0) or (_txt_parse_q16(src, &toks[j + 1], &ny) == 0) then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        if rel ~= 0 then
+                            nx = cx + nx; ny = cy + ny
+                        end
+                        cx = nx; cy = ny
+                        _poly_push(gc, cx, cy)
+                        j = j + 2
+                    end
+                elseif (_tok_eq(src, &toks[0], "quad", 4) ~= 0) or (_tok_eq(src, &toks[0], "Q", 1) ~= 0) or (_tok_eq(src, &toks[0], "q", 1) ~= 0) then
+                    if (has_m == 0) or (nt < 5) or (((nt - 1) & 3) ~= 0) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    local rel: u32 = 0
+                    if (toks[0].len == 1) and (src[toks[0].off] == 113) then
+                        rel = 1
+                    end
+                    local j: i32 = 1
+                    while j + 3 < nt do
+                        local qa: GvecQuadArgs
+                        qa.x0 = cx; qa.y0 = cy; qa.tol = tol
+                        if (_txt_parse_q16(src, &toks[j], &qa.cx) == 0) or (_txt_parse_q16(src, &toks[j + 1], &qa.cy) == 0) or (_txt_parse_q16(src, &toks[j + 2], &qa.ex) == 0) or (_txt_parse_q16(src, &toks[j + 3], &qa.ey) == 0) then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        if rel ~= 0 then
+                            qa.cx = cx + qa.cx; qa.cy = cy + qa.cy; qa.ex = cx + qa.ex; qa.ey = cy + qa.ey
+                        end
+                        _poly_quad(gc, &qa)
+                        cx = qa.ex; cy = qa.ey
+                        j = j + 4
+                    end
+                elseif (_tok_eq(src, &toks[0], "cubic", 5) ~= 0) or (_tok_eq(src, &toks[0], "C", 1) ~= 0) or (_tok_eq(src, &toks[0], "c", 1) ~= 0) then
+                    if (has_m == 0) or (nt < 7) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    local rel: u32 = 0
+                    if (toks[0].len == 1) and (src[toks[0].off] == 99) then
+                        rel = 1
+                    end
+                    local j: i32 = 1
+                    while j + 5 < nt do
+                        local ca: GvecCubicArgs
+                        ca.x0 = cx; ca.y0 = cy; ca.tol = tol
+                        if (_txt_parse_q16(src, &toks[j], &ca.c1x) == 0) or (_txt_parse_q16(src, &toks[j + 1], &ca.c1y) == 0) or (_txt_parse_q16(src, &toks[j + 2], &ca.c2x) == 0) or (_txt_parse_q16(src, &toks[j + 3], &ca.c2y) == 0) or (_txt_parse_q16(src, &toks[j + 4], &ca.ex) == 0) or (_txt_parse_q16(src, &toks[j + 5], &ca.ey) == 0) then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        if rel ~= 0 then
+                            ca.c1x = cx + ca.c1x; ca.c1y = cy + ca.c1y
+                            ca.c2x = cx + ca.c2x; ca.c2y = cy + ca.c2y
+                            ca.ex = cx + ca.ex; ca.ey = cy + ca.ey
+                        end
+                        _poly_cubic(gc, &ca)
+                        cx = ca.ex; cy = ca.ey
+                        j = j + 6
+                    end
+                elseif (_tok_eq(src, &toks[0], "arc", 3) ~= 0) or (_tok_eq(src, &toks[0], "A", 1) ~= 0) or (_tok_eq(src, &toks[0], "a", 1) ~= 0) then
+                    if (has_m == 0) or (nt < 8) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    local rel: u32 = 0
+                    if (toks[0].len == 1) and (src[toks[0].off] == 97) then
+                        rel = 1
+                    end
+                    local j: i32 = 1
+                    while j + 6 < nt do
+                        local aa: GvecArcArgs
+                        aa.x1 = cx; aa.y1 = cy
+                        if (_txt_parse_q16(src, &toks[j], &aa.rx) == 0) or (_txt_parse_q16(src, &toks[j + 1], &aa.ry) == 0) or (_txt_parse_q16(src, &toks[j + 2], &aa.rot) == 0) or (_txt_parse_q16(src, &toks[j + 5], &aa.x2) == 0) or (_txt_parse_q16(src, &toks[j + 6], &aa.y2) == 0) then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        if (aa.rx < 0) or (aa.ry < 0) then
+                            gc.err_code = GVEC_ERR_RANGE; return 0
+                        end
+                        aa.large = (src[toks[j + 3].off] - 48) as u32
+                        aa.sweep = (src[toks[j + 4].off] - 48) as u32
+                        if rel ~= 0 then
+                            aa.x2 = cx + aa.x2; aa.y2 = cy + aa.y2
+                        end
+                        _poly_arc(gc, &aa)
+                        cx = aa.x2; cy = aa.y2
+                        j = j + 7
+                    end
+                else
+                    gc.err_code = GVEC_ERR_SYNTAX
+                    return 0
+                end
+            end
+        end
+        return 0
+    end
+
+    function _b64_val(ch: u8): i32
+        if (ch >= 65) and (ch <= 90) then
+            return (ch - 65) as i32
+        end
+        if (ch >= 97) and (ch <= 122) then
+            return (ch - 71) as i32
+        end
+        if (ch >= 48) and (ch <= 57) then
+            return (ch + 4) as i32
+        end
+        if ch == 43 then
+            return 62
+        end
+        if ch == 47 then
+            return 63
+        end
+        return -1
+    end
+
+    // Execute GVEC 2 UTF-8 text block until stop_mode (0=EOF, 1='end', 2='content')
+    function _exec_text_block(gc: *GvecCtx, src: *const u8, slen: u64, cur: *u64, lno: *u32, stop_mode: u32): u32
+        local toks: [64]GvecTok
+        while gc.err_code == GVEC_ERR_OK do
+            local nt: i32 = _txt_next_line(src, slen, cur, lno, &toks[0], 64)
+            if nt == -2 then
+                gc.err_code = GVEC_ERR_SYNTAX; gc.err_line = lno[0]; return 0
+            end
+            if nt == -1 then
+                if stop_mode ~= 0 then
+                    gc.err_code = GVEC_ERR_SYNTAX; gc.err_line = lno[0]; return 0
+                end
+                return 1
+            end
+            if nt == 0 then
+                // blank line
+            else
+                local st: *GvecState = &gc.st_stack[gc.st_top]
+                if (stop_mode == 1) and (_tok_eq(src, &toks[0], "end", 3) ~= 0) then
+                    return 1
+                elseif (stop_mode == 2) and (_tok_eq(src, &toks[0], "content", 7) ~= 0) then
+                    return 1
+                elseif (_tok_eq(src, &toks[0], "linear", 6) ~= 0) or (_tok_eq(src, &toks[0], "radial", 6) ~= 0) or (_tok_eq(src, &toks[0], "conic", 5) ~= 0) then
+                    local gkind: u32 = GVEC_GRAD_LINEAR
+                    if src[toks[0].off] == 114 then
+                        gkind = GVEC_GRAD_RADIAL
+                    elseif src[toks[0].off] == 99 then
+                        gkind = GVEC_GRAD_CONIC
+                    end
+                    if gc.n_grads >= GVEC_MAX_GRADS then
+                        gc.err_code = GVEC_ERR_RESOURCE; return 0
+                    end
+                    local gi: u32 = gc.n_grads
+                    gc.grads[gi].kind = gkind
+                    gc.grads[gi].space = GVEC_SPACE_LINEAR
+                    gc.grads[gi].p3 = 0
+                    if gkind == GVEC_GRAD_LINEAR then
+                        if nt ~= 6 then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        if (_txt_parse_q16(src, &toks[2], &gc.grads[gi].p0) == 0) or (_txt_parse_q16(src, &toks[3], &gc.grads[gi].p1) == 0) or (_txt_parse_q16(src, &toks[4], &gc.grads[gi].p2) == 0) or (_txt_parse_q16(src, &toks[5], &gc.grads[gi].p3) == 0) then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                    else
+                        if nt ~= 5 then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        if (_txt_parse_q16(src, &toks[2], &gc.grads[gi].p0) == 0) or (_txt_parse_q16(src, &toks[3], &gc.grads[gi].p1) == 0) or (_txt_parse_q16(src, &toks[4], &gc.grads[gi].p2) == 0) then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                    end
+                    if _sym_add(gc, src, toks[1].off, toks[1].len, 1, gi as u16) == 0 then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    gc.grads[gi].stop_start = gc.n_stops
+                    gc.grads[gi].stop_cnt = 0
+                    while true do
+                        local gnt: i32 = _txt_next_line(src, slen, cur, lno, &toks[0], 64)
+                        if gnt < 0 then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        if gnt > 0 then
+                            if _tok_eq(src, &toks[0], "end", 3) ~= 0 then
+                                break
+                            elseif _tok_eq(src, &toks[0], "space", 5) ~= 0 then
+                                if (gnt == 2) and (_tok_eq(src, &toks[1], "srgb", 4) ~= 0) then
+                                    gc.grads[gi].space = GVEC_SPACE_SRGB
+                                else
+                                    gc.err_code = GVEC_ERR_SYNTAX; return 0
+                                end
+                            elseif _tok_eq(src, &toks[0], "stop", 4) ~= 0 then
+                                if (gnt ~= 3) or (gc.n_stops >= GVEC_MAX_STOPS) then
+                                    gc.err_code = GVEC_ERR_SYNTAX; return 0
+                                end
+                                local off: i64 = 0; local rgba: u32 = 0
+                                if (_txt_parse_q16(src, &toks[1], &off) == 0) or (_txt_parse_color(src, &toks[2], &rgba) == 0) then
+                                    gc.err_code = GVEC_ERR_SYNTAX; return 0
+                                end
+                                gc.stops[gc.n_stops].off = off
+                                gc.stops[gc.n_stops].rgba = rgba
+                                gc.n_stops = gc.n_stops + 1
+                                gc.grads[gi].stop_cnt = gc.grads[gi].stop_cnt + 1
+                            else
+                                gc.err_code = GVEC_ERR_SYNTAX; return 0
+                            end
+                        end
+                    end
+                    if gc.grads[gi].stop_cnt < 2 then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                    gc.n_grads = gi + 1
+                elseif _tok_eq(src, &toks[0], "raster", 6) ~= 0 then
+                    if (nt ~= 3) or (_tok_eq(src, &toks[2], "png", 3) == 0) or (gc.n_rasters >= GVEC_MAX_RASTERS) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    local ri: u32 = gc.n_rasters
+                    if _sym_add(gc, src, toks[1].off, toks[1].len, 2, ri as u16) == 0 then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    // Decode base64 lines into bump arena
+                    local bva: u64 = gc.arena_pos
+                    local bptr: *u8 = bva as *u8
+                    local blen: u32 = 0
+                    local qbuf: [4]i32
+                    local qn: u32 = 0
+                    while true do
+                        local rnt: i32 = _txt_next_line(src, slen, cur, lno, &toks[0], 64)
+                        if rnt < 0 then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        if rnt > 0 then
+                            if (rnt == 1) and (_tok_eq(src, &toks[0], "end", 3) ~= 0) then
+                                break
+                            end
+                            local ti: i32 = 0
+                            while ti < rnt do
+                                local ci: u32 = 0
+                                while ci < toks[ti].len do
+                                    local ch: u8 = src[toks[ti].off + (ci as u64)]
+                                    if ch == 61 then
+                                        qbuf[qn] = -2
+                                    else
+                                        local v: i32 = _b64_val(ch)
+                                        if v < 0 then
+                                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                                        end
+                                        qbuf[qn] = v
+                                    end
+                                    qn = qn + 1
+                                    if qn == 4 then
+                                        if bva + (blen as u64) + 4 > gc.arena_end then
+                                            gc.err_code = GVEC_ERR_RESOURCE; return 0
+                                        end
+                                        local a0: u32 = qbuf[0] as u32
+                                        local a1: u32 = qbuf[1] as u32
+                                        bptr[blen] = ((a0 << 2) | (a1 >> 4)) as u8
+                                        blen = blen + 1
+                                        if qbuf[2] >= 0 then
+                                            local a2: u32 = qbuf[2] as u32
+                                            bptr[blen] = (((a1 & 15) << 4) | (a2 >> 2)) as u8
+                                            blen = blen + 1
+                                            if qbuf[3] >= 0 then
+                                                bptr[blen] = (((a2 & 3) << 6) | (qbuf[3] as u32)) as u8
+                                                blen = blen + 1
+                                            end
+                                        end
+                                        qn = 0
+                                    end
+                                    ci = ci + 1
+                                end
+                                ti = ti + 1
+                            end
+                        end
+                    end
+                    _arena_alloc(gc, blen as u64)
+                    gc.rasters[ri].mode = 0
+                    gc.rasters[ri].data_ptr = bptr as *const u8
+                    gc.rasters[ri].data_len = blen
+                    gc.rasters[ri].decoded = 0
+                    gc.rasters[ri].lin_ptr = 0 as *u16
+                    gc.n_rasters = ri + 1
+                elseif _tok_eq(src, &toks[0], "define", 6) ~= 0 then
+                    if (nt ~= 2) or (gc.n_defines >= GVEC_MAX_DEFINES) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    local dname_off: u64 = toks[1].off
+                    local dname_len: u32 = toks[1].len
+                    local body_start: u64 = cur[0]
+                    local nest: i32 = 1
+                    local body_end: u64 = body_start
+                    while nest > 0 do
+                        local prev_c: u64 = cur[0]
+                        local dnt: i32 = _txt_next_line(src, slen, cur, lno, &toks[0], 8)
+                        if dnt < 0 then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        if dnt > 0 then
+                            if _tok_eq(src, &toks[0], "end", 3) ~= 0 then
+                                nest = nest - 1
+                                if nest == 0 then
+                                    body_end = prev_c
+                                end
+                            elseif (_tok_eq(src, &toks[0], "path", 4) ~= 0) or (_tok_eq(src, &toks[0], "clip", 4) ~= 0) or (_tok_eq(src, &toks[0], "layer", 5) ~= 0) or (_tok_eq(src, &toks[0], "mask", 4) ~= 0) then
+                                nest = nest + 1
+                            end
+                        end
+                    end
+                    local di: u32 = gc.n_defines
+                    if _sym_add(gc, src, dname_off, dname_len, 3, di as u16) == 0 then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    gc.defines[di].ptr = ((src as u64) + body_start) as *const u8
+                    gc.defines[di].len = (body_end - body_start) as u32
+                    gc.n_defines = di + 1
+                elseif _tok_eq(src, &toks[0], "fill", 4) ~= 0 then
+                    if (nt ~= 2) or (_txt_parse_paint(gc, src, &toks[1], &st.fill_kind, &st.fill_val) == 0) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                elseif _tok_eq(src, &toks[0], "stroke", 6) ~= 0 then
+                    if (nt ~= 2) or (_txt_parse_paint(gc, src, &toks[1], &st.stroke_kind, &st.stroke_val) == 0) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                elseif _tok_eq(src, &toks[0], "width", 5) ~= 0 then
+                    if (nt ~= 2) or (_txt_parse_q16(src, &toks[1], &st.width) == 0) or (st.width <= 0) then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                elseif _tok_eq(src, &toks[0], "cap", 3) ~= 0 then
+                    if nt ~= 2 then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    if _tok_eq(src, &toks[1], "butt", 4) ~= 0 then
+                        st.cap = GVEC_CAP_BUTT
+                    elseif _tok_eq(src, &toks[1], "round", 5) ~= 0 then
+                        st.cap = GVEC_CAP_ROUND
+                    elseif _tok_eq(src, &toks[1], "square", 6) ~= 0 then
+                        st.cap = GVEC_CAP_SQUARE
+                    else
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                elseif _tok_eq(src, &toks[0], "join", 4) ~= 0 then
+                    if nt ~= 2 then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    if _tok_eq(src, &toks[1], "miter", 5) ~= 0 then
+                        st.join = GVEC_JOIN_MITER
+                    elseif _tok_eq(src, &toks[1], "round", 5) ~= 0 then
+                        st.join = GVEC_JOIN_ROUND
+                    elseif _tok_eq(src, &toks[1], "bevel", 5) ~= 0 then
+                        st.join = GVEC_JOIN_BEVEL
+                    else
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                elseif _tok_eq(src, &toks[0], "miter", 5) ~= 0 then
+                    if (nt ~= 2) or (_txt_parse_q16(src, &toks[1], &st.miter) == 0) or (st.miter < GVEC_Q16_ONE) then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                elseif _tok_eq(src, &toks[0], "dash", 4) ~= 0 then
+                    if (nt == 2) and (_tok_eq(src, &toks[1], "none", 4) ~= 0) then
+                        st.dash_cnt = 0
+                    else
+                        if (nt < 4) or (((nt - 2) & 1) ~= 0) or ((nt - 2) > (GVEC_MAX_DASH as i32)) then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        if _txt_parse_q16(src, &toks[1], &st.dash_off) == 0 then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        st.dash_cnt = (nt - 2) as u32
+                        local k: u32 = 0
+                        while k < st.dash_cnt do
+        local ti_k: u32 = (2 as u32) + k
+                            if (_txt_parse_q16(src, &toks[ti_k], &st.dash_lens[k]) == 0) or (st.dash_lens[k] <= 0) then
+                                gc.err_code = GVEC_ERR_RANGE; return 0
+                            end
+                            k = k + 1
+                        end
+                    end
+                elseif _tok_eq(src, &toks[0], "winding", 7) ~= 0 then
+                    if (nt == 2) and (_tok_eq(src, &toks[1], "nonzero", 7) ~= 0) then
+                        st.winding = GVEC_WIND_NONZERO
+                    elseif (nt == 2) and (_tok_eq(src, &toks[1], "evenodd", 7) ~= 0) then
+                        st.winding = GVEC_WIND_EVENODD
+                    else
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                elseif _tok_eq(src, &toks[0], "opacity", 7) ~= 0 then
+                    if (nt ~= 2) or (_txt_parse_q16(src, &toks[1], &st.opacity) == 0) or (st.opacity < 0) or (st.opacity > GVEC_Q16_ONE) then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                elseif _tok_eq(src, &toks[0], "translate", 9) ~= 0 then
+                    local tm: GvecMat; _mat_id(&tm)
+                    if (nt ~= 3) or (_txt_parse_q16(src, &toks[1], &tm.e) == 0) or (_txt_parse_q16(src, &toks[2], &tm.f) == 0) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    _mat_mul(&st.ctm, &st.ctm, &tm)
+                elseif _tok_eq(src, &toks[0], "rotate", 6) ~= 0 then
+                    local deg: i64 = 0
+                    if (nt ~= 2) or (_txt_parse_q16(src, &toks[1], &deg) == 0) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    local tm: GvecMat; _mat_id(&tm)
+                    local cs: i64 = _qcos(gc, deg); local sn: i64 = _qsin(gc, deg)
+                    tm.a = cs; tm.b = sn; tm.c = -sn; tm.d = cs
+                    _mat_mul(&st.ctm, &st.ctm, &tm)
+                elseif _tok_eq(src, &toks[0], "scale", 5) ~= 0 then
+                    local tm: GvecMat; _mat_id(&tm)
+                    if (nt ~= 3) or (_txt_parse_q16(src, &toks[1], &tm.a) == 0) or (_txt_parse_q16(src, &toks[2], &tm.d) == 0) or (tm.a == 0) or (tm.d == 0) then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                    _mat_mul(&st.ctm, &st.ctm, &tm)
+                elseif _tok_eq(src, &toks[0], "matrix", 6) ~= 0 then
+                    local tm: GvecMat
+                    if (nt ~= 7) or (_txt_parse_q16(src, &toks[1], &tm.a) == 0) or (_txt_parse_q16(src, &toks[2], &tm.b) == 0) or (_txt_parse_q16(src, &toks[3], &tm.c) == 0) or (_txt_parse_q16(src, &toks[4], &tm.d) == 0) or (_txt_parse_q16(src, &toks[5], &tm.e) == 0) or (_txt_parse_q16(src, &toks[6], &tm.f) == 0) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    if (_qmul(tm.a, tm.d) - _qmul(tm.b, tm.c)) == 0 then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                    _mat_mul(&st.ctm, &st.ctm, &tm)
+                elseif _tok_eq(src, &toks[0], "push", 4) ~= 0 then
+                    _state_push(gc)
+                elseif _tok_eq(src, &toks[0], "pop", 3) ~= 0 then
+                    _state_pop(gc)
+                elseif _tok_eq(src, &toks[0], "rect", 4) ~= 0 then
+                    local x: i64 = 0; local y: i64 = 0; local w: i64 = 0; local h: i64 = 0
+                    if (nt ~= 5) or (_txt_parse_q16(src, &toks[1], &x) == 0) or (_txt_parse_q16(src, &toks[2], &y) == 0) or (_txt_parse_q16(src, &toks[3], &w) == 0) or (_txt_parse_q16(src, &toks[4], &h) == 0) or (w <= 0) or (h <= 0) then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                    _shape_rect(gc, x, y, w, h)
+                    _paint_current_shape(gc)
+                elseif (_tok_eq(src, &toks[0], "roundrect", 9) ~= 0) or (_tok_eq(src, &toks[0], "squircle", 8) ~= 0) then
+                    local is_sq: u64 = 0
+                    if src[toks[0].off] == 115 then
+                        is_sq = 1
+                    end
+                    local x: i64 = 0; local y: i64 = 0; local w: i64 = 0; local h: i64 = 0; local r: i64 = 0
+                    if (nt ~= 6) or (_txt_parse_q16(src, &toks[1], &x) == 0) or (_txt_parse_q16(src, &toks[2], &y) == 0) or (_txt_parse_q16(src, &toks[3], &w) == 0) or (_txt_parse_q16(src, &toks[4], &h) == 0) or (_txt_parse_q16(src, &toks[5], &r) == 0) or (w <= 0) or (h <= 0) or (r < 0) then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                    _shape_rrect(gc, x, y, w, h, ((r as u64) << 1) | is_sq)
+                    _paint_current_shape(gc)
+                elseif _tok_eq(src, &toks[0], "circle", 6) ~= 0 then
+                    local cx: i64 = 0; local cy: i64 = 0; local r: i64 = 0
+                    if (nt ~= 4) or (_txt_parse_q16(src, &toks[1], &cx) == 0) or (_txt_parse_q16(src, &toks[2], &cy) == 0) or (_txt_parse_q16(src, &toks[3], &r) == 0) or (r <= 0) then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                    _shape_ellipse(gc, cx, cy, r, r)
+                    _paint_current_shape(gc)
+                elseif _tok_eq(src, &toks[0], "ellipse", 7) ~= 0 then
+                    local cx: i64 = 0; local cy: i64 = 0; local rx: i64 = 0; local ry: i64 = 0
+                    if (nt ~= 5) or (_txt_parse_q16(src, &toks[1], &cx) == 0) or (_txt_parse_q16(src, &toks[2], &cy) == 0) or (_txt_parse_q16(src, &toks[3], &rx) == 0) or (_txt_parse_q16(src, &toks[4], &ry) == 0) or (rx <= 0) or (ry <= 0) then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                    _shape_ellipse(gc, cx, cy, rx, ry)
+                    _paint_current_shape(gc)
+                elseif _tok_eq(src, &toks[0], "polygon", 7) ~= 0 then
+                    if (nt < 7) or (((nt - 1) & 1) ~= 0) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    _poly_reset(gc)
+                    local j: i32 = 1
+                    while j + 1 < nt do
+                        local px: i64 = 0; local py: i64 = 0
+                        if (_txt_parse_q16(src, &toks[j], &px) == 0) or (_txt_parse_q16(src, &toks[j + 1], &py) == 0) then
+                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                        end
+                        if j == 1 then
+                            _poly_begin(gc, px, py)
+                        else
+                            _poly_push(gc, px, py)
+                        end
+                        j = j + 2
+                    end
+                    _poly_close(gc)
+                    _paint_current_shape(gc)
+                elseif _tok_eq(src, &toks[0], "path", 4) ~= 0 then
+                    if _txt_parse_path_block(gc, src, slen, cur, lno) == 0 then
+                        return 0
+                    end
+                    _paint_current_shape(gc)
+                elseif _tok_eq(src, &toks[0], "clip", 4) ~= 0 then
+                    local rule: u32 = GVEC_WIND_NONZERO
+                    if (nt == 2) and (_tok_eq(src, &toks[1], "evenodd", 7) ~= 0) then
+                        rule = GVEC_WIND_EVENODD
+                    elseif (nt ~= 2) or (_tok_eq(src, &toks[1], "nonzero", 7) == 0) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    if _txt_parse_path_block(gc, src, slen, cur, lno) == 0 then
+                        return 0
+                    end
+                    _push_clip_current(gc, rule)
+                elseif _tok_eq(src, &toks[0], "unclip", 6) ~= 0 then
+                    if gc.clip_top == 0 then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    gc.clip_top = gc.clip_top - 1
+                elseif _tok_eq(src, &toks[0], "shadow", 6) ~= 0 then
+                    if (nt == 2) and (_tok_eq(src, &toks[1], "none", 4) ~= 0) then
+                        st.sh_en = 0
+                    elseif nt == 5 then
+                        if (_txt_parse_q16(src, &toks[1], &st.sh_dx) == 0) or (_txt_parse_q16(src, &toks[2], &st.sh_dy) == 0) or (_txt_parse_q16(src, &toks[3], &st.sh_r) == 0) or (_txt_parse_color(src, &toks[4], &st.sh_rgba) == 0) or (st.sh_r < 0) then
+                            gc.err_code = GVEC_ERR_RANGE; return 0
+                        end
+                        st.sh_en = 1
+                    else
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                elseif _tok_eq(src, &toks[0], "blur", 4) ~= 0 then
+                    if (nt ~= 2) or (_txt_parse_q16(src, &toks[1], &st.blur) == 0) or (st.blur < 0) then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                elseif _tok_eq(src, &toks[0], "blend", 5) ~= 0 then
+                    if (nt == 2) and (_tok_eq(src, &toks[1], "source-over", 11) ~= 0) then
+                        st.blend = GVEC_BLEND_OVER
+                    elseif (nt == 2) and (_tok_eq(src, &toks[1], "multiply", 8) ~= 0) then
+                        st.blend = GVEC_BLEND_MULTIPLY
+                    elseif (nt == 2) and (_tok_eq(src, &toks[1], "screen", 6) ~= 0) then
+                        st.blend = GVEC_BLEND_SCREEN
+                    else
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                elseif _tok_eq(src, &toks[0], "image", 5) ~= 0 then
+                    local ix: i64 = 0; local iy: i64 = 0; local iw: i64 = 0; local ih: i64 = 0
+                    if (nt ~= 6) or (src[toks[1].off] ~= 64) or (_txt_parse_q16(src, &toks[2], &ix) == 0) or (_txt_parse_q16(src, &toks[3], &iy) == 0) or (_txt_parse_q16(src, &toks[4], &iw) == 0) or (_txt_parse_q16(src, &toks[5], &ih) == 0) or (iw <= 0) or (ih <= 0) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    local ri: i32 = _sym_find(gc, src, toks[1].off + 1, toks[1].len - 1, 2)
+                    if ri < 0 then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    _draw_image(gc, ri as u32, ix, iy, iw, ih)
+                elseif _tok_eq(src, &toks[0], "draw", 4) ~= 0 then
+                    if (nt ~= 2) or (src[toks[1].off] ~= 64) then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    local di: i32 = _sym_find(gc, src, toks[1].off + 1, toks[1].len - 1, 3)
+                    if di < 0 then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    if _state_push(gc) ~= 0 then
+                        local dcur: u64 = 0
+                        local dlno: u32 = 0
+                        gc.depth = gc.depth + 1
+                        _exec_text_block(gc, gc.defines[di as u32].ptr, gc.defines[di as u32].len as u64, &dcur, &dlno, 0)
+                        gc.depth = gc.depth - 1
+                        _state_pop(gc)
+                    end
+                elseif _tok_eq(src, &toks[0], "layer", 5) ~= 0 then
+                    local la_q16: i64 = 0
+                    if (nt ~= 6) or (_txt_parse_q16(src, &toks[5], &la_q16) == 0) or (la_q16 < 0) or (la_q16 > GVEC_Q16_ONE) then
+                        gc.err_code = GVEC_ERR_RANGE; return 0
+                    end
+                    local parent_px: *u16 = gc.cur_surf.px
+                    local sw: i32 = gc.cur_surf.w
+                    local sh: i32 = gc.cur_surf.h
+                    local save_clip: u32 = gc.clip_top
+                    local save_arena: u64 = gc.arena_pos
+                    local nbytes: u64 = ((sw * sh) as u64) * 8
+                    local lva: u64 = _arena_alloc(gc, nbytes)
+                    if lva == 0 then
+                        return 0
+                    end
+                    _zero_mem64(lva, nbytes)
+                    gc.cur_surf.px = lva as *u16
+                    gc.clip_top = 0
+                    if _state_push(gc) ~= 0 then
+                        gc.st_stack[gc.st_top].blend = GVEC_BLEND_OVER
+                        gc.depth = gc.depth + 1
+                        _exec_text_block(gc, src, slen, cur, lno, 1)
+                        gc.depth = gc.depth - 1
+                        _state_pop(gc)
+                    end
+                    local lpx: *u16 = lva as *u16
+                    gc.cur_surf.px = parent_px
+                    gc.clip_top = save_clip
+                    local la16: u32 = _udiv64(((la_q16 as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
+                    local pblend: u32 = gc.st_stack[gc.st_top].blend
+                    local has_c: u32 = 0; local cm: *u16 = 0 as *u16
+                    if gc.clip_top > 0 then
+                        has_c = 1; cm = gc.clip_masks[gc.clip_top - 1]
+                    end
+                    local tot: u32 = (sw * sh) as u32
+                    local i: u32 = 0
+                    while i < tot do
+                        local o: u32 = i << 2
+                        local sa: u32 = lpx[o + 3] as u32
+                        if sa > 0 then
+                            local m16: u32 = la16
+                            if has_c ~= 0 then
+                                m16 = _mul65535(m16, cm[i] as u32)
+                            end
+                            if m16 > 0 then
+                                local srg: u64 = ((_mul65535(lpx[o] as u32, m16) as u64) << 16) | (_mul65535(lpx[o + 1] as u32, m16) as u64)
+                                local sba: u64 = ((_mul65535(lpx[o + 2] as u32, m16) as u64) << 16) | (_mul65535(sa, m16) as u64)
+                                _surf_blend_px(&gc.cur_surf, i, srg, sba, pblend)
+                            end
+                        end
+                        i = i + 1
+                    end
+                    gc.arena_pos = save_arena
+                elseif _tok_eq(src, &toks[0], "mask", 4) ~= 0 then
+                    if nt ~= 5 then
+                        gc.err_code = GVEC_ERR_SYNTAX; return 0
+                    end
+                    local parent_px: *u16 = gc.cur_surf.px
+                    local sw: i32 = gc.cur_surf.w
+                    local sh: i32 = gc.cur_surf.h
+                    local save_clip: u32 = gc.clip_top
+                    local save_arena: u64 = gc.arena_pos
+                    local nbytes: u64 = ((sw * sh) as u64) * 8
+                    local mva: u64 = _arena_alloc(gc, nbytes)
+                    local cva: u64 = _arena_alloc(gc, nbytes)
+                    if (mva == 0) or (cva == 0) then
+                        return 0
+                    end
+                    _zero_mem64(mva, nbytes)
+                    _zero_mem64(cva, nbytes)
+                    gc.cur_surf.px = mva as *u16; gc.clip_top = 0
+                    if _state_push(gc) ~= 0 then
+                        gc.st_stack[gc.st_top].blend = GVEC_BLEND_OVER
+                        gc.depth = gc.depth + 1
+                        _exec_text_block(gc, src, slen, cur, lno, 2)
+                        gc.depth = gc.depth - 1
+                        _state_pop(gc)
+                    end
+                    gc.cur_surf.px = cva as *u16; gc.clip_top = 0
+                    if _state_push(gc) ~= 0 then
+                        gc.st_stack[gc.st_top].blend = GVEC_BLEND_OVER
+                        gc.depth = gc.depth + 1
+                        _exec_text_block(gc, src, slen, cur, lno, 1)
+                        gc.depth = gc.depth - 1
+                        _state_pop(gc)
+                    end
+                    gc.cur_surf.px = parent_px
+                    gc.clip_top = save_clip
+                    local mpx: *u16 = mva as *u16
+                    local cpx: *u16 = cva as *u16
+                    local pblend: u32 = gc.st_stack[gc.st_top].blend
+                    local has_c: u32 = 0; local cm: *u16 = 0 as *u16
+                    if gc.clip_top > 0 then
+                        has_c = 1; cm = gc.clip_masks[gc.clip_top - 1]
+                    end
+                    local tot: u32 = (sw * sh) as u32
+                    local i: u32 = 0
+                    while i < tot do
+                        local o: u32 = i << 2
+                        local ma: u32 = mpx[o + 3] as u32
+                        local ca: u32 = cpx[o + 3] as u32
+                        if (ma > 0) and (ca > 0) then
+                            local m16: u32 = ma
+                            if has_c ~= 0 then
+                                m16 = _mul65535(m16, cm[i] as u32)
+                            end
+                            if m16 > 0 then
+                                local srg: u64 = ((_mul65535(cpx[o] as u32, m16) as u64) << 16) | (_mul65535(cpx[o + 1] as u32, m16) as u64)
+                                local sba: u64 = ((_mul65535(cpx[o + 2] as u32, m16) as u64) << 16) | (_mul65535(ca, m16) as u64)
+                                _surf_blend_px(&gc.cur_surf, i, srg, sba, pblend)
+                            end
+                        end
+                        i = i + 1
+                    end
+                    gc.arena_pos = save_arena
+                else
+                    gc.err_code = GVEC_ERR_SYNTAX
+                    gc.err_line = lno[0]
+                    return 0
+                end
+            end
+        end
+        return 0
+    end
+
+    // =========================================================================
+    // Public Entry Point: gvec_render(req: *GvecRenderReq): u32
+    // =========================================================================
+
+    function gvec_render(req: *GvecRenderReq): u32
+        req.err_code = GVEC_ERR_OK
+        req.err_line = 0
+        if ((req.src as u64) == 0) or (req.src_len < 4) or ((req.dst as u64) == 0) or ((req.scratch as u64) == 0) then
+            req.err_code = GVEC_ERR_SYNTAX
+            return 0
+        end
+        if (req.width == 0) or (req.height == 0) or (req.width > 512) or (req.height > 512) then
+            req.err_code = GVEC_ERR_RESOURCE
+            return 0
+        end
+        if req.scratch_cap < 2621440 then
+            req.err_code = GVEC_ERR_RESOURCE
+            return 0
+        end
+
+        // Carve fixed tables & PNG scratch inside caller's scratch arena
+        local base: u64 = req.scratch as u64
+        local gc: *GvecCtx = base as *GvecCtx
+        _zero_mem64(base, sizeof(GvecCtx) as u64)
+        gc.req = req
+        gc.s2l = lut.gvec_lut_s2l()
+        gc.l2s = lut.gvec_lut_l2s()
+        gc.sin_tbl = lut.gvec_lut_sin()
+        gc.atan_tbl = lut.gvec_lut_atan()
+
+        // Reserve tail 1.25 MiB for PNG decode scratch (256 KiB raw + 1 MiB inflate)
+        local png_total: u64 = 1310720
+        local work_end: u64 = (base + req.scratch_cap) - png_total
+        gc.png_raw = work_end as *u8
+        gc.png_sc_va = work_end + 262144
+
+        gc.arena_base = (base + (sizeof(GvecCtx) as u64) + 15) & (~(15 as u64))
+        gc.arena_pos = gc.arena_base
+        gc.arena_end = work_end
+
+        gc.grads = _arena_alloc(gc, (GVEC_MAX_GRADS as u64) * (sizeof(GvecGrad) as u64)) as *GvecGrad
+        gc.stops = _arena_alloc(gc, (GVEC_MAX_STOPS as u64) * (sizeof(GvecStop) as u64)) as *GvecStop
+        gc.rasters = _arena_alloc(gc, (GVEC_MAX_RASTERS as u64) * (sizeof(GvecRaster) as u64)) as *GvecRaster
+        gc.defines = _arena_alloc(gc, (GVEC_MAX_DEFINES as u64) * (sizeof(GvecDefine) as u64)) as *GvecDefine
+        gc.syms = _arena_alloc(gc, (GVEC_MAX_SYMS as u64) * (sizeof(GvecSym) as u64)) as *GvecSym
+        gc.st_stack = _arena_alloc(gc, (GVEC_MAX_DEPTH as u64) * (sizeof(GvecState) as u64)) as *GvecState
+        gc.poly_x = _arena_alloc(gc, (GVEC_MAX_POLY_PT as u64) * 8) as *i64
+        gc.poly_y = _arena_alloc(gc, (GVEC_MAX_POLY_PT as u64) * 8) as *i64
+        gc.poly_meta = _arena_alloc(gc, (GVEC_MAX_POLYS as u64) * (sizeof(GvecPolyMeta) as u64)) as *GvecPolyMeta
+        gc.st_x = _arena_alloc(gc, (GVEC_MAX_ST_PT as u64) * 8) as *i64
+        gc.st_y = _arena_alloc(gc, (GVEC_MAX_ST_PT as u64) * 8) as *i64
+        gc.st_meta = _arena_alloc(gc, (GVEC_MAX_ST_POLY as u64) * (sizeof(GvecPolyMeta) as u64)) as *GvecPolyMeta
+
+        local rw: u32 = req.width
+        local rh: u32 = req.height
+        local rcap: u32 = (rw + 1) * rh
+        gc.rast_cap_px = rcap
+        gc.area_buf = _arena_alloc(gc, (rcap as u64) * 4) as *i32
+        gc.cover_buf = _arena_alloc(gc, (rcap as u64) * 4) as *i32
+        gc.cov16_buf = _arena_alloc(gc, ((rw * rh) as u64) * 2) as *u16
+
+        local root_bytes: u64 = ((rw * rh) as u64) * 8
+        local root_va: u64 = _arena_alloc(gc, root_bytes)
+        if (root_va == 0) or (gc.err_code ~= GVEC_ERR_OK) then
+            req.err_code = GVEC_ERR_RESOURCE
+            return 0
+        end
+        _zero_mem64(root_va, root_bytes)
+        gc.cur_surf.px = root_va as *u16
+        gc.cur_surf.w = rw as i32
+        gc.cur_surf.h = rh as i32
+        gc.cur_surf.ox = 0
+        gc.cur_surf.oy = 0
+        _state_init_default(&gc.st_stack[0])
+
+        // Detect GV2B binary vs GVEC 2 UTF-8 text
+        local magic: u32 = _le32u(req.src, 0)
+        if magic == 0x42325647 then
+            // 'GV2B' binary header (24 B)
+            if req.src_len < 24 then
+                req.err_code = GVEC_ERR_SYNTAX
+                return 0
+            end
+            gc.canvas_w = _le64s(req.src, 8)
+            gc.canvas_h = _le64s(req.src, 16)
+            if (gc.canvas_w <= 0) or (gc.canvas_h <= 0) or (gc.canvas_w > GVEC_MAX_CANVAS) or (gc.canvas_h > GVEC_MAX_CANVAS) then
+                req.err_code = GVEC_ERR_RANGE
+                return 0
+            end
+            // Setup canvas->device transform
+            _mat_id(&gc.c2d)
+            local sx: i64 = _qdiv((rw as i64) << 16, gc.canvas_w)
+            local sy: i64 = _qdiv((rh as i64) << 16, gc.canvas_h)
+            if (req.flags & 1) ~= 0 then
+                gc.c2d.a = sx; gc.c2d.d = sy
+            else
+                local sc: i64 = sx
+                if sy < sc then
+                    sc = sy
+                end
+                gc.c2d.a = sc; gc.c2d.d = sc
+                gc.c2d.e = (((rw as i64) << 16) - _qmul(gc.canvas_w, sc)) >> 1
+                gc.c2d.f = (((rh as i64) << 16) - _qmul(gc.canvas_h, sc)) >> 1
+            end
+            _exec_gv2b_stream(gc, req.src, 24, req.src_len, 0x100)
+        else
+            // Reject UTF-8 BOM (§4)
+            if (req.src_len >= 3) and (req.src[0] == 0xEF) and (req.src[1] == 0xBB) and (req.src[2] == 0xBF) then
+                req.err_code = GVEC_ERR_SYNTAX
+                req.err_line = 1
+                return 0
+            end
+            local cur: u64 = 0
+            local lno: u32 = 0
+            local toks: [16]GvecTok
+            // Expect 'gvec 2'
+            local nt: i32 = 0
+            while nt == 0 do
+                nt = _txt_next_line(req.src, req.src_len, &cur, &lno, &toks[0], 16)
+            end
+            if (nt ~= 2) or (_tok_eq(req.src, &toks[0], "gvec", 4) == 0) or (_tok_eq(req.src, &toks[1], "2", 1) == 0) then
+                req.err_code = GVEC_ERR_SYNTAX; req.err_line = lno; return 0
+            end
+            // Expect 'canvas W H'
+            nt = 0
+            while nt == 0 do
+                nt = _txt_next_line(req.src, req.src_len, &cur, &lno, &toks[0], 16)
+            end
+            if (nt ~= 3) or (_tok_eq(req.src, &toks[0], "canvas", 6) == 0) or (_txt_parse_q16(req.src, &toks[1], &gc.canvas_w) == 0) or (_txt_parse_q16(req.src, &toks[2], &gc.canvas_h) == 0) then
+                req.err_code = GVEC_ERR_SYNTAX; req.err_line = lno; return 0
+            end
+            if (gc.canvas_w <= 0) or (gc.canvas_h <= 0) or (gc.canvas_w > GVEC_MAX_CANVAS) or (gc.canvas_h > GVEC_MAX_CANVAS) then
+                req.err_code = GVEC_ERR_RANGE; req.err_line = lno; return 0
+            end
+            _mat_id(&gc.c2d)
+            local sx: i64 = _qdiv((rw as i64) << 16, gc.canvas_w)
+            local sy: i64 = _qdiv((rh as i64) << 16, gc.canvas_h)
+            if (req.flags & 1) ~= 0 then
+                gc.c2d.a = sx; gc.c2d.d = sy
+            else
+                local sc: i64 = sx
+                if sy < sc then
+                    sc = sy
+                end
+                gc.c2d.a = sc; gc.c2d.d = sc
+                gc.c2d.e = (((rw as i64) << 16) - _qmul(gc.canvas_w, sc)) >> 1
+                gc.c2d.f = (((rh as i64) << 16) - _qmul(gc.canvas_h, sc)) >> 1
+            end
+            _exec_text_block(gc, req.src, req.src_len, &cur, &lno, 0)
+            if (gc.st_top ~= 0) or (gc.clip_top ~= 0) then
+                gc.err_code = GVEC_ERR_SYNTAX
+            end
+        end
+
+        if gc.err_code ~= GVEC_ERR_OK then
+            req.err_code = gc.err_code
+            req.err_line = gc.err_line
+            return 0
+        end
+
+        // Atomic publication to caller dst (§2, §11)
+        _surf_publish_srgb(gc, &gc.cur_surf, req.dst)
+        return 1
+    end
+
+end
