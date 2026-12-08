@@ -99,7 +99,7 @@ export KYOGRE HYDRO OVMF_CODE OVMF_VARS AAVMF_CODE AAVMF_VARS QEMU_X64 QEMU_ARM6
 
 KAHLUA_SENTINEL  := user/kahlua/kahlua/kahlua_lib.asm
 
-.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-screen test-input test-desktop test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui icons fonts test-gvec test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-screen test-input test-desktop test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
@@ -156,125 +156,124 @@ $(UEFI_ARM64): boot/uefi/aarch64.asm boot/uefi/uefi_common.asm boot/common/gex_l
 		-o $@ -m $(BUILD_DIR)/BOOTAA64.map -d $(BUILD_DIR)/BOOTAA64.d $<
 
 # ---- Ring-3/EL0 PIC GEX1 Userspace Binaries & GRD1 Initrd Archives ----
-user: $(SUPERVISOR_X64) $(SUPERVISOR_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(SCREEN_X64) $(SCREEN_ARM64) $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
+define BUILD_USER_X64
+	@mkdir -p $(BUILD_DIR)/x64
+	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+endef
+
+define BUILD_USER_ARM64
+	@mkdir -p $(BUILD_DIR)/arm64
+	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+endef
+
+user: $(SUPERVISOR_X64) $(SUPERVISOR_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(SCREEN_X64) $(SCREEN_ARM64) $(ABOUT_X64) $(ABOUT_ARM64) $(UIKIT_X64) $(UIKIT_ARM64) $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
+
+# ---- Userspace Hydro -> Portable Kyogre .asm Modules ----
+user/network/tcp_core.asm: user/network/tcp_core.hydro
+	$(HYDRO) compile -t portable -I . $< -o $@
+
+user/shell/panes_core.asm: user/shell/panes_core.hydro user/lib/console_messages.asm
+	$(HYDRO) compile -t portable -I . $< -o $@
+
+user/agent/json_util.asm: user/agent/json_util.hydro
+	$(HYDRO) compile -t portable -I . $< -o $@
+
+user/agent/sse.asm: user/agent/sse.hydro user/agent/json_util.hydro user/lib/agent_messages.asm
+	$(HYDRO) compile -t portable -I . $< -o $@
+
+user/agent/agent_core.asm: user/agent/agent_core.hydro user/agent/json_util.hydro user/agent/sse.hydro user/lib/agent_messages.asm
+	$(HYDRO) compile -t portable -I . $< -o $@
+
+user/screen/screen_math.asm: user/screen/screen_math.hydro
+	$(HYDRO) compile -t portable -I . $< -o $@
+
+user/screen/font_service.asm: user/screen/font_service.hydro user/screen/screen_math.hydro
+	$(HYDRO) compile -t portable -I . $< -o $@
+
+user/screen/aqua_gfx.asm: user/screen/aqua_gfx.hydro user/screen/screen_math.hydro
+	$(HYDRO) compile -t portable -I . $< -o $@
+
+user/screen/gvec.asm: user/screen/gvec.hydro user/screen/screen_math.hydro user/screen/gvec_lut.asm
+	$(HYDRO) compile -t portable -I . $< -o $@
+
+user/screen/desktop_core.asm: user/screen/desktop_core.hydro user/screen/screen_math.hydro user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/lib/window_messages.asm
+	$(HYDRO) compile -t portable -I . $< -o $@
 
 $(SUPERVISOR_X64): user/supervisor/supervisor.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+	$(BUILD_USER_X64)
 
 $(SUPERVISOR_ARM64): user/supervisor/supervisor.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+	$(BUILD_USER_ARM64)
 
 $(M4CHK_X64): user/tests/m4_check.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+	$(BUILD_USER_X64)
 
 $(M4CHK_ARM64): user/tests/m4_check.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+	$(BUILD_USER_ARM64)
 
 $(NETWORK_X64): user/network/network.asm user/network/tcp_core.asm user/lib/system_calls.asm user/lib/network_messages.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+	$(BUILD_USER_X64)
 
 $(NETWORK_ARM64): user/network/network.asm user/network/tcp_core.asm user/lib/system_calls.asm user/lib/network_messages.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+	$(BUILD_USER_ARM64)
 
 $(SHELL_X64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+	$(BUILD_USER_X64)
 
 $(SHELL_ARM64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+	$(BUILD_USER_ARM64)
 
-$(AGENT_X64): user/agent/agent.asm user/agent/agent_core.asm user/agent/sse.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+$(AGENT_X64): user/agent/agent.asm user/agent/agent_core.asm user/agent/sse.asm user/agent/json_util.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_X64)
 
-$(AGENT_ARM64): user/agent/agent.asm user/agent/agent_core.asm user/agent/sse.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+$(AGENT_ARM64): user/agent/agent.asm user/agent/agent_core.asm user/agent/sse.asm user/agent/json_util.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_ARM64)
 
 $(CLOCK_X64): user/apps/clock.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+	$(BUILD_USER_X64)
 
 $(CLOCK_ARM64): user/apps/clock.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+	$(BUILD_USER_ARM64)
 
 $(LUA_X64): user/apps/lua.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+	$(BUILD_USER_X64)
 
 $(LUA_ARM64): user/apps/lua.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+	$(BUILD_USER_ARM64)
 
-user/screen/font_service.asm: user/screen/font_service.hydro tools/hydro_export.py
-	$(HYDRO) compile -t portable $< -o $@
-	$(PYTHON) tools/hydro_export.py $< $@
+$(SCREEN_X64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/screen_math.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_X64)
 
-user/screen/aqua_gfx.asm: user/screen/aqua_gfx.hydro tools/hydro_export.py
-	$(HYDRO) compile -t portable $< -o $@
-	$(PYTHON) tools/hydro_export.py $< $@
-
-user/screen/gvec.asm: user/screen/gvec.hydro user/screen/gvec_lut.asm
-	$(HYDRO) compile -t portable $< -o $@
-
-user/screen/desktop_core.asm: user/screen/desktop_core.hydro user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm
-	$(HYDRO) compile -t portable $< -o $@
-
-$(SCREEN_X64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
-
-$(SCREEN_ARM64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+$(SCREEN_ARM64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/screen_math.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_ARM64)
 
 $(HELLO_X64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+	$(BUILD_USER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
 
 $(HELLO_ARM64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+	$(BUILD_USER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
 
 $(INFO_X64): user/apps/info.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+	$(BUILD_USER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
 
 $(INFO_ARM64): user/apps/info.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+	$(BUILD_USER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
 
 $(ABOUT_X64): user/apps/about.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+	$(BUILD_USER_X64)
 
 $(ABOUT_ARM64): user/apps/about.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+	$(BUILD_USER_ARM64)
 
 $(UIKIT_X64): user/apps/uikit.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/x64
-	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+	$(BUILD_USER_X64)
 
 $(UIKIT_ARM64): user/apps/uikit.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/arm64
-	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+	$(BUILD_USER_ARM64)
 
 DESKTOP_GRD := $(BUILD_DIR)/desktop.grd
 DESKTOP_ASSETS := $(wildcard assets/desktop/*.ttf assets/desktop/wall_*.png) assets/desktop/core_fonts.gfnt assets/icons/core_icons.gvp assets/icons/icons.toml
