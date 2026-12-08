@@ -10,6 +10,50 @@ if_arch x86
     bits 64
 end
 
+if_arch x86
+    contract u_syscall5
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+        outputs   abi.ret0, abi.ret1
+        clobbers  rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, flags
+        stack_max 0
+        stack_net 0
+    end
+    contract u_sys_vm_map
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+        outputs   abi.ret0, abi.ret1
+        clobbers  rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, flags
+        stack_max 0
+        stack_net 0
+    end
+    contract u_clock_monotonic
+        outputs   abi.ret0, abi.ret1
+        clobbers  rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, flags
+        stack_max 16
+        stack_net 0
+    end
+elseif_arch aarch64
+    contract u_syscall5
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 16
+        stack_net 0
+    end
+    contract u_sys_vm_map
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 16
+        stack_net 0
+    end
+    contract u_clock_monotonic
+        outputs   abi.ret0, abi.ret1
+        clobbers  x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, flags
+        stack_max 16
+        stack_net 0
+    end
+end
+
 region text, exec, align=16
     // u_syscall6(arg0=sys_num, arg1=a0, arg2=a1, arg3=a2, arg4=a3, arg5=a4) -> (ret0=val, ret1=err)
     // Note: for 6-arg SYS_VM_MAP, see u_sys_vm_map below.
@@ -26,6 +70,7 @@ if_arch x86
         syscall
         ret
 elseif_arch aarch64
+        stp x8, xzr, [sp, -16]!
         mov x8, x0                              // sys_num
         mov x0, x1                              // a0
         mov x1, x2                              // a1
@@ -34,6 +79,7 @@ elseif_arch aarch64
         mov x4, x5                              // a4
         mov x5, 0                               // a5 = 0
         svc 0
+        ldp x8, xzr, [sp], 16
         ret
 end
 
@@ -46,8 +92,10 @@ if_arch x86
         syscall
         ret
 elseif_arch aarch64
+        stp x8, xzr, [sp, -16]!
         mov x8, sc.SYS_VM_MAP
         svc 0
+        ldp x8, xzr, [sp], 16
         ret
 end
 
