@@ -2,15 +2,19 @@
 // Portable Hydro -> Dual-Arch (`sysv_x64` + `aapcs64`) Zero-Dependency Stateless Surface Primitives
 //
 // Provides:
-//   - agfx_blend255    : exact /255 straight-alpha blend over opaque pixel
-//   - agfx_vgrad_rrect : 16x subpixel-AA rounded rectangle with vertical gradient
-//   - agfx_bezel_sdf   : single-pass SDF Aqua bezel (fill gradient, shadow-based AA border, specular, drop shadow)
-//   - agfx_aa_seg16    : 16x AA capsule line segment in 1/16-px coordinates
+//   - agfx_blend255     : exact /255 straight-alpha blend over opaque pixel
+//   - agfx_vgrad_rrect  : 16x subpixel-AA rounded rectangle with vertical gradient
+//   - agfx_bezel_sdf    : single-pass SDF Aqua bezel (fill gradient, shadow-based AA border, specular, drop shadow)
+//   - agfx_aa_seg16     : 16x AA capsule line segment in 1/16-px coordinates
+//   - agfx_blit_surface : destination-anchored Retina/CSD surface blitter (1:1 opaque/premul fast paths + nearest/bilinear scaled)
 
 import "std/gfx/blit.asm" as blit
 import "user/screen/screen_math.hydro" as smath
 
 export type AgfxSurface = blit.BlitSurface
+
+export const AGFX_BLIT_PREMUL: u32   = 1
+export const AGFX_BLIT_BILINEAR: u32 = 2
 
 export struct AgfxBezelStyle
     fill_top: u32
@@ -21,6 +25,20 @@ export struct AgfxBezelStyle
     shad_col: u32
 end
 const assert(sizeof(AgfxBezelStyle) == 24)
+
+export struct AgfxBlitSpec
+    src_pixels:    *const u32
+    src_w:         u32
+    src_h:         u32
+    src_stride_px: u32
+    dst_x:         i32
+    dst_y:         i32
+    dst_w:         i32
+    dst_h:         i32
+    corner_rad:    i32
+    flags:         u32
+end
+const assert(sizeof(AgfxBlitSpec) == 48)
 
 region text
 
@@ -425,6 +443,469 @@ region text
                 px = px + 1
             end
             py = py + 1
+        end
+    end
+
+    function _clamp_rad(corner_rad: i32, dst_w: i32, dst_h: i32): i32
+        local r: i32 = corner_rad
+        if r < 0 then
+            r = 0
+        end
+        local hw: i32 = dst_w >> 1
+        local hh: i32 = dst_h >> 1
+        if r > hw then
+            r = hw
+        end
+        if r > hh then
+            r = hh
+        end
+        return r
+    end
+
+    function _scale_premul(p: u32, cov: u32): u32
+        local a: u32 = _mul255((p >> 24) & 0xFF, cov)
+        local r: u32 = _mul255((p >> 16) & 0xFF, cov)
+        local g: u32 = _mul255((p >> 8) & 0xFF, cov)
+        local b: u32 = _mul255(p & 0xFF, cov)
+        return (a << 24) | (r << 16) | (g << 8) | b
+    end
+
+    function _bilerp_px(c00: u32, c10: u32, c01: u32, c11: u32, fxy: u32, is_premul: u32): u32
+        local fx: u32 = fxy & 0xFF
+        local fy: u32 = (fxy >> 8) & 0xFF
+        local wx0: u32 = 256 - fx
+        local wy0: u32 = 256 - fy
+        local w00: u32 = wx0 * wy0
+        local w10: u32 = fx * wy0
+        local w01: u32 = wx0 * fy
+        local w11: u32 = fx * fy
+
+        local a: u32 = 255
+        if is_premul ~= 0 then
+            a = (((((c00 >> 24) & 0xFF) * w00) + (((c10 >> 24) & 0xFF) * w10) + (((c01 >> 24) & 0xFF) * w01) + (((c11 >> 24) & 0xFF) * w11)) + 32768) >> 16
+        end
+        local r: u32 = (((((c00 >> 16) & 0xFF) * w00) + (((c10 >> 16) & 0xFF) * w10) + (((c01 >> 16) & 0xFF) * w01) + (((c11 >> 16) & 0xFF) * w11)) + 32768) >> 16
+        local g: u32 = (((((c00 >> 8) & 0xFF) * w00) + (((c10 >> 8) & 0xFF) * w10) + (((c01 >> 8) & 0xFF) * w01) + (((c11 >> 8) & 0xFF) * w11)) + 32768) >> 16
+        local b: u32 = ((((c00 & 0xFF) * w00) + ((c10 & 0xFF) * w10) + ((c01 & 0xFF) * w01) + ((c11 & 0xFF) * w11)) + 32768) >> 16
+        return (a << 24) | (r << 16) | (g << 8) | b
+    end
+
+    function _blit_1to1_opaque(dst: *AgfxSurface, sp: *const AgfxBlitSpec, cx0: i32, cy0: i32, cx1: i32, cy1: i32)
+        local dst_x: i32 = sp.dst_x
+        local dst_y: i32 = sp.dst_y
+        local dst_w: i32 = sp.dst_w
+        local dst_h: i32 = sp.dst_h
+        local rad: i32 = _clamp_rad(sp.corner_rad, dst_w, dst_h)
+        local r16: i32 = rad * 16
+        local fb: *u32 = dst.pixels as *u32
+        local src: *const u32 = sp.src_pixels
+        local d_stride: u64 = dst.stride_px as u64
+        local s_stride: u64 = sp.src_stride_px as u64
+
+        local cx0_64: i64 = cx0 as i64
+        local cx1_64: i64 = cx1 as i64
+        local spl64: i64 = (dst_x as i64) + (rad as i64)
+        if spl64 < cx0_64 then
+            spl64 = cx0_64
+        end
+        if spl64 > cx1_64 then
+            spl64 = cx1_64
+        end
+        local spr64: i64 = (dst_x as i64) + (dst_w as i64) - (rad as i64)
+        if spr64 < cx0_64 then
+            spr64 = cx0_64
+        end
+        if spr64 > cx1_64 then
+            spr64 = cx1_64
+        end
+        local sp_l: i32 = spl64 as i32
+        local sp_r: i32 = spr64 as i32
+
+        local py: i32 = cy0
+        while py < cy1 do
+            local ly: i32 = py - dst_y
+            local drow: u64 = (py as u64) * d_stride
+            local srow: u64 = (ly as u64) * s_stride
+            if (rad == 0) or ((ly >= rad) and (ly < dst_h - rad)) then
+                local px: i32 = cx0
+                local lx: i32 = cx0 - dst_x
+                while px < cx1 do
+                    fb[drow + (px as u64)] = 0xFF000000 | (src[srow + (lx as u64)] & 0x00FFFFFF)
+                    px = px + 1
+                    lx = lx + 1
+                end
+            else
+                local px: i32 = cx0
+                local lx: i32 = cx0 - dst_x
+                while px < sp_l do
+                    local p: u32 = 0xFF000000 | (src[srow + (lx as u64)] & 0x00FFFFFF)
+                    local cov: u32 = _rrect_cov16(lx, ly, dst_w, dst_h, r16)
+                    if cov == 255 then
+                        fb[drow + (px as u64)] = p
+                    elseif cov ~= 0 then
+                        fb[drow + (px as u64)] = blit.blend_over(fb[drow + (px as u64)], _scale_premul(p, cov))
+                    end
+                    px = px + 1
+                    lx = lx + 1
+                end
+                while px < sp_r do
+                    fb[drow + (px as u64)] = 0xFF000000 | (src[srow + (lx as u64)] & 0x00FFFFFF)
+                    px = px + 1
+                    lx = lx + 1
+                end
+                while px < cx1 do
+                    local p: u32 = 0xFF000000 | (src[srow + (lx as u64)] & 0x00FFFFFF)
+                    local cov: u32 = _rrect_cov16(lx, ly, dst_w, dst_h, r16)
+                    if cov == 255 then
+                        fb[drow + (px as u64)] = p
+                    elseif cov ~= 0 then
+                        fb[drow + (px as u64)] = blit.blend_over(fb[drow + (px as u64)], _scale_premul(p, cov))
+                    end
+                    px = px + 1
+                    lx = lx + 1
+                end
+            end
+            py = py + 1
+        end
+    end
+
+    function _blit_1to1_premul(dst: *AgfxSurface, sp: *const AgfxBlitSpec, cx0: i32, cy0: i32, cx1: i32, cy1: i32)
+        local dst_x: i32 = sp.dst_x
+        local dst_y: i32 = sp.dst_y
+        local dst_w: i32 = sp.dst_w
+        local dst_h: i32 = sp.dst_h
+        local rad: i32 = _clamp_rad(sp.corner_rad, dst_w, dst_h)
+        local r16: i32 = rad * 16
+        local fb: *u32 = dst.pixels as *u32
+        local src: *const u32 = sp.src_pixels
+        local d_stride: u64 = dst.stride_px as u64
+        local s_stride: u64 = sp.src_stride_px as u64
+
+        local cx0_64: i64 = cx0 as i64
+        local cx1_64: i64 = cx1 as i64
+        local spl64: i64 = (dst_x as i64) + (rad as i64)
+        if spl64 < cx0_64 then
+            spl64 = cx0_64
+        end
+        if spl64 > cx1_64 then
+            spl64 = cx1_64
+        end
+        local spr64: i64 = (dst_x as i64) + (dst_w as i64) - (rad as i64)
+        if spr64 < cx0_64 then
+            spr64 = cx0_64
+        end
+        if spr64 > cx1_64 then
+            spr64 = cx1_64
+        end
+        local sp_l: i32 = spl64 as i32
+        local sp_r: i32 = spr64 as i32
+
+        local py: i32 = cy0
+        while py < cy1 do
+            local ly: i32 = py - dst_y
+            local drow: u64 = (py as u64) * d_stride
+            local srow: u64 = (ly as u64) * s_stride
+            if (rad == 0) or ((ly >= rad) and (ly < dst_h - rad)) then
+                local px: i32 = cx0
+                local lx: i32 = cx0 - dst_x
+                while px < cx1 do
+                    local p: u32 = src[srow + (lx as u64)]
+                    local sa: u32 = (p >> 24) & 0xFF
+                    if sa == 255 then
+                        fb[drow + (px as u64)] = p
+                    elseif sa ~= 0 then
+                        fb[drow + (px as u64)] = blit.blend_over(fb[drow + (px as u64)], p)
+                    end
+                    px = px + 1
+                    lx = lx + 1
+                end
+            else
+                local px: i32 = cx0
+                local lx: i32 = cx0 - dst_x
+                while px < sp_l do
+                    local p: u32 = src[srow + (lx as u64)]
+                    local sa: u32 = (p >> 24) & 0xFF
+                    if sa ~= 0 then
+                        local cov: u32 = _rrect_cov16(lx, ly, dst_w, dst_h, r16)
+                        if cov == 255 then
+                            if sa == 255 then
+                                fb[drow + (px as u64)] = p
+                            else
+                                fb[drow + (px as u64)] = blit.blend_over(fb[drow + (px as u64)], p)
+                            end
+                        elseif cov ~= 0 then
+                            local pm: u32 = _scale_premul(p, cov)
+                            if ((pm >> 24) & 0xFF) ~= 0 then
+                                fb[drow + (px as u64)] = blit.blend_over(fb[drow + (px as u64)], pm)
+                            end
+                        end
+                    end
+                    px = px + 1
+                    lx = lx + 1
+                end
+                while px < sp_r do
+                    local p: u32 = src[srow + (lx as u64)]
+                    local sa: u32 = (p >> 24) & 0xFF
+                    if sa == 255 then
+                        fb[drow + (px as u64)] = p
+                    elseif sa ~= 0 then
+                        fb[drow + (px as u64)] = blit.blend_over(fb[drow + (px as u64)], p)
+                    end
+                    px = px + 1
+                    lx = lx + 1
+                end
+                while px < cx1 do
+                    local p: u32 = src[srow + (lx as u64)]
+                    local sa: u32 = (p >> 24) & 0xFF
+                    if sa ~= 0 then
+                        local cov: u32 = _rrect_cov16(lx, ly, dst_w, dst_h, r16)
+                        if cov == 255 then
+                            if sa == 255 then
+                                fb[drow + (px as u64)] = p
+                            else
+                                fb[drow + (px as u64)] = blit.blend_over(fb[drow + (px as u64)], p)
+                            end
+                        elseif cov ~= 0 then
+                            local pm: u32 = _scale_premul(p, cov)
+                            if ((pm >> 24) & 0xFF) ~= 0 then
+                                fb[drow + (px as u64)] = blit.blend_over(fb[drow + (px as u64)], pm)
+                            end
+                        end
+                    end
+                    px = px + 1
+                    lx = lx + 1
+                end
+            end
+            py = py + 1
+        end
+    end
+
+    function _blit_scaled_nearest(dst: *AgfxSurface, sp: *const AgfxBlitSpec, cx0: i32, cy0: i32, cx1: i32, cy1: i32)
+        local dst_x: i32 = sp.dst_x
+        local dst_y: i32 = sp.dst_y
+        local dst_w: i32 = sp.dst_w
+        local dst_h: i32 = sp.dst_h
+        local rad: i32 = _clamp_rad(sp.corner_rad, dst_w, dst_h)
+        local r16: i32 = rad * 16
+        local fb: *u32 = dst.pixels as *u32
+        local src: *const u32 = sp.src_pixels
+        local d_stride: u64 = dst.stride_px as u64
+        local s_stride: u64 = sp.src_stride_px as u64
+        local is_premul: u32 = sp.flags & AGFX_BLIT_PREMUL
+
+        local step_x: u64 = smath.udiv64((sp.src_w as u64) << 16, dst_w as u64)
+        local step_y: u64 = smath.udiv64((sp.src_h as u64) << 16, dst_h as u64)
+        local half_sx: u64 = step_x >> 1
+        local half_sy: u64 = step_y >> 1
+        local max_sx: u64 = (sp.src_w - 1) as u64
+        local max_sy: u64 = (sp.src_h - 1) as u64
+
+        local py: i32 = cy0
+        while py < cy1 do
+            local ly: i32 = py - dst_y
+            local sy: u64 = (((ly as u64) * step_y) + half_sy) >> 16
+            if sy > max_sy then
+                sy = max_sy
+            end
+            local srow: u64 = sy * s_stride
+            local drow: u64 = (py as u64) * d_stride
+            local in_y_cor: u32 = 0
+            if (rad > 0) and ((ly < rad) or (ly >= dst_h - rad)) then
+                in_y_cor = 1
+            end
+
+            local px: i32 = cx0
+            while px < cx1 do
+                local lx: i32 = px - dst_x
+                local sx: u64 = (((lx as u64) * step_x) + half_sx) >> 16
+                if sx > max_sx then
+                    sx = max_sx
+                end
+                local p: u32 = src[srow + sx]
+                if is_premul == 0 then
+                    p = 0xFF000000 | (p & 0x00FFFFFF)
+                end
+                local sa: u32 = (p >> 24) & 0xFF
+                if sa ~= 0 then
+                    if (in_y_cor ~= 0) and ((lx < rad) or (lx >= dst_w - rad)) then
+                        local cov: u32 = _rrect_cov16(lx, ly, dst_w, dst_h, r16)
+                        if cov == 0 then
+                            sa = 0
+                        elseif cov < 255 then
+                            p = _scale_premul(p, cov)
+                            sa = (p >> 24) & 0xFF
+                        end
+                    end
+                    if sa == 255 then
+                        fb[drow + (px as u64)] = p
+                    elseif sa ~= 0 then
+                        fb[drow + (px as u64)] = blit.blend_over(fb[drow + (px as u64)], p)
+                    end
+                end
+                px = px + 1
+            end
+            py = py + 1
+        end
+    end
+
+    function _blit_scaled_bilinear(dst: *AgfxSurface, sp: *const AgfxBlitSpec, cx0: i32, cy0: i32, cx1: i32, cy1: i32)
+        local dst_x: i32 = sp.dst_x
+        local dst_y: i32 = sp.dst_y
+        local dst_w: i32 = sp.dst_w
+        local dst_h: i32 = sp.dst_h
+        local rad: i32 = _clamp_rad(sp.corner_rad, dst_w, dst_h)
+        local r16: i32 = rad * 16
+        local fb: *u32 = dst.pixels as *u32
+        local src: *const u32 = sp.src_pixels
+        local d_stride: u64 = dst.stride_px as u64
+        local s_stride: u64 = sp.src_stride_px as u64
+        local is_premul: u32 = sp.flags & AGFX_BLIT_PREMUL
+
+        local step_x: u64 = smath.udiv64((sp.src_w as u64) << 16, dst_w as u64)
+        local step_y: u64 = smath.udiv64((sp.src_h as u64) << 16, dst_h as u64)
+        local step_x_i: i64 = step_x as i64
+        local step_y_i: i64 = step_y as i64
+        local half_sx_i: i64 = (step_x >> 1) as i64
+        local half_sy_i: i64 = (step_y >> 1) as i64
+        local max_sx: u64 = (sp.src_w - 1) as u64
+        local max_sy: u64 = (sp.src_h - 1) as u64
+        local max_u: i64 = (max_sx as i64) << 16
+        local max_v: i64 = (max_sy as i64) << 16
+
+        local py: i32 = cy0
+        while py < cy1 do
+            local ly: i32 = py - dst_y
+            local v: i64 = (((ly as i64) * step_y_i) + half_sy_i) - 32768
+            if v < 0 then
+                v = 0
+            end
+            if v > max_v then
+                v = max_v
+            end
+            local iy0: u64 = (v >> 16) as u64
+            local iy1: u64 = iy0 + 1
+            if iy1 > max_sy then
+                iy1 = max_sy
+            end
+            local fy_shl8: u32 = (((v >> 8) & 0xFF) as u32) << 8
+            local srow0: u64 = iy0 * s_stride
+            local srow1: u64 = iy1 * s_stride
+            local drow: u64 = (py as u64) * d_stride
+            local in_y_cor: u32 = 0
+            if (rad > 0) and ((ly < rad) or (ly >= dst_h - rad)) then
+                in_y_cor = 1
+            end
+
+            local px: i32 = cx0
+            while px < cx1 do
+                local lx: i32 = px - dst_x
+                local u: i64 = (((lx as i64) * step_x_i) + half_sx_i) - 32768
+                if u < 0 then
+                    u = 0
+                end
+                if u > max_u then
+                    u = max_u
+                end
+                local ix0: u64 = (u >> 16) as u64
+                local ix1: u64 = ix0 + 1
+                if ix1 > max_sx then
+                    ix1 = max_sx
+                end
+                local fx: u32 = ((u >> 8) & 0xFF) as u32
+                local p: u32 = _bilerp_px(src[srow0 + ix0], src[srow0 + ix1], src[srow1 + ix0], src[srow1 + ix1], fy_shl8 | fx, is_premul)
+                local sa: u32 = (p >> 24) & 0xFF
+                if sa ~= 0 then
+                    if (in_y_cor ~= 0) and ((lx < rad) or (lx >= dst_w - rad)) then
+                        local cov: u32 = _rrect_cov16(lx, ly, dst_w, dst_h, r16)
+                        if cov == 0 then
+                            sa = 0
+                        elseif cov < 255 then
+                            p = _scale_premul(p, cov)
+                            sa = (p >> 24) & 0xFF
+                        end
+                    end
+                    if sa == 255 then
+                        fb[drow + (px as u64)] = p
+                    elseif sa ~= 0 then
+                        fb[drow + (px as u64)] = blit.blend_over(fb[drow + (px as u64)], p)
+                    end
+                end
+                px = px + 1
+            end
+            py = py + 1
+        end
+    end
+
+    export function agfx_blit_surface(dst: *AgfxSurface, sp: *const AgfxBlitSpec)
+        if (sp.src_w == 0) or (sp.src_h == 0) or (sp.dst_w <= 0) or (sp.dst_h <= 0) then
+            return
+        end
+        if sp.src_stride_px < sp.src_w then
+            return
+        end
+        if (dst.width == 0) or (dst.height == 0) or (dst.stride_px < dst.width) then
+            return
+        end
+        if ((sp.src_pixels as u64) == 0) or (dst.pixels == 0) then
+            return
+        end
+
+        local x_lo: i64 = dst.clip_x0 as i64
+        if x_lo < 0 then
+            x_lo = 0
+        end
+        local y_lo: i64 = dst.clip_y0 as i64
+        if y_lo < 0 then
+            y_lo = 0
+        end
+        local x_hi: i64 = dst.clip_x1 as i64
+        local dst_w64: i64 = dst.width as i64
+        if x_hi > dst_w64 then
+            x_hi = dst_w64
+        end
+        local y_hi: i64 = dst.clip_y1 as i64
+        local dst_h64: i64 = dst.height as i64
+        if y_hi > dst_h64 then
+            y_hi = dst_h64
+        end
+
+        local cx0_64: i64 = sp.dst_x as i64
+        if cx0_64 < x_lo then
+            cx0_64 = x_lo
+        end
+        local cy0_64: i64 = sp.dst_y as i64
+        if cy0_64 < y_lo then
+            cy0_64 = y_lo
+        end
+        local cx1_64: i64 = (sp.dst_x as i64) + (sp.dst_w as i64)
+        if cx1_64 > x_hi then
+            cx1_64 = x_hi
+        end
+        local cy1_64: i64 = (sp.dst_y as i64) + (sp.dst_h as i64)
+        if cy1_64 > y_hi then
+            cy1_64 = y_hi
+        end
+        if (cx0_64 >= cx1_64) or (cy0_64 >= cy1_64) then
+            return
+        end
+
+        local cx0: i32 = cx0_64 as i32
+        local cy0: i32 = cy0_64 as i32
+        local cx1: i32 = cx1_64 as i32
+        local cy1: i32 = cy1_64 as i32
+
+        if (sp.src_w == (sp.dst_w as u32)) and (sp.src_h == (sp.dst_h as u32)) then
+            if (sp.flags & AGFX_BLIT_PREMUL) == 0 then
+                _blit_1to1_opaque(dst, sp, cx0, cy0, cx1, cy1)
+            else
+                _blit_1to1_premul(dst, sp, cx0, cy0, cx1, cy1)
+            end
+        else
+            if (sp.flags & AGFX_BLIT_BILINEAR) ~= 0 then
+                _blit_scaled_bilinear(dst, sp, cx0, cy0, cx1, cy1)
+            else
+                _blit_scaled_nearest(dst, sp, cx0, cy0, cx1, cy1)
+            end
         end
     end
 

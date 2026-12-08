@@ -2,7 +2,10 @@
 // Portable Hydro -> Dual-Arch (`sysv_x64` + `aapcs64`) Zero-Dependency Utility Module
 //
 // Consolidates pure-integer division, integer square root, little-endian decoders,
-// and packed coordinate/dimension helpers shared across aqua_gfx, font_service, gvec, and desktop_core.
+// packed coordinate/dimension helpers, and Q16.16 Retina / edge-snapping transform math
+// shared across aqua_gfx, font_service, gvec, and desktop_core.
+
+export const SCALE_1X: u32 = 65536
 
 region text
 
@@ -145,6 +148,58 @@ region text
             hu = h as u32
         end
         return ((hu & 0xFFFF) << 16) | (wu & 0xFFFF)
+    end
+
+    export function scale_q16(v: i32, s_q16: u32): i32
+        local v64: i64 = ((v as u32) as i32) as i64
+        local s64: u64 = (s_q16 as u64) & 0xFFFFFFFF
+        if v64 >= 0 then
+            local p: u64 = (((v64 as u64) * s64) + 32768) >> 16
+            return p as i32
+        end
+        local mag: u64 = (-v64) as u64
+        local p: u64 = ((mag * s64) + 32768) >> 16
+        return -(p as i32)
+    end
+
+    export function scale_q16_min1(v: i32, s_q16: u32): i32
+        local r: i32 = scale_q16(v, s_q16)
+        if r < 1 then
+            return 1
+        end
+        return r
+    end
+
+    export function pt_edge_px(pt: i32, s_q16: u32): i32
+        return scale_q16(pt, s_q16)
+    end
+
+    export function px_to_pt_q8(px: i32, s_q16: u32): i32
+        local den: i64 = ((s_q16 as u64) & 0xFFFFFFFF) as i64
+        if den == 0 then
+            return 0
+        end
+        local px64: i64 = ((px as u32) as i32) as i64
+        local half: i64 = den >> 1
+        local num: i64 = px64 << 24
+        if px64 >= 0 then
+            return sdiv64(num + half, den) as i32
+        end
+        return sdiv64(num - half, den) as i32
+    end
+
+    export function px_to_pt(px: i32, s_q16: u32): i32
+        local den: i64 = ((s_q16 as u64) & 0xFFFFFFFF) as i64
+        if den == 0 then
+            return 0
+        end
+        local px64: i64 = ((px as u32) as i32) as i64
+        local half: i64 = den >> 1
+        local num: i64 = px64 << 16
+        if px64 >= 0 then
+            return sdiv64(num + half, den) as i32
+        end
+        return sdiv64(num - half, den) as i32
     end
 
 end
