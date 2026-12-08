@@ -1,0 +1,2234 @@
+// user/screen/desk_widgets.hydro — Catalina Blur/Vibrancy, Soft Shadows, OS Medallion & 19 Native AppKit Widgets
+// Portable Hydro -> Dual-Arch (`sysv_x64` + `aapcs64`) Kyogre Assembly
+
+import "std/gfx/blit.asm" as blit
+import "user/lib/window_messages.asm" as wmsg
+import "user/screen/screen_math.hydro" as smath
+import "user/screen/font_service.asm" as fsvc
+import "user/screen/aqua_gfx.asm" as agfx
+import "user/screen/desk_types.hydro" as dt
+import "user/screen/desk_theme.asm" as dth
+
+type DeskCtx        = dt.DeskCtx
+type DeskWin        = dt.DeskWin
+type AgfxBezelStyle = agfx.AgfxBezelStyle
+
+region text
+
+    function _surf(ctx: *DeskCtx): *blit.BlitSurface
+        return (&ctx.surf) as *blit.BlitSurface
+    end
+
+    // ---- O(1) Running-Sum 2-Iteration Separable Box Blur (Near-Gaussian) + Catalina Vibrancy Tint ----
+    export function box_blur_h(src: *const u32, src_y0: i32, dst: *u32, w: i32, h: i32, rad: i32)
+        local diam: u32 = ((rad * 2) + 1) as u32
+        local inv_d: u32 = smath.udiv32(65536 + (diam >> 1), diam)
+        local y: i32 = 0
+        while y < h do
+            local srow: i32 = (src_y0 + y) * w
+            local trow: i32 = y * w
+            local p0: u32 = src[srow]
+            local sr: u32 = ((p0 >> 16) & 0xFF) * ((rad + 1) as u32)
+            local sg: u32 = ((p0 >> 8) & 0xFF) * ((rad + 1) as u32)
+            local sb: u32 = (p0 & 0xFF) * ((rad + 1) as u32)
+            local k: i32 = 1
+            while k <= rad do
+                local kx: i32 = k
+                if kx >= w then
+                    kx = w - 1
+                end
+                local pk: u32 = src[srow + kx]
+                sr = sr + ((pk >> 16) & 0xFF)
+                sg = sg + ((pk >> 8) & 0xFF)
+                sb = sb + (pk & 0xFF)
+                k = k + 1
+            end
+            local x: i32 = 0
+            while x < w do
+                local or_: u32 = (sr * inv_d) >> 16
+                local og: u32 = (sg * inv_d) >> 16
+                local ob: u32 = (sb * inv_d) >> 16
+                if or_ > 255 then
+                    or_ = 255
+                end
+                if og > 255 then
+                    og = 255
+                end
+                if ob > 255 then
+                    ob = 255
+                end
+                dst[trow + x] = 0xFF000000 | (or_ << 16) | (og << 8) | ob
+                local lx: i32 = x - rad
+                if lx < 0 then
+                    lx = 0
+                end
+                local rx: i32 = x + rad + 1
+                if rx >= w then
+                    rx = w - 1
+                end
+                local pl: u32 = src[srow + lx]
+                local pr: u32 = src[srow + rx]
+                sr = (sr + ((pr >> 16) & 0xFF)) - ((pl >> 16) & 0xFF)
+                sg = (sg + ((pr >> 8) & 0xFF)) - ((pl >> 8) & 0xFF)
+                sb = (sb + (pr & 0xFF)) - (pl & 0xFF)
+                x = x + 1
+            end
+            y = y + 1
+        end
+    end
+
+    export function box_blur_v_raw(src: *const u32, dst: *u32, w: i32, h: i32, rad: i32)
+        local diam: u32 = ((rad * 2) + 1) as u32
+        local inv_d: u32 = smath.udiv32(65536 + (diam >> 1), diam)
+        local x: i32 = 0
+        while x < w do
+            local p0: u32 = src[x]
+            local sr: u32 = ((p0 >> 16) & 0xFF) * ((rad + 1) as u32)
+            local sg: u32 = ((p0 >> 8) & 0xFF) * ((rad + 1) as u32)
+            local sb: u32 = (p0 & 0xFF) * ((rad + 1) as u32)
+            local k: i32 = 1
+            while k <= rad do
+                local ky: i32 = k
+                if ky >= h then
+                    ky = h - 1
+                end
+                local pk: u32 = src[(ky * w) + x]
+                sr = sr + ((pk >> 16) & 0xFF)
+                sg = sg + ((pk >> 8) & 0xFF)
+                sb = sb + (pk & 0xFF)
+                k = k + 1
+            end
+            local yy: i32 = 0
+            while yy < h do
+                local or_: u32 = (sr * inv_d) >> 16
+                local og: u32 = (sg * inv_d) >> 16
+                local ob: u32 = (sb * inv_d) >> 16
+                if or_ > 255 then
+                    or_ = 255
+                end
+                if og > 255 then
+                    og = 255
+                end
+                if ob > 255 then
+                    ob = 255
+                end
+                dst[(yy * w) + x] = 0xFF000000 | (or_ << 16) | (og << 8) | ob
+                local ty: i32 = yy - rad
+                if ty < 0 then
+                    ty = 0
+                end
+                local by: i32 = yy + rad + 1
+                if by >= h then
+                    by = h - 1
+                end
+                local pt: u32 = src[(ty * w) + x]
+                local pb: u32 = src[(by * w) + x]
+                sr = (sr + ((pb >> 16) & 0xFF)) - ((pt >> 16) & 0xFF)
+                sg = (sg + ((pb >> 8) & 0xFF)) - ((pt >> 8) & 0xFF)
+                sb = (sb + (pb & 0xFF)) - (pt & 0xFF)
+                yy = yy + 1
+            end
+            x = x + 1
+        end
+    end
+
+    export function blur_vibrancy_strip(ctx: *DeskCtx, src_y0: i32, h: i32, rad: i32, tint_argb: u32, dst: *u32)
+        ctx.vec_chunk_cid = 0xFFFFFFFF
+        local src_wall: *const u32 = ctx.wall_va
+        local tmp: *u32 = ctx.png_tmp_va as *u32
+        local w: i32 = ctx.scr_w
+        local tint_a: u32 = (tint_argb >> 24) & 0xFF
+        local tint_rgb: u32 = tint_argb & 0x00FFFFFF
+        if w <= 0 then
+            return
+        end
+        if h <= 0 then
+            return
+        end
+        // Iteration 1: H+V box blur (src_wall -> tmp -> dst)
+        box_blur_h(src_wall, src_y0, tmp, w, h, rad)
+        box_blur_v_raw(tmp, dst, w, h, rad)
+        // Iteration 2: H box blur (dst -> tmp), then V box blur + BT.601 vibrancy + Catalina tint (tmp -> dst)
+        box_blur_h(dst, 0, tmp, w, h, rad)
+
+        local diam: u32 = ((rad * 2) + 1) as u32
+        local inv_d: u32 = smath.udiv32(65536 + (diam >> 1), diam)
+        local tr: u32 = (tint_rgb >> 16) & 0xFF
+        local tg: u32 = (tint_rgb >> 8) & 0xFF
+        local tb: u32 = tint_rgb & 0xFF
+        local inv_a: u32 = 255 - tint_a
+        local x: i32 = 0
+        while x < w do
+            local p0: u32 = tmp[x]
+            local sr: u32 = ((p0 >> 16) & 0xFF) * ((rad + 1) as u32)
+            local sg: u32 = ((p0 >> 8) & 0xFF) * ((rad + 1) as u32)
+            local sb: u32 = (p0 & 0xFF) * ((rad + 1) as u32)
+            local k: i32 = 1
+            while k <= rad do
+                local ky: i32 = k
+                if ky >= h then
+                    ky = h - 1
+                end
+                local pk: u32 = tmp[(ky * w) + x]
+                sr = sr + ((pk >> 16) & 0xFF)
+                sg = sg + ((pk >> 8) & 0xFF)
+                sb = sb + (pk & 0xFF)
+                k = k + 1
+            end
+            local yy: i32 = 0
+            while yy < h do
+                local br: i32 = ((sr * inv_d) >> 16) as i32
+                local bg: i32 = ((sg * inv_d) >> 16) as i32
+                local bb: i32 = ((sb * inv_d) >> 16) as i32
+                // True normalized BT.601 luma (77+150+29 = 256) + 1.25x saturation vibrancy boost
+                local lum: i32 = ((br * 77) + (bg * 150) + (bb * 29) + 128) >> 8
+                br = br + ((br - lum) >> 2)
+                bg = bg + ((bg - lum) >> 2)
+                bb = bb + ((bb - lum) >> 2)
+                if br < 0 then
+                    br = 0
+                end
+                if br > 255 then
+                    br = 255
+                end
+                if bg < 0 then
+                    bg = 0
+                end
+                if bg > 255 then
+                    bg = 255
+                end
+                if bb < 0 then
+                    bb = 0
+                end
+                if bb > 255 then
+                    bb = 255
+                end
+                // Blend blurred vibrant wallpaper with frosted Catalina tint!
+                local fr: u32 = (((br as u32) * inv_a) + (tr * tint_a) + 128) >> 8
+                local fg: u32 = (((bg as u32) * inv_a) + (tg * tint_a) + 128) >> 8
+                local fb: u32 = (((bb as u32) * inv_a) + (tb * tint_a) + 128) >> 8
+                dst[(yy * w) + x] = 0xFF000000 | (fr << 16) | (fg << 8) | fb
+
+                local ty: i32 = yy - rad
+                if ty < 0 then
+                    ty = 0
+                end
+                local by: i32 = yy + rad + 1
+                if by >= h then
+                    by = h - 1
+                end
+                local pt: u32 = tmp[(ty * w) + x]
+                local pb: u32 = tmp[(by * w) + x]
+                sr = (sr + ((pb >> 16) & 0xFF)) - ((pt >> 16) & 0xFF)
+                sg = (sg + ((pb >> 8) & 0xFF)) - ((pt >> 8) & 0xFF)
+                sb = (sb + (pb & 0xFF)) - (pt & 0xFF)
+                yy = yy + 1
+            end
+            x = x + 1
+        end
+    end
+
+    // ---- Continuous 2D Hollow Feathered Rounded-Box Shadow (Zero Stepped Ledges, Zero Interior Overdraw!) ----
+    // xy: (wx << 32) | wy; wh: (wh << 16) | ww; rad_sp: (spread << 16) | rad; in_ma: (max_a << 24) | (inset_top << 12) | inset_x
+    function _shadow_corner_patch(ctx: *DeskCtx, p_xy0: u64, p_xy1: u64, c_xy: u64, w_box: u64, sp_r_ma: u64)
+        local x0: i32 = (p_xy0 >> 32) as u32 as i32
+        local y0: i32 = (p_xy0 & 0xFFFFFFFF) as u32 as i32
+        local x1: i32 = (p_xy1 >> 32) as u32 as i32
+        local y1: i32 = (p_xy1 & 0xFFFFFFFF) as u32 as i32
+        if x0 < ctx.surf.clip_x0 then
+            x0 = ctx.surf.clip_x0
+        end
+        if y0 < ctx.surf.clip_y0 then
+            y0 = ctx.surf.clip_y0
+        end
+        if x1 > ctx.surf.clip_x1 then
+            x1 = ctx.surf.clip_x1
+        end
+        if y1 > ctx.surf.clip_y1 then
+            y1 = ctx.surf.clip_y1
+        end
+        if x0 >= x1 then
+            return
+        end
+        if y0 >= y1 then
+            return
+        end
+        local ccx: i32 = (c_xy >> 32) as u32 as i32
+        local ccy: i32 = (c_xy & 0xFFFFFFFF) as u32 as i32
+        local wx0: i32 = (w_box & 0xFFFF) as i32
+        local wy0: i32 = ((w_box >> 16) & 0xFFFF) as i32
+        local wx1: i32 = ((w_box >> 32) & 0xFFFF) as i32
+        local wy1: i32 = ((w_box >> 48) & 0xFFFF) as i32
+        local sp: u32 = ((sp_r_ma >> 32) & 0xFFFF) as u32
+        local cr: i32 = ((sp_r_ma >> 16) & 0xFFFF) as i32
+        local max_a: u32 = (sp_r_ma & 0xFFFF) as u32
+        local sp2: u32 = sp * sp
+        if sp2 == 0 then
+            return
+        end
+        local stride: i32 = ctx.surf.stride_px as i32
+        local py: i32 = y0
+        while py < y1 do
+            local dy: i32 = py - ccy
+            if dy < 0 then
+                dy = -dy
+            end
+            local dy2: u32 = (dy * dy) as u32
+            local roff: i32 = py * stride
+            local in_wy: u32 = 0
+            if py >= wy0 then
+                if py < wy1 then
+                    in_wy = 1
+                end
+            end
+            local px: i32 = x0
+            while px < x1 do
+                local skip: u32 = 0
+                if in_wy ~= 0 then
+                    if px >= wx0 then
+                        if px < wx1 then
+                            skip = 1
+                        end
+                    end
+                end
+                if skip == 0 then
+                    local dx: i32 = px - ccx
+                    if dx < 0 then
+                        dx = -dx
+                    end
+                    local dist: i32 = (smath.isqrt32(((dx * dx) as u32) + dy2) as i32) - cr
+                    if dist < 0 then
+                        dist = 0
+                    end
+                    if (dist as u32) < sp then
+                        local rem: u32 = sp - (dist as u32)
+                        local a: u32 = smath.udiv32(max_a * rem * rem, sp2)
+                        if a > 0 then
+                            local inv: u32 = 255 - a
+                            local dp: u32 = ctx.fb_va[roff + px]
+                            local dr: u32 = (((dp >> 16) & 0xFF) * inv + 128) >> 8
+                            local dg: u32 = (((dp >> 8) & 0xFF) * inv + 128) >> 8
+                            local db: u32 = ((dp & 0xFF) * inv + 128) >> 8
+                            ctx.fb_va[roff + px] = 0xFF000000 | (dr << 16) | (dg << 8) | db
+                        end
+                    end
+                end
+                px = px + 1
+            end
+            py = py + 1
+        end
+    end
+
+    export function paint_soft_shadow(ctx: *DeskCtx, xy: u64, wh: u32, rad_sp: u32, in_ma: u32)
+        local wx: i32 = (xy >> 32) as u32 as i32
+        local wy: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local ww: i32 = (wh & 0xFFFF) as i32
+        local wh_i: i32 = (wh >> 16) as i32
+        local cr: i32 = (rad_sp & 0xFFFF) as i32
+        local sp: i32 = (rad_sp >> 16) as i32
+        local inset_x: i32 = (in_ma & 0xFFF) as i32
+        local inset_top: i32 = ((in_ma >> 12) & 0xFFF) as i32
+        local max_a: u32 = (in_ma >> 24) & 0xFF
+        if sp < 2 then
+            return
+        end
+        local bx0: i32 = wx + inset_x
+        local bx1: i32 = wx + ww - inset_x
+        local by0: i32 = wy + inset_top
+        local by1: i32 = wy + wh_i
+        if bx1 - bx0 < 4 then
+            bx0 = wx
+            bx1 = wx + ww
+        end
+        if by1 - by0 < 4 then
+            by0 = wy
+            by1 = wy + wh_i
+        end
+        local max_cr_x: i32 = (bx1 - bx0) >> 1
+        local max_cr_y: i32 = (by1 - by0) >> 1
+        if cr > max_cr_x then
+            cr = max_cr_x
+        end
+        if cr > max_cr_y then
+            cr = max_cr_y
+        end
+        local side_ext: i32 = sp - inset_x
+        if side_ext < 0 then
+            side_ext = 0
+        end
+        local top_ext: i32 = sp - inset_top
+        if top_ext < 0 then
+            top_ext = 0
+        end
+        local sp_u: u32 = sp as u32
+        local sp2: u32 = sp_u * sp_u
+
+        // 1. Straight Bottom band (1px horizontal strips with smooth quadratic falloff)
+        local span_x: i32 = (bx1 - cr) - (bx0 + cr)
+        if span_x > 0 then
+            local d: i32 = 0
+            while d < sp do
+                local rem: u32 = sp_u - (d as u32)
+                local a: u32 = smath.udiv32(max_a * rem * rem, sp2)
+                if a > 0 then
+                    blit.blend_straight_rect(_surf(ctx), bx0 + cr, wy + wh_i + d, span_x, 1, a << 24)
+                end
+                d = d + 1
+            end
+            // 2. Straight Top band (whisper-soft ambient halo if top_ext > 0)
+            local dt: i32 = 0
+            while dt < top_ext do
+                local ed: u32 = (dt + inset_top + 1) as u32
+                if ed < sp_u then
+                    local rem: u32 = sp_u - ed
+                    local a: u32 = smath.udiv32(max_a * rem * rem, sp2)
+                    if a > 0 then
+                        blit.blend_straight_rect(_surf(ctx), bx0 + cr, wy - 1 - dt, span_x, 1, a << 24)
+                    end
+                end
+                dt = dt + 1
+            end
+        end
+
+        // 3. Straight Left & Right bands (1px vertical strips)
+        local span_y: i32 = (by1 - cr) - (by0 + cr)
+        if span_y > 0 then
+            local ds: i32 = 0
+            while ds < side_ext do
+                local ed: u32 = (ds + inset_x + 1) as u32
+                if ed < sp_u then
+                    local rem: u32 = sp_u - ed
+                    local a: u32 = smath.udiv32(max_a * rem * rem, sp2)
+                    if a > 0 then
+                        blit.blend_straight_rect(_surf(ctx), wx - 1 - ds, by0 + cr, 1, span_y, a << 24)
+                        blit.blend_straight_rect(_surf(ctx), wx + ww + ds, by0 + cr, 1, span_y, a << 24)
+                    end
+                end
+                ds = ds + 1
+            end
+        end
+
+        // 4. Four Exact 2D Euclidean Corner Patches (silky-smooth rounded shadow corners!)
+        local sp_r_ma: u64 = ((sp_u as u64) << 32) | (((cr as u32) as u64) << 16) | (max_a as u64)
+        local cx0_u: u64 = 0
+        if wx > 0 then
+            cx0_u = (wx as u32) as u64
+        end
+        local cy0_u: u64 = 0
+        if wy > 0 then
+            cy0_u = (wy as u32) as u64
+        end
+        local cx1_u: u64 = 0
+        if wx + ww > 0 then
+            cx1_u = ((wx + ww) as u32) as u64
+        end
+        local cy1_u: u64 = 0
+        if wy + wh_i > 0 then
+            cy1_u = ((wy + wh_i) as u32) as u64
+        end
+        local w_box: u64 = cx0_u | (cy0_u << 16) | (cx1_u << 32) | (cy1_u << 48)
+        _shadow_corner_patch(ctx, smath.pack_xy(wx - side_ext, wy - top_ext), smath.pack_xy(bx0 + cr, by0 + cr), smath.pack_xy(bx0 + cr, by0 + cr), w_box, sp_r_ma)
+        _shadow_corner_patch(ctx, smath.pack_xy(bx1 - cr, wy - top_ext), smath.pack_xy(wx + ww + side_ext, by0 + cr), smath.pack_xy(bx1 - cr - 1, by0 + cr), w_box, sp_r_ma)
+        _shadow_corner_patch(ctx, smath.pack_xy(wx - side_ext, by1 - cr), smath.pack_xy(bx0 + cr, wy + wh_i + sp), smath.pack_xy(bx0 + cr, by1 - cr - 1), w_box, sp_r_ma)
+        _shadow_corner_patch(ctx, smath.pack_xy(bx1 - cr, by1 - cr), smath.pack_xy(wx + ww + side_ext, wy + wh_i + sp), smath.pack_xy(bx1 - cr - 1, by1 - cr - 1), w_box, sp_r_ma)
+    end
+
+    // ---- Real Live Blurred Frosted-Glass Panel (Catalina Dropdowns, Context Menus & Overlays!) ----
+    // Captures live framebuffer behind [px..px+pw, py..py+ph), runs 2-pass near-Gaussian blur + BT.601 vibrancy
+    // + Catalina glass tint, and composites with 16x subpixel-AA corners and delicate specular hairline rim!
+    // rad_flags: low 8 bits = corner radius, bit 8 = square_top (1 for top-bar dropdowns, 0 for 4-rounded)
+    export function paint_frosted_panel(ctx: *DeskCtx, xy: u64, wh: u32, rad_flags: u32, tint_argb: u32)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        local rad: i32 = (rad_flags & 0xFF) as i32
+        local sq_top: u32 = (rad_flags >> 8) & 1
+        if pw <= 2 then
+            return
+        end
+        if ph <= 2 then
+            return
+        end
+        // Fast clip reject: if panel does not intersect current damage clip, pay ZERO blur cost!
+        if (px + pw <= ctx.surf.clip_x0) or (px >= ctx.surf.clip_x1) or (py + ph <= ctx.surf.clip_y0) or (py >= ctx.surf.clip_y1) then
+            return
+        end
+        local half_cap: u64 = ctx.png_tmp_cap >> 1
+        local max_px: u64 = half_cap >> 2
+        if ((ctx.png_tmp_va as u64) == 0) or (((pw as u64) * (ph as u64)) > max_px) then
+            // Safe opaque tinted fallback if blur scratch unavailable/oversized
+            blit.fill_round_rect_aa(_surf(ctx), px, py, smath.pack_wh(pw, ph), rad as u32, 0xFF000000 | (tint_argb & 0x00FFFFFF))
+            return
+        end
+
+        ctx.vec_chunk_cid = 0xFFFFFFFF
+        local buf_a: *u32 = ctx.png_tmp_va as *u32
+        local buf_b: *u32 = ((ctx.png_tmp_va as u64) + half_cap) as *u32
+        local stride: i32 = ctx.surf.stride_px as i32
+        local sw: i32 = ctx.scr_w
+        local sh: i32 = ctx.scr_h
+
+        // 1. Copy live framebuffer backdrop into buf_a (clamped safely to screen)
+        local ly: i32 = 0
+        while ly < ph do
+            local sy: i32 = py + ly
+            if sy < 0 then
+                sy = 0
+            elseif sy >= sh then
+                sy = sh - 1
+            end
+            local srow: i32 = sy * stride
+            local drow: i32 = ly * pw
+            local lx: i32 = 0
+            while lx < pw do
+                local sx: i32 = px + lx
+                if sx < 0 then
+                    sx = 0
+                elseif sx >= sw then
+                    sx = sw - 1
+                end
+                buf_a[drow + lx] = ctx.fb_va[srow + sx]
+                lx = lx + 1
+            end
+            ly = ly + 1
+        end
+
+        // 2. 2-iteration separable box blur (near-Gaussian frosted glass!)
+        local br_p: i32 = dth.S(ctx, 9)
+        if br_p < 6 then
+            br_p = 6
+        end
+        if br_p > 14 then
+            br_p = 14
+        end
+        box_blur_h(buf_a as *const u32, 0, buf_b, pw, ph, br_p)
+        box_blur_v_raw(buf_b as *const u32, buf_a, pw, ph, br_p)
+        box_blur_h(buf_a as *const u32, 0, buf_b, pw, ph, br_p)
+        box_blur_v_raw(buf_b as *const u32, buf_a, pw, ph, br_p)
+
+        // 3. Apply BT.601 vibrancy + tint + 16x AA corners + delicate Catalina glass border!
+        local tint_a: u32 = (tint_argb >> 24) & 0xFF
+        local inv_ta: u32 = 255 - tint_a
+        local tr: u32 = (tint_argb >> 16) & 0xFF
+        local tg: u32 = (tint_argb >> 8) & 0xFF
+        local tb: u32 = tint_argb & 0xFF
+        local rad16: i32 = rad * 16
+        local outer_a: u32 = 38
+        local inner_a: u32 = 28
+        if ctx.theme == wmsg.THEME_DARK then
+            outer_a = 176
+            inner_a = 56
+        end
+
+        local cy0: i32 = py
+        local cy1: i32 = py + ph
+        local cx0: i32 = px
+        local cx1: i32 = px + pw
+        if cx0 < ctx.surf.clip_x0 then
+            cx0 = ctx.surf.clip_x0
+        end
+        if cy0 < ctx.surf.clip_y0 then
+            cy0 = ctx.surf.clip_y0
+        end
+        if cx1 > ctx.surf.clip_x1 then
+            cx1 = ctx.surf.clip_x1
+        end
+        if cy1 > ctx.surf.clip_y1 then
+            cy1 = ctx.surf.clip_y1
+        end
+
+        local yy: i32 = cy0
+        while yy < cy1 do
+            local ry: i32 = yy - py
+            local srow: i32 = ry * pw
+            local drow: i32 = yy * stride
+            local xx: i32 = cx0
+            while xx < cx1 do
+                local rx: i32 = xx - px
+                local cov: u32 = 255
+                local is_out: u32 = 0
+                local is_in: u32 = 0
+                local in_corner: u32 = 0
+                local ex16: i32 = 0
+                local ey16: i32 = 0
+                if sq_top == 0 then
+                    if ry < rad then
+                        if rx < rad then
+                            ex16 = rad16 - ((rx * 16) + 8)
+                            ey16 = rad16 - ((ry * 16) + 8)
+                            in_corner = 1
+                        elseif rx >= pw - rad then
+                            ex16 = ((rx * 16) + 8) - ((pw - rad) * 16)
+                            ey16 = rad16 - ((ry * 16) + 8)
+                            in_corner = 1
+                        end
+                    end
+                end
+                if ry >= ph - rad then
+                    if rx < rad then
+                        ex16 = rad16 - ((rx * 16) + 8)
+                        ey16 = ((ry * 16) + 8) - ((ph - rad) * 16)
+                        in_corner = 1
+                    elseif rx >= pw - rad then
+                        ex16 = ((rx * 16) + 8) - ((pw - rad) * 16)
+                        ey16 = ((ry * 16) + 8) - ((ph - rad) * 16)
+                        in_corner = 1
+                    end
+                end
+
+                if in_corner ~= 0 then
+                    local dist16: i32 = smath.isqrt32(((ex16 * ex16) + (ey16 * ey16)) as u32) as i32
+                    local sd: i32 = rad16 - dist16
+                    if sd <= -8 then
+                        cov = 0
+                    else
+                        if sd < 8 then
+                            cov = ((((sd + 8) * 255) + 8) >> 4) as u32
+                            is_out = 1
+                        elseif sd < 24 then
+                            is_in = 1
+                        end
+                    end
+                else
+                    if rx == 0 then
+                        is_out = 1
+                    elseif rx == pw - 1 then
+                        is_out = 1
+                    elseif ry == ph - 1 then
+                        is_out = 1
+                    elseif sq_top == 0 then
+                        if ry == 0 then
+                            is_out = 1
+                        elseif ry == 1 then
+                            is_in = 1
+                        end
+                    end
+                    if is_out == 0 then
+                        if rx == 1 then
+                            is_in = 1
+                        elseif rx == pw - 2 then
+                            is_in = 1
+                        elseif ry == ph - 2 then
+                            is_in = 1
+                        end
+                    end
+                end
+
+                if cov ~= 0 then
+                    local bp: u32 = buf_a[srow + rx]
+                    local br: i32 = ((bp >> 16) & 0xFF) as i32
+                    local bg: i32 = ((bp >> 8) & 0xFF) as i32
+                    local bb: i32 = (bp & 0xFF) as i32
+                    local lum: i32 = ((br * 77) + (bg * 150) + (bb * 29) + 128) >> 8
+                    br = br + ((br - lum) >> 2)
+                    bg = bg + ((bg - lum) >> 2)
+                    bb = bb + ((bb - lum) >> 2)
+                    if br < 0 then
+                        br = 0
+                    elseif br > 255 then
+                        br = 255
+                    end
+                    if bg < 0 then
+                        bg = 0
+                    elseif bg > 255 then
+                        bg = 255
+                    end
+                    if bb < 0 then
+                        bb = 0
+                    elseif bb > 255 then
+                        bb = 255
+                    end
+                    local fr: u32 = (((br as u32) * inv_ta) + (tr * tint_a) + 128) >> 8
+                    local fg_c: u32 = (((bg as u32) * inv_ta) + (tg * tint_a) + 128) >> 8
+                    local fb_c: u32 = (((bb as u32) * inv_ta) + (tb * tint_a) + 128) >> 8
+                    if is_out ~= 0 then
+                        local io: u32 = 255 - outer_a
+                        fr = ((fr * io) + 128) >> 8
+                        fg_c = ((fg_c * io) + 128) >> 8
+                        fb_c = ((fb_c * io) + 128) >> 8
+                    elseif is_in ~= 0 then
+                        local ii: u32 = 255 - inner_a
+                        fr = ((fr * ii) + (255 * inner_a) + 128) >> 8
+                        fg_c = ((fg_c * ii) + (255 * inner_a) + 128) >> 8
+                        fb_c = ((fb_c * ii) + (255 * inner_a) + 128) >> 8
+                    end
+                    if cov >= 255 then
+                        ctx.fb_va[drow + xx] = 0xFF000000 | (fr << 16) | (fg_c << 8) | fb_c
+                    else
+                        local dstp: u32 = ctx.fb_va[drow + xx]
+                        local ic: u32 = 255 - cov
+                        local cr: u32 = ((fr * cov) + (((dstp >> 16) & 0xFF) * ic) + 128) >> 8
+                        local cg: u32 = ((fg_c * cov) + (((dstp >> 8) & 0xFF) * ic) + 128) >> 8
+                        local cb: u32 = ((fb_c * cov) + ((dstp & 0xFF) * ic) + 128) >> 8
+                        ctx.fb_va[drow + xx] = 0xFF000000 | (cr << 16) | (cg << 8) | cb
+                    end
+                end
+                xx = xx + 1
+            end
+            yy = yy + 1
+        end
+    end
+
+    // ================================================================================
+    // ---- Unified macOS Catalina AppKit Widget & Chrome Kit (delegates SDF/AA to aqua_gfx.hydro!) ----
+    // ================================================================================
+
+    function _ui_vgrad_rrect(ctx: *DeskCtx, xy: u64, wh: u32, rad: i32, c_top: u32, c_bot: u32)
+        agfx.agfx_vgrad_rrect(_surf(ctx), xy, wh, rad, c_top, c_bot)
+    end
+
+    function _blend255(dst: u32, src: u32, a: u32): u32
+        return agfx.agfx_blend255(dst, src, a)
+    end
+
+    function _ui_bezel_sdf(ctx: *DeskCtx, xy: u64, wh: u32, rad: i32, st: *const AgfxBezelStyle)
+        agfx.agfx_bezel_sdf(_surf(ctx), xy, wh, rad, st)
+    end
+
+    function _ui_aa_seg16(ctx: *DeskCtx, p0_16: u64, p1_16: u64, half_w16: i32, col: u32)
+        agfx.agfx_aa_seg16(_surf(ctx), p0_16, p1_16, half_w16, col)
+    end
+
+    // Crisp 16x AA Catalina Magnifying Glass Icon (ring + AA 45-degree handle — ZERO blocky 2x2 stamps!)
+    export function draw_search_glyph(ctx: *DeskCtx, cx_g: i32, cy_g: i32, rad: i32, col: u32)
+        if rad < 3 then
+            return
+        end
+        local stride: i32 = ctx.surf.stride_px as i32
+        local r_out16: i32 = rad * 16
+        local stroke16: i32 = dth.S(ctx, 19)
+        if stroke16 < 17 then
+            stroke16 = 17
+        end
+        local r_in16: i32 = r_out16 - stroke16
+        local x0: i32 = cx_g - rad - 1
+        local y0: i32 = cy_g - rad - 1
+        local x1: i32 = cx_g + rad + 2
+        local y1: i32 = cy_g + rad + 2
+        if x0 < ctx.surf.clip_x0 then
+            x0 = ctx.surf.clip_x0
+        end
+        if y0 < ctx.surf.clip_y0 then
+            y0 = ctx.surf.clip_y0
+        end
+        if x1 > ctx.surf.clip_x1 then
+            x1 = ctx.surf.clip_x1
+        end
+        if y1 > ctx.surf.clip_y1 then
+            y1 = ctx.surf.clip_y1
+        end
+        local py: i32 = y0
+        while py < y1 do
+            local dy16: i32 = (py - cy_g) * 16
+            local drow: i32 = py * stride
+            local px: i32 = x0
+            while px < x1 do
+                local dx16: i32 = (px - cx_g) * 16
+                local dist16: i32 = smath.isqrt32(((dx16 * dx16) + (dy16 * dy16)) as u32) as i32
+                local sd_o: i32 = r_out16 - dist16
+                local sd_i: i32 = dist16 - r_in16
+                local sd: i32 = sd_o
+                if sd_i < sd then
+                    sd = sd_i
+                end
+                if sd > -8 then
+                    local cov: u32 = 255
+                    if sd < 8 then
+                        cov = ((((sd + 8) * 255) + 8) >> 4) as u32
+                    end
+                    ctx.fb_va[drow + px] = _blend255(ctx.fb_va[drow + px], col, cov)
+                end
+                px = px + 1
+            end
+            py = py + 1
+        end
+        // Crisp AA 45-degree handle cleanly attached to outer ring edge!
+        local h_off16: i32 = smath.sdiv32(r_out16 * 72, 100)
+        local h_len16: i32 = dth.S(ctx, 56)
+        if h_len16 < 44 then
+            h_len16 = 44
+        end
+        local hx0: i32 = (cx_g * 16) + 8 + h_off16
+        local hy0: i32 = (cy_g * 16) + 8 + h_off16
+        local hw16: i32 = stroke16 >> 1
+        if hw16 < 9 then
+            hw16 = 9
+        end
+        _ui_aa_seg16(ctx, smath.pack_xy(hx0, hy0), smath.pack_xy(hx0 + h_len16, hy0 + h_len16), hw16, col)
+    end
+
+    // Crisp AA Catalina Pop-Up Menu Double Chevrons (512 Pixels calibrated: ~7.5pt wide x 4.5pt tall, 3pt gap!)
+    export function draw_chevrons(ctx: *DeskCtx, cx_g: i32, cy_g: i32, col: u32)
+        local cx16: i32 = (cx_g * 16) + 8
+        local cy16: i32 = (cy_g * 16) + 8
+        local hw: i32 = dth.S(ctx, 44)
+        local hh: i32 = dth.S(ctx, 36)
+        local gap: i32 = dth.S(ctx, 20)
+        local sw: i32 = dth.S(ctx, 10)
+        if sw < 9 then
+            sw = 9
+        end
+        // Top caret ^
+        _ui_aa_seg16(ctx, smath.pack_xy(cx16 - hw, cy16 - gap), smath.pack_xy(cx16, cy16 - gap - hh), sw, col)
+        _ui_aa_seg16(ctx, smath.pack_xy(cx16, cy16 - gap - hh), smath.pack_xy(cx16 + hw, cy16 - gap), sw, col)
+        // Bottom caret v
+        _ui_aa_seg16(ctx, smath.pack_xy(cx16 - hw, cy16 + gap), smath.pack_xy(cx16, cy16 + gap + hh), sw, col)
+        _ui_aa_seg16(ctx, smath.pack_xy(cx16, cy16 + gap + hh), smath.pack_xy(cx16 + hw, cy16 + gap), sw, col)
+    end
+
+    // Crisp AA Two-Stroke Vector Checkmark for 14pt Catalina Checkbox (ZERO font dependency!)
+    export function draw_checkmark(ctx: *DeskCtx, x: i32, y: i32, sz: i32, col: u32)
+        local x16: i32 = x * 16
+        local y16: i32 = y * 16
+        local p0x: i32 = x16 + smath.sdiv32(sz * 16 * 24, 100)
+        local p0y: i32 = y16 + smath.sdiv32(sz * 16 * 52, 100)
+        local p1x: i32 = x16 + smath.sdiv32(sz * 16 * 43, 100)
+        local p1y: i32 = y16 + smath.sdiv32(sz * 16 * 72, 100)
+        local p2x: i32 = x16 + smath.sdiv32(sz * 16 * 77, 100)
+        local p2y: i32 = y16 + smath.sdiv32(sz * 16 * 28, 100)
+        local hw: i32 = dth.S(ctx, 13)
+        if hw < 11 then
+            hw = 11
+        end
+        _ui_aa_seg16(ctx, smath.pack_xy(p0x, p0y), smath.pack_xy(p1x, p1y), hw, col)
+        _ui_aa_seg16(ctx, smath.pack_xy(p1x, p1y), smath.pack_xy(p2x, p2y), hw, col)
+    end
+
+    // Authentic 1:1 macOS Catalina Push Button (Single-Pass SDF Bezel + Regular weight + Hover/Pressed/Inactive!)
+    // style low 8 bits: 0 = Standard Raised Push, 1 = Primary Default Accent, 2 = Raised Toolbar Button
+    // style high bits: dt.UI_ST_HOVER (0x100), dt.UI_ST_PRESSED (0x200), dt.UI_ST_INACTIVE (0x400)
+    export function push_button(ctx: *DeskCtx, xy: u64, wh: u32, style: u32, label: *const u8)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        if (pw < 6) or (ph < 6) then
+            return
+        end
+        local base_s: u32 = style & 0xFF
+        local is_hov: u32 = style & dt.UI_ST_HOVER
+        local is_prs: u32 = style & dt.UI_ST_PRESSED
+        local is_ina: u32 = style & (dt.UI_ST_INACTIVE | dt.UI_ST_DISABLED)
+        // Inactive or Disabled Catalina buttons drop accent color on default buttons!
+        if (base_s == 1) and (is_ina ~= 0) then
+            base_s = 0
+        end
+        local rad: i32 = dth.S(ctx, 4)
+        if rad < 3 then
+            rad = 3
+        end
+        if rad > 5 then
+            rad = 5
+        end
+        local fg: u32 = 0xFF1D1D1F
+        local st: u32 = dt.STYLE_SANS_UI
+        local bz: AgfxBezelStyle
+
+        if (style & dt.UI_ST_DISABLED) ~= 0 then
+            // Authentic 512pixels Catalina Disabled Push Button (#F6F6F6 Light / #494A4B Dark)
+            if ctx.theme == wmsg.THEME_DARK then
+                fg = 0xFF777778
+                bz.fill_top = 0xFF494A4B
+                bz.fill_bot = 0xFF494A4B
+                bz.bdr_top = 0x28000000
+                bz.bdr_bot = 0x50000000
+                bz.spec_col = 0x18FFFFFF
+                bz.shad_col = 0x20000000
+            else
+                fg = 0xFFB8B8B8
+                bz.fill_top = 0xFFF6F6F6
+                bz.fill_bot = 0xFFF6F6F6
+                bz.bdr_top = 0x1A000000
+                bz.bdr_bot = 0x26000000
+                bz.spec_col = 0x00000000
+                bz.shad_col = 0x0A000000
+            end
+        elseif base_s == 1 then
+            // Primary Default Catalina Accent Button (Regular white text, curved top specular, shadow outline!)
+            fg = 0xFFFFFFFF
+            bz.fill_top = dth.accent_top(ctx)
+            bz.fill_bot = dth.accent_bot(ctx)
+            if is_prs ~= 0 then
+                bz.fill_top = _blend255(bz.fill_top, 0x000000, 44)
+                bz.fill_bot = _blend255(bz.fill_bot, 0x000000, 44)
+            elseif is_hov ~= 0 then
+                bz.fill_top = _blend255(bz.fill_top, 0xFFFFFF, 16)
+            end
+            bz.bdr_top = 0x50000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+            bz.bdr_bot = 0x80000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+            bz.spec_col = dth.accent_spec(ctx)
+            bz.shad_col = 0x26000000
+            if ctx.theme == wmsg.THEME_DARK then
+                bz.shad_col = 0x4C000000
+            end
+        elseif base_s == 2 then
+            // Raised Catalina Toolbar Button (512 Pixels: Light #FBFBFB->#F3F3F3 / Dark #68696B->#656668!)
+            if ctx.theme == wmsg.THEME_DARK then
+                fg = 0xFFEAECEF
+                bz.fill_top = 0xFF68696B
+                bz.fill_bot = 0xFF656668
+                if is_prs ~= 0 then
+                    bz.fill_top = 0xFF515255
+                    bz.fill_bot = 0xFF4D4E51
+                elseif is_hov ~= 0 then
+                    bz.fill_top = 0xFF727375
+                    bz.fill_bot = 0xFF6E6F71
+                end
+                bz.bdr_top = 0x55000000
+                bz.bdr_bot = 0x99000000
+                bz.spec_col = 0x40FFFFFF
+                bz.shad_col = 0x42000000
+            else
+                fg = 0xFF262626
+                bz.fill_top = 0xFFFBFBFB
+                bz.fill_bot = 0xFFF3F3F3
+                if is_prs ~= 0 then
+                    bz.fill_top = 0xFFE2E2E4
+                    bz.fill_bot = 0xFFDCDCDF
+                elseif is_hov ~= 0 then
+                    bz.fill_top = 0xFFFFFFFF
+                    bz.fill_bot = 0xFFF7F7F7
+                end
+                bz.bdr_top = 0x2C000000
+                bz.bdr_bot = 0x4C000000
+                bz.spec_col = 0x55FFFFFF
+                bz.shad_col = 0x1E000000
+            end
+        else
+            // Standard Raised Catalina Push Button (Shadow-based translucent border + subtle 3D elevation!)
+            if ctx.theme == wmsg.THEME_DARK then
+                fg = 0xFFEAEAEA
+                bz.fill_top = 0xFF646465
+                bz.fill_bot = 0xFF626263
+                if is_prs ~= 0 then
+                    bz.fill_top = 0xFF7B7B7D
+                    bz.fill_bot = 0xFF78787A
+                elseif is_hov ~= 0 then
+                    bz.fill_top = 0xFF6E6E70
+                    bz.fill_bot = 0xFF6A6A6C
+                end
+                bz.bdr_top = 0x40000000
+                bz.bdr_bot = 0x90000000
+                bz.spec_col = 0x44FFFFFF
+                bz.shad_col = 0x4C000000
+            else
+                fg = 0xFF1D1D1F
+                bz.fill_top = 0xFFFFFFFF
+                bz.fill_bot = 0xFFFFFFFF
+                if is_prs ~= 0 then
+                    bz.fill_top = 0xFFEAEAEA
+                    bz.fill_bot = 0xFFE4E4E4
+                end
+                bz.bdr_top = 0x26000000
+                bz.bdr_bot = 0x3E000000
+                bz.spec_col = 0x00000000
+                bz.shad_col = 0x1C000000
+            end
+        end
+
+        _ui_bezel_sdf(ctx, xy, wh, rad, &bz as *const AgfxBezelStyle)
+
+        if (label as u64) ~= 0 then
+            local lw: i32 = dth.measure_cstr_styled(ctx, label, st)
+            local gh: i32 = ctx.style_gh[st] as i32
+            if ctx.has_assets == 0 then
+                gh = 16
+            end
+            dth.draw_cstr_styled(ctx, px + ((pw - lw) >> 1), py + ((ph - gh) >> 1), label, st, fg)
+        end
+    end
+
+    // Authentic 1:1 macOS Catalina Segmented Control Track (512 Pixels Calibrated!)
+    // seg_count low 8 bits = segment count; bit 8 (0x100) = in-window recessed dark track (vs raised toolbar track)
+    export function seg_track(ctx: *DeskCtx, xy: u64, wh: u32, seg_count: u32)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        if (pw < 8) or (ph < 8) then
+            return
+        end
+        local rad: i32 = dth.S(ctx, 4)
+        if rad < 3 then
+            rad = 3
+        end
+        if rad > 5 then
+            rad = 5
+        end
+        local bz: AgfxBezelStyle
+        local div_col: u32 = 0x1C000000
+        if ctx.theme == wmsg.THEME_DARK then
+            if (seg_count & 0x100) ~= 0 then
+                div_col = 0x44000000
+                bz.fill_top = 0xFF4A4B4D
+                bz.fill_bot = 0xFF47484A
+                bz.bdr_top = 0x50000000
+                bz.bdr_bot = 0x90000000
+                bz.spec_col = 0x28FFFFFF
+                bz.shad_col = 0x38000000
+            else
+                // Catalina Dark Toolbar Segmented Track: medium gray #6C6D6E -> #666768 + #878787 top specular
+                div_col = 0x2E000000
+                bz.fill_top = 0xFF6C6D6E
+                bz.fill_bot = 0xFF666768
+                bz.bdr_top = 0x45000000
+                bz.bdr_bot = 0x85000000
+                bz.spec_col = 0x42FFFFFF
+                bz.shad_col = 0x38000000
+            end
+        else
+            // Catalina Light Segmented Track: ALWAYS raised white #FCFCFC -> #F3F3F3 (active pill is dark gray!)
+            bz.fill_top = 0xFFFCFCFC
+            bz.fill_bot = 0xFFF3F3F3
+            bz.bdr_top = 0x28000000
+            bz.bdr_bot = 0x48000000
+            bz.spec_col = 0x44FFFFFF
+            bz.shad_col = 0x1E000000
+        end
+        _ui_bezel_sdf(ctx, xy, wh, rad, &bz as *const AgfxBezelStyle)
+        seg_count = seg_count & 0xFF
+        if seg_count > 1 then
+            local i: u32 = 1
+            while i < seg_count do
+                local dx_s: i32 = px + smath.sdiv32((pw * (i as i32)), seg_count as i32)
+                blit.blend_straight_rect(_surf(ctx), dx_s, py + 1, 1, ph - 2, div_col)
+                i = i + 1
+            end
+        end
+    end
+
+    // Authentic 1:1 macOS Catalina Active Segmented Tab Pill (512 Pixels Calibrated!)
+    // style:
+    //   0 or 2 = Catalina Toolbar Active Segment (Light DARK SLATE #6F6F6F->#666666 + white text /
+    //            Dark BRIGHT SILVER #CACACB->#C4C5C6 + #DDDEDF spec + dark #3C3D3E text!)
+    //   1      = In-Window Select-One Accent Tab (SysPrefs/TabView: live System Accent fill, white text!)
+    export function seg_pill(ctx: *DeskCtx, xy: u64, wh: u32, style: u32, label: *const u8)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        if (pw < 6) or (ph < 6) then
+            return
+        end
+        local base_s: u32 = style & 0xFF
+        local is_ina: u32 = style & dt.UI_ST_INACTIVE
+        local rad: i32 = dth.S(ctx, 4)
+        if rad < 3 then
+            rad = 3
+        end
+        if rad > 5 then
+            rad = 5
+        end
+        local fg: u32 = 0xFF1D1D1F
+        local bz: AgfxBezelStyle
+        bz.shad_col = 0x00000000
+
+        if base_s == 1 then
+            if is_ina ~= 0 then
+                bz.fill_top = 0xFFDCDCDC
+                bz.fill_bot = 0xFFD4D4D4
+                bz.bdr_top = 0x30000000
+                bz.bdr_bot = 0x48000000
+                bz.spec_col = 0x00000000
+                if ctx.theme == wmsg.THEME_DARK then
+                    fg = 0xFFEAECEF
+                    bz.fill_top = 0xFF727376
+                    bz.fill_bot = 0xFF6C6D70
+                    bz.spec_col = 0x24FFFFFF
+                end
+            else
+                fg = 0xFFFFFFFF
+                bz.fill_top = dth.accent_top(ctx)
+                bz.fill_bot = dth.accent_bot(ctx)
+                bz.bdr_top = 0x40000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+                bz.bdr_bot = 0x70000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+                bz.spec_col = dth.accent_spec(ctx)
+            end
+        else
+            // Authentic 512-Pixels Catalina Toolbar Active Tab/Segment (About This Mac & Finder!)
+            if ctx.theme == wmsg.THEME_DARK then
+                fg = 0xFF3C3D3E
+                bz.fill_top = 0xFFCACACB
+                bz.fill_bot = 0xFFC4C5C6
+                bz.bdr_top = 0x30000000
+                bz.bdr_bot = 0x55000000
+                bz.spec_col = 0x58FFFFFF
+            else
+                fg = 0xFFFFFFFF
+                bz.fill_top = 0xFF6F6F6F
+                bz.fill_bot = 0xFF666666
+                bz.bdr_top = 0x48000000
+                bz.bdr_bot = 0x5C000000
+                bz.spec_col = 0x18000000
+            end
+        end
+        _ui_bezel_sdf(ctx, xy, wh, rad, &bz as *const AgfxBezelStyle)
+
+        if (label as u64) ~= 0 then
+            local lw: i32 = dth.measure_cstr_styled(ctx, label, dt.STYLE_SANS_UI)
+            local gh: i32 = ctx.style_gh[dt.STYLE_SANS_UI] as i32
+            if ctx.has_assets == 0 then
+                gh = 16
+            end
+            dth.draw_cstr_styled(ctx, px + ((pw - lw) >> 1), py + ((ph - gh) >> 1), label, dt.STYLE_SANS_UI, fg)
+        end
+    end
+
+    // Authentic 1:1 macOS Catalina Search Field with live Focus Halo Ring, Caret & Clear 'x' Badge!
+    export function search_field_live(ctx: *DeskCtx, xy: u64, wh: u32, q_ptr: *const u8, qlen_foc: u32)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        if (pw < 20) or (ph < 14) then
+            return
+        end
+        local qlen: u32 = qlen_foc & 0xFFFF
+        local focused: u32 = (qlen_foc >> 16) & 1
+        local rad: i32 = dth.S(ctx, 4)
+        if rad < 3 then
+            rad = 3
+        end
+        if rad > 5 then
+            rad = 5
+        end
+        // Authentic Catalina 3px translucent accent focus ring around focused Search Field!
+        if focused ~= 0 then
+            local halo: u32 = blit.premul_rgb(dth.accent_sel(ctx) & 0x00FFFFFF, 0x6E)
+            blit.fill_round_rect_aa(_surf(ctx), px - 3, py - 3, smath.pack_wh(pw + 6, ph + 6), (rad + 2) as u32, halo)
+        end
+
+        local bz: AgfxBezelStyle
+        local icon_col: u32 = 0xFF82858D
+        local txt_col: u32 = 0xFF1D1D1F
+        local ph_col: u32 = 0xFF9A9A9A
+        if ctx.theme == wmsg.THEME_DARK then
+            icon_col = 0xFF9EA1AA
+            txt_col = 0xFFF2F3F7
+            ph_col = 0xFF8D8D8E
+            bz.fill_top = 0xFF67686A
+            bz.fill_bot = 0xFF626365
+            if focused ~= 0 then
+                bz.fill_top = 0xFF3E3F42
+                bz.fill_bot = 0xFF3C3D40
+            end
+            bz.bdr_top = 0x48000000
+            bz.bdr_bot = 0x88000000
+            bz.spec_col = 0x38FFFFFF
+            bz.shad_col = 0x38000000
+        else
+            bz.fill_top = 0xFFFCFDFD
+            bz.fill_bot = 0xFFF2F2F2
+            if focused ~= 0 then
+                bz.fill_top = 0xFFFFFFFF
+                bz.fill_bot = 0xFFFFFFFF
+            end
+            bz.bdr_top = 0x38000000
+            bz.bdr_bot = 0x4E000000
+            bz.spec_col = 0x10000000
+            bz.shad_col = 0x1A000000
+        end
+        if focused ~= 0 then
+            bz.bdr_top = 0xCC000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+            bz.bdr_bot = 0xCC000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+        end
+        _ui_bezel_sdf(ctx, xy, wh, rad, &bz as *const AgfxBezelStyle)
+
+        local gr: i32 = dth.S(ctx, 4)
+        if gr < 3 then
+            gr = 3
+        end
+        draw_search_glyph(ctx, px + dth.S(ctx, 10), py + (ph >> 1) - 1, gr, icon_col)
+
+        local gh: i32 = ctx.style_gh[dt.STYLE_SANS_SMALL] as i32
+        if ctx.has_assets == 0 then
+            gh = 14
+        end
+        local tx: i32 = px + dth.S(ctx, 21)
+        local ty: i32 = py + ((ph - gh) >> 1)
+        if (qlen > 0) and ((q_ptr as u64) ~= 0) then
+            local ex: i32 = dth.draw_str_styled(ctx, tx, ty, q_ptr, qlen | (dt.STYLE_SANS_SMALL << 16), txt_col)
+            if focused ~= 0 then
+                blit.fill_rect(_surf(ctx), ex + 1, ty, 1, gh, dth.accent_sel(ctx))
+            end
+            // Catalina 12px circular clear 'x' button on right!
+            local ccx: i32 = px + pw - dth.S(ctx, 11)
+            local ccy: i32 = py + (ph >> 1)
+            local cr_x: u32 = dth.S(ctx, 6) as u32
+            if cr_x < 5 then
+                cr_x = 5
+            end
+            local c_bg: u32 = 0xFFB0B2B8
+            if ctx.theme == wmsg.THEME_DARK then
+                c_bg = 0xFF787A82
+            end
+            blit.fill_disc_aa(_surf(ctx), ccx, ccy, cr_x, c_bg)
+            local d16: i32 = dth.S(ctx, 34)
+            local x16: i32 = (ccx * 16) + 8
+            local y16: i32 = (ccy * 16) + 8
+            _ui_aa_seg16(ctx, smath.pack_xy(x16 - d16, y16 - d16), smath.pack_xy(x16 + d16, y16 + d16), 9, 0xFFFFFFFF)
+            _ui_aa_seg16(ctx, smath.pack_xy(x16 - d16, y16 + d16), smath.pack_xy(x16 + d16, y16 - d16), 9, 0xFFFFFFFF)
+        else
+            dth.draw_cstr_styled(ctx, tx, ty, "Search", dt.STYLE_SANS_SMALL, ph_col)
+            if focused ~= 0 then
+                blit.fill_rect(_surf(ctx), tx - 1, ty, 1, gh, dth.accent_sel(ctx))
+            end
+        end
+    end
+
+    export function search_field(ctx: *DeskCtx, xy: u64, wh: u32, text: *const u8, placeholder: *const u8)
+        local ql: u32 = 0
+        if (text as u64) ~= 0 then
+            while text[ql] ~= 0 do
+                ql = ql + 1
+            end
+        end
+        search_field_live(ctx, xy, wh, text, ql)
+    end
+
+    // Authentic 1:1 macOS Catalina Checkbox (14x14pt, r=3pt, checked=1 checkmark, checked=2 mixed '-' dash!)
+    export function checkbox(ctx: *DeskCtx, x: i32, y: i32, checked: u32, label: *const u8)
+        local sz: i32 = dth.S(ctx, 14)
+        if sz < 12 then
+            sz = 12
+        end
+        local rad: i32 = dth.S(ctx, 3)
+        if rad < 2 then
+            rad = 2
+        end
+        local is_on: u32 = checked & 3
+        local is_prs: u32 = checked & dt.UI_ST_PRESSED
+        local bz: AgfxBezelStyle
+        if (is_on ~= 0) and ((checked & dt.UI_ST_DISABLED) == 0) then
+            if ctx.theme == wmsg.THEME_DARK then
+                bz.fill_top = dth.accent_top(ctx)
+                bz.fill_bot = dth.accent_bot(ctx)
+            else
+                bz.fill_top = dth.accent_sel(ctx)
+                bz.fill_bot = dth.accent_sel(ctx)
+            end
+            if is_prs ~= 0 then
+                bz.fill_top = _blend255(bz.fill_top, 0x000000, 40)
+                bz.fill_bot = _blend255(bz.fill_bot, 0x000000, 40)
+            end
+            bz.bdr_top = 0x48000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+            bz.bdr_bot = 0x70000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+            bz.spec_col = dth.accent_spec(ctx)
+            bz.shad_col = 0x16000000
+            _ui_bezel_sdf(ctx, smath.pack_xy(x, y), smath.pack_wh(sz, sz), rad, &bz as *const AgfxBezelStyle)
+            local gcol: u32 = 0xFFFFFFFF
+            if ctx.theme == wmsg.THEME_DARK then
+                gcol = 0xFFDEE8F8
+            end
+            if is_on == 2 then
+                // Catalina Mixed State: centered 8x2pt rounded horizontal dash!
+                local dw: i32 = dth.S(ctx, 8)
+                local dh: i32 = dth.S_min1(ctx, 2)
+                blit.fill_round_rect_aa(_surf(ctx), x + ((sz - dw) >> 1), y + ((sz - dh) >> 1), smath.pack_wh(dw, dh), 1, gcol)
+            else
+                draw_checkmark(ctx, x, y, sz, gcol)
+            end
+        else
+            if ctx.theme == wmsg.THEME_DARK then
+                bz.fill_top = 0xFF505051
+                bz.fill_bot = 0xFF68696A
+                if (checked & dt.UI_ST_DISABLED) ~= 0 then
+                    bz.fill_top = 0xFF424344
+                    bz.fill_bot = 0xFF48494A
+                elseif is_prs ~= 0 then
+                    bz.fill_top = 0xFF666769
+                    bz.fill_bot = 0xFF727375
+                end
+                bz.bdr_top = 0x60000000
+                bz.bdr_bot = 0x80000000
+                bz.spec_col = 0x36FFFFFF
+                bz.shad_col = 0x26000000
+            else
+                bz.fill_top = 0xFFFBFBFB
+                bz.fill_bot = 0xFFFFFFFF
+                if (checked & dt.UI_ST_DISABLED) ~= 0 then
+                    bz.fill_top = 0xFFF2F2F2
+                    bz.fill_bot = 0xFFF4F4F4
+                elseif is_prs ~= 0 then
+                    bz.fill_top = 0xFFE6E6E8
+                    bz.fill_bot = 0xFFEAEAEF
+                end
+                bz.bdr_top = 0x52000000
+                bz.bdr_bot = 0x40000000
+                bz.spec_col = 0x1E000000
+                bz.shad_col = 0x10000000
+            end
+            _ui_bezel_sdf(ctx, smath.pack_xy(x, y), smath.pack_wh(sz, sz), rad, &bz as *const AgfxBezelStyle)
+        end
+        if (label as u64) ~= 0 then
+            local fg: u32 = 0xFF1D1D1F
+            if ctx.theme == wmsg.THEME_DARK then
+                fg = 0xFFEAECEF
+                if (checked & dt.UI_ST_DISABLED) ~= 0 then
+                    fg = 0xFF777778
+                end
+            else
+                if (checked & dt.UI_ST_DISABLED) ~= 0 then
+                    fg = 0xFFB8B8B8
+                end
+            end
+            local gh: i32 = ctx.style_gh[dt.STYLE_SANS_UI] as i32
+            if ctx.has_assets == 0 then
+                gh = 14
+            end
+            dth.draw_cstr_styled(ctx, x + sz + dth.S(ctx, 7), y + ((sz - gh) >> 1), label, dt.STYLE_SANS_UI, fg)
+        end
+    end
+
+    // Authentic 1:1 macOS Catalina Radio Button (16pt diameter, 5pt centered white dot!)
+    export function radio(ctx: *DeskCtx, x: i32, y: i32, selected: u32, label: *const u8)
+        local sz: i32 = dth.S(ctx, 16)
+        if sz < 14 then
+            sz = 14
+        end
+        local r: i32 = sz >> 1
+        local bz: AgfxBezelStyle
+        if ((selected & 1) ~= 0) and ((selected & dt.UI_ST_DISABLED) == 0) then
+            if ctx.theme == wmsg.THEME_DARK then
+                bz.fill_top = dth.accent_top(ctx)
+                bz.fill_bot = dth.accent_bot(ctx)
+            else
+                bz.fill_top = dth.accent_sel(ctx)
+                bz.fill_bot = dth.accent_sel(ctx)
+            end
+            if (selected & dt.UI_ST_PRESSED) ~= 0 then
+                bz.fill_top = _blend255(bz.fill_top, 0x000000, 40)
+                bz.fill_bot = _blend255(bz.fill_bot, 0x000000, 40)
+            end
+            bz.bdr_top = 0x40000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+            bz.bdr_bot = 0x70000000 | (dth.accent_bdr(ctx) & 0x00FFFFFF)
+            bz.spec_col = dth.accent_spec(ctx)
+            bz.shad_col = 0x18000000
+            _ui_bezel_sdf(ctx, smath.pack_xy(x, y), smath.pack_wh(sz, sz), r, &bz as *const AgfxBezelStyle)
+            local dr: u32 = dth.S(ctx, 3) as u32
+            if dr < 2 then
+                dr = 2
+            end
+            blit.fill_disc_aa(_surf(ctx), x + r, y + r + 1, dr, blit.premul_rgb(0x000000, 0x26))
+            if ctx.theme == wmsg.THEME_DARK then
+                blit.fill_disc_aa(_surf(ctx), x + r, y + r, dr, 0xFFDEE8F8)
+            else
+                blit.fill_disc_aa(_surf(ctx), x + r, y + r, dr, 0xFFFFFFFF)
+            end
+        else
+            if ctx.theme == wmsg.THEME_DARK then
+                bz.fill_top = 0xFF4E4F50
+                bz.fill_bot = 0xFF6A6A6B
+                if (selected & dt.UI_ST_DISABLED) ~= 0 then
+                    bz.fill_top = 0xFF424344
+                    bz.fill_bot = 0xFF48494A
+                elseif (selected & dt.UI_ST_PRESSED) ~= 0 then
+                    bz.fill_top = 0xFF666769
+                    bz.fill_bot = 0xFF727375
+                end
+                bz.bdr_top = 0x58000000
+                bz.bdr_bot = 0x80000000
+                bz.spec_col = 0x32FFFFFF
+                bz.shad_col = 0x24000000
+            else
+                bz.fill_top = 0xFFFAFAFA
+                bz.fill_bot = 0xFFFFFFFF
+                if (selected & dt.UI_ST_DISABLED) ~= 0 then
+                    bz.fill_top = 0xFFF2F2F2
+                    bz.fill_bot = 0xFFF4F4F4
+                elseif (selected & dt.UI_ST_PRESSED) ~= 0 then
+                    bz.fill_top = 0xFFE6E6E8
+                    bz.fill_bot = 0xFFEAEAEF
+                end
+                bz.bdr_top = 0x54000000
+                bz.bdr_bot = 0x40000000
+                bz.spec_col = 0x20000000
+                bz.shad_col = 0x12000000
+            end
+            _ui_bezel_sdf(ctx, smath.pack_xy(x, y), smath.pack_wh(sz, sz), r, &bz as *const AgfxBezelStyle)
+        end
+        if (label as u64) ~= 0 then
+            local fg: u32 = 0xFF1D1D1F
+            if ctx.theme == wmsg.THEME_DARK then
+                fg = 0xFFEAECEF
+                if (selected & dt.UI_ST_DISABLED) ~= 0 then
+                    fg = 0xFF777778
+                end
+            else
+                if (selected & dt.UI_ST_DISABLED) ~= 0 then
+                    fg = 0xFFB8B8B8
+                end
+            end
+            local gh: i32 = ctx.style_gh[dt.STYLE_SANS_UI] as i32
+            if ctx.has_assets == 0 then
+                gh = 14
+            end
+            dth.draw_cstr_styled(ctx, x + sz + dth.S(ctx, 7), y + ((sz - gh) >> 1), label, dt.STYLE_SANS_UI, fg)
+        end
+    end
+
+    // Authentic 1:1 macOS Catalina Pop-Up Menu Button (20pt, r=4pt, flush 16pt accent cap + AA double chevrons!)
+    export function popup_button(ctx: *DeskCtx, xy: u64, wh: u32, state: u32, label: *const u8)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        if (pw < 28) or (ph < 14) then
+            return
+        end
+        local cap_w: i32 = dth.S(ctx, 16)
+        if cap_w < 14 then
+            cap_w = 14
+        end
+        // Draw crisp left bezel clipped to [px .. px+pw-cap_w) and right accent cap clipped to [px+pw-cap_w .. px+pw)!
+        local cx_p: i32 = px + pw - cap_w
+        local sx0: i32 = ctx.surf.clip_x0
+        local sy0: i32 = ctx.surf.clip_y0
+        local sx1: i32 = ctx.surf.clip_x1
+        local sy1: i32 = ctx.surf.clip_y1
+
+        local lc1: i32 = cx_p
+        if lc1 > sx1 then
+            lc1 = sx1
+        end
+        if lc1 > sx0 then
+            blit.blit_set_clip(_surf(ctx), sx0, sy0, lc1, sy1)
+            push_button(ctx, xy, wh, 0 | state, 0 as *const u8)
+        end
+        local rc0: i32 = cx_p
+        if rc0 < sx0 then
+            rc0 = sx0
+        end
+        if sx1 > rc0 then
+            blit.blit_set_clip(_surf(ctx), rc0, sy0, sx1, sy1)
+            push_button(ctx, xy, wh, 1 | state, 0 as *const u8)
+        end
+        blit.blit_set_clip(_surf(ctx), sx0, sy0, sx1, sy1)
+
+        local chev_c: u32 = 0xFFFFFFFF
+        if (state & (dt.UI_ST_INACTIVE | dt.UI_ST_DISABLED)) ~= 0 then
+            if ctx.theme == wmsg.THEME_DARK then
+                chev_c = 0xFFA0A0A4
+            else
+                chev_c = 0xFF666668
+            end
+        end
+        draw_chevrons(ctx, cx_p + (cap_w >> 1), py + (ph >> 1), chev_c)
+        if (label as u64) ~= 0 then
+            local fg: u32 = 0xFF1D1D1F
+            if ctx.theme == wmsg.THEME_DARK then
+                fg = 0xFFEAECEF
+                if (state & dt.UI_ST_DISABLED) ~= 0 then
+                    fg = 0xFF777778
+                end
+            else
+                if (state & dt.UI_ST_DISABLED) ~= 0 then
+                    fg = 0xFFB8B8B8
+                end
+            end
+            local gh: i32 = ctx.style_gh[dt.STYLE_SANS_UI] as i32
+            if ctx.has_assets == 0 then
+                gh = 14
+            end
+            dth.draw_cstr_styled(ctx, px + dth.S(ctx, 8), py + ((ph - gh) >> 1), label, dt.STYLE_SANS_UI, fg)
+        end
+    end
+
+    // Authentic macOS Catalina Overlay Vertical Scrollbar Capsule
+    export function scrollbar_v(ctx: *DeskCtx, x: i32, y: i32, thumb_y_off: i32, thumb_h: i32)
+        local sw_b: i32 = dth.S(ctx, 6)
+        if sw_b < 5 then
+            sw_b = 5
+        end
+        if thumb_h < sw_b * 2 then
+            thumb_h = sw_b * 2
+        end
+        local col: u32 = blit.premul_rgb(0x000000, 0x42)
+        if ctx.theme == wmsg.THEME_DARK then
+            col = blit.premul_rgb(0xFFFFFF, 0x46)
+        end
+        blit.fill_round_rect_aa(_surf(ctx), x, y + thumb_y_off, smath.pack_wh(sw_b, thumb_h), (sw_b >> 1) as u32, col)
+    end
+
+    // Authentic 1:1 macOS Catalina Aqua Linear Slider (512 Pixels calibrated!):
+    //   - 3pt flat track (#B8B8B8 Light / #4D4D4E Dark); continuous slider tints left of knob, tick-marked stays uniform grey!
+    //   - 16pt round Aqua knob (using single-pass SDF bezel with drop shadow!) OR 16x17.5pt directional pentagon thumb + 1x4pt ticks!
+    export function slider(ctx: *DeskCtx, xy: u64, width_px: i32, val_pct: u32, show_ticks: u32)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        if width_px < 24 then
+            return
+        end
+        local v: u32 = val_pct & 0x7F
+        if v > 100 then
+            v = 100
+        end
+        local is_prs: u32 = val_pct & dt.UI_ST_PRESSED
+        local th: i32 = dth.S(ctx, 3)
+        if th < 3 then
+            th = 3
+        end
+        local tr: u32 = (th >> 1) as u32
+        local ksz: i32 = dth.S(ctx, 16)
+        if ksz < 14 then
+            ksz = 14
+        end
+        local kr: i32 = ksz >> 1
+        local cy_s: i32 = py + kr
+        local track_y: i32 = cy_s - (th >> 1)
+        local track_bg: u32 = 0xFFB8B8B8
+        if ctx.theme == wmsg.THEME_DARK then
+            track_bg = 0xFF4D4D4E
+        end
+        blit.fill_round_rect_aa(_surf(ctx), px, track_y, smath.pack_wh(width_px, th), tr, track_bg)
+        local kx: i32 = px + kr + smath.sdiv32((width_px - (kr * 2)) * (v as i32), 100)
+        // Continuous Catalina slider tints left track; tick-marked Catalina slider keeps uniform grey track + pentagon thumb!
+        if show_ticks == 0 then
+            local fill_w: i32 = kx - px
+            if fill_w > th then
+                blit.fill_round_rect_aa(_surf(ctx), px, track_y, smath.pack_wh(fill_w, th), tr, dth.accent_sel(ctx))
+            end
+            local kb: AgfxBezelStyle
+            if ctx.theme == wmsg.THEME_DARK then
+                kb.fill_top = 0xFFCBCBCB
+                kb.fill_bot = 0xFFCBCBCB
+                if is_prs ~= 0 then
+                    kb.fill_top = 0xFFAFAFB2
+                    kb.fill_bot = 0xFFA6A6AA
+                end
+                kb.bdr_top = 0x38000000
+                kb.bdr_bot = 0x66000000
+                kb.spec_col = 0x44FFFFFF
+                kb.shad_col = 0x48000000
+            else
+                kb.fill_top = 0xFFFFFFFF
+                kb.fill_bot = 0xFFFFFFFF
+                if is_prs ~= 0 then
+                    kb.fill_top = 0xFFEAEAEF
+                    kb.fill_bot = 0xFFE2E2E6
+                end
+                kb.bdr_top = 0x2A000000
+                kb.bdr_bot = 0x44000000
+                kb.spec_col = 0x00000000
+                kb.shad_col = 0x26000000
+            end
+            _ui_bezel_sdf(ctx, smath.pack_xy(kx - kr, cy_s - kr), smath.pack_wh(ksz, ksz), kr, &kb as *const AgfxBezelStyle)
+        else
+            local tick_c: u32 = 0xFF939393
+            local kfill: u32 = 0xFFFFFFFF
+            local kbdr: u32 = 0xFFB5B5B6
+            if ctx.theme == wmsg.THEME_DARK then
+                tick_c = 0xFF686869
+                kfill = 0xFFCCCCCC
+                kbdr = 0xFF303132
+            end
+            if is_prs ~= 0 then
+                kfill = _blend255(kfill, 0x000000, 36)
+            end
+            local ti: i32 = 0
+            while ti < 5 do
+                local tx_t: i32 = px + kr + smath.sdiv32((width_px - (kr * 2)) * ti, 4)
+                blit.fill_rect(_surf(ctx), tx_t, track_y + th + dth.S(ctx, 8), 1, dth.S_min1(ctx, 4), tick_c)
+                ti = ti + 1
+            end
+            // Authentic 512pixels Catalina 16x17pt downward-pointing pentagon slider thumb!
+            local top_y: i32 = cy_s - dth.S(ctx, 6)
+            local body_h: i32 = dth.S(ctx, 9)
+            local tip_h: i32 = kr
+            local row_i: i32 = 0
+            while row_i <= body_h + tip_h do
+                local hw_r: i32 = kr
+                if row_i == 0 then
+                    hw_r = kr - 2
+                elseif row_i == 1 then
+                    hw_r = kr - 1
+                elseif row_i > body_h then
+                    hw_r = kr - (row_i - body_h)
+                end
+                if hw_r >= 0 then
+                    blit.blend_straight_rect(_surf(ctx), kx - hw_r, top_y + row_i + 1, (hw_r * 2) + 1, 1, 0x22000000)
+                    blit.fill_rect(_surf(ctx), kx - hw_r, top_y + row_i, (hw_r * 2) + 1, 1, kbdr)
+                    if (row_i > 0) and (hw_r >= 1) and (row_i < body_h + tip_h) then
+                        blit.fill_rect(_surf(ctx), kx - hw_r + 1, top_y + row_i, (hw_r * 2) - 1, 1, kfill)
+                    end
+                end
+                row_i = row_i + 1
+            end
+        end
+    end
+
+    // Authentic 1:1 macOS Catalina Aqua Determinate Progress Bar (flat track + flush full-height fill!)
+    export function progress_bar(ctx: *DeskCtx, xy: u64, wh: u32, val_pct: u32)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        if pw < 10 then
+            return
+        end
+        if ph < 4 then
+            ph = 4
+        end
+        local rad: i32 = ph >> 1
+        local v: u32 = val_pct
+        if v > 100 then
+            v = 100
+        end
+        if ctx.theme == wmsg.THEME_DARK then
+            blit.fill_round_rect_aa(_surf(ctx), px, py, smath.pack_wh(pw, ph), rad as u32, 0xFF4C4F52)
+        else
+            blit.fill_round_rect_aa(_surf(ctx), px, py, smath.pack_wh(pw, ph), rad as u32, 0xFFBFBFBF)
+            blit.fill_round_rect_aa(_surf(ctx), px, py + 1, smath.pack_wh(pw, ph - 1), rad as u32, 0xFFDBDBDB)
+        end
+        if v > 0 then
+            local fw: i32 = smath.sdiv32(pw * (v as i32), 100)
+            if fw < 3 then
+                fw = 3
+            end
+            local sx0: i32 = ctx.surf.clip_x0
+            local sy0: i32 = ctx.surf.clip_y0
+            local sx1: i32 = ctx.surf.clip_x1
+            local sy1: i32 = ctx.surf.clip_y1
+            local fx1: i32 = px + fw
+            if fx1 > sx1 then
+                fx1 = sx1
+            end
+            if fx1 > sx0 then
+                blit.blit_set_clip(_surf(ctx), sx0, sy0, fx1, sy1)
+                if ctx.theme == wmsg.THEME_DARK then
+                    blit.fill_round_rect_aa(_surf(ctx), px, py, smath.pack_wh(pw, ph), rad as u32, dth.accent_top(ctx))
+                else
+                    _ui_vgrad_rrect(ctx, xy, smath.pack_wh(pw, ph), rad, dth.accent_top(ctx), dth.accent_bot(ctx))
+                end
+            end
+            blit.blit_set_clip(_surf(ctx), sx0, sy0, sx1, sy1)
+        end
+    end
+
+    // Authentic macOS Catalina Disclosure Triangle (collapsed '>' or expanded 'v')
+    export function disclosure(ctx: *DeskCtx, cx_d: i32, cy_d: i32, expanded: u32, col: u32)
+        local sz: i32 = dth.S(ctx, 3)
+        if sz < 2 then
+            sz = 2
+        end
+        if expanded ~= 0 then
+            local r: i32 = 0
+            while r <= sz do
+                local hw: i32 = sz - r
+                blit.fill_rect(_surf(ctx), cx_d - hw, cy_d - (sz >> 1) + r, (hw * 2) + 1, 1, col)
+                r = r + 1
+            end
+        else
+            local c: i32 = 0
+            while c <= sz do
+                local hh: i32 = sz - c
+                blit.fill_rect(_surf(ctx), cx_d - (sz >> 1) + c, cy_d - hh, 1, (hh * 2) + 1, col)
+                c = c + 1
+            end
+        end
+    end
+
+    // Authentic macOS Catalina Inset Group Box (512pixels: Dark #363637 lighter than #2F3031 / Light #E3E3E3!)
+    export function group_box(ctx: *DeskCtx, xy: u64, wh: u32)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        local rad: u32 = dth.S(ctx, 6) as u32
+        local bdr: u32 = 0xFFD5D5D5
+        local bg: u32 = 0xFFE3E3E3
+        if ctx.theme == wmsg.THEME_DARK then
+            bdr = 0xFF434445
+            bg = 0xFF363637
+        end
+        blit.fill_round_rect_aa(_surf(ctx), px, py, wh, rad, bdr)
+        blit.fill_round_rect_aa(_surf(ctx), px + 1, py + 1, smath.pack_wh(pw - 2, ph - 2), rad - 1, bg)
+    end
+
+    // Authentic 1:1 macOS Catalina NSTextField (0pt sharp bezel, Dark brighter bottom rim, 3pt accent focus halo!)
+    export function text_field(ctx: *DeskCtx, xy: u64, wh: u32, state: u32, label: *const u8)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        if (pw < 16) or (ph < 14) then
+            return
+        end
+        if (state & dt.UI_ST_FOCUSED) ~= 0 then
+            blit.fill_round_rect_aa(_surf(ctx), px - 3, py - 3, smath.pack_wh(pw + 6, ph + 6), dth.S(ctx, 3) as u32, blit.premul_rgb(dth.accent_sel(ctx) & 0x00FFFFFF, 0x76))
+        end
+        local bg: u32 = 0xFFFFFFFF
+        local b_top: u32 = 0xFFB1B1B2
+        local b_bot: u32 = 0xFFB0B0B0
+        local fg: u32 = 0xFF1D1D1F
+        if ctx.theme == wmsg.THEME_DARK then
+            bg = 0xFF3A3B3B
+            b_top = 0xFF474849
+            b_bot = 0xFF636465
+            fg = 0xFFDFDFDF
+            if (state & 2) ~= 0 then
+                fg = 0xFF7E7F81
+            elseif (state & dt.UI_ST_DISABLED) ~= 0 then
+                bg = 0xFF333435
+                fg = 0xFF777778
+            end
+        else
+            if (state & 2) ~= 0 then
+                fg = 0xFF9A9A9A
+            elseif (state & dt.UI_ST_DISABLED) ~= 0 then
+                bg = 0xFFF5F5F5
+                fg = 0xFFB8B8B8
+            end
+        end
+        if (state & dt.UI_ST_FOCUSED) ~= 0 then
+            b_top = dth.accent_sel(ctx)
+            b_bot = dth.accent_sel(ctx)
+        end
+        blit.fill_rect(_surf(ctx), px, py, pw, ph, b_top)
+        blit.fill_rect(_surf(ctx), px, py + ph - 1, pw, 1, b_bot)
+        blit.fill_rect(_surf(ctx), px + 1, py + 1, pw - 2, ph - 2, bg)
+        local gh: i32 = ctx.style_gh[dt.STYLE_SANS_UI] as i32
+        if ctx.has_assets == 0 then
+            gh = 14
+        end
+        local ty: i32 = py + ((ph - gh) >> 1)
+        local ex: i32 = px + dth.S(ctx, 6)
+        if (label as u64) ~= 0 then
+            ex = dth.draw_cstr_styled(ctx, ex, ty, label, dt.STYLE_SANS_UI, fg)
+        end
+        if ((state & dt.UI_ST_FOCUSED) ~= 0) and ((state & 2) == 0) then
+            blit.fill_rect(_surf(ctx), ex + 1, ty, 1, gh, dth.accent_sel(ctx))
+        end
+    end
+
+    // Authentic 1:1 macOS Catalina Pull-Down Button (neutral push bezel + right single downward AA chevron!)
+    export function pulldown_button(ctx: *DeskCtx, xy: u64, wh: u32, state: u32, label: *const u8)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        if (pw < 24) or (ph < 14) then
+            return
+        end
+        push_button(ctx, xy, wh, 0 | state, 0 as *const u8)
+        local fg: u32 = 0xFF1D1D1F
+        if ctx.theme == wmsg.THEME_DARK then
+            fg = 0xFFEAECEF
+            if (state & dt.UI_ST_DISABLED) ~= 0 then
+                fg = 0xFF777778
+            end
+        else
+            if (state & dt.UI_ST_DISABLED) ~= 0 then
+                fg = 0xFFB8B8B8
+            end
+        end
+        local cx16: i32 = ((px + pw - dth.S(ctx, 10)) * 16) + 8
+        local cy16: i32 = ((py + (ph >> 1)) * 16) + 8
+        _ui_aa_seg16(ctx, smath.pack_xy(cx16 - 44, cy16 - 18), smath.pack_xy(cx16, cy16 + 22), 11, fg)
+        _ui_aa_seg16(ctx, smath.pack_xy(cx16, cy16 + 22), smath.pack_xy(cx16 + 44, cy16 - 18), 11, fg)
+        if (label as u64) ~= 0 then
+            local gh: i32 = ctx.style_gh[dt.STYLE_SANS_UI] as i32
+            if ctx.has_assets == 0 then
+                gh = 14
+            end
+            dth.draw_cstr_styled(ctx, px + dth.S(ctx, 8), py + ((ph - gh) >> 1), label, dt.STYLE_SANS_UI, fg)
+        end
+    end
+
+    // Authentic 1:1 macOS Catalina NSStepper (13x21pt vertical up/down pill + center hairline + AA chevrons!)
+    export function stepper(ctx: *DeskCtx, xy: u64, wh: u32, state: u32)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        if (pw < 10) or (ph < 16) then
+            return
+        end
+        push_button(ctx, xy, wh, 0 | (state & (dt.UI_ST_DISABLED | dt.UI_ST_INACTIVE)), 0 as *const u8)
+        local mid_y: i32 = py + (ph >> 1)
+        if (state & 3) == 1 then
+            blit.blend_straight_rect(_surf(ctx), px + 1, py + 1, pw - 2, (ph >> 1) - 1, 0x22000000)
+        elseif (state & 3) == 2 then
+            blit.blend_straight_rect(_surf(ctx), px + 1, mid_y + 1, pw - 2, ph - (ph >> 1) - 2, 0x22000000)
+        end
+        local fg: u32 = 0xFF262626
+        if ctx.theme == wmsg.THEME_DARK then
+            blit.blend_straight_rect(_surf(ctx), px + 1, mid_y, pw - 2, 1, 0x38000000)
+            fg = 0xFFE8E8E9
+            if (state & dt.UI_ST_DISABLED) ~= 0 then
+                fg = 0xFF7B7B7C
+            end
+        else
+            blit.blend_straight_rect(_surf(ctx), px + 1, mid_y, pw - 2, 1, 0x1A000000)
+            if (state & dt.UI_ST_DISABLED) ~= 0 then
+                fg = 0xFF919191
+            end
+        end
+        local cx16: i32 = ((px + (pw >> 1)) * 16) + 8
+        local uy16: i32 = ((py + (ph >> 2)) * 16) + 8
+        local dy16: i32 = ((py + ph - (ph >> 2)) * 16) + 8
+        _ui_aa_seg16(ctx, smath.pack_xy(cx16 - 36, uy16 + 14), smath.pack_xy(cx16, uy16 - 16), 10, fg)
+        _ui_aa_seg16(ctx, smath.pack_xy(cx16, uy16 - 16), smath.pack_xy(cx16 + 36, uy16 + 14), 10, fg)
+        _ui_aa_seg16(ctx, smath.pack_xy(cx16 - 36, dy16 - 14), smath.pack_xy(cx16, dy16 + 16), 10, fg)
+        _ui_aa_seg16(ctx, smath.pack_xy(cx16, dy16 + 16), smath.pack_xy(cx16 + 36, dy16 - 14), 10, fg)
+    end
+
+    // Reusable Catalina Accent Color Swatch (16pt Aqua disc w/ 20% darker Light / 20% brighter Dark rim!)
+    export function accent_swatch(ctx: *DeskCtx, cx_s: i32, cy_s: i32, extra: u32)
+        local aid: u32 = extra & 7
+        local r: u32 = dth.S(ctx, 8) as u32
+        if r < 6 then
+            r = 6
+        end
+        local col: u32 = dth.accent_swatch(ctx.theme, aid)
+        if ctx.theme == wmsg.THEME_DARK then
+            blit.fill_disc_aa(_surf(ctx), cx_s, cy_s, r, _blend255(col, 0xFFFFFFFF, 52))
+        else
+            blit.fill_disc_aa(_surf(ctx), cx_s, cy_s, r, _blend255(col, 0xFF000000, 52))
+        end
+        blit.fill_disc_aa(_surf(ctx), cx_s, cy_s, r - 1, col)
+        local sel: u32 = (extra >> 8) & 1
+        if ((extra & 0x200) ~= 0) and (ctx.accent_id == aid) then
+            sel = 1
+        end
+        if sel ~= 0 then
+            blit.fill_disc_aa(_surf(ctx), cx_s, cy_s, dth.S_min1(ctx, 2) as u32, 0xFFFFFFFF)
+        end
+    end
+
+    // Reusable Catalina Capsule Badge Pill (style: 0=accent, 1=red, 2=neutral, 3=green)
+    export function badge(ctx: *DeskCtx, xy: u64, wh: u32, style: u32, label: *const u8)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        if (pw < 12) or (ph < 10) then
+            return
+        end
+        local bg: u32 = dth.accent_sel(ctx)
+        local fg: u32 = 0xFFFFFFFF
+        if (style & 3) == 1 then
+            bg = 0xFFD93F3C
+        elseif (style & 3) == 2 then
+            if ctx.theme == wmsg.THEME_DARK then
+                bg = 0xFF525356
+                fg = 0xFFEAECEF
+            else
+                bg = 0xFFD8D9DC
+                fg = 0xFF3A3A3C
+            end
+        elseif (style & 3) == 3 then
+            bg = 0xFF34A853
+        end
+        blit.fill_round_rect_aa(_surf(ctx), px, py, wh, (ph >> 1) as u32, bg)
+        if (label as u64) ~= 0 then
+            local lw: i32 = dth.measure_cstr_styled(ctx, label, dt.STYLE_SANS_SMALL)
+            local gh: i32 = ctx.style_gh[dt.STYLE_SANS_SMALL] as i32
+            if ctx.has_assets == 0 then
+                gh = 12
+            end
+            dth.draw_cstr_styled(ctx, px + ((pw - lw) >> 1), py + ((ph - gh) >> 1), label, dt.STYLE_SANS_SMALL, fg)
+        end
+    end
+
+    // Authentic macOS Catalina Translucent Vibrant Source-List Sidebar (WWDC19 809 + 2014 HIG!)
+    // Samples behind-window desktop wallpaper (ctx.wall_va) with 2-pass blur + BT.601 vibrancy when focused!
+    export function paint_vibrant_sidebar(ctx: *DeskCtx, x: i32, y: i32, w: i32, h: i32)
+        if w <= 2 then
+            return
+        end
+        if h <= 2 then
+            return
+        end
+        // Fast clip reject BEFORE blurring (right-pane Finder/Notes edits pay ZERO blur passes!)
+        if (x + w <= ctx.surf.clip_x0) or (x >= ctx.surf.clip_x1) or (y + h <= ctx.surf.clip_y0) or (y >= ctx.surf.clip_y1) then
+            return
+        end
+        local half_cap: u64 = ctx.png_tmp_cap >> 1
+        local max_px: u64 = half_cap >> 2
+        if (ctx.has_wall == 0) or (ctx.vibrant_sidebar == 0) or (ctx.sidebar_style == 2) or ((ctx.png_tmp_va as u64) == 0) or (((w as u64) * (h as u64)) > max_px) then
+            local fb_bg: u32 = 0xFFE7E8E8
+            if ctx.theme == wmsg.THEME_DARK then
+                fb_bg = 0xFF2C2D2F
+            end
+            blit.fill_rect(_surf(ctx), x, y, w, h, fb_bg)
+            return
+        end
+        ctx.vec_chunk_cid = 0xFFFFFFFF
+        local buf_a: *u32 = ctx.png_tmp_va as *u32
+        local buf_b: *u32 = ((ctx.png_tmp_va as u64) + half_cap) as *u32
+        local sw: i32 = ctx.scr_w
+        local sh: i32 = ctx.scr_h
+        local ly: i32 = 0
+        while ly < h do
+            local sy: i32 = y + ly
+            if sy < 0 then
+                sy = 0
+            elseif sy >= sh then
+                sy = sh - 1
+            end
+            local srow: i32 = sy * sw
+            local drow: i32 = ly * w
+            local lx: i32 = 0
+            while lx < w do
+                local sx: i32 = x + lx
+                if sx < 0 then
+                    sx = 0
+                elseif sx >= sw then
+                    sx = sw - 1
+                end
+                buf_a[drow + lx] = ctx.wall_va[srow + sx]
+                lx = lx + 1
+            end
+            ly = ly + 1
+        end
+        local br: i32 = dth.S(ctx, 8)
+        if br < 5 then
+            br = 5
+        end
+        if br > 12 then
+            br = 12
+        end
+        box_blur_h(buf_a as *const u32, 0, buf_b, w, h, br)
+        box_blur_v_raw(buf_b as *const u32, buf_a, w, h, br)
+        box_blur_h(buf_a as *const u32, 0, buf_b, w, h, br)
+        box_blur_v_raw(buf_b as *const u32, buf_a, w, h, br)
+
+        // Blend subtle Catalina desktop tint calibrated by ctx.glass_frost (neutral #E7E8E9 Light / #2C2D2F Dark)
+        local ta: u32 = 200 + smath.udiv32(ctx.glass_frost * 36, 100)
+        local tr: u32 = 0xE7
+        local tg: u32 = 0xE8
+        local tb: u32 = 0xE9
+        if ctx.theme == wmsg.THEME_DARK then
+            ta = 208 + smath.udiv32(ctx.glass_frost * 34, 100)
+            tr = 0x2C
+            tg = 0x2D
+            tb = 0x2F
+        end
+        if ctx.sidebar_style == 1 then
+            // Tinted Accent vibrancy mode: gently infuse 18% of active System Accent into sidebar glass!
+            local ac: u32 = dth.accent_sel(ctx)
+            tr = ((tr * 210) + (((ac >> 16) & 0xFF) * 45) + 128) >> 8
+            tg = ((tg * 210) + (((ac >> 8) & 0xFF) * 45) + 128) >> 8
+            tb = ((tb * 210) + ((ac & 0xFF) * 45) + 128) >> 8
+        end
+        local inv_ta: u32 = 255 - ta
+        local stride: i32 = ctx.surf.stride_px as i32
+        local cx0: i32 = x
+        local cy0: i32 = y
+        local cx1: i32 = x + w
+        local cy1: i32 = y + h
+        if cx0 < ctx.surf.clip_x0 then
+            cx0 = ctx.surf.clip_x0
+        end
+        if cy0 < ctx.surf.clip_y0 then
+            cy0 = ctx.surf.clip_y0
+        end
+        if cx1 > ctx.surf.clip_x1 then
+            cx1 = ctx.surf.clip_x1
+        end
+        if cy1 > ctx.surf.clip_y1 then
+            cy1 = ctx.surf.clip_y1
+        end
+        local yy: i32 = cy0
+        while yy < cy1 do
+            local srow: i32 = (yy - y) * w
+            local drow: i32 = yy * stride
+            local xx: i32 = cx0
+            while xx < cx1 do
+                local bp: u32 = buf_a[srow + (xx - x)]
+                local r0: i32 = ((bp >> 16) & 0xFF) as i32
+                local g0: i32 = ((bp >> 8) & 0xFF) as i32
+                local b0: i32 = (bp & 0xFF) as i32
+                local lum: i32 = ((r0 * 77) + (g0 * 150) + (b0 * 29) + 128) >> 8
+                r0 = r0 + ((r0 - lum) >> 2)
+                g0 = g0 + ((g0 - lum) >> 2)
+                b0 = b0 + ((b0 - lum) >> 2)
+                if r0 < 0 then
+                    r0 = 0
+                elseif r0 > 255 then
+                    r0 = 255
+                end
+                if g0 < 0 then
+                    g0 = 0
+                elseif g0 > 255 then
+                    g0 = 255
+                end
+                if b0 < 0 then
+                    b0 = 0
+                elseif b0 > 255 then
+                    b0 = 255
+                end
+                local fr: u32 = (((r0 as u32) * inv_ta) + (tr * ta) + 128) >> 8
+                local fg_c: u32 = (((g0 as u32) * inv_ta) + (tg * ta) + 128) >> 8
+                local fb_c: u32 = (((b0 as u32) * inv_ta) + (tb * ta) + 128) >> 8
+                ctx.fb_va[drow + xx] = 0xFF000000 | (fr << 16) | (fg_c << 8) | fb_c
+                xx = xx + 1
+            end
+            yy = yy + 1
+        end
+    end
+
+    // ---- Shared macOS Catalina 10.15 UI Kit Primitives (1:1 512-Pixels Calibrated!) ----
+    // Seamlessly continues the unified titlebar+toolbar gradient (ZERO double-header seam!) and flattens when unfocused!
+    export function cat_toolbar_bg(ctx: *DeskCtx, cx: i32, cy: i32, cw: i32, th: i32)
+        local is_f: u32 = 0
+        if ctx.focused_win >= 0 then
+            local fw: *DeskWin = ctx:win_ptr(ctx.focused_win as u32)
+            if (fw.x + 1 == cx) and (fw.y + ctx.title_h == cy) then
+                is_f = 1
+            end
+        end
+        if ctx.theme == wmsg.THEME_DARK then
+            if is_f ~= 0 then
+                blit.vgrad_rect(_surf(ctx), cx, cy, smath.pack_wh(cw, th - 1), 0xFF333435, 0xFF2E2F30)
+            else
+                blit.fill_rect(_surf(ctx), cx, cy, cw, th - 1, 0xFF2D2E30)
+            end
+            blit.fill_rect(_surf(ctx), cx, cy + th - 1, cw, 1, 0xFF000000)
+        else
+            if is_f ~= 0 then
+                blit.vgrad_rect(_surf(ctx), cx, cy, smath.pack_wh(cw, th - 1), 0xFFD8D8D8, 0xFFCDCDCD)
+                blit.fill_rect(_surf(ctx), cx, cy + th - 1, cw, 1, 0xFFA6A6A6)
+            else
+                blit.fill_rect(_surf(ctx), cx, cy, cw, th - 1, 0xFFF6F6F6)
+                blit.fill_rect(_surf(ctx), cx, cy + th - 1, cw, 1, 0xFFD4D4D8)
+            end
+        end
+    end
+
+    // Catalina push button (is_def=0: raised push; is_def=1: primary accent; supports dt.UI_ST_HOVER/PRESSED/INACTIVE!)
+    export function draw_cat_btn(ctx: *DeskCtx, x: i32, y: i32, wh: u32, txt: *const u8, is_def: u32)
+        push_button(ctx, smath.pack_xy(x, y), wh, is_def, txt)
+    end
+
+    // Authentic 1:1 macOS Catalina 2-segment control (Regular text — NEVER Bold!):
+    //   active low 8 bits: 0 or 1 = active segment, >=2 = raised toolbar nav pair (< | >)
+    //   active & 0x100:    1 = In-Window Select-One Accent Tab (SysPrefs WhiteSur|McMojave), 0 = Catalina Toolbar View Switcher!
+    //   active & dt.UI_ST_INACTIVE (0x400): dims accent selection when window is unfocused!
+    export function cat_seg2(ctx: *DeskCtx, xy: u64, wh: u32, lbl0: *const u8, lbl1: *const u8, active: u32)
+        local x: i32 = (xy >> 32) as u32 as i32
+        local y: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local bw: i32 = (wh & 0xFFFF) as i32
+        local bh: i32 = (wh >> 16) as i32
+        local hw: i32 = bw >> 1
+        local act_i: u32 = active & 0xFF
+        local in_win: u32 = (active >> 8) & 1
+        local ina_fl: u32 = active & dt.UI_ST_INACTIVE
+        local fg: u32 = 0xFF262626
+        local act_fg: u32 = 0xFFFFFFFF
+        local div_c: u32 = 0x22000000
+        if ctx.theme == wmsg.THEME_DARK then
+            fg = 0xFFEAECEF
+            div_c = 0x44000000
+            if in_win == 0 then
+                act_fg = 0xFF1E1E20
+            end
+        else
+            if (in_win ~= 0) and (ina_fl ~= 0) then
+                act_fg = 0xFF262626
+            end
+        end
+        if act_i >= 2 then
+            push_button(ctx, xy, wh, 2, 0 as *const u8)
+            blit.blend_straight_rect(_surf(ctx), x + hw, y + 1, 1, bh - 2, div_c)
+        else
+            seg_track(ctx, xy, wh, 2 | (in_win << 8))
+            local pill_s: u32 = 2
+            if in_win ~= 0 then
+                pill_s = 1 | ina_fl
+            end
+            if act_i == 0 then
+                seg_pill(ctx, smath.pack_xy(x, y), smath.pack_wh(hw + 1, bh), pill_s, 0 as *const u8)
+            else
+                seg_pill(ctx, smath.pack_xy(x + hw, y), smath.pack_wh(bw - hw, bh), pill_s, 0 as *const u8)
+            end
+        end
+        local c0: u32 = fg
+        local c1: u32 = fg
+        if act_i == 0 then
+            c0 = act_fg
+        elseif act_i == 1 then
+            c1 = act_fg
+        end
+        local gh: i32 = ctx.style_gh[dt.STYLE_SANS_SMALL] as i32
+        if ctx.has_assets == 0 then
+            gh = 14
+        end
+        local w0: i32 = dth.measure_cstr_styled(ctx, lbl0, dt.STYLE_SANS_SMALL)
+        local w1: i32 = dth.measure_cstr_styled(ctx, lbl1, dt.STYLE_SANS_SMALL)
+        dth.draw_cstr_styled(ctx, x + ((hw - w0) >> 1), y + ((bh - gh) >> 1), lbl0, dt.STYLE_SANS_SMALL, c0)
+        dth.draw_cstr_styled(ctx, x + hw + (((bw - hw) - w1) >> 1), y + ((bh - gh) >> 1), lbl1, dt.STYLE_SANS_SMALL, c1)
+    end
+
+    // Authentic Catalina recessed search pill (delegates to AppKit search_field!)
+    export function cat_search_pill(ctx: *DeskCtx, x: i32, y: i32, wh: u32)
+        search_field(ctx, smath.pack_xy(x, y), wh, 0 as *const u8, "Search")
+    end
+
+    // Catalina bottom status bar (512pixels calibrated!)
+    export function cat_status_bar(ctx: *DeskCtx, cx: i32, cy: i32, cw: i32, sh: i32, text: *const u8)
+        local bg: u32 = 0xFFF0F0F0
+        local line: u32 = 0xFFCECECE
+        local fg: u32 = 0xFF68696A
+        if ctx.theme == wmsg.THEME_DARK then
+            bg = 0xFF2B2C2F
+            line = 0xFF4D4E51
+            fg = 0xFF9A9BA0
+        end
+        blit.fill_rect(_surf(ctx), cx, cy, cw, sh, bg)
+        blit.fill_rect(_surf(ctx), cx, cy, cw, 1, line)
+        local tw: i32 = dth.measure_cstr_styled(ctx, text, dt.STYLE_SANS_SMALL)
+        local th_px: i32 = ctx.style_gh[dt.STYLE_SANS_SMALL] as i32
+        if ctx.has_assets == 0 then
+            th_px = 14
+        end
+        dth.draw_cstr_styled(ctx, cx + ((cw - tw) >> 1), cy + ((sh - th_px) >> 1), text, dt.STYLE_SANS_SMALL, fg)
+    end
+
+    // ---- Authentic macOS Catalina Circular Island OS Medallion (DRAW_OP_OS_EMBLEM) ----
+    // Live circular crop of the scenic Catalina coastal headland from ctx.wall_va (Day in Light, Night in Dark!)
+    // ringed by a crisp 4px AA white bezel + soft feathered drop shadow!
+    export function paint_os_emblem(ctx: *DeskCtx, cx_m: i32, cy_m: i32, rad: i32)
+        if rad < 12 then
+            return
+        end
+        local rim_w: i32 = dth.S(ctx, 5)
+        if rim_w < 4 then
+            rim_w = 4
+        end
+        local r_in: i32 = rad - rim_w
+        local r_out16: i32 = rad * 16
+        local r_in16: i32 = r_in * 16
+
+        // Soft 3-layer feathered circular drop shadow directly onto window background
+        local sh_a0: u32 = 0x10
+        local sh_a1: u32 = 0x1B
+        local sh_a2: u32 = 0x26
+        if ctx.theme == wmsg.THEME_DARK then
+            sh_a0 = 0x22
+            sh_a1 = 0x36
+            sh_a2 = 0x4A
+        end
+        blit.fill_disc_aa(_surf(ctx), cx_m, cy_m + dth.S(ctx, 5), (rad + dth.S(ctx, 4)) as u32, blit.premul_rgb(0x000000, sh_a0))
+        blit.fill_disc_aa(_surf(ctx), cx_m, cy_m + dth.S(ctx, 3), (rad + dth.S(ctx, 2)) as u32, blit.premul_rgb(0x000000, sh_a1))
+        blit.fill_disc_aa(_surf(ctx), cx_m, cy_m + dth.S(ctx, 1), (rad + 1) as u32, blit.premul_rgb(0x000000, sh_a2))
+
+        // Authentic 512pixels Catalina: pure #FFFFFF ring in BOTH Light and Dark modes!
+        local ring_col: u32 = 0xFFFFFFFF
+        local ring_r: u32 = (ring_col >> 16) & 0xFF
+        local ring_g: u32 = (ring_col >> 8) & 0xFF
+        local ring_b: u32 = ring_col & 0xFF
+
+        local sw: i32 = ctx.scr_w
+        local sh: i32 = ctx.scr_h
+        local stride: i32 = ctx.surf.stride_px as i32
+        local x0: i32 = cx_m - rad - 1
+        local y0: i32 = cy_m - rad - 1
+        local x1: i32 = cx_m + rad + 2
+        local y1: i32 = cy_m + rad + 2
+        if x0 < ctx.surf.clip_x0 then
+            x0 = ctx.surf.clip_x0
+        end
+        if y0 < ctx.surf.clip_y0 then
+            y0 = ctx.surf.clip_y0
+        end
+        if x1 > ctx.surf.clip_x1 then
+            x1 = ctx.surf.clip_x1
+        end
+        if y1 > ctx.surf.clip_y1 then
+            y1 = ctx.surf.clip_y1
+        end
+
+        // Scenic square crop window over the Catalina headland (center 58% of wallpaper)
+        local crop_sz: i32 = smath.sdiv32(sh * 58, 100)
+        if crop_sz > sw then
+            crop_sz = sw
+        end
+        local wx0: i32 = (sw - crop_sz) >> 1
+        local wy0: i32 = smath.sdiv32(sh * 22, 100)
+        local d_in: i32 = r_in * 2
+        if d_in < 1 then
+            d_in = 1
+        end
+
+        local py: i32 = y0
+        while py < y1 do
+            local dy_p: i32 = py - cy_m
+            local dy16: i32 = dy_p * 16
+            local drow: i32 = py * stride
+            local wy: i32 = wy0 + smath.sdiv32((dy_p + r_in) * crop_sz, d_in)
+            if wy < 0 then
+                wy = 0
+            elseif wy >= sh then
+                wy = sh - 1
+            end
+            local wrow: i32 = wy * sw
+            local px: i32 = x0
+            while px < x1 do
+                local dx_p: i32 = px - cx_m
+                local dx16: i32 = dx_p * 16
+                local dist16: i32 = smath.isqrt32(((dx16 * dx16) + (dy16 * dy16)) as u32) as i32
+                local sd_out: i32 = r_out16 - dist16
+                if sd_out > -8 then
+                    local cov_o: u32 = 255
+                    if sd_out < 8 then
+                        cov_o = ((((sd_out + 8) * 255) + 8) >> 4) as u32
+                    end
+                    local fr: u32 = ring_r
+                    local fg: u32 = ring_g
+                    local fb: u32 = ring_b
+                    local sd_in: i32 = r_in16 - dist16
+                    if sd_in > -8 then
+                        local spx: u32 = 0xFF3E7BC4
+                        if ctx.has_wall ~= 0 then
+                            local wx: i32 = wx0 + smath.sdiv32((dx_p + r_in) * crop_sz, d_in)
+                            if wx < 0 then
+                                wx = 0
+                            elseif wx >= sw then
+                                wx = sw - 1
+                            end
+                            spx = ctx.wall_va[wrow + wx]
+                        end
+                        local wr_c: u32 = (spx >> 16) & 0xFF
+                        local wg_c: u32 = (spx >> 8) & 0xFF
+                        local wb_c: u32 = spx & 0xFF
+                        if sd_in >= 8 then
+                            if sd_in < 28 then
+                                local sa: u32 = smath.udiv32(((28 - sd_in) as u32) * 52, 20)
+                                local isa: u32 = 255 - sa
+                                wr_c = (wr_c * isa) >> 8
+                                wg_c = (wg_c * isa) >> 8
+                                wb_c = (wb_c * isa) >> 8
+                            end
+                            fr = wr_c
+                            fg = wg_c
+                            fb = wb_c
+                        else
+                            local cov_i: u32 = ((((sd_in + 8) * 255) + 8) >> 4) as u32
+                            local ici: u32 = 255 - cov_i
+                            fr = ((wr_c * cov_i) + (ring_r * ici) + 128) >> 8
+                            fg = ((wg_c * cov_i) + (ring_g * ici) + 128) >> 8
+                            fb = ((wb_c * cov_i) + (ring_b * ici) + 128) >> 8
+                        end
+                    end
+                    if cov_o >= 255 then
+                        ctx.fb_va[drow + px] = 0xFF000000 | (fr << 16) | (fg << 8) | fb
+                    else
+                        local bgp: u32 = ctx.fb_va[drow + px]
+                        local ico: u32 = 255 - cov_o
+                        local cr: u32 = ((fr * cov_o) + (((bgp >> 16) & 0xFF) * ico) + 128) >> 8
+                        local cg: u32 = ((fg * cov_o) + (((bgp >> 8) & 0xFF) * ico) + 128) >> 8
+                        local cb: u32 = ((fb * cov_o) + ((bgp & 0xFF) * ico) + 128) >> 8
+                        ctx.fb_va[drow + px] = 0xFF000000 | (cr << 16) | (cg << 8) | cb
+                    end
+                end
+                px = px + 1
+            end
+            py = py + 1
+        end
+    end
+
+
+end

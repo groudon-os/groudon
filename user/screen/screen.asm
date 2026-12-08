@@ -35,6 +35,9 @@ import "user/screen/font_service.asm" as fsvc
 import "user/screen/aqua_gfx.asm" as agfx
 import "user/screen/gvec_lut.asm" as gv_lut
 import "user/screen/gvec.asm" as gvec
+import "user/screen/desk_types.asm" as dt
+import "user/screen/desk_theme.asm" as dth
+import "user/screen/desk_widgets.asm" as dw
 import "user/screen/desktop_core.asm" as desk
 
 if_arch x86
@@ -64,7 +67,7 @@ KEY_CLOCK_TIMER   = 6
 KEY_SUP           = 7
 KEY_CLIENT_BASE   = 10                      // 10..33 -> client slots 0..23
 
-MAX_CLIENTS       = 24
+MAX_CLIENTS       = wmsg.WIN_MAX_CLIENTS
 
 // ---- Constants ----
 RETRY_DELAY_NS    = 8000000                 // 8 ms retry if present busy/ERR_AGAIN
@@ -130,6 +133,7 @@ region rodata, alloc, align=8
     emit font.rodata
     emit gv_lut.rodata
     emit gvec.rodata
+    emit dw.rodata
     emit desk.rodata
 end
 
@@ -174,17 +178,17 @@ region bss, write, nobits, align=16
     num_buf:      reserve u8[32]
 
     // Desktop Compositor Context & Backing Arrays (~45 KiB BSS total!)
-    desk_ctx:     reserve u8[desk.DeskCtx.SIZE]
-    desk_wins:    reserve u8[desk.MAX_WINS * desk.DeskWin.SIZE]
-    desk_draws:   reserve u8[desk.MAX_WINS * desk.DRAW_BUF_SIZE]
-    term_cells:   reserve u8[desk.TERM_CELLS]
-    term_attr:    reserve u8[desk.TERM_CELLS]
+    desk_ctx:     reserve u8[dt.DeskCtx.SIZE]
+    desk_wins:    reserve u8[dt.MAX_WINS * dt.DeskWin.SIZE]
+    desk_draws:   reserve u8[dt.MAX_WINS * dt.DRAW_BUF_SIZE]
+    term_cells:   reserve u8[dt.TERM_CELLS]
+    term_attr:    reserve u8[dt.TERM_CELLS]
     sky_lut:      reserve u32[2880]
     isl_top:      reserve u16[5120]
     isl_bot:      reserve u16[5120]
     isl_ridge:    reserve u16[5120]
     dmg_rects:    reserve u32[16 * 4]
-    ptr_save_px:  reserve u32[24 * 38]
+    ptr_save_px:  reserve u32[36 * 57]
     desk_log_buf: reserve u8[128]
     ledger_buf:   reserve u8[4096]
     ledger_tx:    reserve u8[4096]
@@ -202,7 +206,7 @@ region bss, write, nobits, align=16
     png_rgba_va:   reserve u64
     png_rgba_cap:  reserve u64
 
-    // External Graphical Client Window Table (MAX_CLIENTS = 6)
+    // External Graphical Client Window Table (MAX_CLIENTS = wmsg.WIN_MAX_CLIENTS)
     cli_in_use:   reserve u64[MAX_CLIENTS]
     cli_chan_h:   reserve u64[MAX_CLIENTS]
     cli_win_idx:  reserve u64[MAX_CLIENTS]
@@ -398,12 +402,12 @@ region text, exec, align=16
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0
             frame save abi.lr, abi.s0, align 16
                 addr @t0, desk_ctx
-                n:32 = mem32[t0 + desk.DeskCtx.log_len]
+                n:32 = mem32[t0 + dt.DeskCtx.log_len]
                 if n == 0 then
                     goto .done
                 end
                 a0 = 0
-                mem32[t0 + desk.DeskCtx.log_len] = a0:32
+                mem32[t0 + dt.DeskCtx.log_len] = a0:32
                 addr @t0, has_serial
                 t0 = mem64[t0]
                 if t0 == 0 then
@@ -590,7 +594,7 @@ region text, exec, align=16
                         mem64[t0] = t1
                         // Reset desk_ctx.dmg_cnt for next frame accumulation
                         addr @t0, desk_ctx
-                        mem32[t0 + desk.DeskCtx.dmg_cnt] = t1:32
+                        mem32[t0 + dt.DeskCtx.dmg_cnt] = t1:32
                         goto .done
                     end
                 end
@@ -598,7 +602,7 @@ region text, exec, align=16
                 // Retry shortly on ERR_AGAIN
                 addr @t0, desk_ctx
                 t1 = 1
-                mem32[t0 + desk.DeskCtx.scene_dirty] = t1:32
+                mem32[t0 + dt.DeskCtx.scene_dirty] = t1:32
                 invoke arm_retry_timer
             .done:
             end
@@ -918,9 +922,9 @@ region text, exec, align=16
                                     invoke flush_desk_log
                                     invoke flush_ledger_save
                                     addr @t0, desk_ctx
-                                    a0:32 = mem32[t0 + desk.DeskCtx.last_ev_kind]
+                                    a0:32 = mem32[t0 + dt.DeskCtx.last_ev_kind]
                                     if a0 == wmsg.WIN_MSG_PLEASE_CLOSE then
-                                        a0:32 = mem32[t0 + desk.DeskCtx.last_ev_win]
+                                        a0:32 = mem32[t0 + dt.DeskCtx.last_ev_win]
                                         invoke notify_client_close
                                     end
                                     goto .next_ev
@@ -972,7 +976,7 @@ region text, exec, align=16
                                     a1 |= t0
                                 end
                                 addr @t0, desk_ctx
-                                t1:32 = mem32[t0 + desk.DeskCtx.ptr_x]
+                                t1:32 = mem32[t0 + dt.DeskCtx.ptr_x]
                                 a1 += t1
                                 a2:32 = mem32[evp + devt.InputEvent.b]
                                 a0 := a2
@@ -983,7 +987,7 @@ region text, exec, align=16
                                     a2 |= t0
                                 end
                                 addr @t0, desk_ctx
-                                t1:32 = mem32[t0 + desk.DeskCtx.ptr_y]
+                                t1:32 = mem32[t0 + dt.DeskCtx.ptr_y]
                                 a2 += t1
                             end
                             addr @a0, desk_ctx
@@ -1005,12 +1009,12 @@ region text, exec, align=16
                             invoke flush_ledger_save
                             // Forward red-button close or mouse click events to external IPC client if applicable!
                             addr @t0, desk_ctx
-                            a0:32 = mem32[t0 + desk.DeskCtx.last_ev_kind]
+                            a0:32 = mem32[t0 + dt.DeskCtx.last_ev_kind]
                             if a0 == wmsg.WIN_MSG_PLEASE_CLOSE then
-                                a0:32 = mem32[t0 + desk.DeskCtx.last_ev_win]
+                                a0:32 = mem32[t0 + dt.DeskCtx.last_ev_win]
                                 invoke notify_client_close
                             elseif a0 == wmsg.WIN_MSG_MOUSE then
-                                a0:32 = mem32[t0 + desk.DeskCtx.last_ev_win]
+                                a0:32 = mem32[t0 + dt.DeskCtx.last_ev_win]
                                 invoke notify_client_mouse
                             end
                         end
@@ -1537,83 +1541,83 @@ region text, exec, align=16
                 addr @t0, desk_ctx
                 addr @t1, fb_va
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.fb_va] = t1
+                mem64[t0 + dt.DeskCtx.fb_va] = t1
                 addr @t1, font.font8x16_glyphs
-                mem64[t0 + desk.DeskCtx.font_va] = t1
+                mem64[t0 + dt.DeskCtx.font_va] = t1
                 addr @t1, desk_wins
-                mem64[t0 + desk.DeskCtx.wins] = t1
+                mem64[t0 + dt.DeskCtx.wins] = t1
                 addr @t1, desk_draws
-                mem64[t0 + desk.DeskCtx.draw_bufs] = t1
+                mem64[t0 + dt.DeskCtx.draw_bufs] = t1
                 addr @t1, term_cells
-                mem64[t0 + desk.DeskCtx.term_cells] = t1
+                mem64[t0 + dt.DeskCtx.term_cells] = t1
                 addr @t1, term_attr
-                mem64[t0 + desk.DeskCtx.term_attr] = t1
+                mem64[t0 + dt.DeskCtx.term_attr] = t1
                 addr @t1, sky_lut
-                mem64[t0 + desk.DeskCtx.sky_lut] = t1
+                mem64[t0 + dt.DeskCtx.sky_lut] = t1
                 addr @t1, isl_top
-                mem64[t0 + desk.DeskCtx.isl_top] = t1
+                mem64[t0 + dt.DeskCtx.isl_top] = t1
                 addr @t1, isl_bot
-                mem64[t0 + desk.DeskCtx.isl_bot] = t1
+                mem64[t0 + dt.DeskCtx.isl_bot] = t1
                 addr @t1, isl_ridge
-                mem64[t0 + desk.DeskCtx.isl_ridge] = t1
+                mem64[t0 + dt.DeskCtx.isl_ridge] = t1
                 addr @t1, dmg_rects
-                mem64[t0 + desk.DeskCtx.dmg_rects] = t1
+                mem64[t0 + dt.DeskCtx.dmg_rects] = t1
                 addr @t1, ptr_save_px
-                mem64[t0 + desk.DeskCtx.ptr_save] = t1
+                mem64[t0 + dt.DeskCtx.ptr_save] = t1
                 addr @t1, ptr_sprite_ro
-                mem64[t0 + desk.DeskCtx.cursor_sprite] = t1
+                mem64[t0 + dt.DeskCtx.cursor_sprite] = t1
                 addr @t1, desk_log_buf
-                mem64[t0 + desk.DeskCtx.log_buf] = t1
+                mem64[t0 + dt.DeskCtx.log_buf] = t1
                 addr @t1, ledger_buf
-                mem64[t0 + desk.DeskCtx.ledger_buf] = t1
+                mem64[t0 + dt.DeskCtx.ledger_buf] = t1
                 addr @t1, assets_va
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.assets_va] = t1
+                mem64[t0 + dt.DeskCtx.assets_va] = t1
                 addr @t1, assets_len
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.assets_len] = t1
+                mem64[t0 + dt.DeskCtx.assets_len] = t1
                 addr @t1, full_gvp_va
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.full_gvp_va] = t1
+                mem64[t0 + dt.DeskCtx.full_gvp_va] = t1
                 addr @t1, full_gvp_len
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.full_gvp_len] = t1
+                mem64[t0 + dt.DeskCtx.full_gvp_len] = t1
                 addr @t1, wall_va
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.wall_va] = t1
+                mem64[t0 + dt.DeskCtx.wall_va] = t1
                 addr @t1, gfx_cache_va
                 a0 = mem64[t1]
                 if a0 ~= 0 then
-                    mem64[t0 + desk.DeskCtx.atlas_va] = a0
+                    mem64[t0 + dt.DeskCtx.atlas_va] = a0
                     movi @t1, 524288
                     t1 += a0
-                    mem64[t0 + desk.DeskCtx.icon_cache_va] = t1
+                    mem64[t0 + dt.DeskCtx.icon_cache_va] = t1
                     addr @t1, bar_cache_off
                     t1 = mem64[t1]
                     t1 += a0
-                    mem64[t0 + desk.DeskCtx.bar_va] = t1
+                    mem64[t0 + dt.DeskCtx.bar_va] = t1
                     addr @t1, dock_cache_off
                     t1 = mem64[t1]
                     t1 += a0
-                    mem64[t0 + desk.DeskCtx.dock_va] = t1
+                    mem64[t0 + dt.DeskCtx.dock_va] = t1
                 end
                 addr @t1, font_cache_va
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.font_cache_va] = t1
+                mem64[t0 + dt.DeskCtx.font_cache_va] = t1
                 movi @t1, 2097152
-                mem64[t0 + desk.DeskCtx.font_cache_cap] = t1
+                mem64[t0 + dt.DeskCtx.font_cache_cap] = t1
                 addr @t1, png_tmp_va
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.png_tmp_va] = t1
+                mem64[t0 + dt.DeskCtx.png_tmp_va] = t1
                 addr @t1, png_tmp_cap
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.png_tmp_cap] = t1
+                mem64[t0 + dt.DeskCtx.png_tmp_cap] = t1
                 addr @t1, png_rgba_va
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.png_rgba_va] = t1
+                mem64[t0 + dt.DeskCtx.png_rgba_va] = t1
                 addr @t1, png_rgba_cap
                 t1 = mem64[t1]
-                mem64[t0 + desk.DeskCtx.png_rgba_cap] = t1
+                mem64[t0 + dt.DeskCtx.png_rgba_cap] = t1
 
                 addr @a0, desk_ctx
                 a1 := w
@@ -1655,17 +1659,17 @@ region text, exec, align=16
                 addr @a0, str_desk_scale
                 invoke serial_write_cstr
                 addr @t0, desk_ctx
-                a0:32 = mem32[t0 + desk.DeskCtx.ui_scale]
+                a0:32 = mem32[t0 + dt.DeskCtx.ui_scale]
                 invoke serial_write_u32
                 addr @a0, str_desk_mb
                 invoke serial_write_cstr
                 addr @t0, desk_ctx
-                a0:32 = mem32[t0 + desk.DeskCtx.menubar_h]
+                a0:32 = mem32[t0 + dt.DeskCtx.menubar_h]
                 invoke serial_write_u32
                 addr @a0, str_desk_dock
                 invoke serial_write_cstr
                 addr @t0, desk_ctx
-                a0:32 = mem32[t0 + desk.DeskCtx.dock_x]
+                a0:32 = mem32[t0 + dt.DeskCtx.dock_x]
                 invoke serial_write_u32
                 addr @t0, num_buf
                 t1 = ','
@@ -1679,7 +1683,7 @@ region text, exec, align=16
                     invoke stream_write_all
                 end
                 addr @t0, desk_ctx
-                a0:32 = mem32[t0 + desk.DeskCtx.dock_h]
+                a0:32 = mem32[t0 + dt.DeskCtx.dock_h]
                 t1 := h
                 t1 -= a0
                 a0 := t1
@@ -1696,7 +1700,7 @@ region text, exec, align=16
                     invoke stream_write_all
                 end
                 addr @t0, desk_ctx
-                a0:32 = mem32[t0 + desk.DeskCtx.dock_w]
+                a0:32 = mem32[t0 + dt.DeskCtx.dock_w]
                 invoke serial_write_u32
                 addr @t0, num_buf
                 t1 = ','
@@ -1710,7 +1714,7 @@ region text, exec, align=16
                     invoke stream_write_all
                 end
                 addr @t0, desk_ctx
-                a0:32 = mem32[t0 + desk.DeskCtx.dock_h]
+                a0:32 = mem32[t0 + dt.DeskCtx.dock_h]
                 invoke serial_write_u32
                 addr @t0, num_buf
                 t1 = 10
@@ -1728,7 +1732,7 @@ region text, exec, align=16
             ret
         end
 
-    // ---- External Graphical Client IPC Server (MAX_CLIENTS = 6, Wayland+X11 hybrid!) ----
+    // ---- External Graphical Client IPC Server (MAX_CLIENTS = wmsg.WIN_MAX_CLIENTS, Wayland+X11 hybrid!) ----
     // client_send_simple(arg0=chan_h, arg1=kind, arg2=serial, arg3=aux)
     align 4
     client_send_simple:
@@ -1793,7 +1797,7 @@ region text, exec, align=16
                 a1 = mem64[t0 + c * 8]
                 movi @t1, 0xffffffff
                 mem64[t0 + c * 8] = t1
-                if a1 <u desk.MAX_WINS then
+                if a1 <u dt.MAX_WINS then
                     addr @a0, desk_ctx
                     invoke desk.desk_close_window
                 end
@@ -1905,13 +1909,13 @@ region text, exec, align=16
                             mem32[t0 + wmsg.WinMsgHeader.serial] = t1:32
                             mem32[t0 + wmsg.WinMsgHeader.aux] = t1:32
                             addr @a2, desk_ctx
-                            t1:32 = mem32[a2 + desk.DeskCtx.last_ev_x]
+                            t1:32 = mem32[a2 + dt.DeskCtx.last_ev_x]
                             mem32[t0 + wmsg.WinMouseEv.x] = t1:32
-                            t1:32 = mem32[a2 + desk.DeskCtx.last_ev_y]
+                            t1:32 = mem32[a2 + dt.DeskCtx.last_ev_y]
                             mem32[t0 + wmsg.WinMouseEv.y] = t1:32
-                            t1:32 = mem32[a2 + desk.DeskCtx.last_ev_a]
+                            t1:32 = mem32[a2 + dt.DeskCtx.last_ev_a]
                             mem32[t0 + wmsg.WinMouseEv.btn] = t1:32
-                            t1:32 = mem32[a2 + desk.DeskCtx.last_ev_b]
+                            t1:32 = mem32[a2 + dt.DeskCtx.last_ev_b]
                             mem32[t0 + wmsg.WinMouseEv.down] = t1:32
 
                             addr @t1, cli_desc
@@ -1936,6 +1940,36 @@ region text, exec, align=16
                         end
                     end
                     c += 1
+                end
+            end
+            ret
+        end
+
+    // close_rx_handles(arg0=start_idx, arg1=count) — closes cli_h_rx[start_idx..count-1] cleanly
+    align 4
+    close_rx_handles:
+        do
+            let idx @ abi.s0, cnt @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                idx = a0
+                cnt = a1
+                if cnt >u 4 then
+                    cnt = 4
+                end
+                while idx <u cnt do
+                    addr @t0, cli_h_rx
+                    a1 = mem64[t0 + idx * 8]
+                    if a1 ~= 0 then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        a2 = 0
+                        a3 = 0
+                        a4 = 0
+                        a5 = 0
+                        invoke usys.u_syscall5
+                    end
+                    idx += 1
                 end
             end
             ret
@@ -2002,19 +2036,11 @@ region text, exec, align=16
                 end
 
                 if blen <u wmsg.WinMsgHeader.SIZE then
-                    // Malformed tiny message -> close any handles & disconnect hostile client!
-                    a0 = 0
-                    while a0 <u nh do
-                        addr @t0, cli_h_rx
-                        a1 = mem64[t0 + a0 * 8]
-                        a0 += 1
-                        a0 = sc.SYS_HANDLE_CLOSE
-                        a2 = 0
-                        a3 = 0
-                        a4 = 0
-                        a5 = 0
-                        invoke usys.u_syscall5
-                        break
+                    // Malformed tiny message -> close ALL received handles & disconnect hostile client!
+                    if nh ~= 0 then
+                        a0 = 0
+                        a1 := nh
+                        invoke close_rx_handles
                     end
                     a0 := c
                     invoke client_disconnect
@@ -2023,6 +2049,17 @@ region text, exec, align=16
 
                 addr @t0, cli_rx_buf
                 a0 = mem16[t0 + wmsg.WinMsgHeader.kind]
+
+                // Close unexpected handles attached to non-USE_PIXELS messages so no handle slots leak
+                if a0 ~= wmsg.WIN_MSG_USE_PIXELS then
+                    if nh ~= 0 then
+                        a0 = 0
+                        a1 := nh
+                        invoke close_rx_handles
+                        addr @t0, cli_rx_buf
+                        a0 = mem16[t0 + wmsg.WinMsgHeader.kind]
+                    end
+                end
 
                 if a0 == wmsg.WIN_MSG_OPEN then
                     if blen <u wmsg.WinOpenReq.SIZE then
@@ -2057,7 +2094,7 @@ region text, exec, align=16
                     end
                     // Add live Catalina titlebar height to content height!
                     addr @t1, desk_ctx
-                    t1:32 = mem32[t1 + desk.DeskCtx.title_h]
+                    t1:32 = mem32[t1 + dt.DeskCtx.title_h]
                     a2 += t1
                     // NUL-terminate title safely at +title + min(title_len, 47)
                     a3:32 = mem32[t0 + wmsg.WinOpenReq.title_len]
@@ -2070,7 +2107,7 @@ region text, exec, align=16
 
                     // Scale external client logical (w, h) by ui_scale so draw-list apps stay crisp!
                     addr @t1, desk_ctx
-                    t1:32 = mem32[t1 + desk.DeskCtx.ui_scale]
+                    t1:32 = mem32[t1 + dt.DeskCtx.ui_scale]
                     a1 *= t1
                     a1 += 128
                     a1 >>= 8
@@ -2078,16 +2115,46 @@ region text, exec, align=16
                     a2 += 128
                     a2 >>= 8
 
-                    // Cascade position (x = 136 + c*36, y = 76 + c*28)
+                    // Viewport-safe wrapped cascade placement:
+                    //   c == 0 -> exact (136, 76); higher slots wrap (c % 8) and clamp within live work area!
                     a3 := c
+                    a3 &= 7
                     t1 = 36
                     a3 *= t1
                     a3 += 136
+                    addr @t1, scr_w
+                    t1 = mem64[t1]
+                    t1 -= a1
+                    t1 -= 16
+                    if t1 <s 16 then
+                        t1 = 16
+                    end
+                    if a3 >s t1 then
+                        a3 := t1
+                    end
                     a3 <<= 32
+
                     a4 := c
+                    a4 &= 7
                     t1 = 28
                     a4 *= t1
                     a4 += 76
+                    addr @t1, scr_h
+                    t1 = mem64[t1]
+                    t1 -= a2
+                    addr @a5, desk_ctx
+                    a5:32 = mem32[a5 + dt.DeskCtx.dock_h]
+                    t1 -= a5
+                    t1 -= 16
+                    addr @a5, desk_ctx
+                    a5:32 = mem32[a5 + dt.DeskCtx.menubar_h]
+                    a5 += 8
+                    if t1 <s a5 then
+                        t1 := a5
+                    end
+                    if a4 >s t1 then
+                        a4 := t1
+                    end
                     a3 |= a4                                // xy = (x<<32)|y
                     a1 <<= 32
                     a1 |= a2                                // wh = (w<<32)|h
@@ -2099,7 +2166,7 @@ region text, exec, align=16
                     addr @a0, desk_ctx
                     a2 := a3                                // arg2 = xy
                     a3 := a1                                // arg3 = wh
-                    a1 = desk.APP_EXTERNAL                  // arg1 = app_kind
+                    a1 = dt.APP_EXTERNAL                    // arg1 = app_kind
                     invoke desk.desk_create_window
                     if r0 <s 0 then
                         a0 := c
@@ -2108,6 +2175,41 @@ region text, exec, align=16
                     end
                     addr @t0, cli_win_idx
                     mem64[t0 + c * 8] = r0
+
+                    // Honor client WinOpenReq.min_w / min_h (scaled by ui_scale, floored at >= 120x80)
+                    addr @t0, cli_rx_buf
+                    a2:32 = mem32[t0 + wmsg.WinOpenReq.min_w]
+                    a3:32 = mem32[t0 + wmsg.WinOpenReq.min_h]
+                    addr @t1, desk_ctx
+                    t0:32 = mem32[t1 + dt.DeskCtx.ui_scale]
+                    if a2 == 0 then
+                        a2 = 240
+                    else
+                        movi @a4, 8192
+                        if a2 >u a4 then
+                            a2 := a4
+                        end
+                        a2 *= t0
+                        a2 += 128
+                        a2 >>= 8
+                    end
+                    if a3 == 0 then
+                        a3 = 160
+                    else
+                        movi @a4, 8192
+                        if a3 >u a4 then
+                            a3 := a4
+                        end
+                        a4:32 = mem32[t1 + dt.DeskCtx.title_h]
+                        a3 += a4
+                        a3 *= t0
+                        a3 += 128
+                        a3 >>= 8
+                    end
+                    addr @t0, cli_win_idx
+                    a1 = mem64[t0 + c * 8]
+                    addr @a0, desk_ctx
+                    invoke desk.desk_set_win_min_size
                     need_draw = 1
 
                     // Log "[screen] opened app: <title>\n"
@@ -2133,15 +2235,15 @@ region text, exec, align=16
                     a1 = wmsg.WIN_MSG_READY
                     a2 = 0
                     addr @t0, desk_ctx
-                    a3:32 = mem32[t0 + desk.DeskCtx.scr_w]
+                    a3:32 = mem32[t0 + dt.DeskCtx.scr_w]
                     a3 <<= 16
-                    t1:32 = mem32[t0 + desk.DeskCtx.scr_h]
+                    t1:32 = mem32[t0 + dt.DeskCtx.scr_h]
                     a3 |= t1
                     invoke client_send_simple
                 elseif a0 == wmsg.WIN_MSG_SHOW_DRAWING then
                     addr @t1, cli_win_idx
                     a1 = mem64[t1 + c * 8]
-                    if a1 <u desk.MAX_WINS then
+                    if a1 <u dt.MAX_WINS then
                         a2 := t0
                         a2 += wmsg.WinMsgHeader.SIZE
                         a3 := blen
@@ -2158,6 +2260,11 @@ region text, exec, align=16
                     end
                 elseif a0 == wmsg.WIN_MSG_USE_PIXELS then
                     if blen <u wmsg.WinPixelsReq.SIZE then
+                        if nh ~= 0 then
+                            a0 = 0
+                            a1 := nh
+                            invoke close_rx_handles
+                        end
                         a0 := c
                         invoke client_disconnect
                         goto .finish
@@ -2167,7 +2274,40 @@ region text, exec, align=16
                         invoke client_disconnect
                         goto .finish
                     end
-                    // Inspect attached RO VMO size and map strictly READ-ONLY into screen.gex!
+                    if nh >u 1 then
+                        a0 = 1
+                        a1 := nh
+                        invoke close_rx_handles
+                    end
+
+                    // Release any previously attached VMO on this client slot before attaching a new one
+                    addr @t0, cli_vmo_va
+                    a2 = mem64[t0 + c * 8]
+                    t1 = 0
+                    mem64[t0 + c * 8] = t1
+                    if a2 ~= 0 then
+                        a0 = sc.SYS_VM_UNMAP
+                        movi @a1, H_SLOT_SELF_SPACE
+                        addr @t0, cli_vmo_len
+                        a3 = mem64[t0 + c * 8]
+                        a4 = 0
+                        a5 = 0
+                        invoke usys.u_syscall5
+                    end
+                    addr @t0, cli_vmo_h
+                    a1 = mem64[t0 + c * 8]
+                    t1 = 0
+                    mem64[t0 + c * 8] = t1
+                    if a1 ~= 0 then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        a2 = 0
+                        a3 = 0
+                        a4 = 0
+                        a5 = 0
+                        invoke usys.u_syscall5
+                    end
+
+                    // Inspect attached handle (returns obj_kind|(rights<<16) in r0) and verify OBJ_VMOBJ!
                     addr @t1, cli_h_rx
                     a1 = mem64[t1]                          // vmo_h
                     addr @t1, cli_vmo_h
@@ -2183,8 +2323,19 @@ region text, exec, align=16
                         invoke client_disconnect
                         goto .finish
                     end
-                    // r0 = VMO size (page-aligned); validate >= stride * h * buffers!
+                    movi @t1, 0xffff
+                    t0 := r0
+                    t0 &= t1
+                    if t0 ~= typ.OBJ_VMOBJ then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+
+                    // Overflow-safe validation of pixel dimensions, stride_bytes, buffers & slot_stride;
+                    // SYS_VM_MAP then enforces map_len <= VmObjRec.size_bytes in kernel (ERR_RANGE on undersized VMO)!
                     addr @t0, cli_rx_buf
+                    a1:32 = mem32[t0 + wmsg.WinPixelsReq.width]
                     a2:32 = mem32[t0 + wmsg.WinPixelsReq.stride_bytes]
                     a3:32 = mem32[t0 + wmsg.WinPixelsReq.height]
                     a4:32 = mem32[t0 + wmsg.WinPixelsReq.buffers]
@@ -2196,18 +2347,76 @@ region text, exec, align=16
                     end
                     addr @t1, cli_bufs
                     mem64[t1 + c * 8] = a4
-                    a5 := a2
-                    a5 *= a3
-                    if a5 == 0 then
+
+                    // Bounds: width in 1..4096, height in 1..4096, stride_bytes in (width*4)..16384
+                    if a1 == 0 then
                         a0 := c
                         invoke client_disconnect
                         goto .finish
                     end
-                    // Page-aligned map length = min(needed rounded up, 4 MiB)
-                    a5 *= a4
+                    movi @t1, 4096
+                    if a1 >u t1 then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    if a3 == 0 then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    if a3 >u t1 then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    t1 := a1
+                    t1 <<= 2                                // min_stride = width * 4
+                    if a2 <u t1 then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+                    movi @t1, 16384
+                    if a2 >u t1 then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
+
+                    // frame_bytes = stride_bytes * height (<= 64 MiB, zero overflow)
+                    a5 := a2
+                    a5 *= a3
+                    if a4 >u 1 then
+                        // Validate slot_stride >= frame_bytes and <= 16 MiB so (buffers-1)*slot_stride + frame_bytes cannot overflow
+                        t1 = mem64[t0 + wmsg.WinPixelsReq.slot_stride]
+                        if t1 <u a5 then
+                            a0 := c
+                            invoke client_disconnect
+                            goto .finish
+                        end
+                        movi @a1, 0x01000000                // 16 MiB max per-slot stride
+                        if t1 >u a1 then
+                            a0 := c
+                            invoke client_disconnect
+                            goto .finish
+                        end
+                        a1 := a4
+                        a1 -= 1
+                        a1 *= t1
+                        a5 += a1                            // total_bytes = (buffers-1)*slot_stride + frame_bytes
+                    end
+
+                    // Page-aligned map length <= 64 MiB
                     a5 += 4095
                     a5 >>= 12
                     a5 <<= 12
+                    movi @t1, 0x04000000
+                    if a5 >u t1 then
+                        a0 := c
+                        invoke client_disconnect
+                        goto .finish
+                    end
                     addr @t1, cli_vmo_len
                     mem64[t1 + c * 8] = a5
 
@@ -2217,7 +2426,7 @@ region text, exec, align=16
                     a2 = mem64[t1 + c * 8]
                     a3 = 0
                     a4 := a5
-                    a5 = mm.VM_PROT_READ                    // strictly READ-ONLY mapping!
+                    a5 = mm.VM_PROT_READ                    // strictly READ-ONLY mapping (kernel checks map_len <= VMO size!)
                     invoke usys.u_sys_vm_map
                     if r1 ~= err.OK then
                         a0 := c
@@ -2235,7 +2444,13 @@ region text, exec, align=16
                     t1:32 = mem32[t0 + wmsg.WinPixelsReq.height]
                     a3 |= t1                                // wh
                     a4:32 = mem32[t0 + wmsg.WinPixelsReq.stride_bytes]
-                    a5 = mem64[t0 + wmsg.WinPixelsReq.slot_stride]
+                    addr @t1, cli_bufs
+                    t1 = mem64[t1 + c * 8]
+                    if t1 >u 1 then
+                        a5 = mem64[t0 + wmsg.WinPixelsReq.slot_stride]
+                    else
+                        a5 = 0
+                    end
                     addr @t1, cli_win_idx
                     a1 = mem64[t1 + c * 8]
                     addr @a0, desk_ctx
@@ -2257,7 +2472,7 @@ region text, exec, align=16
                     end
                     addr @t1, cli_win_idx
                     a1 = mem64[t1 + c * 8]
-                    if a1 <u desk.MAX_WINS then
+                    if a1 <u dt.MAX_WINS then
                         addr @a0, desk_ctx
                         invoke desk.desk_show_pixel_slot
                         need_draw = 1
@@ -2319,19 +2534,19 @@ region text, exec, align=16
             let t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, align 16
                 addr @t0, desk_ctx
-                t1:32 = mem32[t0 + desk.DeskCtx.ledger_save_req]
+                t1:32 = mem32[t0 + dt.DeskCtx.ledger_save_req]
                 if t1:32 == 0 then
                     goto .done
                 end
                 t1 = 0
-                mem32[t0 + desk.DeskCtx.ledger_save_req] = t1:32
+                mem32[t0 + dt.DeskCtx.ledger_save_req] = t1:32
                 addr @t1, has_sup
                 t1 = mem64[t1]
                 if t1 == 0 then
                     goto .done
                 end
-                dlen:32 = mem32[t0 + desk.DeskCtx.ledger_len]
-                movi @t1, 3900
+                dlen:32 = mem32[t0 + dt.DeskCtx.ledger_len]
+                movi @t1, dt.LEDGER_BUF_CAP
                 if dlen >u t1 then
                     dlen := t1
                 end
@@ -2379,10 +2594,10 @@ region text, exec, align=16
             .done:
                 // Also flush any supervisor action request from Global Menu Bar (1=About app, 2=Shut Down)!
                 addr @t0, desk_ctx
-                dlen:32 = mem32[t0 + desk.DeskCtx.sup_action_req]
+                dlen:32 = mem32[t0 + dt.DeskCtx.sup_action_req]
                 if dlen:32 ~= 0 then
                     t1 = 0
-                    mem32[t0 + desk.DeskCtx.sup_action_req] = t1:32
+                    mem32[t0 + dt.DeskCtx.sup_action_req] = t1:32
                     addr @t1, has_sup
                     t1 = mem64[t1]
                     if t1 ~= 0 then
@@ -2875,5 +3090,8 @@ region text, exec, align=16
     emit blit.text
     emit gv_lut.text
     emit gvec.text
+    emit dt.text
+    emit dth.text
+    emit dw.text
     emit desk.text
 end

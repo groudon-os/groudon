@@ -1,0 +1,715 @@
+// user/screen/desk_theme.hydro — Catalina Theme Colors, 8-Color Accent Engine, DPI Metrics & Styled Text
+// Portable Hydro -> Dual-Arch (`sysv_x64` + `aapcs64`) Kyogre Assembly
+
+import "std/gfx/blit.asm" as blit
+import "user/lib/window_messages.asm" as wmsg
+import "user/screen/screen_math.hydro" as smath
+import "user/screen/font_service.asm" as fsvc
+import "user/screen/desk_types.hydro" as dt
+
+type DeskCtx        = dt.DeskCtx
+type FsLineMetrics  = fsvc.FsLineMetrics
+type FsDrawParams   = fsvc.FsDrawParams
+type FontServiceCtx = fsvc.FontServiceCtx
+
+region text
+
+    // ---- Semantic Theme Colors ----
+    export function resolve_color(theme: u32, col: u32): u32
+        if (col & wmsg.DRAW_COL_RAW) ~= 0 then
+            return 0xFF000000 | (col & 0x00FFFFFF)
+        end
+        local id: u32 = col & 0xFF
+        if theme == wmsg.THEME_DARK then
+            if id == wmsg.THEME_COL_WINDOW_BG then
+                return 0xFF303032
+            elseif id == wmsg.THEME_COL_CONTROL_BG then
+                return 0xFF4A4B4E
+            elseif id == wmsg.THEME_COL_LABEL then
+                return 0xFFF2F2F7
+            elseif id == wmsg.THEME_COL_SECONDARY then
+                return 0xFFA5A8B2
+            elseif id == wmsg.THEME_COL_ACCENT then
+                return 0xFF4DA8FF
+            elseif id == wmsg.THEME_COL_HAIRLINE then
+                return 0xFF444448
+            elseif id == wmsg.THEME_COL_CARD_BG then
+                return 0xFF56565A
+            elseif id == wmsg.THEME_COL_TAB_ACTIVE then
+                return 0xFF6B6C6D
+            elseif id == wmsg.THEME_COL_BTN_BORDER then
+                return 0xFF323336
+            elseif id == wmsg.THEME_COL_SEG_ACT_TEXT then
+                return 0xFF2B2C2E
+            elseif id == wmsg.THEME_COL_SEG_INA_TEXT then
+                return 0xFFFFFFFF
+            elseif id == wmsg.THEME_COL_TERTIARY then
+                return 0xFF636365
+            end
+            return 0xFF303032
+        end
+        if id == wmsg.THEME_COL_WINDOW_BG then
+            return 0xFFECECEC
+        elseif id == wmsg.THEME_COL_CONTROL_BG then
+            return 0xFFE3E3E5
+        elseif id == wmsg.THEME_COL_LABEL then
+            return 0xFF1D1D1F
+        elseif id == wmsg.THEME_COL_SECONDARY then
+            return 0xFF62656C
+        elseif id == wmsg.THEME_COL_ACCENT then
+            return 0xFF0063E1
+        elseif id == wmsg.THEME_COL_HAIRLINE then
+            return 0xFFD0D2D6
+        elseif id == wmsg.THEME_COL_CARD_BG then
+            return 0xFFFFFFFF
+        elseif id == wmsg.THEME_COL_TAB_ACTIVE then
+            return 0xFFFAFAFA
+        elseif id == wmsg.THEME_COL_BTN_BORDER then
+            return 0xFFC2C2C6
+        elseif id == wmsg.THEME_COL_SEG_ACT_TEXT then
+            return 0xFFFFFFFF
+        elseif id == wmsg.THEME_COL_SEG_INA_TEXT then
+            return 0xFF565656
+        elseif id == wmsg.THEME_COL_TERTIARY then
+            return 0xFFB1B1B1
+        end
+        return 0xFFECECEC
+    end
+
+    // ---- Wave 9: Genuine macOS Catalina 8-Color System Accent Engine (512 Pixels Light & Dark Calibrated!) ----
+    // 0=Blue, 1=Purple, 2=Pink, 3=Red, 4=Orange, 5=Yellow, 6=Green, 7=Graphite
+    export function accent_swatch(theme: u32, aid: u32): u32
+        if theme == wmsg.THEME_DARK then
+            if aid == 1 then
+                return 0xFF9A58A3
+            elseif aid == 2 then
+                return 0xFFE55D9C
+            elseif aid == 3 then
+                return 0xFFEC605D
+            elseif aid == 4 then
+                return 0xFFE9873A
+            elseif aid == 5 then
+                return 0xFFF2BA4B
+            elseif aid == 6 then
+                return 0xFF78B656
+            elseif aid == 7 then
+                return 0xFF8C8C8C
+            end
+            return 0xFF2F7CF6
+        end
+        if aid == 1 then
+            return 0xFF8B4592
+        elseif aid == 2 then
+            return 0xFFE55E9C
+        elseif aid == 3 then
+            return 0xFFD04745
+        elseif aid == 4 then
+            return 0xFFE8873A
+        elseif aid == 5 then
+            return 0xFFF2BA4B
+        elseif aid == 6 then
+            return 0xFF77B656
+        elseif aid == 7 then
+            return 0xFF989898
+        end
+        return 0xFF2F7CF7
+    end
+
+    export function accent_top(ctx: *DeskCtx): u32
+        local a: u32 = ctx.accent_id
+        if ctx.theme == wmsg.THEME_DARK then
+            if a == 1 then
+                return 0xFFA65DAE
+            elseif a == 2 then
+                return 0xFFDC5492
+            elseif a == 3 then
+                return 0xFFDF524F
+            elseif a == 4 then
+                return 0xFFEA842E
+            elseif a == 5 then
+                return 0xFFE8B03C
+            elseif a == 6 then
+                return 0xFF66B247
+            elseif a == 7 then
+                return 0xFF8C8C90
+            end
+            return 0xFF2E6BDD
+        end
+        if a == 1 then
+            return 0xFFA859A8
+        elseif a == 2 then
+            return 0xFFEA67A4
+        elseif a == 3 then
+            return 0xFFE75E5B
+        elseif a == 4 then
+            return 0xFFF29644
+        elseif a == 5 then
+            return 0xFFF5C354
+        elseif a == 6 then
+            return 0xFF7ABD5B
+        elseif a == 7 then
+            return 0xFF9E9EA2
+        end
+        return 0xFF72A2F5
+    end
+
+    export function accent_bot(ctx: *DeskCtx): u32
+        local a: u32 = ctx.accent_id
+        if ctx.theme == wmsg.THEME_DARK then
+            if a == 1 then
+                return 0xFF88418E
+            elseif a == 2 then
+                return 0xFFBA4173
+            elseif a == 3 then
+                return 0xFFC23D36
+            elseif a == 4 then
+                return 0xFFD27020
+            elseif a == 5 then
+                return 0xFFD29B28
+            elseif a == 6 then
+                return 0xFF519835
+            elseif a == 7 then
+                return 0xFF727276
+            end
+            return 0xFF2A63CC
+        end
+        if a == 1 then
+            return 0xFF8B4592
+        elseif a == 2 then
+            return 0xFFD4438F
+        elseif a == 3 then
+            return 0xFFC73D39
+        elseif a == 4 then
+            return 0xFFDE7E2E
+        elseif a == 5 then
+            return 0xFFE1A132
+        elseif a == 6 then
+            return 0xFF5F9C3B
+        elseif a == 7 then
+            return 0xFF7E7E82
+        end
+        return 0xFF296EF6
+    end
+
+    export function accent_bdr(ctx: *DeskCtx): u32
+        local a: u32 = ctx.accent_id
+        if ctx.theme == wmsg.THEME_DARK then
+            if a == 1 then
+                return 0xFF6B2D70
+            elseif a == 2 then
+                return 0xFF942E58
+            elseif a == 3 then
+                return 0xFF9C2D28
+            elseif a == 4 then
+                return 0xFFA85414
+            elseif a == 5 then
+                return 0xFFA67818
+            elseif a == 6 then
+                return 0xFF3E7826
+            elseif a == 7 then
+                return 0xFF58585C
+            end
+            return 0xFF1E4494
+        end
+        if a == 1 then
+            return 0xFF7A3880
+        elseif a == 2 then
+            return 0xFFBE347C
+        elseif a == 3 then
+            return 0xFFB0302C
+        elseif a == 4 then
+            return 0xFFC86C20
+        elseif a == 5 then
+            return 0xFFCA8C22
+        elseif a == 6 then
+            return 0xFF4F882E
+        elseif a == 7 then
+            return 0xFF6E6E72
+        end
+        return 0xFF2364E6
+    end
+
+    export function accent_spec(ctx: *DeskCtx): u32
+        local a: u32 = ctx.accent_id
+        if a == 1 then
+            return 0xCCCF8BD6
+        elseif a == 2 then
+            return 0xCCF598C4
+        elseif a == 3 then
+            return 0xCCF4908C
+        elseif a == 4 then
+            return 0xCCFAC082
+        elseif a == 5 then
+            return 0xCCFCE098
+        elseif a == 6 then
+            return 0xCCA8DC8E
+        elseif a == 7 then
+            return 0xCCBEBEC2
+        end
+        if ctx.theme == wmsg.THEME_DARK then
+            return 0xCC6998E8
+        end
+        return 0x8899C2FF
+    end
+
+    export function accent_sel(ctx: *DeskCtx): u32
+        local a: u32 = ctx.accent_id
+        if ctx.theme == wmsg.THEME_DARK then
+            if a == 1 then
+                return 0xFF8B4390
+            elseif a == 2 then
+                return 0xFFBA4372
+            elseif a == 3 then
+                return 0xFFCF483A
+            elseif a == 4 then
+                return 0xFFE27C28
+            elseif a == 5 then
+                return 0xFFD6A42E
+            elseif a == 6 then
+                return 0xFF5CAB3D
+            elseif a == 7 then
+                return 0xFF7D7D82
+            end
+            return 0xFF2474EA
+        end
+        if a == 1 then
+            return 0xFF984B9B
+        elseif a == 2 then
+            return 0xFFD9479D
+        elseif a == 3 then
+            return 0xFFD04745
+        elseif a == 4 then
+            return 0xFFE9873A
+        elseif a == 5 then
+            return 0xFFE4A938
+        elseif a == 6 then
+            return 0xFF68A642
+        elseif a == 7 then
+            return 0xFF8C8C90
+        end
+        return 0xFF2B7CF6
+    end
+
+    // ---- Wave 6B: Arbitrary UI Scale Engine (Fixed-Point x256) ----
+    export function S(ctx: *DeskCtx, v: i32): i32
+        if v < 0 then
+            local nv: u32 = (-v) as u32
+            return -((((nv * ctx.ui_scale) + 128) >> 8) as i32)
+        end
+        return ((((v as u32) * ctx.ui_scale) + 128) >> 8) as i32
+    end
+
+    export function S_min1(ctx: *DeskCtx, v: i32): i32
+        local r: i32 = S(ctx, v)
+        if r < 1 then
+            return 1
+        end
+        return r
+    end
+
+    export function compute_metrics(ctx: *DeskCtx, sw: i32, sh: i32)
+        // Calibrated arbitrary UI scale (1/16 steps):
+        //   640x480/800x600 -> 208 (0.81x), 1024x768 -> 256 (1.00x),
+        //   1280x800/1440x900 -> 272 (1.06x), 1920x1080 -> 288 (1.125x),
+        //   2560x1440 -> 320 (1.25x), 3840x2160 -> 384 (1.50x), 7680x4320 -> 592 (2.31x)
+        local sx: u32 = smath.udiv32((sw as u32) << 8, 1024)
+        local sy: u32 = smath.udiv32((sh as u32) << 8, 700)
+        local s: u32 = sx
+        if sy < s then
+            s = sy
+        end
+        if s > 256 then
+            s = 256 + ((s - 256) >> 2)
+        end
+        // Round to clean 1/16 step (multiple of 16)
+        s = ((s + 8) >> 4) << 4
+        if s < 208 then
+            s = 208
+        end
+        if s > 768 then
+            s = 768
+        end
+        ctx.ui_scale = s
+
+        ctx.menubar_h = S(ctx, 22)
+        if ctx.menubar_h < 20 then
+            ctx.menubar_h = 20
+        end
+        if ctx.menubar_h > 48 then
+            ctx.menubar_h = 48
+        end
+
+        ctx.title_h = S(ctx, 26)
+        if ctx.title_h < 22 then
+            ctx.title_h = 22
+        end
+
+        ctx.dock_icon = S(ctx, 48)
+        if ctx.dock_icon < 32 then
+            ctx.dock_icon = 32
+        end
+        if ctx.dock_icon > 64 then
+            ctx.dock_icon = 64
+        end
+
+        ctx.dock_gap = S(ctx, 10)
+        if ctx.dock_gap < 6 then
+            ctx.dock_gap = 6
+        end
+        ctx.dock_pad = S(ctx, 12)
+        if ctx.dock_pad < 8 then
+            ctx.dock_pad = 8
+        end
+        ctx.dock_sep_w = S(ctx, 14)
+        if ctx.dock_sep_w < 10 then
+            ctx.dock_sep_w = 10
+        end
+        ctx.dock_h = ctx.dock_icon + S(ctx, 16)
+        if ctx.dock_h > 124 then
+            ctx.dock_h = 124
+        end
+
+        // 8 Dock icons: Terminal, Files, Info, Clock, Notes | Icon Gallery, Appearance, Trash
+        ctx.dock_w = (ctx.dock_pad * 2) + (ctx.dock_icon * 8) + (ctx.dock_gap * 6) + ctx.dock_sep_w
+        if ctx.dock_w > sw - 8 then
+            ctx.dock_w = sw - 8
+        end
+        ctx.dock_x = (sw - ctx.dock_w) >> 1
+
+        ctx.small_icon = S(ctx, 18)
+        if ctx.small_icon < 14 then
+            ctx.small_icon = 14
+        end
+        if ctx.small_icon > 36 then
+            ctx.small_icon = 36
+        end
+
+        ctx.tl_rad = S(ctx, 6)
+        if ctx.tl_rad < 5 then
+            ctx.tl_rad = 5
+        end
+        ctx.tl_x0 = S(ctx, 15)
+        ctx.tl_step = S(ctx, 20)
+        if ctx.tl_step < (ctx.tl_rad * 2) + 4 then
+            ctx.tl_step = (ctx.tl_rad * 2) + 4
+        end
+
+        local wr: i32 = S(ctx, 5)
+        if wr < 4 then
+            wr = 4
+        end
+        ctx.win_rad = wr as u32
+        ctx.shadow_pad = S(ctx, 18)
+        if ctx.shadow_pad < 14 then
+            ctx.shadow_pad = 14
+        end
+
+        if ctx.ui_scale >= 576 then
+            ctx.cursor_scale = 3
+        elseif ctx.ui_scale >= 320 then
+            ctx.cursor_scale = 2
+        else
+            ctx.cursor_scale = 1
+        end
+
+        ctx.pill_w = S(ctx, 64)
+        ctx.pill_x = sw - S(ctx, 146)
+        ctx.ic_pill_w = S(ctx, 84)
+        ctx.ic_pill_x = ctx.pill_x - ctx.ic_pill_w - S(ctx, 8)
+
+        // General FontService calibrated ppem (26.6 fixed point) & exact line metrics across all 5 desktop styles!
+        local p_ui: u32 = S(ctx, 14 * 64) as u32
+        if p_ui < (11 * 64) then
+            p_ui = 11 * 64
+        end
+        local p_sm: u32 = S(ctx, 12 * 64) as u32
+        if p_sm < (10 * 64) then
+            p_sm = 10 * 64
+        end
+        local p_sr: u32 = S(ctx, 16 * 64) as u32
+        if p_sr < (13 * 64) then
+            p_sr = 13 * 64
+        end
+        local p_mo: u32 = S(ctx, 13 * 64) as u32
+        if p_mo < (10 * 64) then
+            p_mo = 10 * 64
+        end
+
+        ctx.style_ppem_q6[dt.STYLE_SANS_UI] = p_ui
+        ctx.style_ppem_q6[dt.STYLE_SANS_BOLD] = p_ui
+        ctx.style_ppem_q6[dt.STYLE_SANS_SMALL] = p_sm
+        ctx.style_ppem_q6[dt.STYLE_SERIF] = p_sr
+        ctx.style_ppem_q6[dt.STYLE_MONO] = p_mo
+
+        local fm: FsLineMetrics
+        fsvc.fs_face_metrics(&ctx.fsvc as *const FontServiceCtx, 0, p_ui, &fm)
+        ctx.style_gh[dt.STYLE_SANS_UI] = fm.line_h_px as u32
+        ctx.style_gw[dt.STYLE_SANS_UI] = fm.line_h_px as u32
+        ctx.style_gh[dt.STYLE_SANS_BOLD] = fm.line_h_px as u32
+        ctx.style_gw[dt.STYLE_SANS_BOLD] = fm.line_h_px as u32
+        fsvc.fs_face_metrics(&ctx.fsvc as *const FontServiceCtx, 0, p_sm, &fm)
+        ctx.style_gh[dt.STYLE_SANS_SMALL] = fm.line_h_px as u32
+        ctx.style_gw[dt.STYLE_SANS_SMALL] = fm.line_h_px as u32
+        fsvc.fs_face_metrics(&ctx.fsvc as *const FontServiceCtx, 2, p_sr, &fm)
+        ctx.style_gh[dt.STYLE_SERIF] = fm.line_h_px as u32
+        ctx.style_gw[dt.STYLE_SERIF] = fm.line_h_px as u32
+        fsvc.fs_face_metrics(&ctx.fsvc as *const FontServiceCtx, 3, p_mo, &fm)
+        ctx.style_gh[dt.STYLE_MONO] = fm.line_h_px as u32
+        ctx.style_gw[dt.STYLE_MONO] = fm.mono_adv as u32
+        ctx.term_cw = fm.mono_adv as i32
+        ctx.term_ch = fm.line_h_px as i32
+        if ctx.has_assets == 0 then
+            ctx.term_cw = 8
+            ctx.term_ch = 16
+        end
+    end
+
+    // ---- Clipped 8x16 Bitmap Font Fallback Rendering ----
+    export function draw_glyph_8x16(ctx: *DeskCtx, gx: i32, gy: i32, ch: u8, fg: u32, bold: u32)
+        local c: u32 = ch as u32
+        if c < 32 then
+            return
+        end
+        if c > 126 then
+            return
+        end
+        local x0: i32 = ctx.surf.clip_x0
+        local y0: i32 = ctx.surf.clip_y0
+        local x1: i32 = ctx.surf.clip_x1
+        local y1: i32 = ctx.surf.clip_y1
+        if gx + 9 <= x0 then
+            return
+        end
+        if gy + 16 <= y0 then
+            return
+        end
+        if gx >= x1 then
+            return
+        end
+        if gy >= y1 then
+            return
+        end
+        local goff: u64 = ((c - 32) as u64) * 16
+        local stride: i32 = ctx.surf.stride_px as i32
+        local row: i32 = 0
+        while row < 16 do
+            local py: i32 = gy + row
+            if py >= y0 then
+                if py < y1 then
+                    local bits: u8 = ctx.font_va[goff + (row as u64)]
+                    if bits ~= 0 then
+                        local row_base: i32 = py * stride
+                        local col: i32 = 0
+                        while col < 8 do
+                            local shift: u32 = (7 - col) as u32
+                            if (((bits as u32) >> shift) & 1) ~= 0 then
+                                local px: i32 = gx + col
+                                if px >= x0 then
+                                    if px < x1 then
+                                        ctx.fb_va[row_base + px] = fg
+                                    end
+                                end
+                                if bold ~= 0 then
+                                    local px2: i32 = px + 1
+                                    if px2 >= x0 then
+                                        if px2 < x1 then
+                                            ctx.fb_va[row_base + px2] = fg
+                                        end
+                                    end
+                                end
+                            end
+                            col = col + 1
+                        end
+                    end
+                end
+            end
+            row = row + 1
+        end
+    end
+
+    // len_bold: low 16 bits = len, bit 24 = bold
+    export function draw_text(ctx: *DeskCtx, x: i32, y: i32, s: *const u8, len_bold: u32, fg: u32)
+        local len: u32 = len_bold & 0xFFFF
+        local bold: u32 = (len_bold >> 24) & 1
+        local i: u32 = 0
+        local cur_x: i32 = x
+        while i < len do
+            local ch: u8 = s[i]
+            if ch == 0 then
+                break
+            end
+            draw_glyph_8x16(ctx, cur_x, y, ch, fg, bold)
+            cur_x = cur_x + 8
+            i = i + 1
+        end
+    end
+
+    export function draw_cstr(ctx: *DeskCtx, x: i32, y: i32, s: *const u8, fg: u32, bold: u32)
+        local i: u32 = 0
+        local cur_x: i32 = x
+        while s[i] ~= 0 do
+            draw_glyph_8x16(ctx, cur_x, y, s[i], fg, bold)
+            cur_x = cur_x + 8
+            i = i + 1
+        end
+    end
+
+    export function draw_u32_at(ctx: *DeskCtx, x: i32, y: i32, val: u32, fg: u32, bold: u32): i32
+        local tmp: [12]u8
+        local n: u32 = 0
+        local v: u32 = val
+        if v == 0 then
+            draw_glyph_8x16(ctx, x, y, 48, fg, bold)
+            return x + 8
+        end
+        while v > 0 do
+            local q: u32 = smath.udiv32(v, 10)
+            local d: u32 = v - (q * 10)
+            tmp[n] = (48 + d) as u8
+            n = n + 1
+            v = q
+        end
+        local cx: i32 = x
+        while n > 0 do
+            n = n - 1
+            draw_glyph_8x16(ctx, cx, y, tmp[n], fg, bold)
+            cx = cx + 8
+        end
+        return cx
+    end
+
+    // ---- General Desktop Font-Rendering Service Adapters (fsvc: Exact Area + MTSDF + ClearType LCD + 12-bit Linear Gamma) ----
+    export function style_to_face(style: u32): u32
+        if style == dt.STYLE_SANS_BOLD then
+            return 1
+        elseif style == dt.STYLE_SERIF then
+            return 2
+        elseif style == dt.STYLE_MONO then
+            return 3
+        end
+        return 0
+    end
+
+    export function fill_style_params(ctx: *DeskCtx, style: u32, x: i32, y: i32, fg: u32, p: *FsDrawParams)
+        local st: u32 = style
+        if st > dt.STYLE_MONO then
+            st = dt.STYLE_SANS_UI
+        end
+        p.face = style_to_face(st)
+        p.ppem_q6 = ctx.style_ppem_q6[st]
+        p.x_q6 = x << 6
+        p.base_y = y
+        p.fg_argb = 0xFF000000 | (fg & 0x00FFFFFF)
+        local fl: u32 = fsvc.FS_FLAG_TOP_Y
+        if ctx.text_lcd_ok ~= 0 then
+            if ctx.ui_scale <= 384 then
+                fl = fl | fsvc.FS_FLAG_LCD_RGB
+            end
+        end
+        if st == dt.STYLE_MONO then
+            fl = fl | fsvc.FS_FLAG_MONO_GRID
+            p.cell_w = ctx.term_cw
+        else
+            p.cell_w = 0
+        end
+        p.flags = fl
+        p._pad = 0
+    end
+
+    export function measure_str_styled(ctx: *DeskCtx, s: *const u8, len: u32, style: u32): i32
+        if ctx.has_assets == 0 then
+            return (len as i32) * 8
+        end
+        local p: FsDrawParams
+        fill_style_params(ctx, style, 0, 0, 0xFF000000, &p)
+        return fsvc.fs_measure_utf8(&ctx.fsvc as *FontServiceCtx, s, len, &p as *const FsDrawParams)
+    end
+
+    export function measure_cstr_styled(ctx: *DeskCtx, s: *const u8, style: u32): i32
+        local len: u32 = 0
+        while s[len] ~= 0 do
+            len = len + 1
+        end
+        return measure_str_styled(ctx, s, len, style)
+    end
+
+    export function draw_glyph_styled(ctx: *DeskCtx, gx: i32, gy: i32, ch: u8, style: u32, fg: u32): i32
+        if ctx.has_assets == 0 then
+            local b: u32 = 0
+            if style == dt.STYLE_SANS_BOLD then
+                b = 1
+            end
+            draw_glyph_8x16(ctx, gx, gy, ch, fg, b)
+            return 8
+        end
+        local buf: [2]u8
+        buf[0] = ch
+        buf[1] = 0
+        local p: FsDrawParams
+        fill_style_params(ctx, style, gx, gy, fg, &p)
+        local end_x: i32 = fsvc.fs_draw_utf8(&ctx.fsvc as *FontServiceCtx, &ctx.surf as *blit.BlitSurface, &buf[0] as *const u8, 1, &p as *const FsDrawParams)
+        return end_x - gx
+    end
+
+    // len_style: low 16 bits = len, bits 16..23 = style
+    export function draw_str_styled(ctx: *DeskCtx, x: i32, y: i32, s: *const u8, len_style: u32, fg: u32): i32
+        local len: u32 = len_style & 0xFFFF
+        local style: u32 = (len_style >> 16) & 0xFF
+        if ctx.has_assets == 0 then
+            local b: u32 = 0
+            if style == dt.STYLE_SANS_BOLD then
+                b = 1
+            end
+            local cur_x: i32 = x
+            local i: u32 = 0
+            while i < len do
+                local ch: u8 = s[i]
+                if ch == 0 then
+                    break
+                end
+                draw_glyph_8x16(ctx, cur_x, y, ch, fg, b)
+                cur_x = cur_x + 8
+                i = i + 1
+            end
+            return cur_x
+        end
+        local p: FsDrawParams
+        fill_style_params(ctx, style, x, y, fg, &p)
+        return fsvc.fs_draw_utf8(&ctx.fsvc as *FontServiceCtx, &ctx.surf as *blit.BlitSurface, s, len, &p as *const FsDrawParams)
+    end
+
+    export function draw_cstr_styled(ctx: *DeskCtx, x: i32, y: i32, s: *const u8, style: u32, fg: u32): i32
+        local len: u32 = 0
+        while s[len] ~= 0 do
+            len = len + 1
+        end
+        return draw_str_styled(ctx, x, y, s, len | (style << 16), fg)
+    end
+
+    export function draw_u32_styled(ctx: *DeskCtx, x: i32, y: i32, val: u32, style: u32, fg: u32): i32
+        local tmp: [12]u8
+        local rev: [12]u8
+        local n: u32 = 0
+        local v: u32 = val
+        if v == 0 then
+            rev[0] = 48
+            rev[1] = 0
+            return draw_str_styled(ctx, x, y, &rev[0] as *const u8, 1 | (style << 16), fg)
+        end
+        while v > 0 do
+            local q: u32 = smath.udiv32(v, 10)
+            local d: u32 = v - (q * 10)
+            tmp[n] = (48 + d) as u8
+            n = n + 1
+            v = q
+        end
+        local k: u32 = 0
+        while k < n do
+            rev[k] = tmp[n - 1 - k]
+            k = k + 1
+        end
+        rev[n] = 0
+        return draw_str_styled(ctx, x, y, &rev[0] as *const u8, n | (style << 16), fg)
+    end
+
+end
