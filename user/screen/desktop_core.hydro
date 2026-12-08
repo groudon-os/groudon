@@ -6302,13 +6302,13 @@ region text
         local bz: BezelStyle
         local icon_col: u32 = 0xFF82858D
         local txt_col: u32 = 0xFF1D1D1F
-        local ph_col: u32 = 0xFF8E9199
+        local ph_col: u32 = 0xFF9A9A9A
         if ctx.theme == THEME_DARK then
             icon_col = 0xFF9EA1AA
             txt_col = 0xFFF2F3F7
-            ph_col = 0xFF989BA4
-            bz.fill_top = 0xFF696A6C
-            bz.fill_bot = 0xFF656668
+            ph_col = 0xFF8D8D8E
+            bz.fill_top = 0xFF67686A
+            bz.fill_bot = 0xFF626365
             if focused ~= 0 then
                 bz.fill_top = 0xFF3E3F42
                 bz.fill_bot = 0xFF3C3D40
@@ -6318,8 +6318,8 @@ region text
             bz.spec_col = 0x38FFFFFF
             bz.shad_col = 0x38000000
         else
-            bz.fill_top = 0xFFFDFDFD
-            bz.fill_bot = 0xFFF6F6F6
+            bz.fill_top = 0xFFFCFDFD
+            bz.fill_bot = 0xFFF2F2F2
             if focused ~= 0 then
                 bz.fill_top = 0xFFFFFFFF
                 bz.fill_bot = 0xFFFFFFFF
@@ -6814,16 +6814,16 @@ region text
         _box_blur_h(buf_a as *const u32, 0, buf_b, w, h, br)
         _box_blur_v_raw(buf_b as *const u32, buf_a, w, h, br)
 
-        // Blend subtle Catalina desktop tint calibrated by ctx.glass_frost (neutral #EFEFF0 Light / #2B2C2E Dark)
-        local ta: u32 = 178 + _udiv32(ctx.glass_frost * 52, 100)
-        local tr: u32 = 0xEF
-        local tg: u32 = 0xEF
-        local tb: u32 = 0xF0
+        // Blend subtle Catalina desktop tint calibrated by ctx.glass_frost (neutral #E7E8E9 Light / #2C2D2F Dark)
+        local ta: u32 = 200 + _udiv32(ctx.glass_frost * 36, 100)
+        local tr: u32 = 0xE7
+        local tg: u32 = 0xE8
+        local tb: u32 = 0xE9
         if ctx.theme == THEME_DARK then
-            ta = 186 + _udiv32(ctx.glass_frost * 46, 100)
-            tr = 0x2B
-            tg = 0x2C
-            tb = 0x2E
+            ta = 208 + _udiv32(ctx.glass_frost * 34, 100)
+            tr = 0x2C
+            tg = 0x2D
+            tb = 0x2F
         end
         if ctx.sidebar_style == 1 then
             // Tinted Accent vibrancy mode: gently infuse 18% of active System Accent into sidebar glass!
@@ -7766,15 +7766,15 @@ region text
         end
         if ctx.theme == THEME_DARK then
             if is_f ~= 0 then
-                blit.vgrad_rect(&ctx.surf, cx, cy, _pack_wh(cw, th - 1), 0xFF3C3D3F, 0xFF363739)
+                blit.vgrad_rect(&ctx.surf, cx, cy, _pack_wh(cw, th - 1), 0xFF333435, 0xFF2E2F30)
             else
                 blit.fill_rect(&ctx.surf, cx, cy, cw, th - 1, 0xFF2D2E30)
             end
-            blit.fill_rect(&ctx.surf, cx, cy + th - 1, cw, 1, 0xFF1C1D20)
+            blit.fill_rect(&ctx.surf, cx, cy + th - 1, cw, 1, 0xFF000000)
         else
             if is_f ~= 0 then
-                blit.vgrad_rect(&ctx.surf, cx, cy, _pack_wh(cw, th - 1), 0xFFDFDFDF, 0xFFD5D5D5)
-                blit.fill_rect(&ctx.surf, cx, cy + th - 1, cw, 1, 0xFFB8B8BA)
+                blit.vgrad_rect(&ctx.surf, cx, cy, _pack_wh(cw, th - 1), 0xFFD8D8D8, 0xFFCDCDCD)
+                blit.fill_rect(&ctx.surf, cx, cy + th - 1, cw, 1, 0xFFA6A6A6)
             else
                 blit.fill_rect(&ctx.surf, cx, cy, cw, th - 1, 0xFFF6F6F6)
                 blit.fill_rect(&ctx.surf, cx, cy + th - 1, cw, 1, 0xFFD4D4D8)
@@ -7851,15 +7851,15 @@ region text
         _ui_search_field(ctx, _pack_xy(x, y), wh, 0 as *const u8, "Search")
     end
 
-    // Catalina bottom status bar
+    // Catalina bottom status bar (512pixels calibrated!)
     function _cat_status_bar(ctx: *DeskCtx, cx: i32, cy: i32, cw: i32, sh: i32, text: *const u8)
-        local bg: u32 = 0xFFF2F2F4
-        local line: u32 = 0xFFD4D6DC
-        local fg: u32 = 0xFF666A73
+        local bg: u32 = 0xFFF0F0F0
+        local line: u32 = 0xFFCECECE
+        local fg: u32 = 0xFF68696A
         if ctx.theme == THEME_DARK then
-            bg = 0xFF2B2C2E
-            line = 0xFF1C1D20
-            fg = 0xFF9498A4
+            bg = 0xFF2B2C2F
+            line = 0xFF4D4E51
+            fg = 0xFF9A9BA0
         end
         blit.fill_rect(&ctx.surf, cx, cy, cw, sh, bg)
         blit.fill_rect(&ctx.surf, cx, cy, cw, 1, line)
@@ -8058,18 +8058,18 @@ region text
         local cw: i32 = w.w - 2
         local ch: i32 = w.h - ctx.title_h - 1
         local bg: u32 = 0xFFFFFFFF
-        local stripe: u32 = 0xFFF5F6F8
-        local side_bg: u32 = 0xFFE7E8EC
-        local fg: u32 = 0xFF1E2024
-        local sec: u32 = 0xFF6E727C
-        local line: u32 = 0xFFD4D6DC
+        local stripe: u32 = 0xFFF4F5F5
+        local side_bg: u32 = 0xFFE7E8E9
+        local fg: u32 = 0xFF272727
+        local sec: u32 = 0xFF68696A
+        local line: u32 = 0xFFC6C7C7
         if ctx.theme == THEME_DARK then
-            bg = 0xFF1E2025
-            stripe = 0xFF25272D
-            side_bg = 0xFF282A30
+            bg = 0xFF1E1F21
+            stripe = 0xFF292A2B
+            side_bg = 0xFF2C2D2F
             fg = 0xFFECEEF4
-            sec = 0xFF9498A4
-            line = 0xFF363840
+            sec = 0xFFA8A9AB
+            line = 0xFF46494C
         end
 
         local is_f: u32 = 0
@@ -8079,11 +8079,11 @@ region text
             end
         end
 
-        // 1. Catalina Unified Finder Toolbar (neutral tactile Catalina gray segmented buttons!)
-        local tb_h: i32 = _S(ctx, 34)
-        local sb_h: i32 = _S(ctx, 22)
+        // 1. Catalina 55pt Unified Finder Header (title_h=26 + tb_h=29 = 55pt, 512pixels calibrated!)
+        local tb_h: i32 = _S(ctx, 29)
+        local sb_h: i32 = _S(ctx, 24)
         _cat_toolbar_bg(ctx, cx, cy, cw, tb_h)
-        local ty_b: i32 = cy + _S(ctx, 6)
+        local ty_b: i32 = cy + _S(ctx, 3)
         local bh_b: i32 = _S(ctx, 22)
         _cat_seg2(ctx, _pack_xy(cx + _S(ctx, 10), ty_b), _pack_wh(_S(ctx, 48), bh_b), "<", ">", 99)
         local vw_x: i32 = cx + _S(ctx, 68)
@@ -8100,7 +8100,7 @@ region text
         // 2. Left Translucent-Vibrant Catalina Favorites Sidebar (live behind-window blur when focused per WWDC19 809!)
         local body_y: i32 = cy + tb_h
         local body_h: i32 = ch - tb_h - sb_h
-        local side_w: i32 = _S(ctx, 136)
+        local side_w: i32 = _S(ctx, 148)
         if side_w > (cw >> 1) then
             side_w = cw >> 1
         end
@@ -8110,19 +8110,23 @@ region text
         else
             blit.fill_rect(&ctx.surf, cx, body_y, side_w, body_h, side_bg)
         end
-        blit.fill_rect(&ctx.surf, cx + side_w, body_y, 1, body_h, line)
+        if ctx.theme == THEME_DARK then
+            blit.fill_rect(&ctx.surf, cx + side_w, body_y, 1, body_h, 0xFF000000)
+        else
+            blit.fill_rect(&ctx.surf, cx + side_w, body_y, 1, body_h, 0xFFCFD0D1)
+        end
 
         local prev_lcd_f: u32 = ctx.text_lcd_ok
         if (is_f ~= 0) and (ctx.vibrant_sidebar ~= 0) and (ctx.sidebar_style ~= 2) then
             ctx.text_lcd_ok = 0
         end
-        // Authentic Catalina Finder Sidebar: 11pt Bold "Favorites" header (NO disclosure triangle!)
-        _draw_cstr_styled(ctx, cx + _S(ctx, 10), body_y + _S(ctx, 8), "Favorites", STYLE_SANS_SMALL, sec)
+        // Authentic Catalina Finder Sidebar: Bold "Favorites" section header (NO disclosure triangle!)
+        _draw_cstr_styled(ctx, cx + _S(ctx, 10), body_y + _S(ctx, 8), "Favorites", STYLE_SANS_BOLD, sec)
         local s_row_h: i32 = _S(ctx, 24)
         local sy0: i32 = body_y + _S(ctx, 26)
-        local side_sel: u32 = 0x1C000000
+        local side_sel: u32 = 0x22000000
         if ctx.theme == THEME_DARK then
-            side_sel = 0x24FFFFFF
+            side_sel = 0x36FFFFFF
         end
         local si: u32 = 0
         while si < 4 do
@@ -8139,11 +8143,9 @@ region text
                 s_lbl = "System"
                 s_ic = ICON_ID_SETTINGS
             end
+            // Authentic Catalina 10.15 Finder Sidebar Selection: FULL-WIDTH edge-to-edge sharp rectangle!
             if ctx.finder_tab == si then
-                blit.fill_round_rect_aa(&ctx.surf, cx + _S(ctx, 6), sry + 1, _pack_wh(side_w - _S(ctx, 12), s_row_h - 2), _S(ctx, 4) as u32, blit.premul_rgb(0x000000, 0x1A))
-                if ctx.theme == THEME_DARK then
-                    blit.fill_round_rect_aa(&ctx.surf, cx + _S(ctx, 6), sry + 1, _pack_wh(side_w - _S(ctx, 12), s_row_h - 2), _S(ctx, 4) as u32, blit.premul_rgb(0xFFFFFF, 0x1E))
-                end
+                blit.blend_straight_rect(&ctx.surf, cx, sry, side_w, s_row_h, side_sel)
             end
             _blit_role_icon(ctx, cx + _S(ctx, 12), sry + ((s_row_h - _S(ctx, 16)) >> 1), s_ic, _S(ctx, 16))
             local th_u: i32 = ctx.style_gh[STYLE_SANS_SMALL] as i32
@@ -8165,9 +8167,13 @@ region text
         end
         local vis_cnt: i32 = 0
         if ctx.finder_view == 0 then
-            // Catalina Striped List View with column divider & sort indicator!
+            // Catalina Striped List View with column header (#EFEFEF Light / #2D2E31 Dark) & sort indicator!
             local hdr_h: i32 = _S(ctx, 22)
-            blit.fill_rect(&ctx.surf, mx, body_y, mw, hdr_h, stripe)
+            if ctx.theme == THEME_DARK then
+                blit.fill_rect(&ctx.surf, mx, body_y, mw, hdr_h, 0xFF2D2E31)
+            else
+                blit.fill_rect(&ctx.surf, mx, body_y, mw, hdr_h, 0xFFEFEFEF)
+            end
             blit.fill_rect(&ctx.surf, mx, body_y + hdr_h - 1, mw, 1, line)
             local kx: i32 = mx + mw - _S(ctx, 118)
             blit.fill_rect(&ctx.surf, kx - _S(ctx, 8), body_y + _S(ctx, 4), 1, hdr_h - _S(ctx, 8), line)
@@ -8200,7 +8206,7 @@ region text
                         if is_f ~= 0 then
                             blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, _accent_sel(ctx))
                             rfg = 0xFFFFFFFF
-                            kfg = 0xFFE6F0FF
+                            kfg = 0xFFEBEBEB
                         else
                             blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, unfocus_sel)
                         end
@@ -10117,9 +10123,9 @@ region text
         local title_col: u32 = 0xFF4D4D4D
         local top_hi: u32 = 0x70FFFFFF
         if has_tb ~= 0 then
-            // Top half of single continuous unified header gradient (#E6E6E6 -> #DFDFDF -> #D5D5D5)
-            tb_top = 0xFFE6E6E6
-            tb_bot = 0xFFDFDFDF
+            // Top half of single continuous unified header gradient (#E4E4E4 -> #D8D8D8 -> #CDCDCD)
+            tb_top = 0xFFE4E4E4
+            tb_bot = 0xFFD8D8D8
         end
         if ctx.theme == THEME_DARK then
             border_col = 0xFF000000
@@ -10128,10 +10134,10 @@ region text
                 tb_top = 0xFF424243
                 tb_bot = 0xFF373838
                 if has_tb ~= 0 then
-                    tb_top = 0xFF404143
-                    tb_bot = 0xFF3C3D3F
+                    tb_top = 0xFF393A3B
+                    tb_bot = 0xFF333435
                 end
-                tb_line = 0xFF1A1B1E
+                tb_line = 0xFF000000
                 title_col = 0xFFDFDFDF
             else
                 tb_top = 0xFF2D2E30
@@ -12637,8 +12643,8 @@ region text
             local cx: i32 = w.x + 1
             local cy: i32 = w.y + ctx.title_h
             local cw: i32 = w.w - 2
-            local tb_h: i32 = _S(ctx, 34)
-            local side_w: i32 = _S(ctx, 136)
+            local tb_h: i32 = _S(ctx, 29)
+            local side_w: i32 = _S(ctx, 148)
             if side_w > (cw >> 1) then
                 side_w = cw >> 1
             end
