@@ -248,14 +248,28 @@ end
                 ret
             end
             if_arch x86
-                // Verify CR0.WP, EFER.NXE, CR4.SMEP, CR4.SMAP, RFLAGS.AC == 0
+                // Verify CR0.WP, EFER.NXE, CR4.SMEP/SMAP (matching CPUID), RFLAGS.AC == 0
                 mov rax, cr0
                 test rax, 0x10000
                 jz .audit_fail
+                push rbx
+                mov eax, 7
+                xor ecx, ecx
+                cpuid
+                mov r10d, ebx
+                pop rbx
+                xor ecx, ecx
+                test r10d, (1 << 7)
+                jz .audit_no_smep
+                or rcx, (1 << 20)                       // CR4.SMEP
+            .audit_no_smep:
+                test r10d, (1 << 20)
+                jz .audit_no_smap
+                or rcx, (1 << 21)                       // CR4.SMAP
+            .audit_no_smap:
                 mov rax, cr4
-                mov r10, (1 << 20) | (1 << 21)
-                and rax, r10
-                cmp rax, r10
+                and rax, rcx
+                cmp rax, rcx
                 jne .audit_fail
                 mov ecx, 0xc0000080
                 rdmsr

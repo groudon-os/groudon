@@ -99,6 +99,19 @@ region text
 
             if kind:32 == bi.UART_KIND_NS16550_PIO then
                 if_arch x86
+                    // Probe NS16550 presence (LSR != 0xFF floating bus & SCR +7 readback)
+                    mov rdx, @addr_v
+                    add rdx, 5              // LSR (+5)
+                    in al, dx
+                    cmp al, 0xff
+                    je .pio_absent
+                    mov rdx, @addr_v
+                    add rdx, 7              // SCR (+7)
+                    mov al, 0x5a
+                    out dx, al
+                    in al, dx
+                    cmp al, 0x5a
+                    jne .pio_absent
                     // Initialize NS16550 115200 8N1 (port in @addr_v / rsi)
                     mov rdx, @addr_v
                     add rdx, 1              // IER = 0 (disable IRQs)
@@ -122,6 +135,11 @@ region text
                     add rdx, 2              // MCR (+4) = 0x03 (DTR | RTS)
                     mov al, 3
                     out dx, al
+                    jmp .pio_done
+                .pio_absent:
+                    lea rdx, [rel uart_kind_cur]
+                    mov dword [rdx], bi.UART_KIND_NONE
+                .pio_done:
                 elseif_arch aarch64
                 end
             end
@@ -230,6 +248,8 @@ region text
                     add rdx, 5              // LSR (+5)
                     xor eax, eax
                     in al, dx
+                    cmp al, 0xff            // floating bus (absent UART)
+                    je .rx_none_x86
                     test al, 0x01           // DR (Data Ready)
                     jz .rx_none_x86
                     mov rdx, @ptr

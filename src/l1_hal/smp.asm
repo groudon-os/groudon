@@ -265,13 +265,24 @@ region text
 
                     if_arch x86
                         cmp @rtype, 0                       // Type 0 = Processor Local APIC
-                        jne .next_rec
+                        jne .chk_x2apic
                         cmp @rlen, 8
                         jb .next_rec
                         mov @t0:32, dword [@madt + @off + 4]
-                        test @t0:32, 1                      // Enabled bit 0
+                        test @t0:32, 3                      // Enabled (bit 0) or Online Capable (bit 1)
                         jz .next_rec
                         movzx @hwid:32, byte [@madt + @off + 3]
+                        jmp .rec_x64_cpu
+                    .chk_x2apic:
+                        cmp @rtype, 9                       // Type 9 = Processor Local x2APIC
+                        jne .next_rec
+                        cmp @rlen, 16
+                        jb .next_rec
+                        mov @t0:32, dword [@madt + @off + 8]
+                        test @t0:32, 3                      // Enabled (bit 0) or Online Capable (bit 1)
+                        jz .next_rec
+                        mov @hwid:32, dword [@madt + @off + 4]
+                    .rec_x64_cpu:
                         cmp @hwid, @bsp
                         je .next_rec
                         cmp @cnt, @maxn
@@ -286,8 +297,11 @@ region text
                         b.lo .next_rec
                         add @t1, @madt, @off
                         ldr @t0:32, [@t1, 12]
-                        tst @t0:32, 1                       // Enabled bit 0
+                        tst @t0:32, 1                       // Enabled (bit 0)
+                        b.ne .gicc_ok
+                        tst @t0:32, 8                       // Online Capable (bit 3)
                         b.eq .next_rec
+                    .gicc_ok:
                         ldr @hwid, [@t1, 68]                // MPIDR at +68
                         movz @t0, 0xffff
                         movk @t0, 0x00ff, lsl 16
@@ -316,7 +330,7 @@ region text
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 64
+        stack_max 80
         stack_net 0
     end
     smp_parse_fdt_cpus:
@@ -325,15 +339,17 @@ region text
                 xor eax, eax
                 ret
             elseif_arch aarch64
-                stp x19, x20, [sp, -64]!
+                stp x19, x20, [sp, -80]!
                 stp x21, x22, [sp, 16]
                 stp x23, x24, [sp, 32]
-                stp x25, x30, [sp, 48]
+                stp x25, x26, [sp, 48]
+                str x30, [sp, 64]
                 mov x19, x0                                 // dtb_va
                 mov x20, x1                                 // bsp_hw_id
                 mov x21, x2                                 // out_hw_ids
                 mov x22, x3                                 // max_aps
                 mov x23, 0                                  // count
+                mov x26, 0                                  // pending cpu reg
                 cbz x19, .fdt_ret
                 ldr w9, [x19, 0]
                 rev w9, w9
@@ -348,7 +364,7 @@ region text
                 rev w25, w25
                 add x25, x19, x25                           // strings_ptr
                 mov x4, 0                                   // depth
-                mov x5, 0                                   // state: 1=in /cpus, 2=in /cpus/cpu@
+                mov x5, 0                                   // bits[1:0]: 1=/cpus 2=/cpus/cpu@; bit2=has_reg; bit3=disabled
             .fdt_tok:
                 ldr w9, [x24], 4
                 rev w9, w9
@@ -361,8 +377,21 @@ region text
                 sub x4, x4, 1
                 cmp x4, 2
                 b.ne .fdt_chk_d1
-                cmp x5, 2
+                and x9, x5, 3
+                cmp x9, 2
                 b.ne .fdt_tok
+                // Emit pending CPU iff has_reg(bit2) && !disabled(bit3)
+                tst x5, 4
+                b.eq .fdt_end_cpu
+                tst x5, 8
+                b.ne .fdt_end_cpu
+                cmp x26, x20
+                b.eq .fdt_end_cpu
+                cmp x23, x22
+                b.hs .fdt_end_cpu
+                str x26, [x21, x23, lsl 3]
+                add x23, x23, 1
+            .fdt_end_cpu:
                 mov x5, 1
                 b .fdt_tok
             .fdt_chk_d1:
@@ -396,6 +425,7 @@ region text
                 cmp w10, w9
                 b.ne .fdt_skip_n
                 mov x5, 2
+                mov x26, 0
             .fdt_skip_n:
                 ldrb w10, [x24], 1
                 cbnz w10, .fdt_skip_n
@@ -414,14 +444,15 @@ region text
                 add x9, x10, 3
                 and x9, x9, -4
                 add x24, x24, x9
-                cmp x5, 2
+                and x9, x5, 3
+                cmp x9, 2
                 b.ne .fdt_tok
                 // Match property name == "reg\0" (0x00676572 LE)
                 ldr w1, [x2, 0]
                 movz w9, 0x6572
                 movk w9, 0x0067, lsl 16
                 cmp w1, w9
-                b.ne .fdt_tok
+                b.ne .fdt_chk_status
                 cmp w10, 8
                 b.eq .fdt_u64
                 cmp w10, 4
@@ -436,19 +467,42 @@ region text
                 rev w1, w1
                 orr x0, x1, x0, lsl 32
             .fdt_rec_cpu:
-                cmp x0, x20
+                mov x26, x0
+                orr x5, x5, 4
+                b .fdt_tok
+            .fdt_chk_status:
+                // Match property name == "status\0" ("stat" LE = 0x74617473, "us\0")
+                movz w9, 0x7473
+                movk w9, 0x7461, lsl 16
+                cmp w1, w9
+                b.ne .fdt_tok
+                ldrb w9, [x2, 4]
+                cmp w9, 'u'
+                b.ne .fdt_tok
+                ldrb w9, [x2, 5]
+                cmp w9, 's'
+                b.ne .fdt_tok
+                ldrb w9, [x2, 6]
+                cbnz w9, .fdt_tok
+                // status property present: must start with "ok" ('o', 'k') to remain enabled
+                cmp w10, 2
+                b.lo .fdt_mark_dis
+                ldrb w9, [x3, 0]
+                cmp w9, 'o'
+                b.ne .fdt_mark_dis
+                ldrb w9, [x3, 1]
+                cmp w9, 'k'
                 b.eq .fdt_tok
-                cmp x23, x22
-                b.hs .fdt_tok
-                str x0, [x21, x23, lsl 3]
-                add x23, x23, 1
+            .fdt_mark_dis:
+                orr x5, x5, 8
                 b .fdt_tok
             .fdt_ret:
                 mov x0, x23
-                ldp x25, x30, [sp, 48]
+                ldr x30, [sp, 64]
+                ldp x25, x26, [sp, 48]
                 ldp x23, x24, [sp, 32]
                 ldp x21, x22, [sp, 16]
-                ldp x19, x20, [sp], 64
+                ldp x19, x20, [sp], 80
                 ret
             end
         end
