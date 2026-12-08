@@ -3170,7 +3170,7 @@ _start:
                     a0 = 'D'
                     invoke fail_step
                 end
-                // Odd width -> ERR_INVAL; 1920x1080 (2025 pages <= 2048) -> OK; 1920x1200 (2250 pages > 2048) -> ERR_RANGE!
+                // Odd width -> ERR_INVAL; out-of-range 8192x4320 (> 7680x4320 / 64 MiB) -> ERR_RANGE!
                 a0 = sc.SYS_DEV_CONTROL
                 a1 := r_a
                 a2 = devt.DEV_OP_MODESET_TEST
@@ -3185,7 +3185,7 @@ _start:
                 a0 = sc.SYS_DEV_CONTROL
                 a1 := r_a
                 a2 = devt.DEV_OP_MODESET_TEST
-                movi @a3, (1920 << 32) | 1200
+                movi @a3, (8192 << 32) | 4320
                 a4 = devt.FMT_XRGB8888
                 invoke usys.u_syscall5
                 t1 = err.ERR_RANGE

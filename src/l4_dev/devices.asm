@@ -3322,22 +3322,28 @@ end
                         t0 = err.ERR_INVAL
                     elseif ca1 >u 2 then
                         t0 = err.ERR_UNSUPPORTED
-                    elseif a0 >u 1920 then
-                        t0 = err.ERR_RANGE
-                    elseif a1 >u 1200 then
-                        t0 = err.ERR_RANGE
                     else
-                        t1 = a0
-                        t1 &= 1
-                        if t1 ~= 0 then
-                            t0 = err.ERR_INVAL          // require even width for 8-byte WC copies
+                        movi @t1, 7680
+                        if a0 >u t1 then
+                            t0 = err.ERR_RANGE
                         else
-                            t1 = a0
-                            t1 *= a1
-                            t1 <<= 2                    // bytes = w * h * 4
-                            movi @a2, devt.DISP_MAX_PAGES * typ.PAGE_SIZE
-                            if t1 >u a2 then
+                            movi @t1, 4320
+                            if a1 >u t1 then
                                 t0 = err.ERR_RANGE
+                            else
+                                t1 = a0
+                                t1 &= 1
+                                if t1 ~= 0 then
+                                    t0 = err.ERR_INVAL          // require even width for 8-byte WC copies
+                                else
+                                    t1 = a0
+                                    t1 *= a1
+                                    t1 <<= 2                    // bytes = w * h * 4
+                                    movi @a2, devt.DISP_MAX_PAGES * typ.PAGE_SIZE
+                                    if t1 >u a2 then
+                                        t0 = err.ERR_RANGE
+                                    end
+                                end
                             end
                         end
                     end
@@ -8293,14 +8299,14 @@ end
                     end
                 end
 
-                // One-time GPU 2D init (or re-init after MODESET_COMMIT): reuse 64 KiB attach DMA buffer!
+                // One-time GPU 2D init (or re-init after MODESET_COMMIT): reuse 256 KiB attach DMA buffer!
                 addr @t0, disp_gpu_inited
                 t1:32 = mem32[t0]
                 if t1:32 == 0 then
                     addr @t0, disp_gpu_att_pa
                     t1 = mem64[t0]
                     if t1 == 0 then
-                        a0 = 4                                  // order-4 = 16 contiguous pages (64 KiB)
+                        a0 = 6                                  // order-6 = 64 contiguous pages (256 KiB -> up to 16360 backing pages / 5K!)
                         a1 = 0
                         invoke pmm.pmm_alloc_order
                         if r1 ~= err.OK then
