@@ -290,13 +290,13 @@ region text
         return 0xFF2B7CF6
     end
 
-    // ---- Wave 6B: Arbitrary UI Scale Engine (Fixed-Point x256) ----
+    // ---- Milestone 2: Canonical Q16.16 Arbitrary Live-Modifiable Retina Scale Engine ----
     export function S(ctx: *DeskCtx, v: i32): i32
-        if v < 0 then
-            local nv: u32 = (-v) as u32
-            return -((((nv * ctx.ui_scale) + 128) >> 8) as i32)
+        local sq: u32 = ctx.scale_q16
+        if sq == 0 then
+            sq = smath.SCALE_1X
         end
-        return ((((v as u32) * ctx.ui_scale) + 128) >> 8) as i32
+        return smath.scale_q16(v, sq)
     end
 
     export function S_min1(ctx: *DeskCtx, v: i32): i32
@@ -308,35 +308,58 @@ region text
     end
 
     export function compute_metrics(ctx: *DeskCtx, sw: i32, sh: i32)
-        // Calibrated arbitrary UI scale (1/16 steps):
-        //   640x480/800x600 -> 208 (0.81x), 1024x768 -> 256 (1.00x),
-        //   1280x800/1440x900 -> 272 (1.06x), 1920x1080 -> 288 (1.125x),
-        //   2560x1440 -> 320 (1.25x), 3840x2160 -> 384 (1.50x), 7680x4320 -> 592 (2.31x)
-        local sx: u32 = smath.udiv32((sw as u32) << 8, 1024)
-        local sy: u32 = smath.udiv32((sh as u32) << 8, 700)
-        local s: u32 = sx
-        if sy < s then
-            s = sy
+        // Canonical Q16.16 UI scale:
+        //   user_scale_q16 == 0 -> Auto calibration from display size (1/16 steps, preserved bit-for-bit):
+        //     640x480/800x600 -> 208<<8 (0.8125x), 1024x768 -> 256<<8 (1.00x),
+        //     1280x800/1440x900 -> 272<<8 (1.0625x), 1920x1080 -> 288<<8 (1.125x),
+        //     2560x1440 -> 320<<8 (1.25x), 3840x2160 -> 384<<8 (1.50x), 7680x4320 -> 592<<8 (2.3125x)
+        //   user_scale_q16 > 0  -> Explicit arbitrary Q16.16 scale clamped safely to [0.5x .. 8.0x]!
+        local sq: u32 = ctx.user_scale_q16
+        if sq == 0 then
+            local sx: u32 = smath.udiv32((sw as u32) << 8, 1024)
+            local sy: u32 = smath.udiv32((sh as u32) << 8, 700)
+            local s: u32 = sx
+            if sy < s then
+                s = sy
+            end
+            if s > 256 then
+                s = 256 + ((s - 256) >> 2)
+            end
+            // Round to clean 1/16 step (multiple of 16)
+            s = ((s + 8) >> 4) << 4
+            if s < 208 then
+                s = 208
+            end
+            if s > 2048 then
+                s = 2048
+            end
+            sq = s << 8
+        else
+            if sq < 32768 then
+                sq = 32768
+            end
+            if sq > 524288 then
+                sq = 524288
+            end
         end
-        if s > 256 then
-            s = 256 + ((s - 256) >> 2)
-        end
-        // Round to clean 1/16 step (multiple of 16)
-        s = ((s + 8) >> 4) << 4
-        if s < 208 then
-            s = 208
-        end
-        if s > 768 then
-            s = 768
-        end
-        ctx.ui_scale = s
+        ctx.scale_q16 = sq
+        ctx.ui_scale = sq >> 8
 
-        ctx.menubar_h = S(ctx, 22)
-        if ctx.menubar_h < 20 then
-            ctx.menubar_h = 20
+        local max_mb: i32 = smath.udiv32(sh as u32, 6) as i32
+        if max_mb < 24 then
+            max_mb = 24
         end
-        if ctx.menubar_h > 48 then
-            ctx.menubar_h = 48
+        if ctx.bar_cache_h > 0 then
+            if max_mb > ctx.bar_cache_h then
+                max_mb = ctx.bar_cache_h
+            end
+        end
+        ctx.menubar_h = S(ctx, 22)
+        if ctx.menubar_h < 16 then
+            ctx.menubar_h = 16
+        end
+        if ctx.menubar_h > max_mb then
+            ctx.menubar_h = max_mb
         end
 
         ctx.title_h = S(ctx, 26)
@@ -345,13 +368,9 @@ region text
         end
 
         ctx.dock_icon = S(ctx, 48)
-        if ctx.dock_icon < 32 then
-            ctx.dock_icon = 32
+        if ctx.dock_icon < 24 then
+            ctx.dock_icon = 24
         end
-        if ctx.dock_icon > 64 then
-            ctx.dock_icon = 64
-        end
-
         ctx.dock_gap = S(ctx, 10)
         if ctx.dock_gap < 6 then
             ctx.dock_gap = 6
@@ -364,12 +383,62 @@ region text
         if ctx.dock_sep_w < 10 then
             ctx.dock_sep_w = 10
         end
-        ctx.dock_h = ctx.dock_icon + S(ctx, 16)
-        if ctx.dock_h > 124 then
-            ctx.dock_h = 124
+        local dock_pad_v: i32 = S(ctx, 16)
+        if dock_pad_v < 8 then
+            dock_pad_v = 8
+        end
+
+        // Adapt Dock dimensions cleanly to viewport height (<= max(48, sh/3) & <= dock_cache_h) and width (<= sw - 16)
+        local max_dh: i32 = smath.udiv32(sh as u32, 3) as i32
+        if max_dh < 48 then
+            max_dh = 48
+        end
+        if ctx.dock_cache_h > 0 then
+            if max_dh > ctx.dock_cache_h then
+                max_dh = ctx.dock_cache_h
+            end
+        end
+        if ctx.dock_icon + dock_pad_v > max_dh then
+            local avail_di: i32 = max_dh - dock_pad_v
+            if avail_di < 16 then
+                avail_di = 16
+                dock_pad_v = max_dh - 16
+                if dock_pad_v < 4 then
+                    dock_pad_v = 4
+                end
+            end
+            ctx.dock_icon = avail_di
         end
 
         // 8 Dock icons: Terminal, Files, Info, Clock, Notes | Icon Gallery, Appearance, Trash
+        local fixed_w: i32 = (ctx.dock_pad * 2) + (ctx.dock_gap * 6) + ctx.dock_sep_w
+        local max_dw: i32 = sw - 16
+        if max_dw < 160 then
+            max_dw = sw - 8
+        end
+        if fixed_w + (ctx.dock_icon * 8) > max_dw then
+            local avail_icons: i32 = max_dw - fixed_w
+            if avail_icons < 128 then
+                ctx.dock_gap = 4
+                ctx.dock_pad = 6
+                ctx.dock_sep_w = 8
+                fixed_w = (ctx.dock_pad * 2) + (ctx.dock_gap * 6) + ctx.dock_sep_w
+                avail_icons = max_dw - fixed_w
+            end
+            if avail_icons > 0 then
+                local fit_icon: i32 = avail_icons >> 3
+                if fit_icon < 16 then
+                    fit_icon = 16
+                end
+                if fit_icon < ctx.dock_icon then
+                    ctx.dock_icon = fit_icon
+                end
+            end
+        end
+        ctx.dock_h = ctx.dock_icon + dock_pad_v
+        if ctx.dock_h > max_dh then
+            ctx.dock_h = max_dh
+        end
         ctx.dock_w = (ctx.dock_pad * 2) + (ctx.dock_icon * 8) + (ctx.dock_gap * 6) + ctx.dock_sep_w
         if ctx.dock_w > sw - 8 then
             ctx.dock_w = sw - 8
@@ -377,11 +446,8 @@ region text
         ctx.dock_x = (sw - ctx.dock_w) >> 1
 
         ctx.small_icon = S(ctx, 18)
-        if ctx.small_icon < 14 then
-            ctx.small_icon = 14
-        end
-        if ctx.small_icon > 36 then
-            ctx.small_icon = 36
+        if ctx.small_icon < 12 then
+            ctx.small_icon = 12
         end
 
         ctx.tl_rad = S(ctx, 6)
@@ -404,13 +470,22 @@ region text
             ctx.shadow_pad = 14
         end
 
-        if ctx.ui_scale >= 576 then
-            ctx.cursor_scale = 3
-        elseif ctx.ui_scale >= 320 then
-            ctx.cursor_scale = 2
-        else
-            ctx.cursor_scale = 1
+        local cs: i32 = ((ctx.scale_q16 + 32768) >> 16) as i32
+        if cs < 1 then
+            cs = 1
         end
+        if ctx.ptr_save_cap_px > 0 then
+            while cs > 1 do
+                local need_px: u32 = ((12 * cs) * (19 * cs)) as u32
+                if need_px <= ctx.ptr_save_cap_px then
+                    break
+                end
+                cs = cs - 1
+            end
+        else
+            cs = 1
+        end
+        ctx.cursor_scale = cs
 
         ctx.pill_w = S(ctx, 64)
         ctx.pill_x = sw - S(ctx, 146)

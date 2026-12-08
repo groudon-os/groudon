@@ -1262,11 +1262,15 @@ region text
         if ic_sz > cell_h - dth.S(ctx, 24) then
             ic_sz = cell_h - dth.S(ctx, 24)
         end
+        if ic_sz > cell_w - dth.S(ctx, 16) then
+            ic_sz = cell_w - dth.S(ctx, 16)
+        end
         if ic_sz < 24 then
             ic_sz = 24
         end
-        if ic_sz > 58 then
-            ic_sz = 58
+        local max_ig: i32 = dth.S(ctx, 58)
+        if ic_sz > max_ig then
+            ic_sz = max_ig
         end
 
         local idx: u32 = 0

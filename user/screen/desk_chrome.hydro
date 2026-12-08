@@ -89,6 +89,15 @@ region text
         ctx.menu_x[7] = x
     end
 
+    export function view_scale_base(ak: u32): i32
+        if (ak == dt.APP_FILES) or (ak == dt.APP_INFO) then
+            return 5
+        elseif ak == dt.APP_ICONS then
+            return 7
+        end
+        return 4
+    end
+
     export function menu_row_count(ctx: *DeskCtx, menu_id: i32): i32
         local ak: u32 = focused_app_kind(ctx)
         if menu_id == 0 then
@@ -118,16 +127,7 @@ region text
             end
             return 1
         elseif menu_id == 4 then
-            if ak == dt.APP_FILES then
-                return 5
-            elseif ak == dt.APP_INFO then
-                return 5
-            elseif ak == dt.APP_ICONS then
-                return 7
-            elseif ak == dt.APP_PREFS then
-                return 4
-            end
-            return 4
+            return view_scale_base(ak) + 5
         elseif menu_id == 5 then
             if ak == dt.APP_FILES then
                 return 6
@@ -181,6 +181,10 @@ region text
                 end
             end
         elseif menu_id == 4 then
+            local sb: i32 = view_scale_base(ak)
+            if row == sb then
+                return 1
+            end
             if ak == dt.APP_FILES then
                 if row == 2 then
                     return 1
@@ -227,6 +231,28 @@ region text
     export function menu_row_checked(ctx: *DeskCtx, menu_id: i32, row: i32): u32
         local ak: u32 = focused_app_kind(ctx)
         if menu_id == 4 then
+            local sb_c: i32 = view_scale_base(ak)
+            if row == sb_c + 1 then
+                if ctx.user_scale_q16 == 0 then
+                    return 1
+                end
+                return 0
+            elseif row == sb_c + 2 then
+                if ctx.user_scale_q16 == 65536 then
+                    return 1
+                end
+                return 0
+            elseif row == sb_c + 3 then
+                if ctx.user_scale_q16 == 98304 then
+                    return 1
+                end
+                return 0
+            elseif row == sb_c + 4 then
+                if ctx.user_scale_q16 == 131072 then
+                    return 1
+                end
+                return 0
+            end
             if ak == dt.APP_FILES then
                 if row == 0 then
                     if ctx.finder_view == 0 then
@@ -387,6 +413,16 @@ region text
                 return "Select All"
             end
         elseif menu_id == 4 then
+            local sb_l: i32 = view_scale_base(ak)
+            if row == sb_l + 1 then
+                return "Scale: Auto"
+            elseif row == sb_l + 2 then
+                return "Scale: 100%"
+            elseif row == sb_l + 3 then
+                return "Scale: 150%"
+            elseif row == sb_l + 4 then
+                return "Scale: 200% (Retina)"
+            end
             if ak == dt.APP_FILES then
                 if row == 0 then
                     return "as List"
@@ -522,6 +558,11 @@ region text
                 elseif row == 3 then
                     return "Ctrl+W"
                 end
+            end
+        elseif menu_id == 4 then
+            local sb_s: i32 = view_scale_base(ak)
+            if row == sb_s + 1 then
+                return "Ctrl+0"
             end
         elseif menu_id == 5 then
             if ak ~= dt.APP_FILES then

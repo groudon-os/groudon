@@ -38,10 +38,6 @@ region text
     end
 
     // ---- Facade Forwarders Preserving screen.asm `desk.desk_*` ABI ----
-    export function desk_load_ledger_toml(ctx: *DeskCtx, src: *const u8, len: u32)
-        da.load_ledger_toml(ctx, src, len)
-    end
-
     export function desk_add_damage(ctx: *DeskCtx, rx: i32, ry: i32, rw: i32, rh: i32)
         da.add_damage(ctx, rx, ry, rw, rh)
     end
@@ -52,10 +48,6 @@ region text
 
     export function desk_editor_is_focused(ctx: *DeskCtx): u32
         return dap.editor_is_focused(ctx)
-    end
-
-    export function desk_editor_key(ctx: *DeskCtx, hid: u32, mods: u32): u32
-        return dap.editor_key(ctx, hid, mods)
     end
 
     export function desk_term_clear(ctx: *DeskCtx)
@@ -180,7 +172,7 @@ region text
                             sp.fg_argb = 0xFF000000 | (col & 0x00FFFFFF)
                             u1 = u1 | fsvc.FS_FLAG_TOP_Y
                             if ctx.text_lcd_ok ~= 0 then
-                                if ctx.ui_scale <= 384 then
+                                if ctx.scale_q16 <= 98304 then
                                     u1 = u1 | fsvc.FS_FLAG_LCD_RGB
                                 end
                             end
@@ -290,57 +282,49 @@ region text
         local cy: i32 = w.y + ctx.title_h
         local cw: i32 = w.w - 2
         local ch: i32 = w.h - ctx.title_h - 1
-        local bg: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_WINDOW_BG)
-        blit.fill_rect(_surf(ctx), cx, cy, cw, ch, bg)
-        if w.pix_va == 0 then
+        if (w.flags & wmsg.WIN_F_CLIENT_DECORATED) ~= 0 then
+            cx = w.x
+            cy = w.y
+            cw = w.w
+            ch = w.h
+        elseif (w.flags & wmsg.WIN_F_UNIFIED_TITLE) ~= 0 then
+            cy = w.y + 1
+            ch = w.h - 2
+        end
+        if (cw <= 0) or (ch <= 0) then
             return
         end
-        local bw: i32 = w.pix_w as i32
-        local bh: i32 = w.pix_h as i32
-        if bw > cw then
-            bw = cw
+        local is_premul: u32 = 0
+        if (w.pix_fmt == wmsg.PIX_FMT_ARGB8888_PREMUL) or ((w.flags & wmsg.WIN_F_ALPHA_PREMUL) ~= 0) then
+            is_premul = 1
         end
-        if bh > ch then
-            bh = ch
-        end
-        local sx0: i32 = cx
-        local sy0: i32 = cy
-        local sx1: i32 = cx + bw
-        local sy1: i32 = cy + bh
-        if sx0 < ctx.surf.clip_x0 then
-            sx0 = ctx.surf.clip_x0
-        end
-        if sy0 < ctx.surf.clip_y0 then
-            sy0 = ctx.surf.clip_y0
-        end
-        if sx1 > ctx.surf.clip_x1 then
-            sx1 = ctx.surf.clip_x1
-        end
-        if sy1 > ctx.surf.clip_y1 then
-            sy1 = ctx.surf.clip_y1
-        end
-        if sx1 <= sx0 then
-            return
-        end
-        if sy1 <= sy0 then
+        if (w.pix_va == 0) or (w.pix_w == 0) or (w.pix_h == 0) then
+            if is_premul == 0 then
+                local bg: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_WINDOW_BG)
+                blit.fill_rect(_surf(ctx), cx, cy, cw, ch, bg)
+            end
             return
         end
         local src_base: u64 = w.pix_va + ((w.pix_active_slot as u64) * w.pix_slot_off)
-        local src_stride: u64 = w.pix_stride as u64
-        local dst_stride: i32 = ctx.surf.stride_px as i32
-        local y: i32 = sy0
-        while y < sy1 do
-            local ly: i32 = y - cy
-            local srow: *u32 = (src_base + ((ly as u64) * src_stride)) as *u32
-            local drow: i32 = y * dst_stride
-            local x: i32 = sx0
-            while x < sx1 do
-                local lx: i32 = x - cx
-                ctx.fb_va[drow + x] = 0xFF000000 | (srow[lx] & 0x00FFFFFF)
-                x = x + 1
-            end
-            y = y + 1
+        local sp: agfx.AgfxBlitSpec
+        sp.src_pixels = src_base as *const u32
+        sp.src_w = w.pix_w
+        sp.src_h = w.pix_h
+        sp.src_stride_px = w.pix_stride >> 2
+        sp.dst_x = cx
+        sp.dst_y = cy
+        sp.dst_w = cw
+        sp.dst_h = ch
+        sp.corner_rad = 0
+        if (w.flags & wmsg.WIN_F_CORNER_CLIP) ~= 0 then
+            sp.corner_rad = ctx.win_rad as i32
         end
+        local fl: u32 = agfx.AGFX_BLIT_BILINEAR
+        if is_premul ~= 0 then
+            fl = fl | agfx.AGFX_BLIT_PREMUL
+        end
+        sp.flags = fl
+        agfx.agfx_blit_surface(_surf(ctx), &sp as *const agfx.AgfxBlitSpec)
     end
 
     // ---- Catalina Window Chrome + Content Painter (Scaled + Soft Gaussian Shadow + Hover Glyphs!) ----
@@ -688,20 +672,39 @@ region text
         end
     end
 
-    // ---- Fast Save-Under Scaled Software Arrow Cursor (12x19 @ 1x, 24x38 @ 2x, 36x57 @ 3x) ----
+    // ---- Fast Save-Under Dynamically Scaled Software Arrow Cursor (1x..8x bounded by ptr_save_cap_px) ----
+    function _clamped_cursor_scale(ctx: *DeskCtx): i32
+        if (ctx.ptr_save as u64) == 0 then
+            return 0
+        end
+        if ctx.ptr_save_cap_px < 228 then
+            return 0
+        end
+        local cs: i32 = ctx.cursor_scale
+        if cs < 1 then
+            cs = 1
+        end
+        while cs > 1 do
+            local need_px: u32 = ((12 * cs) * (19 * cs)) as u32
+            if need_px <= ctx.ptr_save_cap_px then
+                break
+            end
+            cs = cs - 1
+        end
+        return cs
+    end
+
     function _cursor_restore(ctx: *DeskCtx)
         if ctx.ptr_saved == 0 then
             return
         end
         ctx.ptr_saved = 0
+        local cs: i32 = _clamped_cursor_scale(ctx)
+        if cs < 1 then
+            return
+        end
         local cx: i32 = ctx.ptr_old_x
         local cy: i32 = ctx.ptr_old_y
-        local cs: i32 = ctx.cursor_scale
-        if cs < 1 then
-            cs = 1
-        elseif cs > 3 then
-            cs = 3
-        end
         local cw: i32 = 12 * cs
         local ch: i32 = 19 * cs
         local stride: i32 = ctx.surf.stride_px as i32
@@ -732,17 +735,15 @@ region text
         if ctx.ptr_vis == 0 then
             return
         end
+        local cs: i32 = _clamped_cursor_scale(ctx)
+        if cs < 1 then
+            return
+        end
         local cx: i32 = ctx.ptr_x
         local cy: i32 = ctx.ptr_y
         ctx.ptr_old_x = cx
         ctx.ptr_old_y = cy
         ctx.ptr_saved = 1
-        local cs: i32 = ctx.cursor_scale
-        if cs < 1 then
-            cs = 1
-        elseif cs > 3 then
-            cs = 3
-        end
         local cw: i32 = 12 * cs
         local ch: i32 = 19 * cs
         local stride: i32 = ctx.surf.stride_px as i32
@@ -864,6 +865,23 @@ region text
         da.add_damage(ctx, ctx.dock_x, ctx.scr_h - ctx.dock_h, ctx.dock_w, ctx.dock_h)
     end
 
+    function _sync_win_logical(ctx: *DeskCtx, w: *DeskWin)
+        local sq: u32 = ctx.scale_q16
+        if sq == 0 then
+            sq = smath.SCALE_1X
+        end
+        w.log_x = smath.px_to_pt(w.x, sq)
+        w.log_y = smath.px_to_pt(w.y, sq)
+        w.log_w = smath.px_to_pt(w.w, sq)
+        w.log_h = smath.px_to_pt(w.h, sq)
+        if w.log_w < 120 then
+            w.log_w = 120
+        end
+        if w.log_h < 80 then
+            w.log_h = 80
+        end
+    end
+
     export function desk_create_window(ctx: *DeskCtx, app_kind: u32, xy: u64, wh: u64, flags: u32, title: *const u8): i32
         local x: i32 = (xy >> 32) as u32 as i32
         local y: i32 = (xy & 0xFFFFFFFF) as u32 as i32
@@ -894,8 +912,13 @@ region text
                 w.pix_stride = 0
                 w.pix_active_slot = 0
                 w.pix_slot_off = 0
+                w.pix_fmt = wmsg.PIX_FMT_XRGB8888
+                w.pix_pool_gen = 0
+                w.config_serial = 1
+                w.acked_serial = 0
                 w.draw_len = 0
                 w.content_dirty = 1
+                _sync_win_logical(ctx, w)
                 w:set_title(title)
                 desk_raise_focus(ctx, idx)
                 return idx as i32
@@ -996,6 +1019,113 @@ region text
         da.damage_icons_no_flash(ctx)
     end
 
+    // ---- Milestone 2: Live Arbitrary Modifiable Q16.16 Retina Scaling ----
+    export function desk_set_scale(ctx: *DeskCtx, new_scale_q16: u32)
+        // Restore software cursor BEFORE changing cursor_scale so old footprint is cleanly erased!
+        _cursor_restore(ctx)
+        dc.menu_close_open(ctx)
+        dc.ctx_close(ctx)
+        if ctx.popup_open ~= 0 then
+            ctx.popup_open = 0
+            ctx.popup_hover = -1
+        end
+        ctx.user_scale_q16 = new_scale_q16
+        ctx.scale_gen = ctx.scale_gen + 1
+        dth.compute_metrics(ctx, ctx.scr_w, ctx.scr_h)
+
+        // Edge-snap re-project every open window from authoritative logical (log_x, log_y, log_w, log_h)!
+        local work_y0: i32 = ctx.menubar_h
+        local work_y1: i32 = ctx.scr_h - ctx.dock_h
+        if work_y1 < work_y0 + 80 then
+            work_y1 = work_y0 + 80
+        end
+        local work_h: i32 = work_y1 - work_y0
+        local work_w: i32 = ctx.scr_w
+        local i: u32 = 0
+        while i < dt.MAX_WINS do
+            local w: *DeskWin = ctx:win_ptr(i)
+            if w.in_use ~= 0 then
+                local nx0: i32 = smath.pt_edge_px(w.log_x, ctx.scale_q16)
+                local nx1: i32 = smath.pt_edge_px(w.log_x + w.log_w, ctx.scale_q16)
+                local ny0: i32 = smath.pt_edge_px(w.log_y, ctx.scale_q16)
+                local ny1: i32 = smath.pt_edge_px(w.log_y + w.log_h, ctx.scale_q16)
+                local nw: i32 = nx1 - nx0
+                local nh: i32 = ny1 - ny0
+                local min_w: i32 = 120
+                if min_w > work_w then
+                    min_w = work_w
+                end
+                local min_h: i32 = ctx.title_h + 40
+                if min_h > work_h then
+                    min_h = work_h
+                end
+                if nw < min_w then
+                    nw = min_w
+                end
+                if nh < min_h then
+                    nh = min_h
+                end
+                if nw > work_w then
+                    nw = work_w
+                end
+                if nh > work_h then
+                    nh = work_h
+                end
+                if nx0 + nw > ctx.scr_w then
+                    nx0 = ctx.scr_w - nw
+                end
+                if nx0 < 0 then
+                    nx0 = 0
+                end
+                if ny0 + nh > work_y1 then
+                    ny0 = work_y1 - nh
+                end
+                if ny0 < work_y0 then
+                    ny0 = work_y0
+                end
+                w.x = nx0
+                w.y = ny0
+                w.w = nw
+                w.h = nh
+                w.config_serial = w.config_serial + 1
+            end
+            i = i + 1
+        end
+
+        da.icon_cache_clear(ctx)
+        if ctx.wall_decoded ~= 0 then
+            da.rebuild_glass_strips(ctx)
+        elseif ctx.has_wall == 0 then
+            da.build_wallpaper_luts(ctx)
+        end
+        ctx.scale_broadcast_req = 1
+        ctx.full_dirty = 1
+        ctx.scene_dirty = 1
+
+        local pct: u32 = ((((ctx.scale_q16 as u64) * 100) + 32768) >> 16) as u32
+        ctx:log_reset()
+        ctx:log_cstr("[screen] scale: ")
+        ctx:log_u32(pct)
+        ctx:log_cstr("%\n")
+    end
+
+    export function desk_load_ledger_toml(ctx: *DeskCtx, src: *const u8, len: u32)
+        local prev_scale: u32 = ctx.user_scale_q16
+        da.load_ledger_toml(ctx, src, len)
+        if ctx.user_scale_q16 ~= prev_scale then
+            desk_set_scale(ctx, ctx.user_scale_q16)
+        end
+    end
+
+    export function desk_editor_key(ctx: *DeskCtx, hid: u32, mods: u32): u32
+        local prev_scale: u32 = ctx.user_scale_q16
+        local r: u32 = dap.editor_key(ctx, hid, mods)
+        if ctx.user_scale_q16 ~= prev_scale then
+            desk_set_scale(ctx, ctx.user_scale_q16)
+        end
+        return r
+    end
+
     // ---- Desktop Initialization (Assets + Arbitrary Display Scaling!) ----
     export function desk_init(ctx: *DeskCtx, sw: i32, sh: i32)
         ctx.scr_w = sw
@@ -1072,6 +1202,11 @@ region text
         ctx.notes_side_open = 1
         ctx.icon_theme = wmsg.ICON_THEME_WHITESUR
         ctx.gallery_page = 0
+        ctx.user_scale_q16 = 0
+        ctx.scale_q16 = smath.SCALE_1X
+        ctx.scale_gen = 1
+        ctx.scale_broadcast_req = 0
+        ctx.wall_decoded = 0
 
         blit.blit_surface_init(_surf(ctx), ctx.fb_va, sw as u32, sh as u32, sw as u32)
         ctx.text_lcd_ok = 1
@@ -1229,6 +1364,7 @@ region text
                     w.x = wx
                     w.y = wy
                     w.flags = w.flags & (~wmsg.WIN_F_ZOOMED)
+                    _sync_win_logical(ctx, w)
                     da.damage_win(ctx, w)
                 end
             end
@@ -1254,6 +1390,7 @@ region text
                     w.w = nw
                     w.h = nh
                     w.flags = w.flags & (~wmsg.WIN_F_ZOOMED)
+                    _sync_win_logical(ctx, w)
                     da.damage_win(ctx, w)
                 end
             end
@@ -1440,6 +1577,8 @@ region text
             w.h = ctx.scr_h - ctx.menubar_h - ctx.dock_h - dth.S(ctx, 12)
             w.flags = w.flags | wmsg.WIN_F_ZOOMED
         end
+        _sync_win_logical(ctx, w)
+        w.config_serial = w.config_serial + 1
         da.damage_win(ctx, w)
     end
 
@@ -1560,7 +1699,11 @@ region text
                 end
             elseif ak == dt.APP_EDITOR then
                 if row == 0 then
+                    local prev_s: u32 = ctx.user_scale_q16
                     da.ledger_commit_live(ctx)
+                    if ctx.user_scale_q16 ~= prev_s then
+                        desk_set_scale(ctx, ctx.user_scale_q16)
+                    end
                 elseif row == 1 then
                     da.ledger_serialize_toml(ctx)
                     ctx.ledger_dirty = 0
@@ -1639,7 +1782,16 @@ region text
                 end
             end
         elseif menu_id == 4 then
-            if ak == dt.APP_FILES then
+            local sb_a: i32 = dc.view_scale_base(ak)
+            if row == sb_a + 1 then
+                desk_set_scale(ctx, 0)
+            elseif row == sb_a + 2 then
+                desk_set_scale(ctx, 65536)
+            elseif row == sb_a + 3 then
+                desk_set_scale(ctx, 98304)
+            elseif row == sb_a + 4 then
+                desk_set_scale(ctx, 131072)
+            elseif ak == dt.APP_FILES then
                 if row == 0 then
                     ctx.finder_view = 0
                     if ctx.focused_win >= 0 then
@@ -1804,6 +1956,8 @@ region text
         ctx.last_ev_win = -1
         ctx.last_ev_kind = 0
         local ctrl: u32 = mods & 4
+        local cmd: u32 = mods & 16
+        local ctrl_or_cmd: u32 = ctrl | cmd
         local shift: u32 = mods & 1
 
         // 0. Modal Catalina Shut Down Alert active: Escape cancels, Enter confirms poweroff!
@@ -2096,7 +2250,30 @@ region text
             end
         end
 
-        // 5. Authentic Global Catalina Keyboard Shortcuts (Ctrl+, / Ctrl+W / Ctrl+M / Ctrl+N / Ctrl+K!)
+        // 5. Authentic Global Catalina Keyboard Shortcuts (Ctrl+, / Ctrl+W / Ctrl+M / Ctrl+N / Ctrl+K + Ctrl/Cmd + =/-/0!)
+        if ctrl_or_cmd ~= 0 then
+            if hid == 0x2E then
+                // Ctrl/Cmd + '=' -> step scale up +25% (+16384 Q16.16)
+                local next_up: u32 = ctx.scale_q16 + 16384
+                if next_up > 524288 then
+                    next_up = 524288
+                end
+                desk_set_scale(ctx, next_up)
+                return 1
+            elseif hid == 0x2D then
+                // Ctrl/Cmd + '-' -> step scale down -25% (-16384 Q16.16)
+                local next_dn: u32 = 32768
+                if ctx.scale_q16 > (32768 + 16384) then
+                    next_dn = ctx.scale_q16 - 16384
+                end
+                desk_set_scale(ctx, next_dn)
+                return 1
+            elseif hid == 0x27 then
+                // Ctrl/Cmd + '0' -> reset scale to Auto (0)
+                desk_set_scale(ctx, 0)
+                return 1
+            end
+        end
         if ctrl ~= 0 then
             if hid == 54 then
                 // Ctrl+, -> System Preferences
@@ -2238,6 +2415,8 @@ region text
                                     tw.h = ctx.scr_h - ctx.menubar_h - ctx.dock_h - dth.S(ctx, 12)
                                     tw.flags = tw.flags | wmsg.WIN_F_ZOOMED
                                 end
+                                _sync_win_logical(ctx, tw)
+                                tw.config_serial = tw.config_serial + 1
                                 da.damage_win(ctx, tw)
                                 ctx.last_ev_win = pwin
                                 ctx.last_ev_kind = 102
@@ -2265,6 +2444,7 @@ region text
             elseif ctx.drag_mode == dt.DRAG_RESIZE then
                 if ctx.drag_win >= 0 then
                     local w: *DeskWin = ctx:win_ptr(ctx.drag_win as u32)
+                    w.config_serial = w.config_serial + 1
                     ctx.last_ev_win = ctx.drag_win
                     ctx.last_ev_kind = 102
                     ctx:log_cstr("[screen] resized ")
@@ -2547,9 +2727,9 @@ region text
             end
             // Forward unified toolbar center clicks (e.g., About Groudon Overview|Displays|Storage tabs!)
             if (w.app_kind == dt.APP_EXTERNAL) and ((w.flags & wmsg.WIN_F_UNIFIED_TITLE) ~= 0) then
-                local lx_log: i32 = smath.sdiv32((px - (w.x + 1)) << 8, ctx.ui_scale as i32)
-                local ly_log: i32 = smath.sdiv32((py - (w.y + ctx.title_h)) << 8, ctx.ui_scale as i32)
-                local lw_log: i32 = smath.sdiv32((w.w - 2) << 8, ctx.ui_scale as i32)
+                local lx_log: i32 = smath.px_to_pt(px - (w.x + 1), ctx.scale_q16)
+                local ly_log: i32 = smath.px_to_pt(py - (w.y + ctx.title_h), ctx.scale_q16)
+                local lw_log: i32 = smath.px_to_pt(w.w - 2, ctx.scale_q16)
                 if (lx_log >= 136) and (lx_log <= lw_log - 136) then
                     ctx.last_ev_win = hi
                     ctx.last_ev_kind = 109
@@ -3073,7 +3253,11 @@ region text
                 if py < by_e + bh_e then
                     if px >= sb_x then
                         if px < sb_x + sb_w then
+                            local prev_s2: u32 = ctx.user_scale_q16
                             da.ledger_commit_live(ctx)
+                            if ctx.user_scale_q16 ~= prev_s2 then
+                                desk_set_scale(ctx, ctx.user_scale_q16)
+                            end
                             return 1
                         end
                     end
@@ -3154,8 +3338,8 @@ region text
         if w.app_kind == dt.APP_EXTERNAL then
             ctx.last_ev_win = hi
             ctx.last_ev_kind = 109
-            ctx.last_ev_x = smath.sdiv32((px - (w.x + 1)) << 8, ctx.ui_scale as i32)
-            ctx.last_ev_y = smath.sdiv32((py - (w.y + ctx.title_h)) << 8, ctx.ui_scale as i32)
+            ctx.last_ev_x = smath.px_to_pt(px - (w.x + 1), ctx.scale_q16)
+            ctx.last_ev_y = smath.px_to_pt(py - (w.y + ctx.title_h), ctx.scale_q16)
             ctx.last_ev_a = btn
             ctx.last_ev_b = down
             return 1
@@ -3404,7 +3588,42 @@ region text
         w.pix_stride = stride
         w.pix_slot_off = slot_off
         w.pix_active_slot = 0
-        da.add_damage(ctx, w.x + 1, w.y + ctx.title_h, w.w - 2, w.h - ctx.title_h - 1)
+        w.pix_fmt = wmsg.PIX_FMT_XRGB8888
+        w.pix_pool_gen = 0
+        if (w.flags & wmsg.WIN_F_CLIENT_DECORATED) ~= 0 then
+            da.add_damage(ctx, w.x, w.y, w.w, w.h)
+        elseif (w.flags & wmsg.WIN_F_UNIFIED_TITLE) ~= 0 then
+            da.add_damage(ctx, w.x + 1, w.y + 1, w.w - 2, w.h - 2)
+        else
+            da.add_damage(ctx, w.x + 1, w.y + ctx.title_h, w.w - 2, w.h - ctx.title_h - 1)
+        end
+    end
+
+    export function desk_set_pixel_meta(ctx: *DeskCtx, win_idx: u32, pix_fmt: u32, pool_gen: u32)
+        if win_idx >= dt.MAX_WINS then
+            return
+        end
+        local w: *DeskWin = ctx:win_ptr(win_idx)
+        if w.in_use == 0 then
+            return
+        end
+        if pix_fmt == wmsg.PIX_FMT_ARGB8888_PREMUL then
+            w.pix_fmt = wmsg.PIX_FMT_ARGB8888_PREMUL
+        else
+            w.pix_fmt = wmsg.PIX_FMT_XRGB8888
+        end
+        w.pix_pool_gen = pool_gen
+    end
+
+    export function desk_ack_config(ctx: *DeskCtx, win_idx: u32, serial: u32)
+        if win_idx >= dt.MAX_WINS then
+            return
+        end
+        local w: *DeskWin = ctx:win_ptr(win_idx)
+        if w.in_use == 0 then
+            return
+        end
+        w.acked_serial = serial
     end
 
     export function desk_show_pixel_slot(ctx: *DeskCtx, win_idx: u32, slot: u32)
@@ -3416,7 +3635,13 @@ region text
             return
         end
         w.pix_active_slot = slot
-        da.add_damage(ctx, w.x + 1, w.y + ctx.title_h, w.w - 2, w.h - ctx.title_h - 1)
+        if (w.flags & wmsg.WIN_F_CLIENT_DECORATED) ~= 0 then
+            da.add_damage(ctx, w.x, w.y, w.w, w.h)
+        elseif (w.flags & wmsg.WIN_F_UNIFIED_TITLE) ~= 0 then
+            da.add_damage(ctx, w.x + 1, w.y + 1, w.w - 2, w.h - 2)
+        else
+            da.add_damage(ctx, w.x + 1, w.y + ctx.title_h, w.w - 2, w.h - ctx.title_h - 1)
+        end
     end
 
 end

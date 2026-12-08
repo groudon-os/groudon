@@ -79,9 +79,17 @@ struct DeskWin, layout=c
     draw_len: u32
     content_dirty: u32
     title: u8[48] // hydro: [48]u8
+    log_x: u32 // hydro: i32
+    log_y: u32 // hydro: i32
+    log_w: u32 // hydro: i32
+    log_h: u32 // hydro: i32
+    pix_fmt: u32
+    pix_pool_gen: u32
+    config_serial: u32
+    acked_serial: u32
     _pad0: u64
 end
-assert DeskWin.SIZE == 160
+assert DeskWin.SIZE == 192
 assert DeskWin.in_use == 0
 assert DeskWin.flags == 4
 assert DeskWin.app_kind == 8
@@ -107,7 +115,15 @@ assert DeskWin.pix_active_slot == 92
 assert DeskWin.draw_len == 96
 assert DeskWin.content_dirty == 100
 assert DeskWin.title == 104
-assert DeskWin._pad0 == 152
+assert DeskWin.log_x == 152
+assert DeskWin.log_y == 156
+assert DeskWin.log_w == 160
+assert DeskWin.log_h == 164
+assert DeskWin.pix_fmt == 168
+assert DeskWin.pix_pool_gen == 172
+assert DeskWin.config_serial == 176
+assert DeskWin.acked_serial == 180
+assert DeskWin._pad0 == 184
 
 struct DeskCtx, layout=c
     surf: blit.BlitSurface
@@ -302,8 +318,20 @@ struct DeskCtx, layout=c
     press_tl_win: u32 // hydro: i32
     press_tl_btn: u32 // hydro: i32
     press_tl_inside: u32
+    scale_q16: u32
+    user_scale_q16: u32
+    scale_gen: u32
+    scale_broadcast_req: u32
+    bar_cache_h: u32 // hydro: i32
+    dock_cache_h: u32 // hydro: i32
+    ptr_save_cap_px: u32
+    icon_arena_cap: u32
+    icon_arena_pos: u32
+    wall_decoded: u32
+    ic_off: u32[64] // hydro: [64]u32
+    ic_dim: u32[64] // hydro: [64]u32
 end
-assert DeskCtx.SIZE == 2424
+assert DeskCtx.SIZE == 2976
 assert DeskCtx.surf == 0
 assert DeskCtx.fb_va == 40
 assert DeskCtx.font_va == 48
@@ -496,6 +524,18 @@ assert DeskCtx.gvp_ver == 2408
 assert DeskCtx.press_tl_win == 2412
 assert DeskCtx.press_tl_btn == 2416
 assert DeskCtx.press_tl_inside == 2420
+assert DeskCtx.scale_q16 == 2424
+assert DeskCtx.user_scale_q16 == 2428
+assert DeskCtx.scale_gen == 2432
+assert DeskCtx.scale_broadcast_req == 2436
+assert DeskCtx.bar_cache_h == 2440
+assert DeskCtx.dock_cache_h == 2444
+assert DeskCtx.ptr_save_cap_px == 2448
+assert DeskCtx.icon_arena_cap == 2452
+assert DeskCtx.icon_arena_pos == 2456
+assert DeskCtx.wall_decoded == 2460
+assert DeskCtx.ic_off == 2464
+assert DeskCtx.ic_dim == 2720
 
 // hydro: function DeskCtx.win_ptr(self: *DeskCtx, idx: u32): *DeskWin
 contract DeskCtx__win_ptr
@@ -570,7 +610,7 @@ DeskCtx__win_ptr:
             r_s2 := t0
             t0 := r_s1
             mem64[stack + frame.e0] = t0
-            t0 = 160
+            t0 = 192
             t1 := t0
             t0 = mem64[stack + frame.e0]
             t0 *= t1

@@ -171,16 +171,19 @@ region text
         return 0 as *const u8
     end
 
-    // ---- Native Integer GVEC v2 Vector Rasterizer + GVP1 Pack Reader + 64-Slot LRU Icon Cache ----
+    // ---- Native Integer GVEC v2 Vector Rasterizer + GVP1 Pack Reader + Variable-Size Byte-Budgeted Icon LRU ----
     // Zero XML, zero FPU, 100% integer dual-arch (x86_64 + aarch64)! Apps consume u32 Icon IDs only.
     export function icon_cache_clear(ctx: *DeskCtx)
         local i: u32 = 0
         while i < dt.ICON_CACHE_SLOTS do
             ctx.ic_key[i] = 0xFFFFFFFF
             ctx.ic_age[i] = 0
+            ctx.ic_off[i] = 0
+            ctx.ic_dim[i] = 0
             i = i + 1
         end
         ctx.ic_tick = 0
+        ctx.icon_arena_pos = 0
     end
 
     export function gvp_mount(ctx: *DeskCtx, va: *const u8, len: u64): u32
@@ -236,7 +239,22 @@ region text
         return ((ctx.gvp_va as u64) + (ctx.gvp_nstr_off as u64) + (noff as u64)) as *const u8
     end
 
-    // Fetch/inflate GVEC v2 (or legacy v1) for `(icon_theme, icon_id)` and rasterize into 64-slot LRU cache (up to 128x128)!
+    function _clamp_icon_dim(ctx: *DeskCtx, sz: i32): i32
+        local dim: i32 = sz
+        if dim < 8 then
+            dim = 8
+        end
+        if ctx.icon_arena_cap < 256 then
+            return 0
+        end
+        local max_dim: i32 = smath.isqrt32(ctx.icon_arena_cap >> 2) as i32
+        if dim > max_dim then
+            dim = max_dim
+        end
+        return dim
+    end
+
+    // Fetch/inflate GVEC v2 (or legacy v1) for `(icon_theme, icon_id)` and rasterize into variable-size byte-budgeted arena!
     function _get_rendered_icon(ctx: *DeskCtx, icon_id: u32, sz: i32): *const u32
         if ctx.has_icons == 0 then
             return 0 as *const u32
@@ -244,28 +262,32 @@ region text
         if (ctx.icon_cache_va as u64) == 0 then
             return 0 as *const u32
         end
-        local dim: i32 = sz
+        local dim: i32 = _clamp_icon_dim(ctx, sz)
         if dim < 8 then
-            dim = 8
-        end
-        if dim > 128 then
-            dim = 128
+            return 0 as *const u32
         end
         local iid: u32 = icon_id
         if iid >= ctx.gvp_num_ids then
             iid = 0
         end
-        local key: u32 = ((ctx.icon_theme & 1) << 24) | ((dim as u32) << 16) | (iid & 0xFFFF)
+        local key: u32 = ((ctx.icon_theme & 1) << 30) | (iid & 0x3FFFFFFF)
 
-        // 1. O(1) scan of 64-slot LRU cache (64 KiB / 128x128x4 per slot!)
+        // 1. O(1) scan of 64-slot variable-size byte-budgeted LRU cache
         local i: u32 = 0
+        local empty_slot: u32 = dt.ICON_CACHE_SLOTS
         local victim: u32 = 0
         local min_age: u32 = 0xFFFFFFFF
         while i < dt.ICON_CACHE_SLOTS do
             if ctx.ic_key[i] == key then
-                ctx.ic_tick = ctx.ic_tick + 1
-                ctx.ic_age[i] = ctx.ic_tick
-                return ((ctx.icon_cache_va as u64) + ((i as u64) * 65536)) as *const u32
+                if ctx.ic_dim[i] == (dim as u32) then
+                    ctx.ic_tick = ctx.ic_tick + 1
+                    ctx.ic_age[i] = ctx.ic_tick
+                    return ((ctx.icon_cache_va as u64) + (ctx.ic_off[i] as u64)) as *const u32
+                end
+            elseif ctx.ic_key[i] == 0xFFFFFFFF then
+                if empty_slot == dt.ICON_CACHE_SLOTS then
+                    empty_slot = i
+                end
             end
             if ctx.ic_age[i] < min_age then
                 min_age = ctx.ic_age[i]
@@ -332,8 +354,24 @@ region text
             return 0 as *const u32
         end
 
-        // 4. Rasterize GVEC v2 (GV2B binary or UTF-8 .gvec text) natively at exact target pixel size into LRU victim slot!
-        local dst: *u32 = ((ctx.icon_cache_va as u64) + ((victim as u64) * 65536)) as *u32
+        // 4. Bump-allocate exact dim*dim*4 bytes inside icon_cache_va[0..icon_arena_cap) (reset arena on wrap!)
+        local need_bytes: u64 = (((dim as u64) * (dim as u64)) << 2)
+        if need_bytes > (ctx.icon_arena_cap as u64) then
+            return 0 as *const u32
+        end
+        local slot: u32 = victim
+        if empty_slot < dt.ICON_CACHE_SLOTS then
+            slot = empty_slot
+        end
+        if ((ctx.icon_arena_pos as u64) + need_bytes) > (ctx.icon_arena_cap as u64) then
+            icon_cache_clear(ctx)
+            slot = 0
+        end
+        local alloc_off: u32 = ctx.icon_arena_pos
+        ctx.icon_arena_pos = alloc_off + (need_bytes as u32)
+
+        // 5. Rasterize GVEC v2 (GV2B binary or UTF-8 .gvec text) natively at exact target pixel size!
+        local dst: *u32 = ((ctx.icon_cache_va as u64) + (alloc_off as u64)) as *u32
         local gv_ptr: *const u8 = ((chunk_buf as u64) + (goff as u64)) as *const u8
         local req: gvec.GvecRenderReq
         req.src = gv_ptr
@@ -363,9 +401,11 @@ region text
                 z = z + 1
             end
         end
-        ctx.ic_key[victim] = key
+        ctx.ic_key[slot] = key
+        ctx.ic_off[slot] = alloc_off
+        ctx.ic_dim[slot] = dim as u32
         ctx.ic_tick = ctx.ic_tick + 1
-        ctx.ic_age[victim] = ctx.ic_tick
+        ctx.ic_age[slot] = ctx.ic_tick
         return dst as *const u32
     end
 
@@ -428,16 +468,15 @@ region text
     end
 
     export function blit_icon_id(ctx: *DeskCtx, dx: i32, dy: i32, icon_id: u32, size_px: i32)
-        local dim: i32 = size_px
+        local dim: i32 = _clamp_icon_dim(ctx, size_px)
+        if dim < 8 then
+            return
+        end
         local ox: i32 = dx
         local oy: i32 = dy
-        if dim < 8 then
-            dim = 8
-        end
-        if dim > 128 then
-            ox = dx + ((size_px - 128) >> 1)
-            oy = dy + ((size_px - 128) >> 1)
-            dim = 128
+        if dim < size_px then
+            ox = dx + ((size_px - dim) >> 1)
+            oy = dy + ((size_px - dim) >> 1)
         end
         local src: *const u32 = _get_rendered_icon(ctx, icon_id, dim)
         if (src as u64) ~= 0 then
@@ -668,11 +707,17 @@ region text
         _ledger_append_cstr(ctx, "# Groudon Desktop Icon Ledger (icons.toml)\n")
         _ledger_append_cstr(ctx, "# Maps roles to WhiteSur / McMojave names or numeric IDs.\n\n")
         if ctx.icon_theme == wmsg.ICON_THEME_MCMOJAVE then
-            _ledger_append_cstr(ctx, "theme = \"mcmojave\"\n\n")
+            _ledger_append_cstr(ctx, "theme = \"mcmojave\"\n")
         else
-            _ledger_append_cstr(ctx, "theme = \"whitesur\"\n\n")
+            _ledger_append_cstr(ctx, "theme = \"whitesur\"\n")
         end
-        _ledger_append_cstr(ctx, "[icons]\n")
+        if ctx.user_scale_q16 ~= 0 then
+            local pct: u32 = ((((ctx.user_scale_q16 as u64) * 100) + 32768) >> 16) as u32
+            _ledger_append_cstr(ctx, "scale = ")
+            _ledger_append_u32(ctx, pct)
+            _ledger_append_cstr(ctx, "\n")
+        end
+        _ledger_append_cstr(ctx, "\n[icons]\n")
         _ledger_append_role_line(ctx, "terminal", wmsg.ICON_ID_TERMINAL)
         _ledger_append_role_line(ctx, "files", wmsg.ICON_ID_FILES)
         _ledger_append_role_line(ctx, "info", wmsg.ICON_ID_INFO)
@@ -832,6 +877,40 @@ region text
                                 ctx.icon_theme = wmsg.ICON_THEME_WHITESUR
                                 applied = applied + 1
                             end
+                        elseif streq_ci(kptr, klen, "scale") ~= 0 then
+                            if streq_ci(vptr, vlen, "auto") ~= 0 then
+                                ctx.user_scale_q16 = 0
+                                applied = applied + 1
+                            elseif vlen > 0 then
+                                local pct: u32 = 0
+                                local di_s: u32 = 0
+                                local all_ds: u32 = 1
+                                while di_s < vlen do
+                                    if (vptr[di_s] < 48) or (vptr[di_s] > 57) then
+                                        all_ds = 0
+                                        break
+                                    end
+                                    pct = (pct * 10) + ((vptr[di_s] - 48) as u32)
+                                    if pct > 1000 then
+                                        pct = 1000
+                                    end
+                                    di_s = di_s + 1
+                                end
+                                if all_ds ~= 0 then
+                                    if pct == 0 then
+                                        ctx.user_scale_q16 = 0
+                                    else
+                                        if pct < 50 then
+                                            pct = 50
+                                        end
+                                        if pct > 800 then
+                                            pct = 800
+                                        end
+                                        ctx.user_scale_q16 = smath.udiv32((pct * 65536) + 50, 100)
+                                    end
+                                    applied = applied + 1
+                                end
+                            end
                         else
                             local rid: u32 = _role_name_to_id(kptr, klen)
                             if rid ~= 0 then
@@ -916,9 +995,56 @@ region text
         damage_icons_no_flash(ctx)
     end
 
+    // Fast frosted glass blur strip rebuild from already-decoded ctx.wall_va (zero PNG re-decode on live scale change!)
+    export function rebuild_glass_strips(ctx: *DeskCtx)
+        if ctx.wall_decoded == 0 then
+            return
+        end
+        if ((ctx.wall_va as u64) == 0) or ((ctx.bar_va as u64) == 0) or ((ctx.dock_va as u64) == 0) or ((ctx.png_tmp_va as u64) == 0) then
+            return
+        end
+        local bar_h: i32 = ctx.menubar_h
+        if (ctx.bar_cache_h > 0) and (bar_h > ctx.bar_cache_h) then
+            bar_h = ctx.bar_cache_h
+        end
+        if bar_h > ctx.scr_h then
+            bar_h = ctx.scr_h
+        end
+        local dock_h: i32 = ctx.dock_h
+        if (ctx.dock_cache_h > 0) and (dock_h > ctx.dock_cache_h) then
+            dock_h = ctx.dock_cache_h
+        end
+        if dock_h > ctx.scr_h then
+            dock_h = ctx.scr_h
+        end
+        local bar_r: i32 = dth.S(ctx, 10)
+        if bar_r < 6 then
+            bar_r = 6
+        end
+        if bar_r > 24 then
+            bar_r = 24
+        end
+        local dock_r: i32 = dth.S(ctx, 14)
+        if dock_r < 8 then
+            dock_r = 8
+        end
+        if dock_r > 28 then
+            dock_r = 28
+        end
+        if ctx.theme == wmsg.THEME_DARK then
+            dw.blur_vibrancy_strip(ctx, 0, bar_h, bar_r, (140 << 24) | 0x121620, ctx.bar_va)
+            dw.blur_vibrancy_strip(ctx, ctx.scr_h - dock_h, dock_h, dock_r, (162 << 24) | 0x141923, ctx.dock_va)
+        else
+            dw.blur_vibrancy_strip(ctx, 0, bar_h, bar_r, (148 << 24) | 0xF2F6FA, ctx.bar_va)
+            dw.blur_vibrancy_strip(ctx, ctx.scr_h - dock_h, dock_h, dock_r, (84 << 24) | 0xEDF3FA, ctx.dock_va)
+        end
+        ctx.vec_chunk_cid = 0xFFFFFFFF
+    end
+
     // ---- Real PNG Wallpaper Decode + Aspect-Cover 16.16 Bilinear Resample + Glass Strips ----
     export function build_wallpaper_and_glass(ctx: *DeskCtx)
         ctx.has_wall = 0
+        ctx.wall_decoded = 0
         if (ctx.wall_va as u64) == 0 then
             return
         end
@@ -1056,37 +1182,20 @@ region text
         end
 
         // Pre-build frosted glass blurred strips for Menu Bar & Dock (zero per-frame blur!)
-        local bar_r: i32 = dth.S(ctx, 10)
-        if bar_r < 6 then
-            bar_r = 6
-        end
-        if bar_r > 18 then
-            bar_r = 18
-        end
-        local dock_r: i32 = dth.S(ctx, 14)
-        if dock_r < 8 then
-            dock_r = 8
-        end
-        if dock_r > 20 then
-            dock_r = 20
-        end
-        if ctx.theme == wmsg.THEME_DARK then
-            dw.blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (140 << 24) | 0x121620, ctx.bar_va)
-            dw.blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (162 << 24) | 0x141923, ctx.dock_va)
-        else
-            dw.blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (148 << 24) | 0xF2F6FA, ctx.bar_va)
-            dw.blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (84 << 24) | 0xEDF3FA, ctx.dock_va)
-        end
-        ctx.vec_chunk_cid = 0xFFFFFFFF
+        ctx.wall_decoded = 1
+        rebuild_glass_strips(ctx)
         ctx.has_wall = 1
     end
 
     export function init_assets(ctx: *DeskCtx)
         ctx.has_assets = 0
         ctx.has_wall = 0
+        ctx.wall_decoded = 0
         ctx.has_icons = 0
         ctx.wall_light_ptr = 0 as *const u8
         ctx.wall_dark_ptr = 0 as *const u8
+        icon_cache_clear(ctx)
+        ledger_reset_defaults(ctx)
         if (ctx.assets_va as u64) == 0 then
             return
         end
@@ -1109,8 +1218,6 @@ region text
 
         // Mount unified WhiteSur + McMojave GVEC icon pack: prefer full 6,758-ID GFS pack (Slot 9),
         // seamlessly falling back to core_icons.gvp in desktop.grd (Slot 8) on diskless boot!
-        icon_cache_clear(ctx)
-        ledger_reset_defaults(ctx)
         if gvp_mount(ctx, ctx.full_gvp_va, ctx.full_gvp_len) == 0 then
             local clen: u64 = 0
             local cptr: *const u8 = grd_find(ctx.assets_va, ctx.assets_len, "core_icons.gvp", &clen)
@@ -1131,6 +1238,9 @@ region text
 
     // ---- Catalina Wallpaper LUT Generator (Daytime Light + Twilight Dark!) ----
     export function build_wallpaper_luts(ctx: *DeskCtx)
+        if ((ctx.sky_lut as u64) == 0) or ((ctx.isl_top as u64) == 0) or ((ctx.isl_bot as u64) == 0) or ((ctx.isl_ridge as u64) == 0) then
+            return
+        end
         local sw: i32 = ctx.scr_w
         local sh: i32 = ctx.scr_h
         local horiz: i32 = smath.udiv32((sh as u32) * 37, 100) as i32
@@ -1315,6 +1425,24 @@ region text
                     ctx.fb_va[row_off + px] = ctx.wall_va[row_off + px]
                 end
                 py = py + 1
+            end
+            return
+        end
+
+        if ((ctx.sky_lut as u64) == 0) or ((ctx.isl_top as u64) == 0) or ((ctx.isl_bot as u64) == 0) or ((ctx.isl_ridge as u64) == 0) then
+            local fill_col: u32 = 0xFF5BA1E6
+            if ctx.theme == wmsg.THEME_DARK then
+                fill_col = 0xFF152544
+            end
+            local fy: i32 = ry0
+            while fy < ry1 do
+                local frow: i32 = fy * stride
+                local fx: i32 = rx0
+                while fx < rx1 do
+                    ctx.fb_va[frow + fx] = fill_col
+                    fx = fx + 1
+                end
+                fy = fy + 1
             end
             return
         end

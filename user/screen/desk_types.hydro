@@ -67,7 +67,7 @@ export const DRAG_SLIDER: u32 = 3
 export type BlitSurface    = blit.BlitSurface
 export type FontServiceCtx = fsvc.FontServiceCtx
 
-// Window descriptor (160 bytes)
+// Window descriptor (192 bytes)
 export struct DeskWin
     in_use:          u32
     flags:           u32
@@ -94,9 +94,17 @@ export struct DeskWin
     draw_len:        u32
     content_dirty:   u32
     title:           [48]u8
+    log_x:           i32
+    log_y:           i32
+    log_w:           i32
+    log_h:           i32
+    pix_fmt:         u32
+    pix_pool_gen:    u32
+    config_serial:   u32
+    acked_serial:    u32
     _pad0:           u64
 end
-const assert(sizeof(DeskWin) == 160)
+const assert(sizeof(DeskWin) == 192)
 
 // Caller-owned desktop state context (BSS in screen.asm)
 export struct DeskCtx
@@ -300,6 +308,19 @@ export struct DeskCtx
     press_tl_win:    i32
     press_tl_btn:    i32
     press_tl_inside: u32
+    // Milestone 2: Canonical Q16.16 Retina live scaling + dynamic limit-free caches
+    scale_q16:           u32
+    user_scale_q16:      u32
+    scale_gen:           u32
+    scale_broadcast_req: u32
+    bar_cache_h:         i32
+    dock_cache_h:        i32
+    ptr_save_cap_px:     u32
+    icon_arena_cap:      u32
+    icon_arena_pos:      u32
+    wall_decoded:        u32
+    ic_off:              [64]u32
+    ic_dim:              [64]u32
 end
 
 region text
