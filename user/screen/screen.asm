@@ -2218,6 +2218,7 @@ region text, exec, align=16
                     elseif a1 == wmsg.WIN_ACT_TOGGLE_THEME then
                         addr @a0, desk_ctx
                         invoke desk.desk_toggle_theme
+                        invoke flush_desk_log
                         need_draw = 1
                     elseif a1 >=u wmsg.WIN_ACT_SET_ACCENT_0 then
                         if a1 <u (wmsg.WIN_ACT_SET_ACCENT_0 + 8) then
@@ -2320,10 +2321,10 @@ region text, exec, align=16
                     t1 = mem64[t1]
                     if t1 ~= 0 then
                         addr @t0, ledger_tx
-                        if dlen:32 == 1 then
-                            t1 = wmsg.SUP_MSG_LAUNCH_APP
-                        else
+                        if dlen:32 == 2 then
                             t1 = wmsg.SUP_MSG_SHUTDOWN
+                        else
+                            t1 = wmsg.SUP_MSG_LAUNCH_APP
                         end
                         mem16[t0 + wmsg.WinMsgHeader.kind] = t1
                         t1 = 0

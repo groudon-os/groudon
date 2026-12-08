@@ -3787,7 +3787,7 @@ region text
     function _menu_row_count(ctx: *DeskCtx, menu_id: i32): i32
         local ak: u32 = _focused_app_kind(ctx)
         if menu_id == 0 then
-            return 6
+            return 7
         elseif menu_id == 1 then
             return 6
         elseif menu_id == 2 then
@@ -3842,7 +3842,7 @@ region text
         if menu_id == 0 then
             if row == 1 then
                 return 1
-            elseif row == 4 then
+            elseif row == 5 then
                 return 1
             end
         elseif menu_id == 1 then
@@ -3994,7 +3994,9 @@ region text
                 return "System Preferences..."
             elseif row == 3 then
                 return "Icon Gallery..."
-            elseif row == 5 then
+            elseif row == 4 then
+                return "UI Kit..."
+            elseif row == 6 then
                 return "Shut Down..."
             end
         elseif menu_id == 1 then
@@ -5379,8 +5381,10 @@ region text
             return "Clock"
         elseif idx == 7 then
             return "icons.toml"
+        elseif idx == 8 then
+            return "About Groudon"
         end
-        return "About Groudon"
+        return "UI Kit"
     end
 
     function _spot_cat(idx: u32): *const u8
@@ -5400,8 +5404,10 @@ region text
             return "Utility"
         elseif idx == 7 then
             return "TOML Ledger"
+        elseif idx == 8 then
+            return "System"
         end
-        return "System"
+        return "Design System"
     end
 
     function _spot_icon(idx: u32): u32
@@ -5421,8 +5427,10 @@ region text
             return ICON_ID_CLOCK
         elseif idx == 7 then
             return ICON_ID_TEXT_FILE
+        elseif idx == 8 then
+            return ICON_ID_INFO
         end
-        return ICON_ID_INFO
+        return ICON_ID_APP
     end
 
     function _spot_matches(ctx: *DeskCtx, idx: u32): u32
@@ -5456,7 +5464,7 @@ region text
     function _spot_match_count(ctx: *DeskCtx): i32
         local cnt: i32 = 0
         local i: u32 = 0
-        while i < 9 do
+        while i < 10 do
             if _spot_matches(ctx, i) ~= 0 then
                 cnt = cnt + 1
                 if cnt >= 6 then
@@ -5471,7 +5479,7 @@ region text
     function _spot_nth_match(ctx: *DeskCtx, n: i32): i32
         local seen: i32 = 0
         local i: u32 = 0
-        while i < 9 do
+        while i < 10 do
             if _spot_matches(ctx, i) ~= 0 then
                 if seen == n then
                     return i as i32
@@ -11420,7 +11428,10 @@ region text
                 _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 474)), "System Preferences")
             elseif row == 3 then
                 _open_or_focus_builtin(ctx, APP_ICONS, _pack_xy(_S(ctx, 120), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 540), _S(ctx, 380)), "Icon Gallery")
-            elseif row == 5 then
+            elseif row == 4 then
+                ctx.sup_action_req = 3
+                _log_cstr(ctx, "[screen] menu: uikit\n")
+            elseif row == 6 then
                 ctx.alert_open = 1
                 _alert_damage(ctx)
                 _log_cstr(ctx, "[screen] alert: shutdown\n")
@@ -11669,6 +11680,8 @@ region text
             _open_or_focus_builtin(ctx, APP_EDITOR, _pack_xy(_S(ctx, 200), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 520), _S(ctx, 370)), "icons.toml")
         elseif item_id == 8 then
             ctx.sup_action_req = 1
+        elseif item_id == 9 then
+            ctx.sup_action_req = 3
         end
         _log_cstr(ctx, "[screen] spotlight: ")
         _log_cstr(ctx, _spot_title(item_id as u32))

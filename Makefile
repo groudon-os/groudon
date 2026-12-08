@@ -50,6 +50,8 @@ INFO_X64         := $(BUILD_DIR)/x64/info.gex
 INFO_ARM64       := $(BUILD_DIR)/arm64/info.gex
 ABOUT_X64        := $(BUILD_DIR)/x64/about.gex
 ABOUT_ARM64      := $(BUILD_DIR)/arm64/about.gex
+UIKIT_X64        := $(BUILD_DIR)/x64/uikit.gex
+UIKIT_ARM64      := $(BUILD_DIR)/arm64/uikit.gex
 INITRD_X64       := $(BUILD_DIR)/initrd-x64.img
 INITRD_ARM64     := $(BUILD_DIR)/initrd-arm64.img
 DISK_IMG_X64     := $(BUILD_DIR)/groudon_disk.img
@@ -261,6 +263,16 @@ $(ABOUT_ARM64): user/apps/about.asm $(wildcard user/lib/*.asm) $(wildcard src/l0
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
 
+$(UIKIT_X64): user/apps/uikit.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/x64
+	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+
+$(UIKIT_ARM64): user/apps/uikit.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/arm64
+	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+
 DESKTOP_GRD := $(BUILD_DIR)/desktop.grd
 DESKTOP_ASSETS := $(wildcard assets/desktop/*.ttf assets/desktop/wall_*.png) assets/desktop/core_fonts.gfnt assets/icons/core_icons.gvp assets/icons/icons.toml
 
@@ -277,7 +289,7 @@ $(DESKTOP_GRD): $(DESKTOP_ASSETS) tools/mkinitrd.py | $(BUILD_DIR)
 
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(SUPERVISOR_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(SCREEN_X64) $(ABOUT_X64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
+$(INITRD_X64): $(SUPERVISOR_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(SCREEN_X64) $(ABOUT_X64) $(UIKIT_X64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SUPERVISOR_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETWORK_X64)
@@ -287,9 +299,10 @@ $(INITRD_X64): $(SUPERVISOR_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGEN
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(LUA_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SCREEN_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(ABOUT_X64)
-	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) screen.gex=$(SCREEN_X64) about.gex=$(ABOUT_X64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(UIKIT_X64)
+	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) screen.gex=$(SCREEN_X64) about.gex=$(ABOUT_X64) uikit.gex=$(UIKIT_X64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
 
-$(INITRD_ARM64): $(SUPERVISOR_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(SCREEN_ARM64) $(ABOUT_ARM64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
+$(INITRD_ARM64): $(SUPERVISOR_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(SCREEN_ARM64) $(ABOUT_ARM64) $(UIKIT_ARM64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SUPERVISOR_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETWORK_ARM64)
@@ -299,7 +312,8 @@ $(INITRD_ARM64): $(SUPERVISOR_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(LUA_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SCREEN_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(ABOUT_ARM64)
-	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) screen.gex=$(SCREEN_ARM64) about.gex=$(ABOUT_ARM64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(UIKIT_ARM64)
+	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) screen.gex=$(SCREEN_ARM64) about.gex=$(ABOUT_ARM64) uikit.gex=$(UIKIT_ARM64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -515,14 +529,14 @@ define MKGFS_DISK_RECIPE
 	fi; \
 	$(PYTHON) tools/mkgfs.py -o $@ --size-mb 16 --ro-dir apps --ro-dir icons \
 		--seed startup.lua=user/startup.lua icons.toml=assets/icons/icons.toml \
-		--seed-ro apps/hello.gex=$(1) apps/info.gex=$(2) apps/lua.gex=$(3) apps/about.gex=$(4) $$ICON_SEEDS
+		--seed-ro apps/hello.gex=$(1) apps/info.gex=$(2) apps/lua.gex=$(3) apps/about.gex=$(4) apps/uikit.gex=$(5) $$ICON_SEEDS
 endef
 
-$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua assets/icons/icons.toml $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(ABOUT_X64) | $(BUILD_DIR)
-	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(ABOUT_X64))
+$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua assets/icons/icons.toml $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(ABOUT_X64) $(UIKIT_X64) | $(BUILD_DIR)
+	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(ABOUT_X64),$(UIKIT_X64))
 
-$(DISK_IMG_ARM64): tools/mkgfs.py user/startup.lua assets/icons/icons.toml $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(ABOUT_ARM64) | $(BUILD_DIR)
-	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(ABOUT_ARM64))
+$(DISK_IMG_ARM64): tools/mkgfs.py user/startup.lua assets/icons/icons.toml $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(ABOUT_ARM64) $(UIKIT_ARM64) | $(BUILD_DIR)
+	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(ABOUT_ARM64),$(UIKIT_ARM64))
 
 _HOST_OS   := $(shell uname -s)
 _HOST_M    := $(shell uname -m)
