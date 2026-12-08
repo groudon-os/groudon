@@ -7,20 +7,12 @@
 //   - agfx_bezel_sdf   : single-pass SDF Aqua bezel (fill gradient, shadow-based AA border, specular, drop shadow)
 //   - agfx_aa_seg16    : 16x AA capsule line segment in 1/16-px coordinates
 
-struct AgfxSurface
-    pixels:    *u32
-    width:     u32
-    height:    u32
-    stride_px: u32
-    _pad:      u32
-    clip_x0:   i32
-    clip_y0:   i32
-    clip_x1:   i32
-    clip_y1:   i32
-end
-const assert(sizeof(AgfxSurface) == 40)
+import "std/gfx/blit.asm" as blit
+import "user/screen/screen_math.hydro" as smath
 
-struct AgfxBezelStyle
+export type AgfxSurface = blit.BlitSurface
+
+export struct AgfxBezelStyle
     fill_top: u32
     fill_bot: u32
     bdr_top:  u32
@@ -30,78 +22,14 @@ struct AgfxBezelStyle
 end
 const assert(sizeof(AgfxBezelStyle) == 24)
 
-// export: function agfx_blend255(dst: u32, src: u32, a: u32): u32
-// export: function agfx_vgrad_rrect(surf: *AgfxSurface, xy: u64, wh: u32, rad: i32, c_top: u32, c_bot: u32)
-// export: function agfx_bezel_sdf(surf: *AgfxSurface, xy: u64, wh: u32, rad: i32, st: *const AgfxBezelStyle)
-// export: function agfx_aa_seg16(surf: *AgfxSurface, p0_16: u64, p1_16: u64, half_w16: i32, col: u32)
-
 region text
-
-    function _udiv32(num: u32, den: u32): u32
-        if den == 0 then
-            return 0
-        end
-        local q: u32 = 0
-        local r: u32 = 0
-        local i: u32 = 32
-        while i > 0 do
-            i = i - 1
-            r = (r << 1) | ((num >> i) & 1)
-            if r >= den then
-                r = r - den
-                q = q | (1 << i)
-            end
-        end
-        return q
-    end
-
-    function _sdiv32(num: i32, den: i32): i32
-        if den == 0 then
-            return 0
-        end
-        local neg: u32 = 0
-        local un: u32 = num as u32
-        local ud: u32 = den as u32
-        if num < 0 then
-            neg = neg ^ 1
-            un = (-num) as u32
-        end
-        if den < 0 then
-            neg = neg ^ 1
-            ud = (-den) as u32
-        end
-        local q: u32 = _udiv32(un, ud)
-        if neg ~= 0 then
-            return -(q as i32)
-        end
-        return q as i32
-    end
-
-    function _isqrt32(n: u32): u32
-        local rem: u32 = n
-        local res: u32 = 0
-        local bit: u32 = 1 << 30
-        while bit > rem do
-            bit = bit >> 2
-        end
-        while bit ~= 0 do
-            if rem >= res + bit then
-                rem = rem - (res + bit)
-                res = (res >> 1) + bit
-            else
-                res = res >> 1
-            end
-            bit = bit >> 2
-        end
-        return res
-    end
 
     function _mul255(a: u32, b: u32): u32
         local t: u32 = (a * b) + 128
         return (t + (t >> 8)) >> 8
     end
 
-    function agfx_blend255(dst: u32, src: u32, a: u32): u32
+    export function agfx_blend255(dst: u32, src: u32, a: u32): u32
         if a == 0 then
             return dst
         end
@@ -150,7 +78,7 @@ region text
                     return 255
                 end
             end
-            sd = r16 - (_isqrt32(d2) as i32)
+            sd = r16 - (smath.isqrt32(d2) as i32)
         else
             local m: i32 = qx
             if qy > m then
@@ -167,7 +95,7 @@ region text
         return ((((sd + 8) * 255) + 8) >> 4) as u32
     end
 
-    function agfx_vgrad_rrect(surf: *AgfxSurface, xy: u64, wh: u32, rad: i32, c_top: u32, c_bot: u32)
+    export function agfx_vgrad_rrect(surf: *AgfxSurface, xy: u64, wh: u32, rad: i32, c_top: u32, c_bot: u32)
         local px: i32 = (xy >> 32) as u32 as i32
         local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
         local pw: i32 = (wh & 0xFFFF) as i32
@@ -217,14 +145,14 @@ region text
         end
         local r16: i32 = r * 16
         local stride: i32 = surf.stride_px as i32
-        local fb: *u32 = surf.pixels
+        local fb: *u32 = surf.pixels as *u32
 
         local yy: i32 = cy0
         while yy < cy1 do
             local ly: i32 = yy - py
-            local cr: u32 = (tr + _sdiv32(dr * ly, denom)) as u32
-            local cg: u32 = (tg + _sdiv32(dg * ly, denom)) as u32
-            local cb: u32 = (tb + _sdiv32(db * ly, denom)) as u32
+            local cr: u32 = (tr + smath.sdiv32(dr * ly, denom)) as u32
+            local cg: u32 = (tg + smath.sdiv32(dg * ly, denom)) as u32
+            local cb: u32 = (tb + smath.sdiv32(db * ly, denom)) as u32
             local row_col: u32 = 0xFF000000 | (cr << 16) | (cg << 8) | cb
             local drow: i32 = yy * stride
             local in_y_cor: u32 = 0
@@ -254,7 +182,7 @@ region text
                     if in_c == 0 then
                         fb[drow + xx] = row_col
                     else
-                        local sd: i32 = r16 - (_isqrt32(((ex16 * ex16) + (ey16 * ey16)) as u32) as i32)
+                        local sd: i32 = r16 - (smath.isqrt32(((ex16 * ex16) + (ey16 * ey16)) as u32) as i32)
                         if sd >= 8 then
                             fb[drow + xx] = row_col
                         elseif sd > -8 then
@@ -268,7 +196,7 @@ region text
         end
     end
 
-    function agfx_bezel_sdf(surf: *AgfxSurface, xy: u64, wh: u32, rad: i32, st: *const AgfxBezelStyle)
+    export function agfx_bezel_sdf(surf: *AgfxSurface, xy: u64, wh: u32, rad: i32, st: *const AgfxBezelStyle)
         local px: i32 = (xy >> 32) as u32 as i32
         local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
         local pw: i32 = (wh & 0xFFFF) as i32
@@ -323,25 +251,25 @@ region text
         local fr_s: i32 = (((st.fill_top >> 16) & 0xFF) as i32) << 16
         local fg_s: i32 = (((st.fill_top >> 8) & 0xFF) as i32) << 16
         local fb_s: i32 = ((st.fill_top & 0xFF) as i32) << 16
-        local dfr: i32 = _sdiv32(((((st.fill_bot >> 16) & 0xFF) as i32) - (((st.fill_top >> 16) & 0xFF) as i32)) << 16, denom)
-        local dfg: i32 = _sdiv32(((((st.fill_bot >> 8) & 0xFF) as i32) - (((st.fill_top >> 8) & 0xFF) as i32)) << 16, denom)
-        local dfb: i32 = _sdiv32((((st.fill_bot & 0xFF) as i32) - ((st.fill_top & 0xFF) as i32)) << 16, denom)
+        local dfr: i32 = smath.sdiv32(((((st.fill_bot >> 16) & 0xFF) as i32) - (((st.fill_top >> 16) & 0xFF) as i32)) << 16, denom)
+        local dfg: i32 = smath.sdiv32(((((st.fill_bot >> 8) & 0xFF) as i32) - (((st.fill_top >> 8) & 0xFF) as i32)) << 16, denom)
+        local dfb: i32 = smath.sdiv32((((st.fill_bot & 0xFF) as i32) - ((st.fill_top & 0xFF) as i32)) << 16, denom)
 
         local ba_s: i32 = (((st.bdr_top >> 24) & 0xFF) as i32) << 16
         local br_s: i32 = (((st.bdr_top >> 16) & 0xFF) as i32) << 16
         local bg_s: i32 = (((st.bdr_top >> 8) & 0xFF) as i32) << 16
         local bb_s: i32 = ((st.bdr_top & 0xFF) as i32) << 16
-        local dba: i32 = _sdiv32(((((st.bdr_bot >> 24) & 0xFF) as i32) - (((st.bdr_top >> 24) & 0xFF) as i32)) << 16, denom)
-        local dbr: i32 = _sdiv32(((((st.bdr_bot >> 16) & 0xFF) as i32) - (((st.bdr_top >> 16) & 0xFF) as i32)) << 16, denom)
-        local dbg: i32 = _sdiv32(((((st.bdr_bot >> 8) & 0xFF) as i32) - (((st.bdr_top >> 8) & 0xFF) as i32)) << 16, denom)
-        local dbb: i32 = _sdiv32((((st.bdr_bot & 0xFF) as i32) - ((st.bdr_top & 0xFF) as i32)) << 16, denom)
+        local dba: i32 = smath.sdiv32(((((st.bdr_bot >> 24) & 0xFF) as i32) - (((st.bdr_top >> 24) & 0xFF) as i32)) << 16, denom)
+        local dbr: i32 = smath.sdiv32(((((st.bdr_bot >> 16) & 0xFF) as i32) - (((st.bdr_top >> 16) & 0xFF) as i32)) << 16, denom)
+        local dbg: i32 = smath.sdiv32(((((st.bdr_bot >> 8) & 0xFF) as i32) - (((st.bdr_top >> 8) & 0xFF) as i32)) << 16, denom)
+        local dbb: i32 = smath.sdiv32((((st.bdr_bot & 0xFF) as i32) - ((st.bdr_top & 0xFF) as i32)) << 16, denom)
 
         local sp_a: u32 = (st.spec_col >> 24) & 0xFF
         local sp_rgb: u32 = st.spec_col & 0x00FFFFFF
         local sh_a: u32 = (st.shad_col >> 24) & 0xFF
         local sh_rgb: u32 = st.shad_col & 0x00FFFFFF
         local stride: i32 = surf.stride_px as i32
-        local fb: *u32 = surf.pixels
+        local fb: *u32 = surf.pixels as *u32
 
         local ly_c: i32 = cy0 - py
         if ly_c >= ph then
@@ -413,11 +341,16 @@ region text
         end
     end
 
-    function agfx_aa_seg16(surf: *AgfxSurface, p0_16: u64, p1_16: u64, half_w16: i32, col: u32)
+    export function agfx_aa_seg16(surf: *AgfxSurface, p0_16: u64, p1_16: u64, half_w16: i32, col: u32)
         local x0: i32 = (p0_16 >> 32) as u32 as i32
         local y0: i32 = (p0_16 & 0xFFFFFFFF) as u32 as i32
         local x1: i32 = (p1_16 >> 32) as u32 as i32
         local y1: i32 = (p1_16 & 0xFFFFFFFF) as u32 as i32
+        local lim: i64 = (half_w16 + 8) as i64
+        if lim <= 0 then
+            return
+        end
+        local lim2: i64 = lim * lim
         local bx0: i32 = x0
         local bx1: i32 = x1
         if bx1 < bx0 then
@@ -447,19 +380,15 @@ region text
         if py1 > surf.clip_y1 then
             py1 = surf.clip_y1
         end
-        local vx: i32 = x1 - x0
-        local vy: i32 = y1 - y0
-        local len2: i32 = (vx * vx) + (vy * vy)
-        local inv_len2: i32 = 0
-        if len2 > 0 then
-            inv_len2 = _sdiv32(65536, len2)
-        end
+        local vx: i64 = (x1 - x0) as i64
+        local vy: i64 = (y1 - y0) as i64
+        local len2: i64 = (vx * vx) + (vy * vy)
         local col_a: u32 = (col >> 24) & 0xFF
         if col_a == 0 then
             col_a = 255
         end
         local stride: i32 = surf.stride_px as i32
-        local fb: *u32 = surf.pixels
+        local fb: *u32 = surf.pixels as *u32
         local py: i32 = py0
         while py < py1 do
             local cy16: i32 = (py * 16) + 8
@@ -467,28 +396,31 @@ region text
             local px: i32 = px0
             while px < px1 do
                 local cx16: i32 = (px * 16) + 8
-                local dx: i32 = cx16 - x0
-                local dy: i32 = cy16 - y0
+                local dx: i64 = (cx16 - x0) as i64
+                local dy: i64 = (cy16 - y0) as i64
                 if len2 > 0 then
-                    local dot: i32 = (dx * vx) + (dy * vy)
+                    local dot: i64 = (dx * vx) + (dy * vy)
                     if dot > 0 then
                         if dot >= len2 then
-                            dx = cx16 - x1
-                            dy = cy16 - y1
+                            dx = (cx16 - x1) as i64
+                            dy = (cy16 - y1) as i64
                         else
-                            local t256: i32 = (dot * inv_len2) >> 8
-                            dx = cx16 - (x0 + ((vx * t256) >> 8))
-                            dy = cy16 - (y0 + ((vy * t256) >> 8))
+                            local t16: i64 = smath.sdiv64(dot << 16, len2)
+                            dx = (cx16 as i64) - ((x0 as i64) + (((vx * t16) + 32768) >> 16))
+                            dy = (cy16 as i64) - ((y0 as i64) + (((vy * t16) + 32768) >> 16))
                         end
                     end
                 end
-                local sd: i32 = half_w16 - (_isqrt32(((dx * dx) + (dy * dy)) as u32) as i32)
-                if sd > -8 then
-                    local cov: u32 = 255
-                    if sd < 8 then
-                        cov = ((((sd + 8) * 255) + 8) >> 4) as u32
+                local d2: i64 = (dx * dx) + (dy * dy)
+                if d2 < lim2 then
+                    local sd: i32 = half_w16 - (smath.isqrt32(d2 as u32) as i32)
+                    if sd > -8 then
+                        local cov: u32 = 255
+                        if sd < 8 then
+                            cov = ((((sd + 8) * 255) + 8) >> 4) as u32
+                        end
+                        fb[drow + px] = agfx_blend255(fb[drow + px], col, _mul255(cov, col_a))
                     end
-                    fb[drow + px] = agfx_blend255(fb[drow + px], col, _mul255(cov, col_a))
                 end
                 px = px + 1
             end

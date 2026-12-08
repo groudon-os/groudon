@@ -1,0 +1,150 @@
+// user/screen/screen_math.hydro — Shared Pure-Integer Dual-Arch Math & Little-Endian Helpers
+// Portable Hydro -> Dual-Arch (`sysv_x64` + `aapcs64`) Zero-Dependency Utility Module
+//
+// Consolidates pure-integer division, integer square root, little-endian decoders,
+// and packed coordinate/dimension helpers shared across aqua_gfx, font_service, gvec, and desktop_core.
+
+region text
+
+    export function udiv32(num: u32, den: u32): u32
+        if den == 0 then
+            return 0
+        end
+        if num < den then
+            return 0
+        end
+        local q: u32 = 0
+        local r: u32 = 0
+        local i: u32 = 32
+        while i > 0 do
+            i = i - 1
+            r = (r << 1) | ((num >> i) & 1)
+            if r >= den then
+                r = r - den
+                q = q | ((1 as u32) << i)
+            end
+        end
+        return q
+    end
+
+    export function sdiv32(num: i32, den: i32): i32
+        if den == 0 then
+            return 0
+        end
+        local neg: u32 = 0
+        local un: u32 = num as u32
+        local ud: u32 = den as u32
+        if num < 0 then
+            neg = neg ^ 1
+            un = (-num) as u32
+        end
+        if den < 0 then
+            neg = neg ^ 1
+            ud = (-den) as u32
+        end
+        local q: u32 = udiv32(un, ud)
+        if neg ~= 0 then
+            return -(q as i32)
+        end
+        return q as i32
+    end
+
+    export function udiv64(num: u64, den: u64): u64
+        if den == 0 then
+            return 0
+        end
+        if num < den then
+            return 0
+        end
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u64 = 64
+        while i > 0 do
+            i = i - 1
+            r = (r << 1) | ((num >> i) & 1)
+            if r >= den then
+                r = r - den
+                q = q | ((1 as u64) << i)
+            end
+        end
+        return q
+    end
+
+    export function sdiv64(num: i64, den: i64): i64
+        if den == 0 then
+            return 0
+        end
+        local neg: u32 = 0
+        local un: u64 = num as u64
+        local ud: u64 = den as u64
+        if num < 0 then
+            neg = neg ^ 1
+            un = (-num) as u64
+        end
+        if den < 0 then
+            neg = neg ^ 1
+            ud = (-den) as u64
+        end
+        local q: u64 = udiv64(un, ud)
+        if neg ~= 0 then
+            return -(q as i64)
+        end
+        return q as i64
+    end
+
+    export function isqrt32(n: u32): u32
+        if n == 0 then
+            return 0
+        end
+        local rem: u32 = n
+        local res: u32 = 0
+        local bit: u32 = (1 as u32) << 30
+        while bit > rem do
+            bit = bit >> 2
+        end
+        while bit ~= 0 do
+            local t: u32 = res + bit
+            if rem >= t then
+                rem = rem - t
+                res = (res >> 1) + bit
+            else
+                res = res >> 1
+            end
+            bit = bit >> 2
+        end
+        return res
+    end
+
+    export function le16u(p: *const u8, off: u64): u32
+        return (p[off] as u32) | ((p[off + 1] as u32) << 8)
+    end
+
+    export function le16s(p: *const u8, off: u64): i32
+        local u: u32 = le16u(p, off)
+        if (u & 0x8000) ~= 0 then
+            return (u | 0xFFFF0000) as i32
+        end
+        return u as i32
+    end
+
+    export function le32u(p: *const u8, off: u64): u32
+        return (p[off] as u32) | ((p[off + 1] as u32) << 8) | ((p[off + 2] as u32) << 16) | ((p[off + 3] as u32) << 24)
+    end
+
+    export function pack_xy(x: i32, y: i32): u64
+        return (((x as u32) as u64) << 32) | ((y as u32) as u64)
+    end
+
+    export function pack_wh(w: i32, h: i32): u32
+        local wu: u32 = 0
+        local hu: u32 = 0
+        if w > 0 then
+            wu = w as u32
+        end
+        if h > 0 then
+            hu = h as u32
+        end
+        return ((hu & 0xFFFF) << 16) | (wu & 0xFFFF)
+    end
+
+end

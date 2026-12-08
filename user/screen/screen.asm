@@ -30,6 +30,7 @@ import "std/gfx/blit.asm" as blit
 import "user/lib/system_calls.asm" as usys
 import "user/lib/window_messages.asm" as wmsg
 import "user/screen/font8x16.asm" as font
+import "user/screen/screen_math.asm" as smath
 import "user/screen/font_service.asm" as fsvc
 import "user/screen/aqua_gfx.asm" as agfx
 import "user/screen/gvec_lut.asm" as gv_lut
@@ -2868,6 +2869,7 @@ region text, exec, align=16
     emit usys.text
     emit deflate.text
     emit png.text
+    emit smath.text
     emit fsvc.text
     emit agfx.text
     emit blit.text

@@ -10,12 +10,15 @@
 
 import "std/gfx/png.asm" as png
 import "user/screen/gvec_lut.asm" as lut
+import "user/screen/screen_math.hydro" as smath
 
-const GVEC_Q16_ONE:   i64 = 65536
-const GVEC_Q16_HALF:  i64 = 32768
-const GVEC_MAX_CANVAS: i64 = 65536 * 65536
-const GVEC_MAX_COORD:  i64 = 1048576 * 65536
-const GVEC_MAX_CTM:    i64 = 4096 * 65536
+const GVEC_Q16_ONE:       i64 = 65536
+const GVEC_Q16_HALF:      i64 = 32768
+const GVEC_MAX_CANVAS_PX: u32 = 65536
+const GVEC_MAX_CANVAS:    i64 = 65536 * 65536
+const GVEC_MAX_COORD:     i64 = 1048576 * 65536
+const GVEC_MAX_CTM:       i64 = 4096 * 65536
+const GVEC_MAX_LINE_TOKS: u32 = 512
 
 const GVEC_WIND_NONZERO: u32 = 0
 const GVEC_WIND_EVENODD: u32 = 1
@@ -229,6 +232,13 @@ struct GvecSurf
     oy:   i32
 end
 
+struct GvecTok
+    off: u64
+    len: u32
+    _p0: u32
+end
+const assert(sizeof(GvecTok) == 16)
+
 struct GvecCtx
     req:         *GvecRenderReq
     s2l:         *const u16
@@ -250,6 +260,7 @@ struct GvecCtx
     rasters:     *GvecRaster
     defines:     *GvecDefine
     syms:        *GvecSym
+    line_toks:   *GvecTok
     n_grads:     u32
     n_stops:     u32
     n_rasters:   u32
@@ -257,7 +268,7 @@ struct GvecCtx
     n_syms:      u32
     err_code:    u32
     err_line:    u32
-    cmd_cnt:     u32
+    _pad_err:    u32
 
     poly_x:      *i64
     poly_y:      *i64
@@ -286,56 +297,11 @@ struct GvecCtx
     _pad_d:      u32
 end
 
-// export: function gvec_render(req: *GvecRenderReq): u32
-
 region text
 
     // =========================================================================
     // Pure-Integer 64-bit / Q32.16 Math (Zero FPU, Overflow-Safe)
     // =========================================================================
-
-    function _udiv64(num: u64, den: u64): u64
-        if den == 0 then
-            return 0
-        end
-        if num < den then
-            return 0
-        end
-        local q: u64 = 0
-        local r: u64 = 0
-        local i: u64 = 64
-        while i > 0 do
-            i = i - 1
-            r = (r << 1) | ((num >> i) & 1)
-            if r >= den then
-                r = r - den
-                q = q | ((1 as u64) << i)
-            end
-        end
-        return q
-    end
-
-    function _sdiv64(num: i64, den: i64): i64
-        if den == 0 then
-            return 0
-        end
-        local neg: u32 = 0
-        local un: u64 = num as u64
-        local ud: u64 = den as u64
-        if num < 0 then
-            neg = neg ^ 1
-            un = (-num) as u64
-        end
-        if den < 0 then
-            neg = neg ^ 1
-            ud = (-den) as u64
-        end
-        local q: u64 = _udiv64(un, ud)
-        if neg ~= 0 then
-            return -(q as i64)
-        end
-        return q as i64
-    end
 
     function _isqrt64(n: u64): u64
         if n == 0 then
@@ -400,11 +366,11 @@ region text
             neg = neg ^ 1
             ub = (-b) as u64
         end
-        local q: u64 = _udiv64(ua, ub)
+        local q: u64 = smath.udiv64(ua, ub)
         local rem: u64 = ua - (q * ub)
         local frac: u64 = 0
         if rem < ((1 as u64) << 47) then
-            frac = _udiv64((rem << 16) + (ub >> 1), ub)
+            frac = smath.udiv64((rem << 16) + (ub >> 1), ub)
         else
             // Scale down both rem and ub to avoid shift overflow
             local sh: u64 = 0
@@ -418,7 +384,7 @@ region text
             if d2 == 0 then
                 d2 = 1
             end
-            frac = _udiv64((r2 << 16) + (d2 >> 1), d2)
+            frac = smath.udiv64((r2 << 16) + (d2 >> 1), d2)
         end
         local res: u64 = (q << 16) + frac
         if neg ~= 0 then
@@ -451,7 +417,7 @@ region text
         local period: i64 = 360 * GVEC_Q16_ONE
         local d: i64 = deg_q16
         if (d < 0) or (d >= period) then
-            local q: i64 = _sdiv64(d, period)
+            local q: i64 = smath.sdiv64(d, period)
             d = d - (q * period)
             if d < 0 then
                 d = d + period
@@ -480,7 +446,7 @@ region text
         local ay: u64 = _qabs(y) as u64
         local ang: i64 = 0
         if ay <= ax then
-            local idx_q8: u64 = _udiv64(ay << 16, ax)
+            local idx_q8: u64 = smath.udiv64(ay << 16, ax)
             local i0: u32 = (idx_q8 >> 8) as u32
             if i0 > 255 then
                 i0 = 255
@@ -490,7 +456,7 @@ region text
             local a1: i64 = gc.atan_tbl[i0 + 1] as i64
             ang = a0 + (((a1 - a0) * fr) >> 8)
         else
-            local idx_q8: u64 = _udiv64(ax << 16, ay)
+            local idx_q8: u64 = smath.udiv64(ax << 16, ay)
             local i0: u32 = (idx_q8 >> 8) as u32
             if i0 > 255 then
                 i0 = 255
@@ -595,17 +561,9 @@ region text
 
     // ---- Little-endian binary readers ----
 
-    function _le16u(p: *const u8, off: u64): u32
-        return (p[off] as u32) | ((p[off + 1] as u32) << 8)
-    end
-
-    function _le32u(p: *const u8, off: u64): u32
-        return (p[off] as u32) | ((p[off + 1] as u32) << 8) | ((p[off + 2] as u32) << 16) | ((p[off + 3] as u32) << 24)
-    end
-
     function _le64s(p: *const u8, off: u64): i64
-        local lo: u64 = _le32u(p, off) as u64
-        local hi: u64 = _le32u(p, off + 4) as u64
+        local lo: u64 = smath.le32u(p, off) as u64
+        local hi: u64 = smath.le32u(p, off + 4) as u64
         return (lo | (hi << 32)) as i64
     end
 
@@ -651,7 +609,7 @@ region text
         if a == 0 then
             return 0
         end
-        local v: u64 = _udiv64(((c as u64) * 65535) + ((a >> 1) as u64), a as u64)
+        local v: u64 = smath.udiv64(((c as u64) * 65535) + ((a >> 1) as u64), a as u64)
         if v > 65535 then
             v = 65535
         end
@@ -781,7 +739,7 @@ region text
                 end
                 local x: i32 = 0
                 while x < w do
-                    local v: u64 = _udiv64(s + half, diam)
+                    local v: u64 = smath.udiv64(s + half, diam)
                     if v > 65535 then
                         v = 65535
                     end
@@ -822,7 +780,7 @@ region text
                 end
                 local yy: i32 = 0
                 while yy < h do
-                    local v: u64 = _udiv64(s + half, diam)
+                    local v: u64 = smath.udiv64(s + half, diam)
                     if v > 65535 then
                         v = 65535
                     end
@@ -877,7 +835,7 @@ region text
                 local sr: u32 = gc.l2s[ir] as u32
                 local sg: u32 = gc.l2s[ig] as u32
                 local sb: u32 = gc.l2s[ib] as u32
-                local a8: u32 = _udiv64(((a16 as u64) * 255) + 32767, 65535) as u32
+                local a8: u32 = smath.udiv64(((a16 as u64) * 255) + 32767, 65535) as u32
                 if a8 > 255 then
                     a8 = 255
                 end
@@ -943,7 +901,7 @@ region text
                 edge_x = col << 6
                 fx_end = 0
             end
-            local ny: i32 = sy0 + (_sdiv64(((edge_x - sx0) as i64) * (dy as i64), dx as i64) as i32)
+            local ny: i32 = sy0 + (smath.sdiv64(((edge_x - sx0) as i64) * (dy as i64), dx as i64) as i32)
             _area_add_cell(gc, roff, col, (cur_x - (col << 6)) + fx_end, ny - cur_y, cols)
             cur_x = edge_x
             cur_y = ny
@@ -997,7 +955,7 @@ region text
             else
                 edge_y = row << 6
             end
-            local nx: i32 = x0 + (_sdiv64(((edge_y - y0) as i64) * (dx as i64), dy as i64) as i32)
+            local nx: i32 = x0 + (smath.sdiv64(((edge_y - y0) as i64) * (dx as i64), dy as i64) as i32)
             if row >= 0 then
                 if row < rows then
                     local p0: u64 = (((cur_x as u32) as u64) << 32) | ((cur_y as u32) as u64)
@@ -1345,7 +1303,7 @@ region text
         end
         local k: i32 = 1
         while k <= nseg do
-            local ang: i64 = a1 + _sdiv64(dt * (k as i64), nseg as i64)
+            local ang: i64 = a1 + smath.sdiv64(dt * (k as i64), nseg as i64)
             local ex: i64 = _qmul(rx, _qcos(gc, ang))
             local ey: i64 = _qmul(ry, _qsin(gc, ang))
             local px: i64 = _qmul(cp, ex) - _qmul(sp, ey) + cx
@@ -1386,7 +1344,7 @@ region text
         while ci < 4 do
             local k: i32 = 0
             while k <= n do
-                local ang: i64 = a0s[ci] + _sdiv64((90 * GVEC_Q16_ONE) * (k as i64), n as i64)
+                local ang: i64 = a0s[ci] + smath.sdiv64((90 * GVEC_Q16_ONE) * (k as i64), n as i64)
                 local ct: i64 = _qcos(gc, ang)
                 local st: i64 = _qsin(gc, ang)
                 if is_sq ~= 0 then
@@ -1425,7 +1383,7 @@ region text
         local n: i32 = 48
         local k: i32 = 0
         while k < n do
-            local ang: i64 = _sdiv64((360 * GVEC_Q16_ONE) * (k as i64), n as i64)
+            local ang: i64 = smath.sdiv64((360 * GVEC_Q16_ONE) * (k as i64), n as i64)
             local px: i64 = cx + _qmul(rx, _qcos(gc, ang))
             local py: i64 = cy + _qmul(ry, _qsin(gc, ang))
             if k == 0 then
@@ -1473,7 +1431,7 @@ region text
         local n: i32 = 10
         local k: i32 = 0
         while k <= n do
-            local ang: i64 = a0 + _sdiv64(da * (k as i64), n as i64)
+            local ang: i64 = a0 + smath.sdiv64(da * (k as i64), n as i64)
             _st_push(gc, cx + _qmul(r, _qcos(gc, ang)), cy + _qmul(r, _qsin(gc, ang)))
             k = k + 1
         end
@@ -1492,7 +1450,7 @@ region text
                     _st_begin(gc)
                     local k: i32 = 0
                     while k < 20 do
-                        local ang: i64 = _sdiv64((360 * GVEC_Q16_ONE) * (k as i64), 20)
+                        local ang: i64 = smath.sdiv64((360 * GVEC_Q16_ONE) * (k as i64), 20)
                         _st_push(gc, cx + _qmul(hw, _qcos(gc, ang)), cy + _qmul(hw, _qsin(gc, ang)))
                         k = k + 1
                     end
@@ -1689,7 +1647,7 @@ region text
                     _st_emit_subpath(gc, px_ptr, py_ptr, cnt, cl, st)
                 else
                     local off: i64 = st.dash_off
-                    local q: i64 = _sdiv64(off, period)
+                    local q: i64 = smath.sdiv64(off, period)
                     off = off - (q * period)
                     if off < 0 then
                         off = off + period
@@ -1781,7 +1739,7 @@ region text
         local g: u32 = (rgba >> 8) & 0xFF
         local b: u32 = (rgba >> 16) & 0xFF
         local a: u32 = (rgba >> 24) & 0xFF
-        local a16: u32 = _udiv64(((a as u64) * 65535) + 127, 255) as u32
+        local a16: u32 = smath.udiv64(((a as u64) * 65535) + 127, 255) as u32
         local lr: u32 = _mul65535(gc.s2l[r] as u32, a16)
         local lg: u32 = _mul65535(gc.s2l[g] as u32, a16)
         local lb: u32 = _mul65535(gc.s2l[b] as u32, a16)
@@ -1823,29 +1781,29 @@ region text
             _rgba_to_premul_lin16(gc, c1, out_rg, out_ba)
             return
         end
-        local f: u32 = _udiv64((((t - o0) as u64) * 65535) + ((span >> 1) as u64), span as u64) as u32
+        local f: u32 = smath.udiv64((((t - o0) as u64) * 65535) + ((span >> 1) as u64), span as u64) as u32
         local inv: u32 = 65535 - f
         if g.space == GVEC_SPACE_SRGB then
-            local a0: u32 = _udiv64((((c0 >> 24) as u64) * 65535) + 127, 255) as u32
-            local a1: u32 = _udiv64((((c1 >> 24) as u64) * 65535) + 127, 255) as u32
+            local a0: u32 = smath.udiv64((((c0 >> 24) as u64) * 65535) + 127, 255) as u32
+            local a1: u32 = smath.udiv64((((c1 >> 24) as u64) * 65535) + 127, 255) as u32
             local pa: u32 = _mul65535(a0, inv) + _mul65535(a1, f)
             if pa == 0 then
                 out_rg[0] = 0
                 out_ba[0] = 0
                 return
             end
-            local pr0: u32 = _udiv64(((c0 & 0xFF) as u64) * (a0 as u64) + 127, 255) as u32
-            local pg0: u32 = _udiv64((((c0 >> 8) & 0xFF) as u64) * (a0 as u64) + 127, 255) as u32
-            local pb0: u32 = _udiv64((((c0 >> 16) & 0xFF) as u64) * (a0 as u64) + 127, 255) as u32
-            local pr1: u32 = _udiv64(((c1 & 0xFF) as u64) * (a1 as u64) + 127, 255) as u32
-            local pg1: u32 = _udiv64((((c1 >> 8) & 0xFF) as u64) * (a1 as u64) + 127, 255) as u32
-            local pb1: u32 = _udiv64((((c1 >> 16) & 0xFF) as u64) * (a1 as u64) + 127, 255) as u32
+            local pr0: u32 = smath.udiv64(((c0 & 0xFF) as u64) * (a0 as u64) + 127, 255) as u32
+            local pg0: u32 = smath.udiv64((((c0 >> 8) & 0xFF) as u64) * (a0 as u64) + 127, 255) as u32
+            local pb0: u32 = smath.udiv64((((c0 >> 16) & 0xFF) as u64) * (a0 as u64) + 127, 255) as u32
+            local pr1: u32 = smath.udiv64(((c1 & 0xFF) as u64) * (a1 as u64) + 127, 255) as u32
+            local pg1: u32 = smath.udiv64((((c1 >> 8) & 0xFF) as u64) * (a1 as u64) + 127, 255) as u32
+            local pb1: u32 = smath.udiv64((((c1 >> 16) & 0xFF) as u64) * (a1 as u64) + 127, 255) as u32
             local pr: u32 = _mul65535(pr0, inv) + _mul65535(pr1, f)
             local pg: u32 = _mul65535(pg0, inv) + _mul65535(pg1, f)
             local pb: u32 = _mul65535(pb0, inv) + _mul65535(pb1, f)
-            local sr: u32 = _udiv64(((pr as u64) * 255) + ((pa >> 1) as u64), pa as u64) as u32
-            local sg: u32 = _udiv64(((pg as u64) * 255) + ((pa >> 1) as u64), pa as u64) as u32
-            local sb: u32 = _udiv64(((pb as u64) * 255) + ((pa >> 1) as u64), pa as u64) as u32
+            local sr: u32 = smath.udiv64(((pr as u64) * 255) + ((pa >> 1) as u64), pa as u64) as u32
+            local sg: u32 = smath.udiv64(((pg as u64) * 255) + ((pa >> 1) as u64), pa as u64) as u32
+            local sb: u32 = smath.udiv64(((pb as u64) * 255) + ((pa >> 1) as u64), pa as u64) as u32
             if sr > 255 then
                 sr = 255
             end
@@ -1973,7 +1931,7 @@ region text
                             else
                                 local ang: i64 = _qatan2_deg(gc, vy, vx) - g.p2
                                 local p360: i64 = 360 * GVEC_Q16_ONE
-                                local q: i64 = _sdiv64(ang, p360)
+                                local q: i64 = smath.sdiv64(ang, p360)
                                 ang = ang - (q * p360)
                                 if ang < 0 then
                                     ang = ang + p360
@@ -2011,7 +1969,7 @@ region text
         if (has_fill == 0) and (has_stroke == 0) then
             return
         end
-        local op16: u32 = _udiv64(((st.opacity as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
+        local op16: u32 = smath.udiv64(((st.opacity as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
         if op16 == 0 then
             return
         end
@@ -2208,8 +2166,8 @@ region text
             if bdo + 8 > gc.req.pack_len then
                 return 0
             end
-            local boff: u64 = _le32u(gc.req.pack_va, bdo) as u64
-            plen = _le32u(gc.req.pack_va, bdo + 4)
+            local boff: u64 = smath.le32u(gc.req.pack_va, bdo) as u64
+            plen = smath.le32u(gc.req.pack_va, bdo + 4)
             if boff + (plen as u64) > gc.req.pack_len then
                 return 0
             end
@@ -2235,7 +2193,7 @@ region text
         local i: u64 = 0
         while i < npx do
             local bi: u64 = i << 2
-            local a16: u32 = _udiv64(((gc.png_raw[bi + 3] as u64) * 65535) + 127, 255) as u32
+            local a16: u32 = smath.udiv64(((gc.png_raw[bi + 3] as u64) * 65535) + 127, 255) as u32
             lp[bi + 3] = a16 as u16
             if a16 > 0 then
                 lp[bi] = _mul65535(gc.s2l[gc.png_raw[bi]] as u32, a16) as u16
@@ -2255,7 +2213,7 @@ region text
 
     function _draw_image(gc: *GvecCtx, ridx: u32, x: i64, y: i64, w: i64, h: i64)
         local st: *GvecState = &gc.st_stack[gc.st_top]
-        local op16: u32 = _udiv64(((st.opacity as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
+        local op16: u32 = smath.udiv64(((st.opacity as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
         if op16 == 0 then
             return
         end
@@ -2480,7 +2438,7 @@ region text
             gc.err_code = GVEC_ERR_SYNTAX
             return end_pos
         end
-        local nv: u32 = _le32u(p, pos)
+        local nv: u32 = smath.le32u(p, pos)
         pos = pos + 4
         _poly_reset(gc)
         local tol: i64 = _local_tol(gc)
@@ -2630,7 +2588,7 @@ region text
                 gc.grads[u0].p1 = _le64s(p, pos + 10)
                 gc.grads[u0].p2 = _le64s(p, pos + 18)
                 gc.grads[u0].p3 = _le64s(p, pos + 26)
-                u1 = _le16u(p, pos + 34)
+                u1 = smath.le16u(p, pos + 34)
                 pos = pos + 36
                 if (pos + ((u1 as u64) * 12) > end_pos) or (gc.n_stops + u1 > GVEC_MAX_STOPS) then
                     gc.err_code = GVEC_ERR_RESOURCE
@@ -2641,7 +2599,7 @@ region text
                 u2 = 0
                 while u2 < u1 do
                     gc.stops[gc.n_stops].off = _le64s(p, pos)
-                    gc.stops[gc.n_stops].rgba = _le32u(p, pos + 8)
+                    gc.stops[gc.n_stops].rgba = smath.le32u(p, pos + 8)
                     gc.n_stops = gc.n_stops + 1
                     pos = pos + 12
                     u2 = u2 + 1
@@ -2653,7 +2611,7 @@ region text
                     return end_pos
                 end
                 u1 = p[pos] as u32
-                u2 = _le32u(p, pos + 1)
+                u2 = smath.le32u(p, pos + 1)
                 pos = pos + 5
                 u0 = gc.n_rasters
                 gc.rasters[u0].mode = u1
@@ -2679,7 +2637,7 @@ region text
                     gc.err_code = GVEC_ERR_RESOURCE
                     return end_pos
                 end
-                u1 = _le32u(p, pos)
+                u1 = smath.le32u(p, pos)
                 pos = pos + 4
                 if pos + (u1 as u64) > end_pos then
                     gc.err_code = GVEC_ERR_SYNTAX
@@ -2693,15 +2651,15 @@ region text
             elseif op == OP_FILL_NONE then
                 st.fill_kind = GVEC_PAINT_NONE
             elseif op == OP_FILL_COLOR then
-                st.fill_kind = GVEC_PAINT_COLOR; st.fill_val = _le32u(p, pos); pos = pos + 4
+                st.fill_kind = GVEC_PAINT_COLOR; st.fill_val = smath.le32u(p, pos); pos = pos + 4
             elseif op == OP_FILL_GRAD then
-                st.fill_kind = GVEC_PAINT_GRAD; st.fill_val = _le16u(p, pos); pos = pos + 2
+                st.fill_kind = GVEC_PAINT_GRAD; st.fill_val = smath.le16u(p, pos); pos = pos + 2
             elseif op == OP_STROKE_NONE then
                 st.stroke_kind = GVEC_PAINT_NONE
             elseif op == OP_STROKE_COLOR then
-                st.stroke_kind = GVEC_PAINT_COLOR; st.stroke_val = _le32u(p, pos); pos = pos + 4
+                st.stroke_kind = GVEC_PAINT_COLOR; st.stroke_val = smath.le32u(p, pos); pos = pos + 4
             elseif op == OP_STROKE_GRAD then
-                st.stroke_kind = GVEC_PAINT_GRAD; st.stroke_val = _le16u(p, pos); pos = pos + 2
+                st.stroke_kind = GVEC_PAINT_GRAD; st.stroke_val = smath.le16u(p, pos); pos = pos + 2
             elseif op == OP_WIDTH then
                 st.width = _le64s(p, pos); pos = pos + 8
             elseif op == OP_CAP then
@@ -2776,7 +2734,7 @@ region text
                 pos = pos + 32
                 _paint_current_shape(gc)
             elseif op == OP_POLYGON then
-                u0 = _le32u(p, pos); pos = pos + 4
+                u0 = smath.le32u(p, pos); pos = pos + 4
                 _poly_reset(gc)
                 u1 = 0
                 while u1 < u0 do
@@ -2810,7 +2768,7 @@ region text
                 st.sh_en = u0
                 if u0 ~= 0 then
                     st.sh_dx = _le64s(p, pos); st.sh_dy = _le64s(p, pos + 8)
-                    st.sh_r = _le64s(p, pos + 16); st.sh_rgba = _le32u(p, pos + 24)
+                    st.sh_r = _le64s(p, pos + 16); st.sh_rgba = smath.le32u(p, pos + 24)
                     pos = pos + 28
                 end
             elseif op == OP_BLUR then
@@ -2818,13 +2776,13 @@ region text
             elseif op == OP_BLEND then
                 st.blend = p[pos] as u32; pos = pos + 1
             elseif op == OP_IMAGE then
-                u0 = _le16u(p, pos); pos = pos + 2
+                u0 = smath.le16u(p, pos); pos = pos + 2
                 v0 = _le64s(p, pos); v1 = _le64s(p, pos + 8)
                 v2 = _le64s(p, pos + 16); v3 = _le64s(p, pos + 24)
                 pos = pos + 32
                 _draw_image(gc, u0, v0, v1, v2, v3)
             elseif op == OP_DRAW_DEF then
-                u0 = _le16u(p, pos); pos = pos + 2
+                u0 = smath.le16u(p, pos); pos = pos + 2
                 if u0 < gc.n_defines then
                     if _state_push(gc) ~= 0 then
                         gc.depth = gc.depth + 1
@@ -2856,7 +2814,7 @@ region text
                 end
                 gc.cur_surf.px = parent_px
                 gc.clip_top = save_clip
-                u0 = _udiv64(((la_q16 as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
+                u0 = smath.udiv64(((la_q16 as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
                 _composite_subsurf(gc, lva as *u16, 0 as *u16, u0)
                 gc.arena_pos = save_arena
             elseif op == OP_MASK_BEGIN then
@@ -2905,12 +2863,6 @@ region text
     // =========================================================================
     // Direct UTF-8 GVEC 2 Text Parser (Zero Heap Alloc, §4–§11)
     // =========================================================================
-
-    struct GvecTok
-        off: u64
-        len: u32
-        _p0: u32
-    end
 
     function _tok_eq(src: *const u8, t: *const GvecTok, lit: *const u8, l_len: u32): u32
         if t.len ~= l_len then
@@ -2996,7 +2948,7 @@ region text
                 return 0
             end
             local num: u64 = frac_val << 16
-            local fq: u64 = _udiv64(num, scale)
+            local fq: u64 = smath.udiv64(num, scale)
             local rem: u64 = num - (fq * scale)
             local r2: u64 = rem << 1
             if (r2 > scale) or ((r2 == scale) and ((fq & 1) ~= 0)) then
@@ -3147,11 +3099,12 @@ region text
                     end
                     q = q + 1
                 end
-                if nt < max_t then
-                    toks[nt].off = ts
-                    toks[nt].len = (q - ts) as u32
-                    nt = nt + 1
+                if nt >= max_t then
+                    return -3 // token limit exceeded (no silent truncation)
                 end
+                toks[nt].off = ts
+                toks[nt].len = (q - ts) as u32
+                nt = nt + 1
             end
         end
         return nt as i32
@@ -3190,11 +3143,15 @@ region text
         local cx: i64 = 0; local cy: i64 = 0
         local sx: i64 = 0; local sy: i64 = 0
         local has_m: u32 = 0
-        local toks: [64]GvecTok
+        local toks: *GvecTok = gc.line_toks
         while true do
-            local nt: i32 = _txt_next_line(src, slen, cur, lno, &toks[0], 64)
+            local nt: i32 = _txt_next_line(src, slen, cur, lno, toks, GVEC_MAX_LINE_TOKS)
             if nt < 0 then
-                gc.err_code = GVEC_ERR_SYNTAX
+                if nt == -3 then
+                    gc.err_code = GVEC_ERR_RESOURCE
+                else
+                    gc.err_code = GVEC_ERR_SYNTAX
+                end
                 return 0
             end
             if nt == 0 then
@@ -3345,9 +3302,12 @@ region text
 
     // Execute GVEC 2 UTF-8 text block until stop_mode (0=EOF, 1='end', 2='content')
     function _exec_text_block(gc: *GvecCtx, src: *const u8, slen: u64, cur: *u64, lno: *u32, stop_mode: u32): u32
-        local toks: [64]GvecTok
+        local toks: *GvecTok = gc.line_toks
         while gc.err_code == GVEC_ERR_OK do
-            local nt: i32 = _txt_next_line(src, slen, cur, lno, &toks[0], 64)
+            local nt: i32 = _txt_next_line(src, slen, cur, lno, toks, GVEC_MAX_LINE_TOKS)
+            if nt == -3 then
+                gc.err_code = GVEC_ERR_RESOURCE; gc.err_line = lno[0]; return 0
+            end
             if nt == -2 then
                 gc.err_code = GVEC_ERR_SYNTAX; gc.err_line = lno[0]; return 0
             end
@@ -3400,9 +3360,14 @@ region text
                     gc.grads[gi].stop_start = gc.n_stops
                     gc.grads[gi].stop_cnt = 0
                     while true do
-                        local gnt: i32 = _txt_next_line(src, slen, cur, lno, &toks[0], 64)
+                        local gnt: i32 = _txt_next_line(src, slen, cur, lno, toks, GVEC_MAX_LINE_TOKS)
                         if gnt < 0 then
-                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                            if gnt == -3 then
+                                gc.err_code = GVEC_ERR_RESOURCE
+                            else
+                                gc.err_code = GVEC_ERR_SYNTAX
+                            end
+                            return 0
                         end
                         if gnt > 0 then
                             if _tok_eq(src, &toks[0], "end", 3) ~= 0 then
@@ -3449,9 +3414,14 @@ region text
                     local qbuf: [4]i32
                     local qn: u32 = 0
                     while true do
-                        local rnt: i32 = _txt_next_line(src, slen, cur, lno, &toks[0], 64)
+                        local rnt: i32 = _txt_next_line(src, slen, cur, lno, toks, GVEC_MAX_LINE_TOKS)
                         if rnt < 0 then
-                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                            if rnt == -3 then
+                                gc.err_code = GVEC_ERR_RESOURCE
+                            else
+                                gc.err_code = GVEC_ERR_SYNTAX
+                            end
+                            return 0
                         end
                         if rnt > 0 then
                             if (rnt == 1) and (_tok_eq(src, &toks[0], "end", 3) ~= 0) then
@@ -3515,9 +3485,14 @@ region text
                     local body_end: u64 = body_start
                     while nest > 0 do
                         local prev_c: u64 = cur[0]
-                        local dnt: i32 = _txt_next_line(src, slen, cur, lno, &toks[0], 8)
+                        local dnt: i32 = _txt_next_line(src, slen, cur, lno, toks, GVEC_MAX_LINE_TOKS)
                         if dnt < 0 then
-                            gc.err_code = GVEC_ERR_SYNTAX; return 0
+                            if dnt == -3 then
+                                gc.err_code = GVEC_ERR_RESOURCE
+                            else
+                                gc.err_code = GVEC_ERR_SYNTAX
+                            end
+                            return 0
                         end
                         if dnt > 0 then
                             if _tok_eq(src, &toks[0], "end", 3) ~= 0 then
@@ -3794,7 +3769,7 @@ region text
                     end
                     gc.cur_surf.px = parent_px
                     gc.clip_top = save_clip
-                    local la16: u32 = _udiv64(((la_q16 as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
+                    local la16: u32 = smath.udiv64(((la_q16 as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
                     _composite_subsurf(gc, lva as *u16, 0 as *u16, la16)
                     gc.arena_pos = save_arena
                 elseif _tok_eq(src, &toks[0], "mask", 4) ~= 0 then
@@ -3853,7 +3828,7 @@ region text
             req.err_code = GVEC_ERR_SYNTAX
             return 0
         end
-        if (req.width == 0) or (req.height == 0) or (req.width > 512) or (req.height > 512) then
+        if (req.width == 0) or (req.height == 0) or (req.width > GVEC_MAX_CANVAS_PX) or (req.height > GVEC_MAX_CANVAS_PX) then
             req.err_code = GVEC_ERR_RESOURCE
             return 0
         end
@@ -3887,6 +3862,7 @@ region text
         gc.rasters = _arena_alloc(gc, (GVEC_MAX_RASTERS as u64) * (sizeof(GvecRaster) as u64)) as *GvecRaster
         gc.defines = _arena_alloc(gc, (GVEC_MAX_DEFINES as u64) * (sizeof(GvecDefine) as u64)) as *GvecDefine
         gc.syms = _arena_alloc(gc, (GVEC_MAX_SYMS as u64) * (sizeof(GvecSym) as u64)) as *GvecSym
+        gc.line_toks = _arena_alloc(gc, (GVEC_MAX_LINE_TOKS as u64) * (sizeof(GvecTok) as u64)) as *GvecTok
         gc.st_stack = _arena_alloc(gc, (GVEC_MAX_DEPTH as u64) * (sizeof(GvecState) as u64)) as *GvecState
         gc.poly_x = _arena_alloc(gc, (GVEC_MAX_POLY_PT as u64) * 8) as *i64
         gc.poly_y = _arena_alloc(gc, (GVEC_MAX_POLY_PT as u64) * 8) as *i64
@@ -3897,13 +3873,24 @@ region text
 
         local rw: u32 = req.width
         local rh: u32 = req.height
-        local rcap: u32 = (rw + 1) * rh
+        local npx64: u64 = (rw as u64) * (rh as u64)
+        local rcap64: u64 = ((rw as u64) + 1) * (rh as u64)
+        if (rcap64 > 0x7FFFFFFF) or (gc.err_code ~= GVEC_ERR_OK) then
+            req.err_code = GVEC_ERR_RESOURCE
+            return 0
+        end
+        local dyn_need: u64 = (rcap64 * 8) + (npx64 * 10) + 64
+        if (gc.arena_pos > gc.arena_end) or (dyn_need > (gc.arena_end - gc.arena_pos)) then
+            req.err_code = GVEC_ERR_RESOURCE
+            return 0
+        end
+        local rcap: u32 = rcap64 as u32
         gc.rast_cap_px = rcap
-        gc.area_buf = _arena_alloc(gc, (rcap as u64) * 4) as *i32
-        gc.cover_buf = _arena_alloc(gc, (rcap as u64) * 4) as *i32
-        gc.cov16_buf = _arena_alloc(gc, ((rw * rh) as u64) * 2) as *u16
+        gc.area_buf = _arena_alloc(gc, rcap64 * 4) as *i32
+        gc.cover_buf = _arena_alloc(gc, rcap64 * 4) as *i32
+        gc.cov16_buf = _arena_alloc(gc, npx64 * 2) as *u16
 
-        local root_bytes: u64 = ((rw * rh) as u64) * 8
+        local root_bytes: u64 = npx64 * 8
         local root_va: u64 = _arena_alloc(gc, root_bytes)
         if (root_va == 0) or (gc.err_code ~= GVEC_ERR_OK) then
             req.err_code = GVEC_ERR_RESOURCE
@@ -3918,7 +3905,7 @@ region text
         _state_init_default(&gc.st_stack[0])
 
         // Detect GV2B binary vs GVEC 2 UTF-8 text
-        local magic: u32 = _le32u(req.src, 0)
+        local magic: u32 = smath.le32u(req.src, 0)
         if magic == 0x42325647 then
             // 'GV2B' binary header (24 B)
             if req.src_len < 24 then
@@ -3956,11 +3943,14 @@ region text
             end
             local cur: u64 = 0
             local lno: u32 = 0
-            local toks: [16]GvecTok
+            local toks: *GvecTok = gc.line_toks
             // Expect 'gvec 2'
             local nt: i32 = 0
             while nt == 0 do
-                nt = _txt_next_line(req.src, req.src_len, &cur, &lno, &toks[0], 16)
+                nt = _txt_next_line(req.src, req.src_len, &cur, &lno, toks, GVEC_MAX_LINE_TOKS)
+            end
+            if nt == -3 then
+                req.err_code = GVEC_ERR_RESOURCE; req.err_line = lno; return 0
             end
             if (nt ~= 2) or (_tok_eq(req.src, &toks[0], "gvec", 4) == 0) or (_tok_eq(req.src, &toks[1], "2", 1) == 0) then
                 req.err_code = GVEC_ERR_SYNTAX; req.err_line = lno; return 0
@@ -3968,7 +3958,10 @@ region text
             // Expect 'canvas W H'
             nt = 0
             while nt == 0 do
-                nt = _txt_next_line(req.src, req.src_len, &cur, &lno, &toks[0], 16)
+                nt = _txt_next_line(req.src, req.src_len, &cur, &lno, toks, GVEC_MAX_LINE_TOKS)
+            end
+            if nt == -3 then
+                req.err_code = GVEC_ERR_RESOURCE; req.err_line = lno; return 0
             end
             if (nt ~= 3) or (_tok_eq(req.src, &toks[0], "canvas", 6) == 0) or (_txt_parse_q16(req.src, &toks[1], &gc.canvas_w) == 0) or (_txt_parse_q16(req.src, &toks[2], &gc.canvas_h) == 0) then
                 req.err_code = GVEC_ERR_SYNTAX; req.err_line = lno; return 0

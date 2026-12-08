@@ -13,14 +13,14 @@ WIN_MAX_CLIENTS        = 24
 THEME_LIGHT            = 0
 THEME_DARK             = 1
 
-// ---- Window Flags ----
-WIN_F_VISIBLE          = 1 << 0
-WIN_F_MINIMIZED        = 1 << 1
-WIN_F_ZOOMED           = 1 << 2
-WIN_F_RESIZABLE        = 1 << 3
-WIN_F_BUILTIN_TERM     = 1 << 4
-WIN_F_CLOSABLE         = 1 << 5
-WIN_F_UNIFIED_TITLE    = 1 << 6              // seamless Catalina utility titlebar (About This Mac style)
+// ---- Window Flags (hex literals so Hydro .asm constant imports resolve them directly) ----
+WIN_F_VISIBLE          = 0x01                // 1 << 0
+WIN_F_MINIMIZED        = 0x02                // 1 << 1
+WIN_F_ZOOMED           = 0x04                // 1 << 2
+WIN_F_RESIZABLE        = 0x08                // 1 << 3
+WIN_F_BUILTIN_TERM     = 0x10                // 1 << 4
+WIN_F_CLOSABLE         = 0x20                // 1 << 5
+WIN_F_UNIFIED_TITLE    = 0x40                // 1 << 6 — seamless Catalina utility titlebar (About This Mac style)
 
 // ---- Client -> Desktop Message Kinds ----
 WIN_MSG_OPEN           = 1                   // WinOpenReq: request a window

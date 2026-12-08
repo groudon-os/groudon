@@ -16,21 +16,23 @@
 //   - Unified 2 MiB byte-bounded LRU coverage cache shared across the entire desktop & IPC apps!
 
 import "std/compress/deflate.asm" as deflate
+import "std/gfx/blit.asm" as blit
+import "user/screen/screen_math.hydro" as smath
 
-const FS_FAMILY_SANS:  u32 = 0
-const FS_FAMILY_SERIF: u32 = 1
-const FS_FAMILY_MONO:  u32 = 2
+export const FS_FAMILY_SANS:  u32 = 0
+export const FS_FAMILY_SERIF: u32 = 1
+export const FS_FAMILY_MONO:  u32 = 2
 
-const FS_FLAG_LCD_RGB:    u32 = 1 << 0   // 3x RGB subpixel LCD AA (opaque targets only!)
-const FS_FLAG_NO_HINT:    u32 = 1 << 1   // disable vertical blue-zone / h-stem snapping
-const FS_FLAG_NO_DARKEN:  u32 = 1 << 2   // disable optical horizontal stem darkening
-const FS_FLAG_NO_KERN:    u32 = 1 << 3   // disable GPOS pair kerning
-const FS_FLAG_FORCE_MSDF: u32 = 1 << 4   // force MTSDF evaluator at any size
-const FS_FLAG_TOP_Y:      u32 = 1 << 5   // treat base_y parameter as top of line box (+ ascent)
-const FS_FLAG_MONO_GRID:  u32 = 1 << 6   // place each glyph centered on fixed cell_w grid
+export const FS_FLAG_LCD_RGB:    u32 = 1 << 0   // 3x RGB subpixel LCD AA (opaque targets only!)
+export const FS_FLAG_NO_HINT:    u32 = 1 << 1   // disable vertical blue-zone / h-stem snapping
+export const FS_FLAG_NO_DARKEN:  u32 = 1 << 2   // disable optical horizontal stem darkening
+export const FS_FLAG_NO_KERN:    u32 = 1 << 3   // disable GPOS pair kerning
+export const FS_FLAG_FORCE_MSDF: u32 = 1 << 4   // force MTSDF evaluator at any size
+export const FS_FLAG_TOP_Y:      u32 = 1 << 5   // treat base_y parameter as top of line box (+ ascent)
+export const FS_FLAG_MONO_GRID:  u32 = 1 << 6   // place each glyph centered on fixed cell_w grid
 
-const FS_MODE_GRAY:    u32 = 0
-const FS_MODE_LCD_RGB: u32 = 1
+export const FS_MODE_GRAY:    u32 = 0
+export const FS_MODE_LCD_RGB: u32 = 1
 
 const FS_CACHE_SLOTS:     u32 = 2048
 const FS_CACHE_MASK:      u32 = 2047
@@ -40,27 +42,17 @@ const FS_OFF_DEFLATE_WS:  u64 = 65536    // 8,192 B (0x002000)
 const FS_OFF_MSDF_CHUNK:  u64 = 73728    // 36,864 B (0x009000) -> ends 0x01B000
 const FS_OFF_ARENA:       u64 = 110592   // ~1.89 MiB mask arena (up to cache_cap)
 
-const FS_MAX_RAST_COLS:   i32 = 384      // max subpixel columns (128 px LCD or 384 px Gray)
+const FS_MAX_RAST_COLS:   i32 = 384      // max subpixel columns (128 px LCD or 384 px Gray; fits safely in 16 KiB FS_OFF_SCRATCH)
 const FS_MAX_RAST_ROWS:   i32 = 144      // max raster rows
+const FS_MAX_MSDF_DIM:    i32 = 384      // max MTSDF display glyph dimension (px; arena-checked)
 const FS_MAX_PTS:         u32 = 512      // max points per glyph outline
 const FS_MSDF_THRESHOLD:  u32 = 28 * 64  // >= 28 ppem uses MTSDF evaluator automatically!
 
-// Exact mirror of std/gfx/blit.asm BlitSurface (40 bytes) — distinct name avoids struct collision
-struct FsSurface
-    pixels:    *u32
-    width:     u32
-    height:    u32
-    stride_px: u32
-    _pad:      u32
-    clip_x0:   i32
-    clip_y0:   i32
-    clip_x1:   i32
-    clip_y1:   i32
-end
-const assert(sizeof(FsSurface) == 40)
+// Canonical surface alias shared with std/gfx/blit.asm & aqua_gfx.hydro
+export type FsSurface = blit.BlitSurface
 
 // Public line metrics output (24 bytes)
-struct FsLineMetrics
+export struct FsLineMetrics
     ascent_px:  i32
     descent_px: i32
     line_h_px:  i32
@@ -71,7 +63,7 @@ end
 const assert(sizeof(FsLineMetrics) == 24)
 
 // Public draw / measure descriptor (32 bytes)
-struct FsDrawParams
+export struct FsDrawParams
     face:    u32
     ppem_q6: u32
     x_q6:    i32
@@ -84,7 +76,7 @@ end
 const assert(sizeof(FsDrawParams) == 32)
 
 // Service telemetry (24 bytes)
-struct FsStats
+export struct FsStats
     hits:          u32
     misses:        u32
     outline_rasts: u32
@@ -139,8 +131,8 @@ struct FsRastReq
     flags:   u32
 end
 
-// Caller-owned FontService context (BSS in screen.asm, 128 bytes)
-struct FontServiceCtx
+// Caller-owned FontService context (BSS in screen.asm, 112 bytes)
+export struct FontServiceCtx
     pack_va:       *const u8
     pack_len:      u64
     cache_va:      *u8
@@ -164,146 +156,15 @@ struct FontServiceCtx
 end
 const assert(sizeof(FontServiceCtx) == 112)
 
-// export: function fs_init(fs: *FontServiceCtx, pack_va: *const u8, pack_len: u64, cache_va: *u8, cache_cap: u64): u32
-// export: function fs_resolve_face(fs: *const FontServiceCtx, family: u32, weight: u32, style_flags: u32): u32
-// export: function fs_face_metrics(fs: *const FontServiceCtx, face: u32, ppem_q6: u32, out_m: *FsLineMetrics)
-// export: function fs_measure_utf8(fs: *FontServiceCtx, s: *const u8, len: u32, p: *const FsDrawParams): i32
-// export: function fs_draw_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
-// export: function fs_draw_shadow_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
-// export: function fs_get_stats(fs: *const FontServiceCtx, out_s: *FsStats)
-
 region text
-
-    // ---- Pure-Integer Portable Math Helpers (Zero FPU, Dual-Arch Exact) ----
-    function _udiv32(num: u32, den: u32): u32
-        if den == 0 then
-            return 0
-        end
-        local q: u32 = 0
-        local r: u32 = 0
-        local i: u32 = 32
-        while i > 0 do
-            i = i - 1
-            r = (r << 1) | ((num >> i) & 1)
-            if r >= den then
-                r = r - den
-                q = q | (1 << i)
-            end
-        end
-        return q
-    end
-
-    function _sdiv32(num: i32, den: i32): i32
-        if den == 0 then
-            return 0
-        end
-        local neg: u32 = 0
-        local un: u32 = num as u32
-        local ud: u32 = den as u32
-        if num < 0 then
-            neg = neg ^ 1
-            un = (-num) as u32
-        end
-        if den < 0 then
-            neg = neg ^ 1
-            ud = (-den) as u32
-        end
-        local q: u32 = _udiv32(un, ud)
-        if neg ~= 0 then
-            return -(q as i32)
-        end
-        return q as i32
-    end
-
-    function _udiv64(num: u64, den: u64): u64
-        if den == 0 then
-            return 0
-        end
-        if num < den then
-            return 0
-        end
-        local q: u64 = 0
-        local r: u64 = 0
-        local i: u64 = 64
-        while i > 0 do
-            i = i - 1
-            r = (r << 1) | ((num >> i) & 1)
-            if r >= den then
-                r = r - den
-                q = q | ((1 as u64) << i)
-            end
-        end
-        return q
-    end
-
-    function _sdiv64(num: i64, den: i64): i64
-        if den == 0 then
-            return 0
-        end
-        local neg: u32 = 0
-        local un: u64 = num as u64
-        local ud: u64 = den as u64
-        if num < 0 then
-            neg = neg ^ 1
-            un = (-num) as u64
-        end
-        if den < 0 then
-            neg = neg ^ 1
-            ud = (-den) as u64
-        end
-        local q: u64 = _udiv64(un, ud)
-        if neg ~= 0 then
-            return -(q as i64)
-        end
-        return q as i64
-    end
-
-    function _isqrt32(n: u32): u32
-        if n == 0 then
-            return 0
-        end
-        local bit: u32 = 1 << 30
-        while bit > n do
-            bit = bit >> 2
-        end
-        local res: u32 = 0
-        local rem: u32 = n
-        while bit ~= 0 do
-            local t: u32 = res + bit
-            if rem >= t then
-                rem = rem - t
-                res = (res >> 1) + bit
-            else
-                res = res >> 1
-            end
-            bit = bit >> 2
-        end
-        return res
-    end
-
-    function _rd_u16(p: *const u8, off: u64): u32
-        return (p[off] as u32) | ((p[off + 1] as u32) << 8)
-    end
-
-    function _rd_i16(p: *const u8, off: u64): i32
-        local v: u32 = _rd_u16(p, off)
-        if v >= 32768 then
-            return (v as i32) - 65536
-        end
-        return v as i32
-    end
-
-    function _rd_u32(p: *const u8, off: u64): u32
-        return (p[off] as u32) | ((p[off + 1] as u32) << 8) | ((p[off + 2] as u32) << 16) | ((p[off + 3] as u32) << 24)
-    end
 
     function _face_base(fs: *const FontServiceCtx, face: u32): *const u8
         local f: u32 = face
         if f >= fs.num_faces then
             f = 0
         end
-        local doff: u64 = (_rd_u32(fs.pack_va, 12) as u64) + ((f as u64) * 16)
-        local foff: u64 = _rd_u32(fs.pack_va, doff) as u64
+        local doff: u64 = (smath.le32u(fs.pack_va, 12) as u64) + ((f as u64) * 16)
+        local foff: u64 = smath.le32u(fs.pack_va, doff) as u64
         return ((fs.pack_va as u64) + foff) as *const u8
     end
 
@@ -346,19 +207,19 @@ region text
 
     // ---- O(1) Latin-1 + Sorted Extended CMap Lookup ----
     function _cmap_lookup(fb: *const u8, cp: u32): u32
-        local cmap_off: u64 = _rd_u32(fb, 32) as u64
+        local cmap_off: u64 = smath.le32u(fb, 32) as u64
         if cp < 256 then
-            return _rd_u16(fb, cmap_off + ((cp as u64) * 2))
+            return smath.le16u(fb, cmap_off + ((cp as u64) * 2))
         end
-        local ext_cnt: u32 = _rd_u16(fb, cmap_off + 512)
+        local ext_cnt: u32 = smath.le16u(fb, cmap_off + 512)
         local lo: i32 = 0
         local hi: i32 = (ext_cnt as i32) - 1
         local base: u64 = cmap_off + 516
         while lo <= hi do
             local mid: i32 = (lo + hi) >> 1
-            local ecp: u32 = _rd_u32(fb, base + ((mid as u64) * 8))
+            local ecp: u32 = smath.le32u(fb, base + ((mid as u64) * 8))
             if cp == ecp then
-                return _rd_u16(fb, base + ((mid as u64) * 8) + 4)
+                return smath.le16u(fb, base + ((mid as u64) * 8) + 4)
             elseif cp < ecp then
                 hi = mid - 1
             else
@@ -370,22 +231,22 @@ region text
 
     // ---- O(1) Flattened GPOS Class-Pair Kerning Lookup (Design Units) ----
     function _kern_lookup(fb: *const u8, g1: u32, g2: u32): i32
-        local num_g: u32 = _rd_u16(fb, 20)
+        local num_g: u32 = smath.le16u(fb, 20)
         if g1 >= num_g then
             return 0
         end
         if g2 >= num_g then
             return 0
         end
-        local nL: u32 = _rd_u16(fb, 26)
-        local nR: u32 = _rd_u16(fb, 28)
+        local nL: u32 = smath.le16u(fb, 26)
+        local nR: u32 = smath.le16u(fb, 28)
         if nL <= 1 then
             return 0
         end
         if nR <= 1 then
             return 0
         end
-        local kern_off: u64 = _rd_u32(fb, 40) as u64
+        local kern_off: u64 = smath.le32u(fb, 40) as u64
         local c_stride: u64 = (((num_g + 3) >> 2) << 2) as u64
         local cL: u32 = fb[kern_off + (g1 as u64)] as u32
         local cR: u32 = fb[kern_off + c_stride + (g2 as u64)] as u32
@@ -396,7 +257,7 @@ region text
             return 0
         end
         local mat_off: u64 = kern_off + (c_stride * 2) + ((((cL * nR) + cR) as u64) * 2)
-        return _rd_i16(fb, mat_off)
+        return smath.le16s(fb, mat_off)
     end
 
     // ---- Vertical Blue-Zone Piecewise-Linear Warp (DirectWrite Natural-Symmetric Light Hinting) ----
@@ -407,26 +268,26 @@ region text
                 return y_q6
             end
             if y_q6 >= zn.z0 then
-                return _sdiv64(((y_q6 as i64) * (zn.z0p as i64)) + ((zn.z0 as i64) >> 1), zn.z0 as i64) as i32
+                return smath.sdiv64(((y_q6 as i64) * (zn.z0p as i64)) + ((zn.z0 as i64) >> 1), zn.z0 as i64) as i32
             end
             return zn.z0p + (y_q6 - zn.z0)
         elseif y_q6 <= zn.z2 then
             if zn.z2 <= 0 then
                 return y_q6
             end
-            return _sdiv64(((y_q6 as i64) * (zn.z2p as i64)) + ((zn.z2 as i64) >> 1), zn.z2 as i64) as i32
+            return smath.sdiv64(((y_q6 as i64) * (zn.z2p as i64)) + ((zn.z2 as i64) >> 1), zn.z2 as i64) as i32
         elseif y_q6 <= zn.z3 then
             local dz: i32 = zn.z3 - zn.z2
             if dz <= 0 then
                 return zn.z2p + (y_q6 - zn.z2)
             end
-            return zn.z2p + (_sdiv64((((y_q6 - zn.z2) as i64) * ((zn.z3p - zn.z2p) as i64)) + ((dz as i64) >> 1), dz as i64) as i32)
+            return zn.z2p + (smath.sdiv64((((y_q6 - zn.z2) as i64) * ((zn.z3p - zn.z2p) as i64)) + ((dz as i64) >> 1), dz as i64) as i32)
         elseif y_q6 <= zn.z4 then
             local dz: i32 = zn.z4 - zn.z3
             if dz <= 0 then
                 return zn.z3p + (y_q6 - zn.z3)
             end
-            return zn.z3p + (_sdiv64((((y_q6 - zn.z3) as i64) * ((zn.z4p - zn.z3p) as i64)) + ((dz as i64) >> 1), dz as i64) as i32)
+            return zn.z3p + (smath.sdiv64((((y_q6 - zn.z3) as i64) * ((zn.z4p - zn.z3p) as i64)) + ((dz as i64) >> 1), dz as i64) as i32)
         end
         return zn.z4p + (y_q6 - zn.z4)
     end
@@ -479,7 +340,7 @@ region text
                 edge_x = col << 6
                 fx_end = 0
             end
-            local ny: i32 = sy0 + (_sdiv64(((edge_x - sx0) as i64) * (dy as i64), dx as i64) as i32)
+            local ny: i32 = sy0 + (smath.sdiv64(((edge_x - sx0) as i64) * (dy as i64), dx as i64) as i32)
             _area_add_cell(ac, roff, col, (cur_x - (col << 6)) + fx_end, ny - cur_y)
             cur_x = edge_x
             cur_y = ny
@@ -529,7 +390,7 @@ region text
             else
                 edge_y = row << 6
             end
-            local nx: i32 = x0 + (_sdiv64(((edge_y - y0) as i64) * (dx as i64), dy as i64) as i32)
+            local nx: i32 = x0 + (smath.sdiv64(((edge_y - y0) as i64) * (dx as i64), dy as i64) as i32)
             if row >= 0 then
                 if row < ac.rows then
                     _area_emit_row_seg(ac, row, cur_x, cur_y, nx, edge_y)
@@ -561,7 +422,7 @@ region text
         local dev: u32 = (ddx + ddy) as u32
         local n: i32 = 2
         if dev > 4 then
-            n = (1 + (_isqrt32(dev) as i32))
+            n = (1 + (smath.isqrt32(dev) as i32))
             if n < 2 then
                 n = 2
             end
@@ -580,8 +441,8 @@ region text
             local w0: i64 = nk * nk
             local w1: i64 = 2 * nk * kk
             local w2: i64 = kk * kk
-            local nx: i32 = _sdiv64((w0 * (x0 as i64)) + (w1 * (cx as i64)) + (w2 * (x1 as i64)) + half_n2, n2) as i32
-            local ny: i32 = _sdiv64((w0 * (y0 as i64)) + (w1 * (cy as i64)) + (w2 * (y1 as i64)) + half_n2, n2) as i32
+            local nx: i32 = smath.sdiv64((w0 * (x0 as i64)) + (w1 * (cx as i64)) + (w2 * (x1 as i64)) + half_n2, n2) as i32
+            local ny: i32 = smath.sdiv64((w0 * (y0 as i64)) + (w1 * (cy as i64)) + (w2 * (y1 as i64)) + half_n2, n2) as i32
             _area_emit_line(ac, px, py, nx, ny)
             px = nx
             py = ny
@@ -617,8 +478,8 @@ region text
         local phase: u32 = req.phase
         local mode: u32 = req.mode
         local flags: u32 = req.flags
-        local met_off: u64 = (_rd_u32(fb, 36) as u64) + ((pgid as u64) * 32)
-        local out_rel: u32 = _rd_u32(fb, met_off + 12)
+        local met_off: u64 = (smath.le32u(fb, 36) as u64) + ((pgid as u64) * 32)
+        local out_rel: u32 = smath.le32u(fb, met_off + 12)
         if out_rel == 0xFFFFFFFF then
             slot.w = 0
             slot.h = 0
@@ -627,10 +488,10 @@ region text
             slot.valid = 1
             return 1
         end
-        local out_base: u64 = (_rd_u32(fb, 44) as u64) + (out_rel as u64)
-        local ncont: u32 = _rd_u16(fb, out_base)
-        local npts: u32 = _rd_u16(fb, out_base + 2)
-        local nhst: u32 = _rd_u16(fb, out_base + 4)
+        local out_base: u64 = (smath.le32u(fb, 44) as u64) + (out_rel as u64)
+        local ncont: u32 = smath.le16u(fb, out_base)
+        local npts: u32 = smath.le16u(fb, out_base + 2)
+        local nhst: u32 = smath.le16u(fb, out_base + 4)
         if nhst > 3 then
             nhst = 3
         end
@@ -647,11 +508,11 @@ region text
             return 1
         end
 
-        local upem: i64 = _rd_u16(fb, 6) as i64
+        local upem: i64 = smath.le16u(fb, 6) as i64
         if upem < 1 then
             upem = 1000
         end
-        local s16: i64 = _udiv64((ppem_q6 as u64) << 16, upem as u64) as i64
+        local s16: i64 = smath.udiv64((ppem_q6 as u64) << 16, upem as u64) as i64
 
         // Vertical blue zones (DirectWrite natural-symmetric light hinting when ppem <= 26)
         local do_hint: u32 = 0
@@ -660,10 +521,10 @@ region text
                 do_hint = 1
             end
         end
-        local desc_fu: i32 = _rd_i16(fb, 10)
-        local xh_fu: i32 = _rd_i16(fb, 14)
-        local cap_fu: i32 = _rd_i16(fb, 16)
-        local asc_fu: i32 = _rd_i16(fb, 8)
+        local desc_fu: i32 = smath.le16s(fb, 10)
+        local xh_fu: i32 = smath.le16s(fb, 14)
+        local cap_fu: i32 = smath.le16s(fb, 16)
+        local asc_fu: i32 = smath.le16s(fb, 8)
         local zn: FsZones
         zn.z0 = (((desc_fu as i64) * s16) >> 16) as i32
         zn.z2 = (((xh_fu as i64) * s16) >> 16) as i32
@@ -699,8 +560,8 @@ region text
             local hi_s: u32 = 0
             while hi_s < nhst do
                 local h_off: u64 = out_base + 8 + ((hi_s as u64) * 4)
-                local y0_f: i32 = _rd_i16(fb, h_off)
-                local y1_f: i32 = _rd_i16(fb, h_off + 2)
+                local y0_f: i32 = smath.le16s(fb, h_off)
+                local y1_f: i32 = smath.le16s(fb, h_off + 2)
                 local hb: i32 = _warp_y_q6((((y0_f as i64) * s16) >> 16) as i32, &zn as *const FsZones)
                 local ht: i32 = _warp_y_q6((((y1_f as i64) * s16) >> 16) as i32, &zn as *const FsZones)
                 local hw: i32 = ht - hb
@@ -727,7 +588,7 @@ region text
             elseif ppem_q6 <= (26 * 64) then
                 dark_q6 = 2
             end
-            local wt: u32 = _rd_u16(fb, 2)
+            local wt: u32 = smath.le16u(fb, 2)
             if wt >= 600 then
                 dark_q6 = (dark_q6 * 3) >> 2
             end
@@ -749,9 +610,9 @@ region text
         local pi: u32 = 0
         while pi < npts do
             local vo: u64 = verts_off + ((pi as u64) * 8)
-            local x_fu: i32 = _rd_i16(fb, vo)
-            local y_fu: i32 = _rd_i16(fb, vo + 2)
-            local nx_q14: i32 = _rd_i16(fb, vo + 4)
+            local x_fu: i32 = smath.le16s(fb, vo)
+            local y_fu: i32 = smath.le16s(fb, vo + 2)
+            local nx_q14: i32 = smath.le16s(fb, vo + 4)
 
             local xq: i32 = ((((x_fu as i64) * s16) + 32768) >> 16) as i32
             if dark_q6 ~= 0 then
@@ -816,11 +677,11 @@ region text
         if mode == FS_MODE_LCD_RGB then
             local sub_x0: i32 = (min_x >> 6) - 3
             local sub_x1: i32 = ((max_x + 63) >> 6) + 4
-            px0 = _sdiv32(sub_x0 - 2, 3)
+            px0 = smath.sdiv32(sub_x0 - 2, 3)
             if sub_x0 >= 0 then
-                px0 = _sdiv32(sub_x0, 3)
+                px0 = smath.sdiv32(sub_x0, 3)
             end
-            px1 = _sdiv32(sub_x1 + 2, 3)
+            px1 = smath.sdiv32(sub_x1 + 2, 3)
             out_w = px1 - px0
             cols = out_w * 3
         else
@@ -900,7 +761,7 @@ region text
         local c_start: u32 = 0
         local ci: u32 = 0
         while ci < ncont do
-            local c_end: u32 = _rd_u16(fb, end_pts_off + ((ci as u64) * 2))
+            local c_end: u32 = smath.le16u(fb, end_pts_off + ((ci as u64) * 2))
             if c_start <= c_end then
                 local st_x: i32 = 0
                 local st_y: i32 = 0
@@ -1059,18 +920,18 @@ region text
                 return buf as *const u8
             end
         end
-        local msdf_sec: u32 = _rd_u32(fb, 48)
+        local msdf_sec: u32 = smath.le32u(fb, 48)
         if msdf_sec == 0 then
             return 0 as *const u8
         end
-        local nch: u32 = _rd_u32(fb, msdf_sec as u64)
+        local nch: u32 = smath.le32u(fb, msdf_sec as u64)
         if cid >= nch then
             return 0 as *const u8
         end
         local dir_off: u64 = (msdf_sec as u64) + 4 + ((cid as u64) * 12)
-        local coff: u32 = _rd_u32(fb, dir_off)
-        local clen: u32 = _rd_u32(fb, dir_off + 4)
-        local rlen: u32 = _rd_u32(fb, dir_off + 8)
+        local coff: u32 = smath.le32u(fb, dir_off)
+        local clen: u32 = smath.le32u(fb, dir_off + 4)
+        local rlen: u32 = smath.le32u(fb, dir_off + 8)
         if rlen > 36864 then
             return 0 as *const u8
         end
@@ -1109,14 +970,14 @@ region text
         local pgid: u32 = req.pgid
         local ppem_q6: u32 = req.ppem_q6
         local phase: u32 = req.phase
-        local met_off: u64 = (_rd_u32(fb, 36) as u64) + ((pgid as u64) * 32)
-        local mch: u32 = _rd_u16(fb, met_off + 16)
+        local met_off: u64 = (smath.le32u(fb, 36) as u64) + ((pgid as u64) * 32)
+        local mch: u32 = smath.le16u(fb, met_off + 16)
         if mch == 0xFFFF then
             return 0
         end
         local tw: i32 = fb[met_off + 18] as i32
         local th: i32 = fb[met_off + 19] as i32
-        local moff: u32 = _rd_u32(fb, met_off + 20)
+        local moff: u32 = smath.le32u(fb, met_off + 20)
         if tw < 2 then
             return 0
         end
@@ -1129,17 +990,17 @@ region text
         end
         local tile: *const u8 = ((chunk_ptr as u64) + (moff as u64)) as *const u8
 
-        local upem: i64 = _rd_u16(fb, 6) as i64
-        local dens: i64 = _rd_u16(fb, 22) as i64
-        local pxr: i64 = _rd_u16(fb, 24) as i64
-        local tx0_fu: i64 = _rd_i16(fb, met_off + 24) as i64
-        local ty0_fu: i64 = _rd_i16(fb, met_off + 26) as i64
-        local xmin_fu: i64 = _rd_i16(fb, met_off + 4) as i64
-        local ymin_fu: i64 = _rd_i16(fb, met_off + 6) as i64
-        local xmax_fu: i64 = _rd_i16(fb, met_off + 8) as i64
-        local ymax_fu: i64 = _rd_i16(fb, met_off + 10) as i64
+        local upem: i64 = smath.le16u(fb, 6) as i64
+        local dens: i64 = smath.le16u(fb, 22) as i64
+        local pxr: i64 = smath.le16u(fb, 24) as i64
+        local tx0_fu: i64 = smath.le16s(fb, met_off + 24) as i64
+        local ty0_fu: i64 = smath.le16s(fb, met_off + 26) as i64
+        local xmin_fu: i64 = smath.le16s(fb, met_off + 4) as i64
+        local ymin_fu: i64 = smath.le16s(fb, met_off + 6) as i64
+        local xmax_fu: i64 = smath.le16s(fb, met_off + 8) as i64
+        local ymax_fu: i64 = smath.le16s(fb, met_off + 10) as i64
 
-        local s16: i64 = _udiv64((ppem_q6 as u64) << 16, upem as u64) as i64
+        local s16: i64 = smath.udiv64((ppem_q6 as u64) << 16, upem as u64) as i64
         local phase_q6: i64 = (phase as i64) * 16
         local px0: i32 = (((((xmin_fu * s16) >> 16) + phase_q6) >> 6) as i32) - 1
         local px1: i32 = (((((xmax_fu * s16) >> 16) + phase_q6 + 63) >> 6) as i32) + 1
@@ -1153,14 +1014,18 @@ region text
         if out_h <= 0 then
             return 0
         end
-        if out_w > 192 then
+        if out_w > FS_MAX_MSDF_DIM then
             return 0
         end
-        if out_h > 192 then
+        if out_h > FS_MAX_MSDF_DIM then
             return 0
         end
 
-        local mask_off: u32 = _arena_alloc(fs, (out_w as u32) * (out_h as u32))
+        local mask_bytes: u64 = (out_w as u64) * (out_h as u64)
+        if mask_bytes > (fs.arena_cap as u64) then
+            return 0
+        end
+        local mask_off: u32 = _arena_alloc(fs, mask_bytes as u32)
         if mask_off == 0xFFFFFFFF then
             return 0
         end
@@ -1169,16 +1034,16 @@ region text
         // Screen-space signed distance scale:
         //   texel_step_q8 = (dens * 64 * 256) / ppem_q6   (how many Q8 texels per 1 device px!)
         //   sd_scale_q8 = (pxr * ppem_q6 * 4) / dens      (total screen px across 0..255 byte range, in Q8!)
-        local step_q8: i64 = _udiv64(((dens as u64) << 14) + ((ppem_q6 as u64) >> 1), ppem_q6 as u64) as i64
-        local sd_scale_q8: i64 = _udiv64(((pxr as u64) * (ppem_q6 as u64) * 4) + ((dens as u64) >> 1), dens as u64) as i64
+        local step_q8: i64 = smath.udiv64(((dens as u64) << 14) + ((ppem_q6 as u64) >> 1), ppem_q6 as u64) as i64
+        local sd_scale_q8: i64 = smath.udiv64(((pxr as u64) * (ppem_q6 as u64) * 4) + ((dens as u64) >> 1), dens as u64) as i64
 
         // Starting texel coordinate for pixel center (px0 + 0.5 - phase/4, py_top - 0.5):
         //   x_fu = ((px0*64 + 32 - phase_q6) * upem) / ppem_q6
         //   u_q8 = ((x_fu - tx0_fu) * dens * 256) / upem
         local x0_q6: i64 = ((px0 as i64) * 64) + 32 - phase_q6
         local y0_q6: i64 = ((py_top as i64) * 64) - 32
-        local u0_q8: i64 = _sdiv64((x0_q6 * dens * 256), ppem_q6 as i64) - _sdiv64(tx0_fu * dens * 256, upem)
-        local v0_q8: i64 = _sdiv64(ty0_fu * dens * 256, upem) - _sdiv64((y0_q6 * dens * 256), ppem_q6 as i64)
+        local u0_q8: i64 = smath.sdiv64((x0_q6 * dens * 256), ppem_q6 as i64) - smath.sdiv64(tx0_fu * dens * 256, upem)
+        local v0_q8: i64 = smath.sdiv64(ty0_fu * dens * 256, upem) - smath.sdiv64((y0_q6 * dens * 256), ppem_q6 as i64)
 
         local max_u: i32 = tw - 1
         local max_v: i32 = th - 1
@@ -1239,7 +1104,7 @@ region text
                 end
                 // Signed distance in device pixels (Q8): ((med - 127.5*65536) * sd_scale_q8) / (255*65536)
                 local diff: i64 = (med as i64) - 8355840
-                local sd_q8: i32 = _sdiv64(diff * sd_scale_q8, 16711680) as i32
+                local sd_q8: i32 = smath.sdiv64(diff * sd_scale_q8, 16711680) as i32
                 local cv: i32 = 128 + sd_q8
                 if cv < 0 then
                     cv = 0
@@ -1378,7 +1243,7 @@ region text
         local mask_base: *const u8 = ((fs.cache_va as u64) + FS_OFF_ARENA + (sl.mask_off as u64)) as *const u8
         local m_stride: i32 = sl.stride as i32
         local fb_stride: i32 = surf.stride_px as i32
-        local fb_px: *u32 = surf.pixels
+        local fb_px: *u32 = surf.pixels as *u32
 
         if (sl.mode as u32) == FS_MODE_LCD_RGB then
             local py: i32 = y0
@@ -1496,7 +1361,7 @@ region text
     // Public General Desktop Font-Rendering Service API
     // =========================================================================
 
-    function fs_init(fs: *FontServiceCtx, pack_va: *const u8, pack_len: u64, cache_va: *u8, cache_cap: u64): u32
+    export function fs_init(fs: *FontServiceCtx, pack_va: *const u8, pack_len: u64, cache_va: *u8, cache_cap: u64): u32
         fs.valid = 0
         fs.num_faces = 0
         fs.hits = 0
@@ -1532,10 +1397,10 @@ region text
         if pack_va[3] ~= 84 then
             return 0
         end
-        local ver: u32 = _rd_u16(pack_va, 4)
-        local nfaces: u32 = _rd_u16(pack_va, 6)
-        local tot_len: u64 = _rd_u32(pack_va, 8) as u64
-        local lut_off: u64 = _rd_u32(pack_va, 16) as u64
+        local ver: u32 = smath.le16u(pack_va, 4)
+        local nfaces: u32 = smath.le16u(pack_va, 6)
+        local tot_len: u64 = smath.le32u(pack_va, 8) as u64
+        local lut_off: u64 = smath.le32u(pack_va, 16) as u64
         if ver ~= 1 then
             return 0
         end
@@ -1566,17 +1431,17 @@ region text
         return 1
     end
 
-    function fs_resolve_face(fs: *const FontServiceCtx, family: u32, weight: u32, style_flags: u32): u32
+    export function fs_resolve_face(fs: *const FontServiceCtx, family: u32, weight: u32, style_flags: u32): u32
         if fs.valid == 0 then
             return 0
         end
         local best: u32 = 0
         local best_score: u32 = 0xFFFFFFFF
-        local doff0: u64 = _rd_u32(fs.pack_va, 12) as u64
+        local doff0: u64 = smath.le32u(fs.pack_va, 12) as u64
         local i: u32 = 0
         while i < fs.num_faces do
-            local fw: u32 = _rd_u32(fs.pack_va, doff0 + ((i as u64) * 16) + 8)
-            local ff: u32 = _rd_u32(fs.pack_va, doff0 + ((i as u64) * 16) + 12)
+            local fw: u32 = smath.le32u(fs.pack_va, doff0 + ((i as u64) * 16) + 8)
+            local ff: u32 = smath.le32u(fs.pack_va, doff0 + ((i as u64) * 16) + 12)
             local fam: u32 = fw & 0xFFFF
             local wt: u32 = fw >> 16
             local score: u32 = 0
@@ -1600,7 +1465,7 @@ region text
         return best
     end
 
-    function fs_face_metrics(fs: *const FontServiceCtx, face: u32, ppem_q6: u32, out_m: *FsLineMetrics)
+    export function fs_face_metrics(fs: *const FontServiceCtx, face: u32, ppem_q6: u32, out_m: *FsLineMetrics)
         if fs.valid == 0 then
             out_m.ascent_px = 12
             out_m.descent_px = 4
@@ -1611,16 +1476,16 @@ region text
             return
         end
         local fb: *const u8 = _face_base(fs, face)
-        local upem: u64 = _rd_u16(fb, 6) as u64
+        local upem: u64 = smath.le16u(fb, 6) as u64
         if upem < 1 then
             upem = 1000
         end
-        local asc: i64 = _rd_i16(fb, 8) as i64
-        local desc: i64 = _rd_i16(fb, 10) as i64
-        local lgap: i64 = _rd_i16(fb, 12) as i64
-        local xh: i64 = _rd_i16(fb, 14) as i64
-        local cap: i64 = _rd_i16(fb, 16) as i64
-        local s16: i64 = _udiv64((ppem_q6 as u64) << 16, upem) as i64
+        local asc: i64 = smath.le16s(fb, 8) as i64
+        local desc: i64 = smath.le16s(fb, 10) as i64
+        local lgap: i64 = smath.le16s(fb, 12) as i64
+        local xh: i64 = smath.le16s(fb, 14) as i64
+        local cap: i64 = smath.le16s(fb, 16) as i64
+        local s16: i64 = smath.udiv64((ppem_q6 as u64) << 16, upem) as i64
 
         local asc_px: i32 = ((((asc * s16) >> 16) + 32) >> 6) as i32
         local desc_px: i32 = (((((-desc) * s16) >> 16) + 32) >> 6) as i32
@@ -1630,8 +1495,8 @@ region text
 
         // Reference monospace advance from 'M' (cp 77)
         local g_m: u32 = _cmap_lookup(fb, 77)
-        local met_off: u64 = (_rd_u32(fb, 36) as u64) + ((g_m as u64) * 32)
-        local adv_m: i64 = _rd_u16(fb, met_off) as i64
+        local met_off: u64 = (smath.le32u(fb, 36) as u64) + ((g_m as u64) * 32)
+        local adv_m: i64 = smath.le16u(fb, met_off) as i64
         local m_px: i32 = ((((adv_m * s16) >> 16) + 32) >> 6) as i32
         if m_px < 4 then
             m_px = 4
@@ -1645,17 +1510,17 @@ region text
         out_m.mono_adv = m_px
     end
 
-    function fs_measure_utf8(fs: *FontServiceCtx, s: *const u8, len: u32, p: *const FsDrawParams): i32
+    export function fs_measure_utf8(fs: *FontServiceCtx, s: *const u8, len: u32, p: *const FsDrawParams): i32
         if fs.valid == 0 then
             return (len as i32) * 8
         end
         local fb: *const u8 = _face_base(fs, p.face)
-        local upem: u64 = _rd_u16(fb, 6) as u64
+        local upem: u64 = smath.le16u(fb, 6) as u64
         if upem < 1 then
             upem = 1000
         end
-        local s16: i64 = _udiv64((p.ppem_q6 as u64) << 16, upem) as i64
-        local met_base: u64 = _rd_u32(fb, 36) as u64
+        local s16: i64 = smath.udiv64((p.ppem_q6 as u64) << 16, upem) as i64
+        local met_base: u64 = smath.le32u(fb, 36) as u64
         local use_kern: u32 = 1
         if (p.flags & (FS_FLAG_NO_KERN | FS_FLAG_MONO_GRID)) ~= 0 then
             use_kern = 0
@@ -1680,7 +1545,7 @@ region text
                         pen_fu = pen_fu + (_kern_lookup(fb, prev_g, g) as i64)
                     end
                 end
-                pen_fu = pen_fu + (_rd_u16(fb, met_base + ((g as u64) * 32)) as i64)
+                pen_fu = pen_fu + (smath.le16u(fb, met_base + ((g as u64) * 32)) as i64)
             end
             prev_g = g
         end
@@ -1691,12 +1556,12 @@ region text
         return ((pen_q6 + 32) >> 6) as i32
     end
 
-    function fs_draw_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
+    export function fs_draw_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
         if fs.valid == 0 then
             return (p.x_q6 + 32) >> 6
         end
         local fb: *const u8 = _face_base(fs, p.face)
-        local upem: u64 = _rd_u16(fb, 6) as u64
+        local upem: u64 = smath.le16u(fb, 6) as u64
         if upem < 1 then
             upem = 1000
         end
@@ -1704,12 +1569,12 @@ region text
         if ppem_q6 < (8 * 64) then
             ppem_q6 = 8 * 64
         end
-        local s16: i64 = _udiv64((ppem_q6 as u64) << 16, upem) as i64
-        local met_base: u64 = _rd_u32(fb, 36) as u64
+        local s16: i64 = smath.udiv64((ppem_q6 as u64) << 16, upem) as i64
+        local met_base: u64 = smath.le32u(fb, 36) as u64
 
         local base_y: i32 = p.base_y
         if (p.flags & FS_FLAG_TOP_Y) ~= 0 then
-            local asc: i64 = _rd_i16(fb, 8) as i64
+            local asc: i64 = smath.le16s(fb, 8) as i64
             base_y = base_y + (((((asc * s16) >> 16) + 32) >> 6) as i32)
         end
 
@@ -1750,7 +1615,7 @@ region text
             local cp: u32 = _decode_utf8(s, pos, len, &step_b)
             pos = pos + step_b
             local g: u32 = _cmap_lookup(fb, cp)
-            local adv_fu: i64 = _rd_u16(fb, met_base + ((g as u64) * 32)) as i64
+            local adv_fu: i64 = smath.le16u(fb, met_base + ((g as u64) * 32)) as i64
 
             local cur_x_q6: i64 = 0
             if (p.flags & FS_FLAG_MONO_GRID) ~= 0 then
@@ -1800,7 +1665,7 @@ region text
     end
 
     // Soft feathered boxless drop shadow (grayscale linear-light multi-offset) + crisp foreground!
-    function fs_draw_shadow_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
+    export function fs_draw_shadow_utf8(fs: *FontServiceCtx, surf: *FsSurface, s: *const u8, len: u32, p: *const FsDrawParams): i32
         local sp: FsDrawParams
         sp.face = p.face
         sp.ppem_q6 = p.ppem_q6
@@ -1841,7 +1706,7 @@ region text
         return fs_draw_utf8(fs, surf, s, len, p)
     end
 
-    function fs_get_stats(fs: *const FontServiceCtx, out_s: *FsStats)
+    export function fs_get_stats(fs: *const FontServiceCtx, out_s: *FsStats)
         out_s.hits = fs.hits
         out_s.misses = fs.misses
         out_s.outline_rasts = fs.outline_rasts
