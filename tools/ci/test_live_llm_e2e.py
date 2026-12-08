@@ -247,7 +247,7 @@ def main() -> int:
     out = ""
     try:
         fd = p.stdout.fileno()
-        ok, out = read_until(fd, "[supervisor] network ready", out, timeout=8.0)
+        ok, out = read_until(fd, "[overseer] network ready", out, timeout=8.0)
         if not ok:
             raise RuntimeError("overseer did not start client netd.gex")
         ok, out = read_until(fd, "groudon> ", out, timeout=5.0)

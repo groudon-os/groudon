@@ -25,12 +25,23 @@ Because the kernel enforces isolation, quotas, and crash capture (`FaultRecord`)
 
 ## 2. Pre-Wired Grants (Zero Startup Races, Zero Dependency Graphs)
 
-Instead of ordering services with `After=` / `Before=` timers, `overseer` reads one plain-English boot plan (`/boot.plan` in `initrd.lz4` or root `GFS`):
+Instead of ordering services with `After=` / `Before=` timers, `overseer` reads one human-readable TOML boot configuration (`/boot.toml` in `initrd.lz4` or root `GFS`):
 
-```text
-service netd       run /bin/netd       mem 16M   give nic0, rng       provide network  restart always
-service regigigas  run /bin/regigigas  mem 128M  give data_dir        use network      restart on-crash
-service rotom      run /bin/rotom      mem 64M   give display0, input use fonts_dir    restart always
+```toml
+[[service]]
+name = "network"
+program = "/network.gex"
+memory = "16M"
+give = ["nic0", "rng"]
+provide = "network"
+restart = "always"
+
+[[service]]
+name = "rayquaza"
+program = "/rayquaza.gex"
+memory = "64M"
+give = ["display0", "input", "apps_dir", "settings_dir"]
+restart = "always"
 ```
 
 ### How `provide` / `use` Eliminates Ordering Hell
@@ -75,5 +86,5 @@ Both internal kernel/init helpers and the external control protocol use **simple
 ## 4. Phased Bring-Up Alignment (`M4`–`M6`)
 
 - **`M4` (First Userspace):** Kernel unpacks `overseer` (`GEX_KIND_USER`) from `initrd.lz4` with a read-only boot grant table; `overseer` starts the first Ring-3 / EL0 test child, observes its `FaultRecord`, and verifies `GroudonSysPage` clocks and `Job`-fair scheduling.
-- **`M5` (Ports, Channels & `Console`):** `overseer` activates its single `Port` loop, `/boot.plan` loader, private control channels, and bounded `ByteStream` log rings.
+- **`M5` (Ports, Channels & `Console`):** `overseer` activates its single `Port` loop, `/boot.toml` loader, private control channels, and bounded `ByteStream` log rings.
 - **`M6` (Full Bare-Metal Desktop & Server):** `overseer` supervises `netd` (with crash-restart recovery), `rotom` (display/input), and `regigigas` (scoped `Dir` + `GFS` transactions) cleanly under one plain-English control surface.

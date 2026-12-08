@@ -1,0 +1,101 @@
+# AGENTS.md — Groudon & Rayquaza Engineering Alignment
+
+This file is the authoritative engineering contract for all coding agents working in this repository. Follow every rule below without exception.
+
+---
+
+## 1. Core Design Philosophy
+
+> **"Userspace owns the work; the kernel owns the grants. Abstract notation, never machine behavior."**
+
+Groudon is a from-scratch, bare-metal OS written in **Kyogre assembly** and **Hydro** (`x86_64` + `aarch64` parity). We deliberately refuse 40 years of C, GNU, GNOME, GTK, POSIX, and systemd cruft:
+- No POSIX emulation (`fork()`, ambient root, POSIX signals, PTY/termios, `ioctl` sprawl).
+- No systemd-style catch-all daemons, INI unit matrices, D-Bus, Fontconfig crawls, or XML/HTML tag-soup engines.
+- No C-style coding, no duplicated logic, and no naming surprises.
+
+---
+
+## 2. Canonical Ecosystem Naming (One Name Everywhere)
+
+Every service, library, and `.app` uses **one consistent name** on disk, in manifests, in logs, and in source code:
+
+| Component | Path / Artifact | Language | Single Responsibility |
+| :--- | :--- | :--- | :--- |
+| **Groudon** | `src/l0_abi`..`src/l5_sys` | Kyogre `.asm` | Bare-metal monolithic kernel (`<= 30,000 LOC`, `0` RWX pages, `stack_max <= 12 KiB`) |
+| **`overseer`** | `user/overseer/overseer.asm` → `overseer.gex` | Kyogre `.asm` | PID 1 init: reads `boot.toml`, opens raw hardware handles once, grants scoped capabilities, supervises top-level services, handles clean shutdown. **Never** a desktop launcher, app registry, or settings daemon. |
+| **`network`** | `user/network/` → `network.gex` | Kyogre `.asm` + Hydro | Userspace TCP/IP stack over `NetQueue` |
+| **Rayquaza** | `user/rayquaza/` → `rayquaza.gex` | Hydro | Desktop session coordinator: runs in its own child `Job`, starts Porygon/Wingull/Pelipper/Terminal, launches `/apps/*.app` bundles from `app.toml`, persists `/settings/desktop.toml`. |
+| **Porygon** | `user/rayquaza/porygon/` → `porygon.gex` | **Kyogre `.asm`** | Pure-CSD compositor & window manager: display lease, input seat, workspaces, tiling, Multitasking View, shadows, animations, Layer-Shell. **Zero built-in apps, zero server-side widgets.** |
+| **GVEC** | `user/lib/gfx/vector*.asm` | **Kyogre `.asm`** | Authoritative **GVEC v1** vector format (`gvec 1`): human-readable `.gvec` text, optional binary `.gvecb`, linear-light analytic rasterizer (`docs/spec/13-gvec-vector-format.md`). |
+| **Milotic** | `user/lib/milotic/` → `milotic.gex` | **Hydro** | Reusable client-side UI framework: **UIML** (quirk-free strict UI markup), scoped **CSS** (Flexbox/Grid + elementary 1:1 visual tokens), Pantheon standard components, drag-and-drop, and **Kahlua** app runner. |
+| **Wingull** | `user/rayquaza/wingull/` → `wingull.gex` | Hydro | Top bar: dynamic transparency, Applications launcher popover, Date/Calendar, Quick Settings. |
+| **Pelipper** | `user/rayquaza/pelipper/` → `pelipper.gex` | Hydro | Floating frosted-glass dock: drag-and-drop `.app` pinning, running dots, intellihide, Workspace Switcher. |
+| **Klink** | `user/apps/klink/` → `/apps/Settings.app` | Kahlua + UIML + CSS | Modular System Settings (icon-grid home + `BackButton` panes: Desktop, Displays, Network, System). |
+| **Kahlua** | `user/kahlua/` | Hydro + Kyogre `.asm` | Embedded freestanding Lua 5.5 VM with instruction fuel metering for general-purpose `.app` development. |
+
+---
+
+## 3. Strict Language Stratum
+
+1. **Pure Dual-Arch Kyogre Assembly (`.asm`) — All Foundational Layers:**
+   - Kernel (`src/`), bootloaders (`boot/`), PID 1 (`user/overseer/`).
+   - All core rendering & graphics (`user/lib/gfx/`: Retina Q16.16 math, 12-bit linear-light color, SDF/blur/shadow blitter, `FontService`, and **GVEC v1**).
+   - Desktop wire protocol & client surface transport (`user/lib/rayquaza/`).
+   - **Porygon** compositor & window manager (`user/rayquaza/porygon/`).
+2. **Hydro (`.hydro` → portable `.asm`) — Userspace Framework & Hot-Path Services:**
+   - **Milotic** framework (UIML parser, Flex/Grid layout engine, scoped CSS engine, standard components, Kahlua bridge).
+   - **Rayquaza** session coordinator, **Wingull**, **Pelipper**, and hot-path native apps (`Terminal.app` VT500 grid, `Code.app` text buffer).
+3. **Kahlua (Lua 5.5) + UIML + CSS — General & Ergonomic Applications:**
+   - General standalone `.app` bundles (`Settings.app`, `Files.app`, `Showcase.app`, utilities, third-party apps), hosted on the shared `milotic.gex` runner with zero per-app runtime duplication.
+
+---
+
+## 4. Use Kyogre's Ergonomics (No C-Style Coding, No Duplication)
+
+Write **idiomatic Kyogre assembly** and **idiomatic Hydro** — never translate C habits into assembly:
+
+- **Use Kyogre's structured constructs:**
+  - Portable `do … end` blocks with ABI aliases (`let surface @ abi.arg0, width @ abi.arg1`), structured `if … elseif … else … end`, `while … do … end`, `repeat … until`, and checked `frame save abi.lr, …, locals(…) align 16`.
+  - Typed layouts (`struct … layout=c`) with compile-time `assert Struct.SIZE == …` proofs.
+  - Machine-checked `contract` blocks (`inputs`, `outputs`, `clobbers`, `stack_max`, `stack_net`) proven via `kyogre check --contracts --target sysv_x64,aapcs64`.
+  - Reuse audited freestanding `std/` modules (`std/toml.asm`, `std/gfx/blit.asm`, `std/gfx/png.asm`, `std/compress/deflate.asm`, `std/str.asm`, `std/mem.asm`) instead of reimplementing parsing or decompression.
+- **No C-style coding or prefix stutter:**
+  - Never use cryptic C abbreviations (`ctx`, `wnd`, `btn`, `rc`, `sz`, `cb`, `lpstr`, `ioctl` magic bags, or bit-packed opaque payloads where named struct fields belong).
+  - Never stutter module or type names onto symbols (`surface_draw_rounded_box`, `header_bar_add_button`, `win_present_damage`). Kyogre `import "…" as surface` and Hydro modules/methods already provide namespaces — use **descriptive, namespace-local names and type methods**: `surface.draw_rounded_box`, `vector.render_text`, `window.present_damage`, `header:add_button(...)`, `toast:show(...)`.
+  - Always pass explicit bounded spans (`pointer + byte_length`), never assume null-terminated strings inside internal APIs.
+  - Every public and internal API must be **plain English**, concise, and unambiguous.
+- **Zero duplication:**
+  - One canonical definition per wire struct, color ramp, font renderer, GVEC engine, layout engine, and widget.
+  - Shared read-only `VmObj` handles for system fonts (`fonts.gfnt`), system icons (`icons.gvp`), and the `milotic.gex` executable image — never embed duplicate copies inside individual `.app` bundles.
+
+---
+
+## 5. Configuration, Packaging & Desktop Invariants
+
+- **Human-readable TOML everywhere:** `boot.toml`, `app.toml`, `desktop.toml`, `network.toml` — parsed via one shared `std/toml.asm`. No ad-hoc custom config formats or INI files.
+- **AppImage / macOS `.app` bundles — Drag-and-Drop is King:**
+  - Every app is a self-contained `.app` bundle (`app.toml`, `icon.gvec`, plus either `main.gex` for native Hydro/Kyogre or `view.uiml` + `style.css` + `main.lua` for Kahlua).
+  - Zero central app registry: Wingull, Pelipper, Files, and Rayquaza discover apps directly from `/apps/*.app`.
+  - Dropping a `.app` into `/apps/` installs it; deleting it uninstalls it cleanly; dragging to Pelipper pins it.
+- **Shared Runtime Code, Independently Isolated Processes (Never Shared Failure Domains):**
+  - Every Kahlua `.app` instance MUST execute in its **own independent `Proc`, `VmSpace`, `Job` quota, Kahlua heap, and handle table**.
+  - Multiple Kahlua apps share only the immutable, sealed read-only executable `VmObj` of `milotic.gex` (sharing code pages without sharing failure domains, memory, or capability tables). A crash, OOM, or fuel exhaustion in one `.app` can never affect any other `.app`.
+- **Strict Least-Privilege Capabilities:**
+  - Every graphical `.app` starts with **only** Slot 3 (`H_APP_WINDOW`), Slot 4 (`H_APP_FONTS` RO), Slot 5 (`H_APP_ICONS` RO), and Slot 6 (`H_APP_BUNDLE` RO).
+  - Any extra capability (`console_stream`, `storage_folder`, `shell_control`, `system_settings`) must be declared in `app.toml` and explicitly granted by policy.
+- **Finite UIML + Scoped CSS Scope (Anti-Browser-Creep Gate):**
+  - **UIML** and **CSS** are strictly bounded by the finite grammar, tag table, selector syntax, property allowlist, and refusal ledger frozen in `docs/spec/15-milotic-uiml-and-css.md`. Adding any new tag, selector, or CSS property requires an explicit spec amendment and justification against the refusal ledger.
+- **Visual & Interaction Standard:**
+  - Genuine **1:1 elementary / Pantheon appearance** (CSD `HeaderBar` with close-left & maximize-right, 6pt/12pt HIG rhythm, crisp 1px translucent borders, dynamic transparent-to-black Wingull top bar, floating frosted Pelipper dock, Inter + Roboto Mono typography, upstream `elementary/icons` compiled to GVEC v1 as a separate external GPL-3.0 data pack).
+  - **Apple HIG ergonomics:** direct manipulation, drag-and-drop everywhere, release-inside button tracking, forgiving dialogs, plain-English copy.
+  - **Aqua-named accents** (`Blue`, `Purple`, `Pink`, `Red`, `Orange`, `Yellow`, `Green`, `Graphite`) backed by calibrated `100 / 300 / 500 / 700 / 900` Light/Dark contrast ramps.
+- **Minimal Resource Budgets:**
+  - 0% idle CPU (`Port`-blocked loops), damage-only redraws & `IO_OP_PRESENT` with 2-credit frame pacing, pool-staged RO-VMO swaps (zero flicker), bounded arenas (zero per-token heap allocations), full Q16.16 live Retina scaling, and strict W^X `GEX1` (`0` RWX pages) across both `x86_64` and `aarch64`.
+
+---
+
+## 6. Verification Discipline
+
+- Never claim green without running real commands: `make check`, `make all`, and relevant QEMU / host verification suites.
+- Keep kernel `G0`–`G5` gates (`<= 30,000 LOC`, `stack_max <= 12 KiB`, `--no-simd`, `0` RWX pages, acyclic `L0`–`L5` DAG) passing on every change.
+- Always verify both `x86_64` and `aarch64` builds cleanly.

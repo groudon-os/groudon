@@ -48,7 +48,7 @@ def main() -> int:
     out = ""
     try:
         fd = p.stdout.fileno()
-        ok, out = read_until(fd, "[supervisor] AI helper ready", out, timeout=8.0)
+        ok, out = read_until(fd, "[overseer] AI helper ready", out, timeout=8.0)
         if not ok:
             raise RuntimeError("overseer did not spawn isolated agent.gex from Slot 5 RO initrd")
         ok, out = read_until(fd, "groudon> ", out, timeout=5.0)

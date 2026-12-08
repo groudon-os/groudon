@@ -115,7 +115,7 @@ def main() -> int:
         # 2. Verify shell stayed alive (restarts=0) across all 40 child pane cycles!
         pos = len(out)
         send("status\n")
-        ok, out = read_since(fd, pos, "supervisor=ready shell=ready restarts=0", out, timeout=6.0)
+        ok, out = read_since(fd, pos, "overseer=ready shell=ready restarts=0", out, timeout=6.0)
         if not ok:
             raise RuntimeError("shell did not stay alive (restarts=0) after 40 child cycles")
 
@@ -123,7 +123,7 @@ def main() -> int:
         for r in range(1, 4):
             pos = len(out)
             send("crash\n")
-            ok, out = read_since(fd, pos, "[supervisor] shell crashed; restarting", out, timeout=8.0)
+            ok, out = read_since(fd, pos, "[overseer] shell crashed; restarting", out, timeout=8.0)
             if not ok:
                 raise RuntimeError(f"crash-respawn {r}/3: missing overseer crash notice")
             ok, out = read_since(fd, pos, "groudon> ", out, timeout=8.0)
@@ -132,7 +132,7 @@ def main() -> int:
 
         pos = len(out)
         send("status\n")
-        ok, out = read_since(fd, pos, "supervisor=ready shell=ready restarts=3", out, timeout=6.0)
+        ok, out = read_since(fd, pos, "overseer=ready shell=ready restarts=3", out, timeout=6.0)
         if not ok:
             raise RuntimeError("expected restarts=3 after 3 crash-respawn cycles")
 

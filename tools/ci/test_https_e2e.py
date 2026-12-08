@@ -243,12 +243,12 @@ def main() -> int:
         test_initrd = tmp / "initrd_https_e2e.img"
         subprocess.run([
             sys.executable, "tools/mkinitrd.py", "-o", str(test_initrd),
-            "supervisor.gex=build/x64/supervisor.gex",
+            "overseer.gex=build/x64/overseer.gex",
             "m4_check.gex=build/x64/m4_check.gex",
             "network.gex=build/x64/network.gex",
             "shell.gex=build/x64/shell.gex",
             f"agent.gex={agent_gex}",
-            "boot.plan=user/boot.plan",
+            "boot.toml=user/boot.toml",
             "startup.lua=user/startup.lua",
         ], check=True)
 

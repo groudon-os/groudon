@@ -1,4 +1,4 @@
-// user/supervisor/supervisor.asm — Groudon Bare-Metal PID 1 (overseer) & M4/B3 Userspace Verification Suite
+// user/overseer/overseer.asm — Groudon Bare-Metal PID 1 (overseer) & M4/B3 Userspace Verification Suite
 // Spec: docs/spec/12-overseer-bare-metal-init.md, 09-bringup-milestones-and-verification.md §3
 // Compiled with NO `org` -> emits GEX_KIND_USER + GEX_F_PIC strict W^X userspace image!
 // Pre-wired boot handles:
@@ -70,12 +70,12 @@ msg_m7_2:       byte "[OVERSEER] PASS M7 2/4 ring_monotonic_index_and_midbatch_t
 msg_m7_3:       byte "[OVERSEER] PASS M7 3/4 smp_toctou_mutator_torture_4cpu\n", 0
 msg_m7_4:       byte "[OVERSEER] PASS M7 4/4 spsc_ring_vs_submit_batch_2x_benchmark\n", 0
 msg_m7_all:     byte "[OVERSEER] ALL M7 SPSC PORT RING + HYDRO PILOT CHECKS PASSED!\n", 0
-msg_k_online:   byte "[supervisor] Groudon supervisor ready\n", 0
-msg_k_spawn:    byte "[supervisor] starting shell\n", 0
-msg_k_crash:    byte "[supervisor] shell crashed; restarting\n", 0
-msg_k_clean:    byte "[supervisor] shell exited; powering off\n", 0
-msg_k_poff:     byte "[supervisor] powering off\n", 0
-msg_k_st_pre:   byte "supervisor=ready shell=ready restarts=", 0
+msg_k_online:   byte "[overseer] Groudon overseer ready\n", 0
+msg_k_spawn:    byte "[overseer] starting shell\n", 0
+msg_k_crash:    byte "[overseer] shell crashed; restarting\n", 0
+msg_k_clean:    byte "[overseer] shell exited; powering off\n", 0
+msg_k_poff:     byte "[overseer] powering off\n", 0
+msg_k_st_pre:   byte "overseer=ready shell=ready restarts=", 0
 msg_k_ok_rng:   byte "random generator ready\n", 0
 msg_k_unavail:  byte "unavailable\n", 0
 msg_k_unknown:  byte "unknown\n", 0
@@ -89,29 +89,15 @@ str_verb_spawn_pfx: byte "start ", 0
 str_verb_spawn_clock: byte "start clock", 0
 str_verb_spawn_kahlua: byte "start lua", 0
 str_verb_spawn_bin: byte "start /apps/", 0
-str_verb_open_pfx:  byte "open ", 0
-str_verb_open_about: byte "open about", 0
-str_verb_open_uikit: byte "open uikit", 0
-str_verb_open_canvas: byte "open canvas", 0
-str_verb_open_bin:  byte "open /apps/", 0
 str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "network.gex", 0
 str_init_lua:   byte "startup.lua", 0
-str_desk_grd:   byte "desktop.grd", 0
-str_icon_shd:   byte "icons/00.gvp", 0
-str_icons_toml: byte "icons.toml", 0
-msg_k_ledg_ok:  byte "[supervisor] saved /icons.toml\n", 0
 str_clock_gex:  byte "clock.gex", 0
 str_kahlua_gex: byte "lua.gex", 0
-str_about_gex:  byte "about.gex", 0
-str_uikit_gex:  byte "uikit.gex", 0
-str_canvas_gex: byte "canvas.gex", 0
-str_fbterm_gex: byte "screen.gex", 0
-msg_k_agent:    byte "[supervisor] AI helper ready (no file or screen access)\n", 0
-msg_k_netd:     byte "[supervisor] network ready\n", 0
-msg_k_fbterm:   byte "[supervisor] display ready\n", 0
-msg_k_gfs_ok:   byte "[supervisor] disk ready\n", 0
-msg_k_gfs_eph:  byte "[supervisor] no disk found; files will not be saved\n", 0
+msg_k_agent:    byte "[overseer] AI helper ready (no file or screen access)\n", 0
+msg_k_netd:     byte "[overseer] network ready\n", 0
+msg_k_gfs_ok:   byte "[overseer] disk ready\n", 0
+msg_k_gfs_eph:  byte "[overseer] no disk found; files will not be saved\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0
 str_gfs_beta:   byte "beta.txt", 0
 str_gfs_bad1:   byte "/etc", 0
@@ -184,7 +170,7 @@ region bss, write, nobits, align=16
     m7_ring_ns: reserve u64
     m7_sq_ent:  reserve u8[ipc.IoSubmitEntry.SIZE]
     m7_mut_stk: reserve u8[4096]
-    // PID 1 supervisor (entry_arg == 0) state
+    // PID 1 overseer (entry_arg == 0) state
     k_restarts:     reserve u64
     k_job_h:        reserve u64
     k_proc_h:       reserve u64
@@ -211,33 +197,19 @@ region bss, write, nobits, align=16
     k_blk_dev_h:    reserve u64
     k_gfs_root_h:   reserve u64
     k_gfs_stat_buf: reserve u8[devt.FileStat.SIZE]
-    k_shd_path:     reserve u8[16]
-    k_shd_sizes:    reserve u64[32]
-    k_ledger_buf:   reserve u8[4096]
-    k_ledger_txop:  reserve u8[devt.FsTxOp.SIZE]
-    k_ledger_ev:    reserve u8[ipc.PortEvent.SIZE]
     k_init_lua_h:   reserve u64
     k_rng_dev_h:    reserve u64
     k_ent_vmo_h:    reserve u64
     k_rng_buf:      reserve u8[64]
-    k_fbterm_img_h: reserve u64
-    k_about_img_h:  reserve u64
-    k_uikit_img_h:  reserve u64
-    k_canvas_img_h: reserve u64
-    k_screen_ctl_h: reserve u64
-    k_open_hdr:     reserve u8[16]
     k_disp_dev_h:   reserve u64
     k_in_dev_h:     reserve u64
-    k_fbterm_job_h: reserve u64
-    k_fbterm_proc_h: reserve u64
-    k_fb_sh_con:    reserve u64
 end
 
 region text, exec, align=16
-    // supervisor_scale_quota(arg0=min_bytes, arg1=ram_shift, arg2=max_bytes) -> ret0=page-aligned quota
+    // overseer_scale_quota(arg0=min_bytes, arg1=ram_shift, arg2=max_bytes) -> ret0=page-aligned quota
     // Scales Job memory quota proportionally from live GroudonSysPage.mem_total_bytes!
     align 4
-    supervisor_scale_quota:
+    overseer_scale_quota:
         do
             let in_min @ abi.arg0, in_sh @ abi.arg1, in_max @ abi.arg2
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
@@ -411,9 +383,9 @@ _start:
         addr @a0, msg_boot
         invoke log_cstr
 
-        // If entry_arg == 0 (normal initrd boot, no --ktest flag), run PID 1 supervisor!
+        // If entry_arg == 0 (normal initrd boot, no --ktest flag), run PID 1 overseer!
         if r_a == 0 then
-            invoke run_pid1_supervisor
+            invoke run_pid1_overseer
             a0 = sc.SYS_PROC_EXIT
             a1 = 0
             invoke usys.u_syscall5
@@ -5560,593 +5532,6 @@ _start:
             ret
         end
 
-    // overseer_load_gfs_icon_pack() -> ret0=vmo_h (0 if diskless or /icons/00.gvp absent)
-    // Reads immutable GFS shards /icons/00.gvp .. 07.gvp and assembles them into ONE read-only NX VmObj:
-    //   [0x00..0x08) = u64 total_bytes
-    //   [0x08..0x08 + total_bytes) = full unified WhiteSur + McMojave GVP1 pack!
-    align 4
-    overseer_load_gfs_icon_pack:
-        do
-            let sh_i @ abi.s0, nshd @ abi.s1, tot @ abi.s2, pack_h @ abi.s3, dst_va @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(psz: u64, cur_off: u64, fh: u64, svmo: u64, sva: u64, smap: u64, slen: u64), align 16
-                pack_h = 0
-                addr @t0, k_gfs_root_h
-                t0 = mem64[t0]
-                if t0 == 0 then
-                    goto .done
-                end
-
-                // Seed k_shd_path = "icons/00.gvp"
-                addr @a0, str_icon_shd
-                addr @a1, k_shd_path
-                t0 = 0
-                while t0 <u 13 do
-                    t1 = mem8[a0 + t0]
-                    mem8[a1 + t0] = t1
-                    t0 += 1
-                end
-
-                // Pass 1: Stat shards 00..31 to compute total pack bytes
-                sh_i = 0
-                nshd = 0
-                tot = 0
-                while sh_i <u 32 do
-                    addr @a2, k_shd_path
-                    t0 = 0
-                    t1 := sh_i
-                    while t1 >=u 10 do
-                        t0 += 1
-                        t1 -= 10
-                    end
-                    t0 += '0'
-                    t1 += '0'
-                    mem8[a2 + 6] = t0
-                    mem8[a2 + 7] = t1
-                    a0 = sc.SYS_FILE_OPEN
-                    addr @t0, k_gfs_root_h
-                    a1 = mem64[t0]
-                    a3 = 12
-                    a4 = typ.RIGHT_READ | typ.RIGHT_INSPECT
-                    invoke usys.u_syscall5
-                    if r1 ~= err.OK then
-                        break
-                    end
-                    mem64[stack + frame.fh] = r0
-
-                    a1 := r0
-                    a0 = sc.SYS_FILE_STAT
-                    addr @a2, k_gfs_stat_buf
-                    invoke usys.u_syscall5
-                    t0 := r1
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 = mem64[stack + frame.fh]
-                    invoke usys.u_syscall5
-                    if t0 ~= err.OK then
-                        break
-                    end
-                    addr @t0, k_gfs_stat_buf
-                    t1 = mem64[t0 + devt.FileStat.size_bytes]
-                    if t1 == 0 then
-                        break
-                    end
-                    addr @t0, k_shd_sizes
-                    mem64[t0 + sh_i * 8] = t1
-                    tot += t1
-                    nshd += 1
-                    sh_i += 1
-                end
-
-                if nshd == 0 then
-                    goto .done
-                end
-                movi @t0, 67108864                                  // <= 64 MiB icon pack VMO cap
-                if tot >u t0 then
-                    goto .done
-                end
-
-                // Create contiguous NX VmObj of page_align(tot + 8) and map RW
-                a2 = tot
-                a2 += 8
-                movi @t0, typ.PAGE_OFFSET_MASK
-                a2 += t0
-                movi @t0, typ.PAGE_MASK
-                a2 &= t0
-                mem64[stack + frame.psz] = a2
-
-                a0 = sc.SYS_VMOBJ_CREATE
-                movi @a1, H_ROOT_JOB
-                a3 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .done
-                end
-                pack_h := r0
-
-                movi @a0, H_SELF_SPACE
-                a1 = 0
-                a2 := pack_h
-                a3 = 0
-                a4 = mem64[stack + frame.psz]
-                a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
-                invoke usys.u_sys_vm_map
-                if r1 ~= err.OK then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := pack_h
-                    invoke usys.u_syscall5
-                    pack_h = 0
-                    goto .done
-                end
-                dst_va := r0
-                mem64[dst_va + 0] = tot
-
-                // Pass 2: Copy each shard into dst_va + 8 + cur_off via SYS_FILE_AS_VMO
-                t0 = 0
-                mem64[stack + frame.cur_off] = t0
-                sh_i = 0
-                while sh_i <u nshd do
-                    addr @a2, k_shd_path
-                    t0 = 0
-                    t1 := sh_i
-                    while t1 >=u 10 do
-                        t0 += 1
-                        t1 -= 10
-                    end
-                    t0 += '0'
-                    t1 += '0'
-                    mem8[a2 + 6] = t0
-                    mem8[a2 + 7] = t1
-                    a0 = sc.SYS_FILE_OPEN
-                    addr @t0, k_gfs_root_h
-                    a1 = mem64[t0]
-                    a3 = 12
-                    a4 = typ.RIGHT_READ | typ.RIGHT_INSPECT
-                    invoke usys.u_syscall5
-                    if r1 ~= err.OK then
-                        goto .unmap_fail
-                    end
-                    mem64[stack + frame.fh] = r0
-
-                    a1 := r0
-                    a0 = sc.SYS_FILE_AS_VMO
-                    a2 = 0
-                    invoke usys.u_syscall5
-                    t0 := r1
-                    mem64[stack + frame.svmo] = r0
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 = mem64[stack + frame.fh]
-                    invoke usys.u_syscall5
-                    if t0 ~= err.OK then
-                        goto .unmap_fail
-                    end
-
-                    addr @t0, k_shd_sizes
-                    a4 = mem64[t0 + sh_i * 8]
-                    mem64[stack + frame.slen] = a4
-                    movi @t0, typ.PAGE_OFFSET_MASK
-                    a4 += t0
-                    movi @t0, typ.PAGE_MASK
-                    a4 &= t0
-                    mem64[stack + frame.smap] = a4
-
-                    movi @a0, H_SELF_SPACE
-                    a1 = 0
-                    a2 = mem64[stack + frame.svmo]
-                    a3 = 0
-                    a5 = mm.VM_PROT_READ
-                    invoke usys.u_sys_vm_map
-                    if r1 ~= err.OK then
-                        a0 = sc.SYS_HANDLE_CLOSE
-                        a1 = mem64[stack + frame.svmo]
-                        invoke usys.u_syscall5
-                        goto .unmap_fail
-                    end
-                    mem64[stack + frame.sva] = r0
-
-                    // Fast 8-byte copy
-                    a1 := r0
-                    a0 = dst_va
-                    a0 += 8
-                    t0 = mem64[stack + frame.cur_off]
-                    a0 += t0
-                    a3 = mem64[stack + frame.slen]
-                    a2 = 0
-                    a4 := a3
-                    a4 &= (~7)
-                    while a2 <u a4 do
-                        t0 = mem64[a1 + a2]
-                        mem64[a0 + a2] = t0
-                        a2 += 8
-                    end
-                    while a2 <u a3 do
-                        t0 = mem8[a1 + a2]
-                        mem8[a0 + a2] = t0
-                        a2 += 1
-                    end
-                    t0 = mem64[stack + frame.cur_off]
-                    t0 += a3
-                    mem64[stack + frame.cur_off] = t0
-
-                    a0 = sc.SYS_VM_UNMAP
-                    movi @a1, H_SELF_SPACE
-                    a2 = mem64[stack + frame.sva]
-                    a3 = mem64[stack + frame.smap]
-                    invoke usys.u_syscall5
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 = mem64[stack + frame.svmo]
-                    invoke usys.u_syscall5
-                    sh_i += 1
-                end
-
-                a0 = sc.SYS_VM_UNMAP
-                movi @a1, H_SELF_SPACE
-                a2 := dst_va
-                a3 = mem64[stack + frame.psz]
-                invoke usys.u_syscall5
-                goto .done
-
-            .unmap_fail:
-                a0 = sc.SYS_VM_UNMAP
-                movi @a1, H_SELF_SPACE
-                a2 := dst_va
-                a3 = mem64[stack + frame.psz]
-                invoke usys.u_syscall5
-                a0 = sc.SYS_HANDLE_CLOSE
-                a1 := pack_h
-                invoke usys.u_syscall5
-                pack_h = 0
-            .done:
-                r0 := pack_h
-            end
-            ret
-        end
-
-    // overseer_push_icons_toml() — if /icons.toml exists on GFS root, sends SUP_MSG_LEDGER_DATA (204) to screen.gex!
-    align 4
-    overseer_push_icons_toml:
-        do
-            let fh @ abi.s0, fvmo @ abi.s1, fva @ abi.s2, flen @ abi.s3, fmap @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
-                addr @t0, k_gfs_root_h
-                a1 = mem64[t0]
-                if a1 == 0 then
-                    goto .done
-                end
-                addr @t0, k_screen_ctl_h
-                t0 = mem64[t0]
-                if t0 == 0 then
-                    goto .done
-                end
-
-                a0 = sc.SYS_FILE_OPEN
-                addr @a2, str_icons_toml
-                a3 = 10
-                a4 = typ.RIGHT_READ | typ.RIGHT_INSPECT
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .done
-                end
-                fh := r0
-
-                a0 = sc.SYS_FILE_STAT
-                a1 := fh
-                addr @a2, k_gfs_stat_buf
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := fh
-                    invoke usys.u_syscall5
-                    goto .done
-                end
-                addr @t0, k_gfs_stat_buf
-                flen = mem64[t0 + devt.FileStat.size_bytes]
-                if flen == 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := fh
-                    invoke usys.u_syscall5
-                    goto .done
-                end
-                movi @t0, 3900
-                if flen >u t0 then
-                    flen := t0
-                end
-
-                a0 = sc.SYS_FILE_AS_VMO
-                a1 := fh
-                a2 = 0
-                invoke usys.u_syscall5
-                t0 := r1
-                fvmo := r0
-                a0 = sc.SYS_HANDLE_CLOSE
-                a1 := fh
-                invoke usys.u_syscall5
-                if t0 ~= err.OK then
-                    goto .done
-                end
-
-                fmap = flen
-                movi @t0, typ.PAGE_OFFSET_MASK
-                fmap += t0
-                movi @t0, typ.PAGE_MASK
-                fmap &= t0
-                movi @a0, H_SELF_SPACE
-                a1 = 0
-                a2 := fvmo
-                a3 = 0
-                a4 := fmap
-                a5 = mm.VM_PROT_READ
-                invoke usys.u_sys_vm_map
-                if r1 ~= err.OK then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := fvmo
-                    invoke usys.u_syscall5
-                    goto .done
-                end
-                fva := r0
-
-                // Build WinMsgHeader (kind=204 SUP_MSG_LEDGER_DATA) + raw TOML bytes in k_ledger_buf
-                addr @t0, k_ledger_buf
-                t1 = 204
-                mem16[t0 + 0] = t1
-                t1 = 0
-                mem16[t0 + 2] = t1
-                t1 := flen
-                t1 += 16
-                mem32[t0 + 4] = t1:32
-                t1 = 0
-                mem32[t0 + 8] = t1:32
-                mem32[t0 + 12] = flen:32
-
-                t0 += 16
-                a2 = 0
-                while a2 <u flen do
-                    t1 = mem8[fva + a2]
-                    mem8[t0 + a2] = t1
-                    a2 += 1
-                end
-
-                a0 = sc.SYS_VM_UNMAP
-                movi @a1, H_SELF_SPACE
-                a2 := fva
-                a3 := fmap
-                invoke usys.u_syscall5
-                a0 = sc.SYS_HANDLE_CLOSE
-                a1 := fvmo
-                invoke usys.u_syscall5
-
-                addr @t0, k_chan_desc
-                addr @t1, k_ledger_buf
-                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
-                t1 := flen
-                t1 += 16
-                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
-                t1 = 0
-                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
-                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
-                mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
-                mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
-
-                a0 = sc.SYS_CHAN_SEND
-                addr @t1, k_screen_ctl_h
-                a1 = mem64[t1]
-                a2 := t0
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-            .done:
-            end
-            ret
-        end
-
-    // overseer_handle_screen_ctl() — drains k_screen_ctl_h; handles SAVE_LEDGER (205), LAUNCH_APP (201), SHUTDOWN (206)!
-    // Returns ret0 = 1 if clean system shutdown was requested, else 0.
-    align 4
-    overseer_handle_screen_ctl:
-        do
-            let blen @ abi.s0, tx_id @ abi.s1, wpt @ abi.s2, dlen @ abi.s3, shut @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
-                shut = 0
-            .drain:
-                addr @t0, k_screen_ctl_h
-                a1 = mem64[t0]
-                if a1 == 0 then
-                    goto .done
-                end
-                addr @t0, k_chan_desc
-                addr @t1, k_ledger_buf
-                mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
-                movi @t1, 4096
-                mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
-                t1 = 0
-                mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
-                mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
-                mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
-                mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
-
-                a0 = sc.SYS_CHAN_RECV
-                a2 := t0
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .done
-                end
-                blen := r0
-                movi @t0, 0xffffffff
-                blen &= t0
-                if blen <u 16 then
-                    goto .drain
-                end
-
-                addr @t0, k_ledger_buf
-                a0 = mem16[t0 + 0]
-                if a0 == 206 then                                   // SUP_MSG_SHUTDOWN
-                    shut = 1
-                    goto .done
-                end
-                if a0 == 201 then                                   // SUP_MSG_LAUNCH_APP (aux=1 -> "open about", aux=3 -> "open uikit")
-                    addr @t0, k_ledger_buf
-                    a1:32 = mem32[t0 + 12]
-                    addr @t1, k_msg_buf
-                    if a1:32 == 3 then
-                        addr @a2, str_verb_open_uikit
-                    else
-                        addr @a2, str_verb_open_about
-                    end
-                    a3 = 0
-                    while a3 <u 10 do
-                        a4 = mem8[a2 + a3]
-                        mem8[t1 + a3] = a4
-                        a3 += 1
-                    end
-                    a4 = 0
-                    mem8[t1 + 10] = a4
-                    a0 = 10
-                    a1 = 1                                          // quiet=1 (no shell reply)
-                    invoke overseer_handle_open_gui
-                    goto .drain
-                end
-                if a0 ~= 205 then                                   // SUP_MSG_SAVE_LEDGER
-                    goto .drain
-                end
-                dlen = blen
-                dlen -= 16
-                movi @t0, 3900
-                if dlen >u t0 then
-                    dlen := t0
-                end
-
-                addr @t0, k_gfs_root_h
-                t0 = mem64[t0]
-                if t0 == 0 then
-                    goto .drain                                     // diskless boot: live in-memory only!
-                end
-
-                // Atomic CoW GFS write to /icons.toml
-                a0 = sc.SYS_PORT_CREATE
-                movi @a1, H_ROOT_JOB
-                a2 = 4
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .drain
-                end
-                wpt := r0
-
-                a0 = sc.SYS_FS_TX_BEGIN
-                addr @t0, k_gfs_root_h
-                a1 = mem64[t0]
-                a2 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := wpt
-                    invoke usys.u_syscall5
-                    goto .drain
-                end
-                tx_id := r0
-
-                // Zero k_ledger_txop & stage CREATE_FILE "icons.toml" (ignore ERR_EXISTS)
-                addr @t0, k_ledger_txop
-                a2 = 0
-                t1 = 0
-                while a2 <u devt.FsTxOp.SIZE do
-                    mem8[t0 + a2] = t1
-                    a2 += 1
-                end
-                t1 = devt.FS_TX_OP_CREATE_FILE
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                addr @t1, str_icons_toml
-                mem64[t0 + devt.FsTxOp.path_ptr] = t1
-                t1 = 10
-                mem32[t0 + devt.FsTxOp.path_len] = t1:32
-                a0 = sc.SYS_FS_TX_STAGE
-                addr @t1, k_gfs_root_h
-                a1 = mem64[t1]
-                a2 := tx_id
-                a3 := t0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-
-                // Stage WRITE_EXTENT "icons.toml" [0..dlen)
-                addr @t0, k_ledger_txop
-                a2 = 0
-                t1 = 0
-                while a2 <u devt.FsTxOp.SIZE do
-                    mem8[t0 + a2] = t1
-                    a2 += 1
-                end
-                t1 = devt.FS_TX_OP_WRITE_EXTENT
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                addr @t1, str_icons_toml
-                mem64[t0 + devt.FsTxOp.path_ptr] = t1
-                t1 = 10
-                mem32[t0 + devt.FsTxOp.path_len] = t1:32
-                addr @t1, k_ledger_buf
-                t1 += 16
-                mem64[t0 + devt.FsTxOp.data_ptr] = t1
-                mem32[t0 + devt.FsTxOp.data_len] = dlen:32
-                t1 = 0
-                mem32[t0 + devt.FsTxOp.file_off] = t1:32
-
-                a0 = sc.SYS_FS_TX_STAGE
-                addr @t1, k_gfs_root_h
-                a1 = mem64[t1]
-                a2 := tx_id
-                a3 := t0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    a0 = sc.SYS_FS_TX_ABORT
-                    addr @t1, k_gfs_root_h
-                    a1 = mem64[t1]
-                    a2 := tx_id
-                    invoke usys.u_syscall5
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := wpt
-                    invoke usys.u_syscall5
-                    goto .drain
-                end
-
-                a0 = sc.SYS_FS_TX_COMMIT
-                addr @t1, k_gfs_root_h
-                a1 = mem64[t1]
-                a2 := tx_id
-                a3 := wpt
-                a4 = 1
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 == err.OK then
-                    a0 = sc.SYS_PORT_WAIT
-                    a1 := wpt
-                    addr @a2, k_ledger_ev
-                    a3 = 1
-                    a4 = 0
-                    invoke usys.u_syscall5
-                    addr @a0, msg_k_ledg_ok
-                    invoke log_cstr
-                end
-                a0 = sc.SYS_HANDLE_CLOSE
-                a1 := wpt
-                invoke usys.u_syscall5
-                goto .drain
-            .done:
-                r0 := shut
-            end
-            ret
-        end
-
     // overseer_make_entropy_vmo(arg0=job_h) -> ret0=vmo_h (0 if RNG unavailable)
     // Reads 64 hardware random bytes from k_rng_dev_h into a fresh 4096B NX VmObj:
     //   [0x00..0x08) = u64 64 (valid byte length)
@@ -6296,9 +5681,6 @@ _start:
                 addr @a0, k_netd_job_h
                 addr @a1, k_netd_proc_h
                 invoke overseer_kill_job
-                addr @a0, k_fbterm_job_h
-                addr @a1, k_fbterm_proc_h
-                invoke overseer_kill_job
                 addr @a0, k_agent_sh
                 invoke overseer_close_h
                 addr @a0, k_net_a_cli
@@ -6306,8 +5688,6 @@ _start:
                 addr @a0, k_net_s_cli
                 invoke overseer_close_h
                 addr @a0, k_ent_vmo_h
-                invoke overseer_close_h
-                addr @a0, k_fb_sh_con
                 invoke overseer_close_h
             end
             ret
@@ -6586,7 +5966,7 @@ _start:
                 movi @a0, 4194304
                 a1 = 4
                 movi @a2, 134217728
-                invoke supervisor_scale_quota
+                invoke overseer_scale_quota
                 addr @t0, quota_buf
                 mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
                 t1 = 100
@@ -6742,280 +6122,8 @@ _start:
             ret
         end
 
-    // overseer_handle_open_gui(arg0=mlen) — launches graphical app with ONLY Slot 3 H_APP_WINDOW!
-    // Supports "open about" (initrd about.gex) or "open /apps/<name>.gex" (GFS disk).
     align 4
-    overseer_handle_open_gui:
-        do
-            let in_mlen @ abi.arg0, in_quiet @ abi.arg1
-            let mlen @ abi.s0, cjob_h @ abi.s1, comp_h @ abi.s2, app_h @ abi.s3, cproc_h @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(img_h: u64, img_owned: u64, quiet: u64), align 16
-                mlen = in_mlen
-                mem64[stack + frame.quiet] = in_quiet
-                cjob_h = 0
-                comp_h = 0
-                app_h = 0
-                cproc_h = 0
-                t0 = 0
-                mem64[stack + frame.img_h] = t0
-                mem64[stack + frame.img_owned] = t0
-
-                // Require active screen.gex supervisor channel!
-                addr @t0, k_screen_ctl_h
-                t0 = mem64[t0]
-                if t0 == 0 then
-                    goto .fail
-                end
-
-                // Resolve image: "open about" / "open uikit" / "open canvas" (initrd) or "open /apps/<name>.gex" (GFS)
-                addr @a0, k_msg_buf
-                a1 := mlen
-                addr @a2, str_verb_open_about
-                invoke overseer_streq
-                if r0 ~= 0 then
-                    addr @t0, k_about_img_h
-                    t0 = mem64[t0]
-                    mem64[stack + frame.img_h] = t0
-                else
-                    addr @a0, k_msg_buf
-                    a1 := mlen
-                    addr @a2, str_verb_open_uikit
-                    invoke overseer_streq
-                    if r0 ~= 0 then
-                        addr @t0, k_uikit_img_h
-                        t0 = mem64[t0]
-                        mem64[stack + frame.img_h] = t0
-                    else
-                        addr @a0, k_msg_buf
-                        a1 := mlen
-                        addr @a2, str_verb_open_canvas
-                        invoke overseer_streq
-                        if r0 ~= 0 then
-                            addr @t0, k_canvas_img_h
-                            t0 = mem64[t0]
-                            mem64[stack + frame.img_h] = t0
-                        elseif mlen >=u 16 then
-                            if mlen <=u 240 then
-                                addr @a0, k_msg_buf
-                                a1 = 11
-                                addr @a2, str_verb_open_bin
-                                invoke overseer_streq
-                                if r0 ~= 0 then
-                                    addr @a0, k_msg_buf
-                                    a0 += 6                         // "apps/<name>.gex"
-                                    a1 := mlen
-                                    a1 -= 6
-                                    invoke overseer_load_gfs_gex
-                                    if r0 ~= 0 then
-                                        mem64[stack + frame.img_h] = r0
-                                        t0 = 1
-                                        mem64[stack + frame.img_owned] = t0
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-                t0 = mem64[stack + frame.img_h]
-                if t0 == 0 then
-                    goto .fail
-                end
-
-                // Create fresh window ChannelEnd pair (comp_h -> screen.gex, app_h -> child Slot 3)
-                a0 = sc.SYS_CHAN_CREATE
-                movi @a1, H_ROOT_JOB
-                a2 = 16
-                a3 = 0
-                addr @a4, k_h_tx
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .fail
-                end
-                addr @t0, k_h_tx
-                comp_h = mem64[t0 + 0]
-                app_h  = mem64[t0 + 8]
-
-                // Create RAM-scaled child GUI Job (8..256 MiB, 64 handles max)
-                a0 = sc.SYS_JOB_CREATE
-                movi @a1, H_ROOT_JOB
-                a2 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .fail
-                end
-                cjob_h := r0
-                movi @a0, 8388608
-                a1 = 4
-                movi @a2, 268435456
-                invoke supervisor_scale_quota
-                addr @t0, quota_buf
-                mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
-                t1 = 100
-                mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
-                t1 = 64
-                mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
-                t1 = 0
-                mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
-                mem64[t0 + st.JobQuotaDesc.flags] = t1
-                a0 = sc.SYS_JOB_SET_QUOTA
-                a1 := cjob_h
-                addr @a2, quota_buf
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .fail
-                end
-
-                // Single grant: ONLY Slot 3 (H_APP_WINDOW) = app_h (GRANT_MOVE)!
-                addr @t0, grants_buf
-                mem64[t0 + st.HandleGrant.src_handle] = app_h
-                t1 = 3
-                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                movi @t1, typ.RIGHT_ALL
-                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                t1 = st.GRANT_MOVE
-                mem32[t0 + st.HandleGrant.flags] = t1:32
-                t1 = 0
-                mem32[t0 + st.HandleGrant.pad] = t1:32
-
-                addr @t0, desc_buf
-                addr @t1, grants_buf
-                mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
-                t1 = 1
-                mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
-                t1 = 0
-                mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
-                mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
-                movi @t1, 65536
-                mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
-                t1 = 0
-                mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
-                mem64[t0 + st.ProcSpawnDesc.exception_port] = t1
-                mem64[t0 + st.ProcSpawnDesc.name_ptr] = t1
-                mem32[t0 + st.ProcSpawnDesc.name_len] = t1:32
-                mem32[t0 + st.ProcSpawnDesc.pad] = t1:32
-
-                a0 = sc.SYS_PROC_SPAWN
-                a1 := cjob_h
-                a2 = mem64[stack + frame.img_h]
-                addr @a3, desc_buf
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .fail
-                end
-                cproc_h := r0
-                app_h = 0                                   // moved into child
-
-                // Hand comp_h to screen.gex over k_screen_ctl_h (SUP_MSG_APP_STARTED = 202) via HandleGrant!
-                addr @t0, k_open_hdr
-                t1 = 202
-                mem16[t0 + 0] = t1
-                t1 = 0
-                mem16[t0 + 2] = t1
-                t1 = 16
-                mem32[t0 + 4] = t1:32
-                t1 = 0
-                mem64[t0 + 8] = t1
-                addr @t1, k_gr_one
-                mem64[t1 + st.HandleGrant.src_handle] = comp_h
-                a0 = 0
-                mem32[t1 + st.HandleGrant.dst_slot] = a0:32
-                movi @a0, typ.RIGHT_ALL
-                mem32[t1 + st.HandleGrant.rights_mask] = a0:32
-                a0 = st.GRANT_MOVE
-                mem32[t1 + st.HandleGrant.flags] = a0:32
-                a0 = 0
-                mem32[t1 + st.HandleGrant.pad] = a0:32
-                addr @a2, k_chan_desc
-                mem64[a2 + ipc.ChanMsgDesc.bytes_ptr] = t0
-                a0 = 16
-                mem32[a2 + ipc.ChanMsgDesc.bytes_len] = a0:32
-                mem64[a2 + ipc.ChanMsgDesc.handles_ptr] = t1
-                a0 = 1
-                mem32[a2 + ipc.ChanMsgDesc.handles_len] = a0:32
-                a0 = 0
-                mem32[a2 + ipc.ChanMsgDesc.flags] = a0:32
-                mem32[a2 + ipc.ChanMsgDesc.pad] = a0:32
-                a0 = sc.SYS_CHAN_SEND
-                addr @t0, k_screen_ctl_h
-                a1 = mem64[t0]
-                a3 = 0
-                a4 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .fail
-                end
-                comp_h = 0                                  // moved to screen.gex
-
-                // Drop supervisor's temp handles (app continues running independently in its Job!)
-                a0 = sc.SYS_HANDLE_CLOSE
-                a1 := cproc_h
-                invoke usys.u_syscall5
-                a0 = sc.SYS_HANDLE_CLOSE
-                a1 := cjob_h
-                invoke usys.u_syscall5
-                t0 = mem64[stack + frame.img_owned]
-                if t0 ~= 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 = mem64[stack + frame.img_h]
-                    invoke usys.u_syscall5
-                end
-                t0 = mem64[stack + frame.quiet]
-                if t0 == 0 then
-                    addr @a0, msg_k_ok
-                    a1 = 0
-                    a2 = 0
-                    invoke overseer_send_reply
-                end
-                goto .done
-
-            .fail:
-                t0 = mem64[stack + frame.img_owned]
-                if t0 ~= 0 then
-                    a1 = mem64[stack + frame.img_h]
-                    if a1 ~= 0 then
-                        a0 = sc.SYS_HANDLE_CLOSE
-                        invoke usys.u_syscall5
-                    end
-                end
-                if comp_h ~= 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := comp_h
-                    invoke usys.u_syscall5
-                end
-                if app_h ~= 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := app_h
-                    invoke usys.u_syscall5
-                end
-                if cjob_h ~= 0 then
-                    a0 = sc.SYS_JOB_KILL
-                    a1 := cjob_h
-                    invoke usys.u_syscall5
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := cjob_h
-                    invoke usys.u_syscall5
-                end
-                if cproc_h ~= 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := cproc_h
-                    invoke usys.u_syscall5
-                end
-                t0 = mem64[stack + frame.quiet]
-                if t0 == 0 then
-                    addr @a0, msg_k_err
-                    a1 = 0
-                    a2 = 0
-                    invoke overseer_send_reply
-                end
-            .done:
-            end
-            ret
-        end
-
-    align 4
-    run_pid1_supervisor:
+    run_pid1_overseer:
         do
             let pt_h @ abi.s0, r_b @ abi.s1, r_c @ abi.s2, r_d @ abi.s3, r_e @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
@@ -7070,17 +6178,9 @@ _start:
                 mem64[t0] = t1
                 addr @t0, k_ent_vmo_h
                 mem64[t0] = t1
-                addr @t0, k_fbterm_img_h
-                mem64[t0] = t1
                 addr @t0, k_disp_dev_h
                 mem64[t0] = t1
                 addr @t0, k_in_dev_h
-                mem64[t0] = t1
-                addr @t0, k_fbterm_job_h
-                mem64[t0] = t1
-                addr @t0, k_fbterm_proc_h
-                mem64[t0] = t1
-                addr @t0, k_fb_sh_con
                 mem64[t0] = t1
 
                 // Pre-carve & cache sealed agent.gex, netd.gex, and NX data VMO init.lua from Slot 5 RO initrd!
@@ -7108,26 +6208,6 @@ _start:
                 addr @a0, str_kahlua_gex
                 invoke overseer_load_initrd_gex
                 addr @t0, k_kahlua_img_h
-                mem64[t0] = r0
-
-                addr @a0, str_fbterm_gex
-                invoke overseer_load_initrd_gex
-                addr @t0, k_fbterm_img_h
-                mem64[t0] = r0
-
-                addr @a0, str_about_gex
-                invoke overseer_load_initrd_gex
-                addr @t0, k_about_img_h
-                mem64[t0] = r0
-
-                addr @a0, str_uikit_gex
-                invoke overseer_load_initrd_gex
-                addr @t0, k_uikit_img_h
-                mem64[t0] = r0
-
-                addr @a0, str_canvas_gex
-                invoke overseer_load_initrd_gex
-                addr @t0, k_canvas_img_h
                 mem64[t0] = r0
 
                 // Open DEV_KIND_BLK ONCE with flags = 0 (non-exclusive; NEVER auto-format!)
@@ -7283,7 +6363,7 @@ _start:
                         movi @a0, 16777216                  // 16..256 MiB RAM-scaled cap for netd
                         a1 = 4
                         movi @a2, 268435456
-                        invoke supervisor_scale_quota
+                        invoke overseer_scale_quota
                         addr @t0, quota_buf
                         mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
                         t1 = 100
@@ -7431,7 +6511,7 @@ _start:
                     movi @a0, 16777216                      // 16..256 MiB RAM-scaled cap for agent
                     a1 = 4
                     movi @a2, 268435456
-                    invoke supervisor_scale_quota
+                    invoke overseer_scale_quota
                     addr @t0, quota_buf
                     mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
                     t1 = 100
@@ -7559,230 +6639,6 @@ _start:
                 end
             .agent_done:
 
-                // 0b. If DEV_KIND_DISPLAY & fbterm.gex are available, spawn graphical fbterm.gex console bridge!
-                addr @t0, k_fbterm_img_h
-                t1 = mem64[t0]
-                if t1 ~= 0 then
-                    addr @t0, k_disp_dev_h
-                    t1 = mem64[t0]
-                    if t1 ~= 0 then
-                        a0 = sc.SYS_STREAM_CREATE
-                        movi @a1, H_ROOT_JOB
-                        movi @a2, 65536
-                        a3 = 0
-                        addr @a4, m5_ends
-                        invoke usys.u_syscall5
-                        if r1 ~= err.OK then
-                            goto .fbterm_done
-                        end
-                        addr @t0, m5_ends
-                        r_b = mem64[t0 + 0]                 // fbterm_shell_end -> Slot 5 of fbterm
-                        r_c = mem64[t0 + 8]                 // shell_console_end -> Slot 4 of shell
-
-                        a0 = sc.SYS_JOB_CREATE
-                        movi @a1, H_ROOT_JOB
-                        a2 = 0
-                        invoke usys.u_syscall5
-                        if r1 ~= err.OK then
-                            a0 = sc.SYS_HANDLE_CLOSE
-                            a1 := r_b
-                            invoke usys.u_syscall5
-                            a0 = sc.SYS_HANDLE_CLOSE
-                            a1 := r_c
-                            invoke usys.u_syscall5
-                            goto .fbterm_done
-                        end
-                        addr @t0, k_fbterm_job_h
-                        mem64[t0] = r0
-
-                        movi @a0, 41943040                  // 40..512 MiB RAM-scaled cap for screen.gex (1080p..5K)
-                        a1 = 2
-                        movi @a2, 536870912
-                        invoke supervisor_scale_quota
-                        addr @t0, quota_buf
-                        mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
-                        t1 = 100
-                        mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
-                        t1 = 96
-                        mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
-                        t1 = 0
-                        mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
-                        mem64[t0 + st.JobQuotaDesc.flags] = t1
-                        a0 = sc.SYS_JOB_SET_QUOTA
-                        addr @t0, k_fbterm_job_h
-                        a1 = mem64[t0]
-                        addr @a2, quota_buf
-                        invoke usys.u_syscall5
-
-                        // Grants for fbterm.gex: Slot 3 = k_disp_dev_h (DUP), Slot 4 = H_CONSOLE (DUP), Slot 5 = r_b (MOVE)
-                        addr @t0, grants_buf
-                        addr @a0, k_disp_dev_h
-                        t1 = mem64[a0]
-                        mem64[t0 + st.HandleGrant.src_handle] = t1
-                        t1 = 3
-                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                        movi @t1, typ.RIGHT_ALL
-                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                        t1 = 0                              // GRANT_DUP
-                        mem32[t0 + st.HandleGrant.flags] = t1:32
-                        mem32[t0 + st.HandleGrant.pad] = t1:32
-
-                        t0 += st.HandleGrant.SIZE
-                        movi @t1, H_CONSOLE
-                        mem64[t0 + st.HandleGrant.src_handle] = t1
-                        t1 = 4
-                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                        movi @t1, typ.RIGHT_ALL
-                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                        t1 = 0                              // GRANT_DUP
-                        mem32[t0 + st.HandleGrant.flags] = t1:32
-                        mem32[t0 + st.HandleGrant.pad] = t1:32
-
-                        t0 += st.HandleGrant.SIZE
-                        mem64[t0 + st.HandleGrant.src_handle] = r_b
-                        t1 = 5
-                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                        movi @t1, typ.RIGHT_ALL
-                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                        t1 = st.GRANT_MOVE
-                        mem32[t0 + st.HandleGrant.flags] = t1:32
-                        t1 = 0
-                        mem32[t0 + st.HandleGrant.pad] = t1:32
-
-                        // Optional Slot 6 = k_in_dev_h (DEV_KIND_INPUT, GRANT_DUP) for physical keyboard+pointer input!
-                        r_d = 3
-                        addr @a0, k_in_dev_h
-                        t1 = mem64[a0]
-                        if t1 ~= 0 then
-                            t0 += st.HandleGrant.SIZE
-                            mem64[t0 + st.HandleGrant.src_handle] = t1
-                            t1 = 6
-                            mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                            movi @t1, typ.RIGHT_ALL
-                            mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                            t1 = 0                          // GRANT_DUP
-                            mem32[t0 + st.HandleGrant.flags] = t1:32
-                            mem32[t0 + st.HandleGrant.pad] = t1:32
-                            r_d += 1
-                        end
-
-                        // Slot 7 (H_FB_SUP) = private supervisor->screen ChannelEnd for launching GUI apps!
-                        a0 = sc.SYS_CHAN_CREATE
-                        movi @a1, H_ROOT_JOB
-                        a2 = 16
-                        a3 = 0
-                        addr @a4, k_h_tx
-                        invoke usys.u_syscall5
-                        if r1 == err.OK then
-                            addr @a0, k_h_tx
-                            t1 = mem64[a0 + 0]
-                            addr @a1, k_screen_ctl_h
-                            mem64[a1] = t1
-                            t0 := r_d
-                            movi @t1, st.HandleGrant.SIZE
-                            t0 *= t1
-                            addr @t1, grants_buf
-                            t0 += t1
-                            addr @a0, k_h_tx
-                            t1 = mem64[a0 + 8]              // screen end -> Slot 7 (GRANT_MOVE)
-                            mem64[t0 + st.HandleGrant.src_handle] = t1
-                            t1 = 7
-                            mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                            movi @t1, typ.RIGHT_ALL
-                            mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                            t1 = st.GRANT_MOVE
-                            mem32[t0 + st.HandleGrant.flags] = t1:32
-                            t1 = 0
-                            mem32[t0 + st.HandleGrant.pad] = t1:32
-                            r_d += 1
-                        end
-
-                        // Optional Slot 8 (H_FB_ASSETS) = Read-Only desktop.grd VMO (IBM Plex TTFs + WhiteSur PNGs + Frost Icons)!
-                        addr @a0, str_desk_grd
-                        invoke overseer_load_initrd_data_vmo
-                        if r0 ~= 0 then
-                            t0 := r_d
-                            movi @t1, st.HandleGrant.SIZE
-                            t0 *= t1
-                            addr @t1, grants_buf
-                            t0 += t1
-                            mem64[t0 + st.HandleGrant.src_handle] = r0
-                            t1 = 8
-                            mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                            movi @t1, typ.RIGHT_READ | typ.RIGHT_MAP
-                            mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                            t1 = st.GRANT_MOVE
-                            mem32[t0 + st.HandleGrant.flags] = t1:32
-                            t1 = 0
-                            mem32[t0 + st.HandleGrant.pad] = t1:32
-                            r_d += 1
-                        end
-
-                        // Optional Slot 9 (H_FB_FULL_ICONS) = Read-Only full 6,758-ID WhiteSur+McMojave GVP1 pack from GFS!
-                        invoke overseer_load_gfs_icon_pack
-                        if r0 ~= 0 then
-                            t0 := r_d
-                            movi @t1, st.HandleGrant.SIZE
-                            t0 *= t1
-                            addr @t1, grants_buf
-                            t0 += t1
-                            mem64[t0 + st.HandleGrant.src_handle] = r0
-                            t1 = 9
-                            mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                            movi @t1, typ.RIGHT_READ | typ.RIGHT_MAP
-                            mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                            t1 = st.GRANT_MOVE
-                            mem32[t0 + st.HandleGrant.flags] = t1:32
-                            t1 = 0
-                            mem32[t0 + st.HandleGrant.pad] = t1:32
-                            r_d += 1
-                        end
-
-                        addr @t0, desc_buf
-                        addr @t1, grants_buf
-                        mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
-                        mem32[t0 + st.ProcSpawnDesc.grants_len] = r_d:32
-                        t1 = 0
-                        mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
-                        mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
-                        movi @t1, 32768
-                        mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
-                        t1 = 0
-                        mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
-                        mem64[t0 + st.ProcSpawnDesc.exception_port] = t1
-                        mem64[t0 + st.ProcSpawnDesc.name_ptr] = t1
-                        mem32[t0 + st.ProcSpawnDesc.name_len] = t1:32
-                        mem32[t0 + st.ProcSpawnDesc.pad] = t1:32
-
-                        a0 = sc.SYS_PROC_SPAWN
-                        addr @t0, k_fbterm_job_h
-                        a1 = mem64[t0]
-                        addr @t0, k_fbterm_img_h
-                        a2 = mem64[t0]
-                        addr @a3, desc_buf
-                        invoke usys.u_syscall5
-                        if r1 == err.OK then
-                            addr @t0, k_fbterm_proc_h
-                            mem64[t0] = r0
-                            addr @t0, k_fb_sh_con
-                            mem64[t0] = r_c
-                            addr @a0, msg_k_fbterm
-                            invoke log_cstr
-                        else
-                            a0 = sc.SYS_HANDLE_CLOSE
-                            a1 := r_b
-                            invoke usys.u_syscall5
-                            a0 = sc.SYS_HANDLE_CLOSE
-                            a1 := r_c
-                            invoke usys.u_syscall5
-                            addr @a0, k_fbterm_job_h
-                            addr @a1, k_fbterm_proc_h
-                            invoke overseer_kill_job
-                        end
-                    end
-                end
-            .fbterm_done:
-
                 // 1. Bounded child Job for shell.gex (48 MiB memory quota for 4 panes + Kahlua VM!)
                 a0 = sc.SYS_JOB_CREATE
                 movi @a1, H_ROOT_JOB
@@ -7798,7 +6654,7 @@ _start:
                 movi @a0, 50331648                          // 48..512 MiB RAM-scaled cap for shell.gex
                 a1 = 3
                 movi @a2, 536870912
-                invoke supervisor_scale_quota
+                invoke overseer_scale_quota
                 addr @t0, quota_buf
                 mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
                 t1 = 100
@@ -7850,31 +6706,15 @@ _start:
                 mem32[t0 + st.HandleGrant.pad] = t1:32
 
                 t0 += st.HandleGrant.SIZE
-                addr @a0, k_fb_sh_con
-                t1 = mem64[a0]
-                if t1 ~= 0 then
-                    mem64[t0 + st.HandleGrant.src_handle] = t1
-                    t1 = 4
-                    mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                    movi @t1, typ.RIGHT_ALL
-                    mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                    t1 = st.GRANT_MOVE
-                    mem32[t0 + st.HandleGrant.flags] = t1:32
-                    t1 = 0
-                    mem32[t0 + st.HandleGrant.pad] = t1:32
-                    addr @a0, k_fb_sh_con
-                    mem64[a0] = t1                          // moved into shell Slot 4!
-                else
-                    movi @t1, H_CONSOLE
-                    mem64[t0 + st.HandleGrant.src_handle] = t1
-                    t1 = 4
-                    mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                    movi @t1, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_WAIT | typ.RIGHT_DUP | typ.RIGHT_INSPECT
-                    mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                    t1 = 0                                  // dup so overseer retains H_CONSOLE!
-                    mem32[t0 + st.HandleGrant.flags] = t1:32
-                    mem32[t0 + st.HandleGrant.pad] = t1:32
-                end
+                movi @t1, H_CONSOLE
+                mem64[t0 + st.HandleGrant.src_handle] = t1
+                t1 = 4
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_WAIT | typ.RIGHT_DUP | typ.RIGHT_INSPECT
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = 0                                  // dup so overseer retains H_CONSOLE!
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                mem32[t0 + st.HandleGrant.pad] = t1:32
 
                 r_d = 2
                 addr @a0, k_agent_sh
@@ -7997,21 +6837,6 @@ _start:
                 a5 = 0
                 invoke usys.u_syscall5
 
-                // Push /icons.toml from GFS (if present) & bind k_screen_ctl_h (key=3) for live ledger saves!
-                addr @t0, k_screen_ctl_h
-                a2 = mem64[t0]
-                if a2 ~= 0 then
-                    invoke overseer_push_icons_toml
-                    a0 = sc.SYS_PORT_BIND
-                    a1 := pt_h
-                    addr @t0, k_screen_ctl_h
-                    a2 = mem64[t0]
-                    a3 = ipc.SIG_READABLE
-                    a4 = 3
-                    a5 = 0
-                    invoke usys.u_syscall5
-                end
-
                 // --- Single-Port Supervision Event Loop ---
             .sup_loop:
                 a0 = sc.SYS_PORT_WAIT
@@ -8025,17 +6850,6 @@ _start:
                 end
                 addr @t0, m5_ev_buf
                 r_d = mem64[t0 + ipc.PortEvent.user_key]
-
-                if r_d == 3 then
-                    invoke overseer_handle_screen_ctl
-                    if r0 ~= 0 then
-                        invoke overseer_kill_all_jobs
-                        addr @a0, msg_k_poff
-                        invoke log_cstr
-                        goto .sup_exit
-                    end
-                    goto .sup_loop
-                end
 
                 if r_d == 2 then
                     // Drain exact control verbs on overseer_ctl!
@@ -8093,22 +6907,6 @@ _start:
                         a0 := r_e
                         a1 := r_b
                         invoke overseer_handle_spawn
-                        goto .drain_ctl
-                    end
-
-                    // 0b. Check for "open " (5-byte prefix) — graphical app launcher!
-                    r_c = 0
-                    if r_e >=u 6 then
-                        addr @a0, k_msg_buf
-                        a1 = 5
-                        addr @a2, str_verb_open_pfx
-                        invoke overseer_streq
-                        r_c := r0
-                    end
-                    if r_c ~= 0 then
-                        a0 := r_e
-                        a1 = 0
-                        invoke overseer_handle_open_gui
                         goto .drain_ctl
                     end
 

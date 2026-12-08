@@ -21,7 +21,10 @@ This specification suite defines **Groudon**, a from-scratch, bare-metal monolit
 | **09** | [Hardware Bring-Up Ladder, Milestones & Verification Gates](09-bringup-milestones-and-verification.md) | 5-rung hardware ladder, `M0`–`M8` measurable exit gates, `G0`–`G5`, `B1`–`B5` behavioral suites, `ktest` & Defogger CI |
 | **10** | [Simplicity, Complexity Budget & Production Hardening](10-simplicity-and-complexity-budget.md) | Eliminated Linux/POSIX complexity, `<= 30,000 LOC` kernel budget, explicit v1 refusal ledger, P0/P1 hardening contracts |
 | **11** | [GEX (Groudon Executable) Binary Format Specification (v1)](11-gex-executable-format.md) | Simplified general-purpose W^X executable wrapper (`64 B` hdr, `<= 8` page-aligned segments, `<= 8` bounded extensions, `GEXF` envelope, Kyogre `--emit gex`) |
-| **12** | [`overseer`: Bare-Metal PID 1 & Plain-English Service Supervision](12-overseer-bare-metal-init.md) | Non-systemd bare-metal PID 1: pre-wired capability grants, plain-English `/boot.plan`, 8 control verbs, single `Port` loop over `Job`/`Proc`/`FaultRecord` |
+| **12** | [`overseer`: Bare-Metal PID 1 & Plain-English Service Supervision](12-overseer-bare-metal-init.md) | Non-systemd bare-metal PID 1 (`overseer.gex`): pre-wired capability grants, TOML `/boot.toml`, 8 control verbs, single `Port` loop over `Job`/`Proc`/`FaultRecord` |
+| **13** | [GVEC v1: Native Vector Graphics Format](13-gvec-vector-format.md) | Authoritative text `.gvec` + binary `.gvecb` vector format (`gvec 1`), Q32.16 integer math, linear-light analytic rasterization, strict resource profile |
+| **14** | [Rayquaza Desktop Architecture, Protocol v3, Milotic UI & `.app` Bundles](14-rayquaza-architecture.md) | Clean-break desktop (`Porygon` Kyogre `.asm` compositor, `Milotic` UIML+CSS+Kahlua framework, `Wingull` panel, `Pelipper` dock, `Klink` settings, self-contained `.app` bundles) |
+| **15** | [Milotic UIML & Scoped CSS Specification (v1)](15-milotic-uiml-and-css.md) | Finite, authoritative UIML grammar, tag table, Flex/Grid CSS property allowlist, layout rules, resource bounds, and anti-browser-creep refusal ledger |
 
 ---
 

@@ -1,0 +1,9 @@
+# /boot.toml — Groudon Bare-Metal PID 1 (overseer) Boot Configuration (Spec 12)
+# Human-readable TOML is the single configuration format across Groudon & Rayquaza.
+
+[[service]]
+name = "m4_check"
+program = "/m4_check.gex"
+memory = "64M"
+weight = 100
+restart = "never"

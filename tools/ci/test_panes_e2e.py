@@ -157,7 +157,7 @@ def main() -> int:
         pos = len(out)
         p.stdin.write(b"power off\n")
         p.stdin.flush()
-        _, out = read_since(fd, pos, "[supervisor] powering off", out, timeout=5.0)
+        _, out = read_since(fd, pos, "[overseer] powering off", out, timeout=5.0)
         rc = p.wait(timeout=5.0)
         if rc != 33:
             raise RuntimeError(f"expected clean exit rc=33, got {rc}")

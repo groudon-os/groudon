@@ -56,18 +56,18 @@ def main() -> int:
         # 1. Test `status` (ChannelEnd round-trip to PID 1 overseer, restarts=0)
         p.stdin.write(b"status\n")
         p.stdin.flush()
-        ok, out = read_until(fd, "supervisor=ready shell=ready restarts=0", out, timeout=5.0)
+        ok, out = read_until(fd, "overseer=ready shell=ready restarts=0", out, timeout=5.0)
         if not ok:
             raise RuntimeError("status command did not report restarts=0")
 
         # 2. Test `crash` -> FaultRecord capture + overseer auto-respawn -> fresh prompt!
         p.stdin.write(b"crash\n")
         p.stdin.flush()
-        ok, out = read_until(fd, "[supervisor] shell crashed; restarting", out, timeout=5.0)
+        ok, out = read_until(fd, "[overseer] shell crashed; restarting", out, timeout=5.0)
         if not ok:
             raise RuntimeError("overseer did not report shell crash & respawn")
         # Wait for the respawned shell's banner + prompt
-        marker_pos = out.rfind("[supervisor] shell crashed; restarting") + 1
+        marker_pos = out.rfind("[overseer] shell crashed; restarting") + 1
         while "groudon> " not in out[marker_pos:]:
             r, _, _ = select.select([fd], [], [], 0.2)
             if r:
@@ -81,7 +81,7 @@ def main() -> int:
         # 3. Verify `status` now reports restarts=1!
         p.stdin.write(b"status\n")
         p.stdin.flush()
-        ok, out = read_until(fd, "supervisor=ready shell=ready restarts=1", out, timeout=5.0)
+        ok, out = read_until(fd, "overseer=ready shell=ready restarts=1", out, timeout=5.0)
         if not ok:
             raise RuntimeError("respawned shell did not report restarts=1")
 

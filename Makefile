@@ -30,8 +30,8 @@ UEFI_X64     := $(BUILD_DIR)/BOOTX64.EFI
 UEFI_ARM64   := $(BUILD_DIR)/BOOTAA64.EFI
 ESP_X64      := $(BUILD_DIR)/esp-x64
 ESP_ARM64    := $(BUILD_DIR)/esp-arm64
-SUPERVISOR_X64   := $(BUILD_DIR)/x64/supervisor.gex
-SUPERVISOR_ARM64 := $(BUILD_DIR)/arm64/supervisor.gex
+OVERSEER_X64     := $(BUILD_DIR)/x64/overseer.gex
+OVERSEER_ARM64   := $(BUILD_DIR)/arm64/overseer.gex
 M4CHK_X64        := $(BUILD_DIR)/x64/m4_check.gex
 M4CHK_ARM64      := $(BUILD_DIR)/arm64/m4_check.gex
 NETWORK_X64      := $(BUILD_DIR)/x64/network.gex
@@ -44,18 +44,10 @@ CLOCK_X64        := $(BUILD_DIR)/x64/clock.gex
 CLOCK_ARM64      := $(BUILD_DIR)/arm64/clock.gex
 LUA_X64          := $(BUILD_DIR)/x64/lua.gex
 LUA_ARM64        := $(BUILD_DIR)/arm64/lua.gex
-SCREEN_X64       := $(BUILD_DIR)/x64/screen.gex
-SCREEN_ARM64     := $(BUILD_DIR)/arm64/screen.gex
 HELLO_X64        := $(BUILD_DIR)/x64/hello.gex
 HELLO_ARM64      := $(BUILD_DIR)/arm64/hello.gex
 INFO_X64         := $(BUILD_DIR)/x64/info.gex
 INFO_ARM64       := $(BUILD_DIR)/arm64/info.gex
-ABOUT_X64        := $(BUILD_DIR)/x64/about.gex
-ABOUT_ARM64      := $(BUILD_DIR)/arm64/about.gex
-UIKIT_X64        := $(BUILD_DIR)/x64/uikit.gex
-UIKIT_ARM64      := $(BUILD_DIR)/arm64/uikit.gex
-CANVAS_X64       := $(BUILD_DIR)/x64/canvas.gex
-CANVAS_ARM64     := $(BUILD_DIR)/arm64/canvas.gex
 INITRD_X64       := $(BUILD_DIR)/initrd-x64.img
 INITRD_ARM64     := $(BUILD_DIR)/initrd-arm64.img
 DISK_IMG_X64     := $(BUILD_DIR)/groudon_disk.img
@@ -103,7 +95,7 @@ export KYOGRE HYDRO OVMF_CODE OVMF_VARS AAVMF_CODE AAVMF_VARS QEMU_X64 QEMU_ARM6
 
 KAHLUA_SENTINEL  := user/kahlua/kahlua/kahlua_lib.asm
 
-.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui icons fonts test-gvec test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-screen test-input test-desktop test-csd-retina test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
@@ -170,7 +162,7 @@ define BUILD_USER_ARM64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 endef
 
-user: $(SUPERVISOR_X64) $(SUPERVISOR_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(SCREEN_X64) $(SCREEN_ARM64) $(ABOUT_X64) $(ABOUT_ARM64) $(UIKIT_X64) $(UIKIT_ARM64) $(CANVAS_X64) $(CANVAS_ARM64) $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
+user: $(OVERSEER_X64) $(OVERSEER_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
 # ---- Userspace Hydro -> Portable Kyogre .asm Modules ----
 user/network/tcp_core.asm: user/network/tcp_core.hydro
@@ -188,46 +180,10 @@ user/agent/sse.asm: user/agent/sse.hydro user/agent/json_util.hydro user/lib/age
 user/agent/agent_core.asm: user/agent/agent_core.hydro user/agent/json_util.hydro user/agent/sse.hydro user/lib/agent_messages.asm
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/screen/screen_math.asm: user/screen/screen_math.hydro
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-user/screen/font_service.asm: user/screen/font_service.hydro user/screen/screen_math.hydro
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-user/screen/aqua_gfx.asm: user/screen/aqua_gfx.hydro user/screen/screen_math.hydro
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-user/screen/gvec.asm: user/screen/gvec.hydro user/screen/screen_math.hydro user/screen/gvec_lut.asm
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-user/screen/desk_types.asm: user/screen/desk_types.hydro user/screen/screen_math.hydro user/screen/font_service.hydro
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-user/screen/desk_theme.asm: user/screen/desk_theme.hydro user/screen/desk_types.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/lib/window_messages.asm
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-user/screen/desk_widgets.asm: user/screen/desk_widgets.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/aqua_gfx.hydro user/screen/font_service.hydro user/screen/screen_math.hydro user/lib/window_messages.asm
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-user/screen/desk_assets.asm: user/screen/desk_assets.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/screen/gvec.hydro user/lib/window_messages.asm
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-user/screen/desk_chrome.asm: user/screen/desk_chrome.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/desk_assets.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/lib/window_messages.asm
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-user/screen/desk_apps.asm: user/screen/desk_apps.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/desk_assets.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/lib/window_messages.asm
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-user/screen/desk_prefs.asm: user/screen/desk_prefs.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/desk_assets.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/lib/window_messages.asm
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-user/screen/desktop_core.asm: user/screen/desktop_core.hydro user/screen/desk_types.hydro user/screen/desk_theme.hydro user/screen/desk_widgets.hydro user/screen/desk_assets.hydro user/screen/desk_chrome.hydro user/screen/desk_apps.hydro user/screen/desk_prefs.hydro user/screen/screen_math.hydro user/screen/font_service.hydro user/screen/aqua_gfx.hydro user/lib/window_messages.asm
-	$(HYDRO) compile -t portable -I . $< -o $@
-
-$(SUPERVISOR_X64): user/supervisor/supervisor.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(OVERSEER_X64): user/overseer/overseer.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(SUPERVISOR_ARM64): user/supervisor/supervisor.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(OVERSEER_ARM64): user/overseer/overseer.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
 $(M4CHK_X64): user/tests/m4_check.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
@@ -266,12 +222,6 @@ $(LUA_X64): user/apps/lua.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*
 $(LUA_ARM64): user/apps/lua.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(SCREEN_X64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/desk_types.asm user/screen/desk_theme.asm user/screen/desk_widgets.asm user/screen/desk_assets.asm user/screen/desk_chrome.asm user/screen/desk_apps.asm user/screen/desk_prefs.asm user/screen/screen_math.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	$(BUILD_USER_X64)
-
-$(SCREEN_ARM64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/desk_types.asm user/screen/desk_theme.asm user/screen/desk_widgets.asm user/screen/desk_assets.asm user/screen/desk_chrome.asm user/screen/desk_apps.asm user/screen/desk_prefs.asm user/screen/screen_math.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	$(BUILD_USER_ARM64)
-
 $(HELLO_X64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
@@ -288,67 +238,27 @@ $(INFO_ARM64): user/apps/info.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_a
 	$(BUILD_USER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
 
-$(ABOUT_X64): user/apps/about.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	$(BUILD_USER_X64)
-
-$(ABOUT_ARM64): user/apps/about.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	$(BUILD_USER_ARM64)
-
-$(UIKIT_X64): user/apps/uikit.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	$(BUILD_USER_X64)
-
-$(UIKIT_ARM64): user/apps/uikit.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	$(BUILD_USER_ARM64)
-
-$(CANVAS_X64): user/apps/canvas.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	$(BUILD_USER_X64)
-
-$(CANVAS_ARM64): user/apps/canvas.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
-	$(BUILD_USER_ARM64)
-
-DESKTOP_GRD := $(BUILD_DIR)/desktop.grd
-DESKTOP_ASSETS := $(wildcard assets/desktop/*.ttf assets/desktop/wall_*.png) assets/desktop/core_fonts.gfnt assets/icons/core_icons.gvp assets/icons/icons.toml
-
-assets/desktop/core_fonts.gfnt: tools/mkfonts.py $(wildcard assets/desktop/*.ttf)
-	$(PYTHON) tools/mkfonts.py -o $@
-
-$(DESKTOP_GRD): $(DESKTOP_ASSETS) tools/mkinitrd.py | $(BUILD_DIR)
-	$(PYTHON) tools/mkinitrd.py -o $@ \
-		core_fonts.gfnt=assets/desktop/core_fonts.gfnt \
-		wall_light.png=assets/desktop/wall_light.png \
-		wall_dark.png=assets/desktop/wall_dark.png \
-		core_icons.gvp=assets/icons/core_icons.gvp \
-		icons.toml=assets/icons/icons.toml
-
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(SUPERVISOR_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(SCREEN_X64) $(ABOUT_X64) $(UIKIT_X64) $(CANVAS_X64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SUPERVISOR_X64)
+$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) user/boot.toml user/startup.lua tools/mkinitrd.py
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(OVERSEER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETWORK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SHELL_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(AGENT_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(CLOCK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(LUA_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SCREEN_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(ABOUT_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(UIKIT_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(CANVAS_X64)
-	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) screen.gex=$(SCREEN_X64) about.gex=$(ABOUT_X64) uikit.gex=$(UIKIT_X64) canvas.gex=$(CANVAS_X64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
+	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) boot.toml=user/boot.toml startup.lua=user/startup.lua
 
-$(INITRD_ARM64): $(SUPERVISOR_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(SCREEN_ARM64) $(ABOUT_ARM64) $(UIKIT_ARM64) $(CANVAS_ARM64) $(DESKTOP_GRD) user/boot.plan user/startup.lua tools/mkinitrd.py
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SUPERVISOR_ARM64)
+$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) user/boot.toml user/startup.lua tools/mkinitrd.py
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(OVERSEER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETWORK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SHELL_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(AGENT_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(CLOCK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(LUA_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SCREEN_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(ABOUT_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(UIKIT_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(CANVAS_ARM64)
-	$(PYTHON) tools/mkinitrd.py -o $@ supervisor.gex=$(SUPERVISOR_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) screen.gex=$(SCREEN_ARM64) about.gex=$(ABOUT_ARM64) uikit.gex=$(UIKIT_ARM64) canvas.gex=$(CANVAS_ARM64) desktop.grd=$(DESKTOP_GRD) boot.plan=user/boot.plan startup.lua=user/startup.lua
+	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) boot.toml=user/boot.toml startup.lua=user/startup.lua
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -537,47 +447,20 @@ test-tls: check direct initrd
 test-panes: check direct initrd
 	$(PYTHON) tools/ci/test_panes_e2e.py
 
-test-screen: check direct uefi initrd
-	$(PYTHON) tools/ci/test_screen_e2e.py
-
-test-input: check direct uefi initrd
-	$(PYTHON) tools/ci/test_input_e2e.py
-
-test-gvec:
-	$(PYTHON) tools/test_gvec.py
-
-test-desktop: check direct initrd $(DISK_IMG_X64)
-	$(PYTHON) tools/ci/test_desktop_e2e.py
-
-test-csd-retina: check direct initrd
-	$(PYTHON) tools/ci/test_csd_retina_e2e.py
-
 test-reclaim: check direct initrd
 	$(PYTHON) tools/ci/test_reclaim_e2e.py
 
-icons:
-	$(PYTHON) tools/mkicons.py --full-out $(BUILD_DIR)/icons/full_icons.gvp --shard-dir $(BUILD_DIR)/icons/shards
-
-fonts:
-	$(PYTHON) tools/mkfonts.py -o assets/desktop/core_fonts.gfnt
-
 define MKGFS_DISK_RECIPE
-	@ICON_SEEDS=""; \
-	if [ -d $(BUILD_DIR)/icons/shards ]; then \
-		for f in $(BUILD_DIR)/icons/shards/*.gvp; do \
-			[ -f "$$f" ] && ICON_SEEDS="$$ICON_SEEDS icons/$$(basename $$f)=$$f"; \
-		done; \
-	fi; \
-	$(PYTHON) tools/mkgfs.py -o $@ --size-mb $(DISK_MB) --ro-dir apps --ro-dir icons \
-		--seed startup.lua=user/startup.lua icons.toml=assets/icons/icons.toml \
-		--seed-ro apps/hello.gex=$(1) apps/info.gex=$(2) apps/lua.gex=$(3) apps/about.gex=$(4) apps/uikit.gex=$(5) $$ICON_SEEDS
+	$(PYTHON) tools/mkgfs.py -o $@ --size-mb $(DISK_MB) --ro-dir apps \
+		--seed startup.lua=user/startup.lua \
+		--seed-ro apps/hello.gex=$(1) apps/info.gex=$(2) apps/lua.gex=$(3)
 endef
 
-$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua assets/icons/icons.toml $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(ABOUT_X64) $(UIKIT_X64) | $(BUILD_DIR)
-	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(ABOUT_X64),$(UIKIT_X64))
+$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua $(HELLO_X64) $(INFO_X64) $(LUA_X64) | $(BUILD_DIR)
+	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64))
 
-$(DISK_IMG_ARM64): tools/mkgfs.py user/startup.lua assets/icons/icons.toml $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(ABOUT_ARM64) $(UIKIT_ARM64) | $(BUILD_DIR)
-	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(ABOUT_ARM64),$(UIKIT_ARM64))
+$(DISK_IMG_ARM64): tools/mkgfs.py user/startup.lua $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) | $(BUILD_DIR)
+	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64))
 
 _HOST_OS   := $(shell uname -s)
 _HOST_M    := $(shell uname -m)

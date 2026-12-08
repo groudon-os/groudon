@@ -137,7 +137,7 @@ def run_suite(tmp: pathlib.Path) -> int:
     out = ""
     try:
         fd = p.stdout.fileno()
-        ok, out = read_until(fd, "[supervisor] disk ready", out, timeout=8.0)
+        ok, out = read_until(fd, "[overseer] disk ready", out, timeout=8.0)
         if not ok:
             raise RuntimeError("overseer did not mount formatted GFS disk")
         ok, out = read_until(fd, "[startup.lua]", out, timeout=5.0)
