@@ -1,0 +1,1241 @@
+// user/rayquaza/wingull/wingull_core.hydro — Wingull 1:1 Pantheon Top Panel Core (Hydro -> Portable .asm)
+// Normative Spec: docs/spec/14-rayquaza-architecture.md §4
+// Freestanding, zero syscalls, zero heap, pure integer, dual-arch portable (`sysv_x64` + `aapcs64`).
+//
+// Visual & Interaction Contract:
+//   - 28pt Pantheon Wingpanel: transparent top scrim + drop-shadowed white Inter SemiBold text
+//     and white-tinted symbolic GVEC icons when has_maximized == 0; solid #FF000000 when has_maximized == 1.
+//   - Left: "Applications" -> expands Applications Launcher popover card with live search filter
+//     and 3x2 grid (Terminal, Files, Settings, Code, Showcase, Multitasking).
+//   - Center: Live clock ("Dec 8  HH:MM") driven by monotonic timer (redraws only on minute tick).
+//   - Right: Symbolic GVEC indicators (network-wired, notification, system-shutdown) -> expands
+//     Quick Settings popover card (Dark Style toggle, 8 Aqua Accent swatches, 100%/150%/200% scale, Shut Down).
+
+import "std/gfx/blit.asm" as blit
+import "user/lib/gfx/math.asm" as math
+import "user/lib/gfx/color.asm" as color
+import "user/lib/gfx/surface.asm" as surf
+import "user/lib/gfx/font.asm" as font
+import "user/lib/gfx/vector.asm" as vec
+import "user/lib/rayquaza/protocol.asm" as proto
+
+// 1-instruction tail_invoke bridges to user/lib/gfx/*.asm (zero duplication)
+extern "asm" function _gfx_scale_q16(val: i32, sc: u32): i32
+extern "asm" function _gfx_scale_min1(val: i32, sc: u32): i32
+extern "asm" function _gfx_udiv64(num: u64, den: u64): u64
+extern "asm" function _gfx_accent_shade(accent_id: u32, shade_idx: u32): u32
+extern "asm" function _gfx_draw_rounded(s: *blit.BlitSurface, spec: *surf.RoundedBoxSpec)
+extern "asm" function _gfx_draw_bordered(s: *blit.BlitSurface, spec: *surf.RoundedBoxSpec)
+extern "asm" function _gfx_line_metrics(svc: *font.Service, face: u32, ppem_q6: u32, out_m: *font.LineMetrics): u64
+extern "asm" function _gfx_measure_text(svc: *font.Service, params: *font.DrawParams, ptr: *const u8, len: u64): i32
+extern "asm" function _gfx_draw_text(svc: *font.Service, s: *blit.BlitSurface, params: *font.DrawParams, ptr: *const u8, len: u64): i32
+extern "asm" function _gfx_pack_find(pack: *const u8, plen: u64, name: *const u8, nlen: u64, out_e: *vec.PackEntry): u64
+extern "asm" function _gfx_vec_render(s: *blit.BlitSurface, spec: *vec.RenderSpec): u64
+
+asm [=[
+contract _gfx_scale_q16
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_scale_min1
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_udiv64
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_accent_shade
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_draw_rounded
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_draw_bordered
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_line_metrics
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_measure_text
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_draw_text
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_pack_find
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_vec_render
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+]=]
+
+// ============================================================================
+// Constants & Geometry (Logical Points)
+// ============================================================================
+
+export const BAR_HEIGHT_PT: u32      = 28
+export const LAUNCHER_HEIGHT_PT: u32 = 380
+export const QUICK_HEIGHT_PT: u32    = 284
+
+export const POPOVER_NONE: u32       = 0
+export const POPOVER_LAUNCHER: u32   = 1
+export const POPOVER_QUICK: u32      = 2
+
+export const ACTION_NONE: u32            = 0
+export const ACTION_LAUNCH_APP: u32      = 1
+export const ACTION_SET_APPEARANCE: u32  = 2
+export const ACTION_TOGGLE_OVERVIEW: u32 = 3
+export const ACTION_POWER_OFF: u32       = 4
+export const ACTION_RESIZE_PANEL: u32    = 5
+
+// Interactive hit zones
+const ZONE_NONE: i32          = 0
+const ZONE_BAR_APPS: i32      = 1
+const ZONE_BAR_CLOCK: i32     = 2
+const ZONE_BAR_QUICK: i32     = 3
+const ZONE_APP_BASE: i32      = 10     // 10..15 for the 6 launcher tiles
+const ZONE_QUICK_DARK: i32    = 30
+const ZONE_ACCENT_BASE: i32   = 40     // 40..47 for 8 Aqua accent dots
+const ZONE_SCALE_BASE: i32    = 50     // 50..52 for 100%, 150%, 200%
+const ZONE_QUICK_SHUTDOWN: i32 = 60
+
+const LAUNCHER_X: i32         = 8
+const LAUNCHER_Y: i32         = 32
+const LAUNCHER_W: i32         = 440
+const LAUNCHER_H: i32         = 336
+
+const QUICK_W: i32            = 268
+const QUICK_H: i32            = 244
+const QUICK_Y: i32            = 32
+
+const APP_COUNT: u32          = 6
+const SEARCH_CAP: u32         = 28
+
+const HID_ENTER: u32          = 0x28
+const HID_ESC: u32            = 0x29
+const HID_BACKSPACE: u32      = 0x2A
+const HID_LEFT_GUI: u32       = 0xE3
+const HID_RIGHT_GUI: u32      = 0xE7
+
+const KEY_DOWN_BIT: u32       = 1
+
+// ============================================================================
+// Public Structs
+// ============================================================================
+
+export struct PanelState
+    width_pt:         i32
+    height_pt:        i32
+    scale_q16:        u32
+    theme:            u32
+    accent:           u32
+    has_maximized:    u32
+    overview_active:  u32
+    active_workspace: u32
+    workspace_count:  u32
+    popover:          u32
+    hover_zone:       i32
+    pressed_zone:     i32
+    clock_minute:     u32
+    clock_len:        u32
+    search_len:       u32
+    dirty:            u32
+    clock_buf:        [24]u8
+    search_buf:       [32]u8
+end
+
+export struct Action
+    kind:      u32
+    theme:     u32
+    accent:    u32
+    scale_q16: u32
+    panel_h:   u32
+    key_grab:  u32
+    path_len:  u32
+    _pad:      u32
+    path:      [64]u8
+end
+
+export struct RenderEnv
+    surface:     *blit.BlitSurface
+    fonts:       *font.Service
+    icons_pack:  *const u8
+    icons_len:   u64
+    scratch:     *u8
+    scratch_len: u64
+end
+
+struct BoxRect
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+end
+
+struct TextStyle
+    face:      u32
+    size_pt:   u32
+    scale_q16: u32
+    fg:        u32
+    flags:     u32      // bit0 = shadow, bit1 = centered
+end
+
+// ============================================================================
+// Implementation
+// ============================================================================
+
+region text
+
+    asm [=[
+align 4
+_gfx_scale_q16:
+    do
+        tail_invoke math.scale_q16
+    end
+align 4
+_gfx_scale_min1:
+    do
+        tail_invoke math.scale_q16_min1
+    end
+align 4
+_gfx_udiv64:
+    do
+        tail_invoke math.divide_unsigned_64
+    end
+align 4
+_gfx_accent_shade:
+    do
+        tail_invoke color.accent_shade
+    end
+align 4
+_gfx_draw_rounded:
+    do
+        tail_invoke surf.draw_rounded_box
+    end
+align 4
+_gfx_draw_bordered:
+    do
+        tail_invoke surf.draw_bordered_box
+    end
+align 4
+_gfx_line_metrics:
+    do
+        tail_invoke font.line_metrics
+    end
+align 4
+_gfx_measure_text:
+    do
+        tail_invoke font.measure_text
+    end
+align 4
+_gfx_draw_text:
+    do
+        tail_invoke font.draw_text
+    end
+align 4
+_gfx_pack_find:
+    do
+        tail_invoke vec.pack_find
+    end
+align 4
+_gfx_vec_render:
+    do
+        tail_invoke vec.render
+    end
+]=]
+
+    function sc(v: i32, q: u32): i32
+        return _gfx_scale_q16(v, q)
+    end
+
+    function sc1(v: i32, q: u32): i32
+        return _gfx_scale_min1(v, q)
+    end
+
+    function clear_action(act: *Action)
+        act.kind = ACTION_NONE
+        act.theme = 0xFFFFFFFF
+        act.accent = 0xFFFFFFFF
+        act.scale_q16 = 0
+        act.panel_h = BAR_HEIGHT_PT
+        act.key_grab = 0
+        act.path_len = 0
+        act._pad = 0
+    end
+
+    function copy_path(dst: *u8, src: *const u8, len: u32): u32
+        local n: u32 = len
+        if n > 63 then n = 63 end
+        local i: u32 = 0
+        while i < n do
+            dst[i] = src[i]
+            i += 1
+        end
+        dst[n] = 0
+        return n
+    end
+
+    function to_lower(c: u8): u8
+        if c >= 65 and c <= 90 then
+            return c + 32
+        end
+        return c
+    end
+
+    function app_name_ptr(idx: u32): *const u8
+        if idx == 0 then return "Terminal" end
+        if idx == 1 then return "Files" end
+        if idx == 2 then return "Settings" end
+        if idx == 3 then return "Code" end
+        if idx == 4 then return "Showcase" end
+        return "Multitasking"
+    end
+
+    function app_name_len(idx: u32): u32
+        if idx == 0 then return 8 end
+        if idx == 1 then return 5 end
+        if idx == 2 then return 8 end
+        if idx == 3 then return 4 end
+        if idx == 4 then return 8 end
+        return 12
+    end
+
+    function app_icon_ptr(idx: u32): *const u8
+        if idx == 0 then return "utilities-terminal" end
+        if idx == 1 then return "system-file-manager" end
+        if idx == 2 then return "preferences-system" end
+        if idx == 3 then return "accessories-text-editor" end
+        if idx == 4 then return "applications-development" end
+        return "multitasking-view"
+    end
+
+    function app_icon_len(idx: u32): u32
+        if idx == 0 then return 18 end
+        if idx == 1 then return 19 end
+        if idx == 2 then return 18 end
+        if idx == 3 then return 23 end
+        if idx == 4 then return 24 end
+        return 17
+    end
+
+    function app_path_ptr(idx: u32): *const u8
+        if idx == 0 then return "/apps/Terminal.app" end
+        if idx == 1 then return "/apps/Files.app" end
+        if idx == 2 then return "/apps/Settings.app" end
+        if idx == 3 then return "/apps/Code.app" end
+        if idx == 4 then return "/apps/Showcase.app" end
+        return ""
+    end
+
+    function app_path_len(idx: u32): u32
+        if idx == 0 then return 18 end
+        if idx == 1 then return 15 end
+        if idx == 2 then return 18 end
+        if idx == 3 then return 14 end
+        if idx == 4 then return 18 end
+        return 0
+    end
+
+    // Case-insensitive substring check: does app[idx] name contain search_buf[0..search_len)?
+    function app_matches_search(st: *const PanelState, idx: u32): bool
+        if st.search_len == 0 then
+            return true
+        end
+        local name: *const u8 = app_name_ptr(idx)
+        local nlen: u32 = app_name_len(idx)
+        local qlen: u32 = st.search_len
+        if qlen > nlen then
+            return false
+        end
+        local start: u32 = 0
+        while start + qlen <= nlen do
+            local j: u32 = 0
+            local ok: bool = true
+            while j < qlen do
+                if to_lower(name[start + j]) ~= to_lower(st.search_buf[j]) then
+                    ok = false
+                    break
+                end
+                j += 1
+            end
+            if ok then
+                return true
+            end
+            start += 1
+        end
+        return false
+    end
+
+    function format_clock(st: *PanelState, total_minutes: u32)
+        // Base time: Dec 8  12:00 + elapsed monotonic minutes
+        local raw_min: u64 = (12 * 60) + (total_minutes as u64)
+        local days: u64 = _gfx_udiv64(raw_min, 1440)
+        local mins_day: u32 = (raw_min - days * 1440) as u32
+        local hh: u32 = _gfx_udiv64(mins_day as u64, 60) as u32
+        local mm: u32 = mins_day - hh * 60
+
+        local pfx: *const u8 = "Dec 8  "
+        local i: u32 = 0
+        while i < 7 do
+            st.clock_buf[i] = pfx[i]
+            i += 1
+        end
+        local h10: u32 = _gfx_udiv64(hh as u64, 10) as u32
+        local h1: u32 = hh - h10 * 10
+        local m10: u32 = _gfx_udiv64(mm as u64, 10) as u32
+        local m1: u32 = mm - m10 * 10
+
+        st.clock_buf[7] = (48 + h10) as u8
+        st.clock_buf[8] = (48 + h1) as u8
+        st.clock_buf[9] = 58    // ':'
+        st.clock_buf[10] = (48 + m10) as u8
+        st.clock_buf[11] = (48 + m1) as u8
+        st.clock_buf[12] = 0
+        st.clock_len = 12
+    end
+
+    // ========================================================================
+    // Public State Lifecycle
+    // ========================================================================
+
+    export function init(st: *PanelState)
+        st.width_pt = 1024
+        st.height_pt = BAR_HEIGHT_PT as i32
+        st.scale_q16 = math.SCALE_ONE as u32
+        st.theme = color.THEME_LIGHT as u32
+        st.accent = color.ACCENT_BLUE as u32
+        st.has_maximized = 0
+        st.overview_active = 0
+        st.active_workspace = 0
+        st.workspace_count = 2
+        st.popover = POPOVER_NONE
+        st.hover_zone = ZONE_NONE
+        st.pressed_zone = ZONE_NONE
+        st.clock_minute = 0xFFFFFFFF
+        st.search_len = 0
+        st.search_buf[0] = 0
+        format_clock(st, 0)
+        st.clock_minute = 0
+        st.dirty = 1
+    end
+
+    export function on_configure(st: *PanelState, width_pt: u32, height_pt: u32, scale_q16: u32, theme: u32, accent: u32)
+        if width_pt > 0 then st.width_pt = width_pt as i32 end
+        if height_pt > 0 then st.height_pt = height_pt as i32 end
+        if scale_q16 > 0 then st.scale_q16 = scale_q16 end
+        st.theme = theme
+        st.accent = accent
+        st.dirty = 1
+    end
+
+    export function on_window_list(st: *PanelState, hdr: *const proto.WindowListHeader)
+        local changed: u32 = 0
+        if st.has_maximized ~= hdr.has_maximized then
+            st.has_maximized = hdr.has_maximized
+            changed = 1
+        end
+        if st.overview_active ~= hdr.overview_active then
+            st.overview_active = hdr.overview_active
+            changed = 1
+        end
+        if st.active_workspace ~= hdr.active_workspace then
+            st.active_workspace = hdr.active_workspace
+            changed = 1
+        end
+        if st.workspace_count ~= hdr.workspace_count then
+            st.workspace_count = hdr.workspace_count
+            changed = 1
+        end
+        if st.theme ~= hdr.theme then
+            st.theme = hdr.theme
+            changed = 1
+        end
+        if st.accent ~= hdr.accent then
+            st.accent = hdr.accent
+            changed = 1
+        end
+        if hdr.scale_q16 ~= 0 and st.scale_q16 ~= hdr.scale_q16 then
+            st.scale_q16 = hdr.scale_q16
+            changed = 1
+        end
+        if changed ~= 0 then
+            st.dirty = 1
+        end
+    end
+
+    export function on_clock_tick(st: *PanelState, mono_ns: u64)
+        // minutes = mono_ns / 60_000_000_000
+        local mins: u32 = _gfx_udiv64(mono_ns, 60000000000) as u32
+        if mins ~= st.clock_minute then
+            st.clock_minute = mins
+            format_clock(st, mins)
+            st.dirty = 1
+        end
+    end
+
+    // ========================================================================
+    // Hit Testing (Logical Points)
+    // ========================================================================
+
+    function quick_card_x(st: *const PanelState): i32
+        local qx: i32 = st.width_pt - QUICK_W - 8
+        if qx < 8 then qx = 8 end
+        return qx
+    end
+
+    function hit_test(st: *const PanelState, x: i32, y: i32): i32
+        // Top 28pt panel bar
+        if y >= 0 and y < (BAR_HEIGHT_PT as i32) then
+            if x >= 0 and x < 116 then
+                return ZONE_BAR_APPS
+            end
+            if x >= (st.width_pt - 108) and x < st.width_pt then
+                return ZONE_BAR_QUICK
+            end
+            local cx: i32 = st.width_pt >> 1
+            if x >= (cx - 64) and x <= (cx + 64) then
+                return ZONE_BAR_CLOCK
+            end
+            return ZONE_NONE
+        end
+
+        // Applications Launcher popover card
+        if st.popover == POPOVER_LAUNCHER then
+            if x < LAUNCHER_X or x >= (LAUNCHER_X + LAUNCHER_W) or y < LAUNCHER_Y or y >= (LAUNCHER_Y + LAUNCHER_H) then
+                return ZONE_NONE
+            end
+            // 3-column x 2-row grid starting at (LAUNCHER_X + 16, LAUNCHER_Y + 62), cell 136x124
+            local gx0: i32 = LAUNCHER_X + 16
+            local gy0: i32 = LAUNCHER_Y + 62
+            local vis: u32 = 0
+            local i: u32 = 0
+            while i < APP_COUNT do
+                if app_matches_search(st, i) then
+                    local row: i32 = _gfx_udiv64(vis as u64, 3) as i32
+                    local col: i32 = (vis as i32) - row * 3
+                    local tx: i32 = gx0 + col * 136
+                    local ty: i32 = gy0 + row * 124
+                    if x >= tx and x < (tx + 128) and y >= ty and y < (ty + 114) then
+                        return ZONE_APP_BASE + (i as i32)
+                    end
+                    vis += 1
+                end
+                i += 1
+            end
+            return ZONE_NONE
+        end
+
+        // Quick Settings popover card
+        if st.popover == POPOVER_QUICK then
+            local qx: i32 = quick_card_x(st)
+            if x < qx or x >= (qx + QUICK_W) or y < QUICK_Y or y >= (QUICK_Y + QUICK_H) then
+                return ZONE_NONE
+            end
+            local lx: i32 = x - qx
+            local ly: i32 = y - QUICK_Y
+
+            // Row 1 (Dark Style toggle): y in [14..50)
+            if ly >= 14 and ly < 50 and lx >= 14 and lx < (QUICK_W - 14) then
+                return ZONE_QUICK_DARK
+            end
+            // Row 2 (8 Aqua accent swatches): y in [78..112), x starts at 18, pitch 30
+            if ly >= 76 and ly < 112 then
+                local ai: i32 = 0
+                while ai < 8 do
+                    local ax: i32 = 16 + ai * 30
+                    if lx >= ax and lx < (ax + 24) then
+                        return ZONE_ACCENT_BASE + ai
+                    end
+                    ai += 1
+                end
+            end
+            // Row 3 (Scale segmented pills 100% / 150% / 200%): y in [138..172)
+            if ly >= 136 and ly < 172 then
+                local si: i32 = 0
+                while si < 3 do
+                    local sx: i32 = 16 + si * 80
+                    if lx >= sx and lx < (sx + 74) then
+                        return ZONE_SCALE_BASE + si
+                    end
+                    si += 1
+                end
+            end
+            // Row 4 (Shut Down button): y in [192..232)
+            if ly >= 192 and ly < 232 and lx >= 14 and lx < (QUICK_W - 14) then
+                return ZONE_QUICK_SHUTDOWN
+            end
+        end
+
+        return ZONE_NONE
+    end
+
+    function set_popover(st: *PanelState, mode: u32, act: *Action)
+        st.popover = mode
+        st.hover_zone = ZONE_NONE
+        st.pressed_zone = ZONE_NONE
+        st.dirty = 1
+        act.kind = ACTION_RESIZE_PANEL
+        if mode == POPOVER_LAUNCHER then
+            st.search_len = 0
+            st.search_buf[0] = 0
+            act.panel_h = LAUNCHER_HEIGHT_PT
+            act.key_grab = 1
+        elseif mode == POPOVER_QUICK then
+            act.panel_h = QUICK_HEIGHT_PT
+            act.key_grab = 0
+        else
+            act.panel_h = BAR_HEIGHT_PT
+            act.key_grab = 0
+        end
+    end
+
+    export function on_pointer(st: *PanelState, kind: u32, x_q8: i32, y_q8: i32, button: u32, out_act: *Action): u32
+        clear_action(out_act)
+        local x: i32 = x_q8 >> 8
+        local y: i32 = y_q8 >> 8
+
+        if kind == proto.POINTER_LEAVE then
+            if st.hover_zone ~= ZONE_NONE then
+                st.hover_zone = ZONE_NONE
+                st.dirty = 1
+            end
+            return ACTION_NONE
+        end
+
+        local hz: i32 = hit_test(st, x, y)
+        if kind == proto.POINTER_MOVE or kind == proto.POINTER_ENTER then
+            if hz ~= st.hover_zone then
+                st.hover_zone = hz
+                st.dirty = 1
+            end
+            return ACTION_NONE
+        end
+
+        if kind == proto.POINTER_DOWN and button == 1 then
+            st.pressed_zone = hz
+            // Click outside popover card dismisses popover immediately
+            if st.popover ~= POPOVER_NONE and hz == ZONE_NONE and y >= (BAR_HEIGHT_PT as i32) then
+                set_popover(st, POPOVER_NONE, out_act)
+                return out_act.kind
+            end
+            return ACTION_NONE
+        end
+
+        if kind == proto.POINTER_UP and button == 1 then
+            local pz: i32 = st.pressed_zone
+            st.pressed_zone = ZONE_NONE
+            if pz == ZONE_NONE or pz ~= hz then
+                return ACTION_NONE
+            end
+
+            if pz == ZONE_BAR_APPS then
+                if st.popover == POPOVER_LAUNCHER then
+                    set_popover(st, POPOVER_NONE, out_act)
+                else
+                    set_popover(st, POPOVER_LAUNCHER, out_act)
+                end
+                return out_act.kind
+            end
+
+            if pz == ZONE_BAR_QUICK then
+                if st.popover == POPOVER_QUICK then
+                    set_popover(st, POPOVER_NONE, out_act)
+                else
+                    set_popover(st, POPOVER_QUICK, out_act)
+                end
+                return out_act.kind
+            end
+
+            if pz >= ZONE_APP_BASE and pz < (ZONE_APP_BASE + (APP_COUNT as i32)) then
+                local idx: u32 = (pz - ZONE_APP_BASE) as u32
+                st.popover = POPOVER_NONE
+                st.dirty = 1
+                if idx == 5 then
+                    out_act.kind = ACTION_TOGGLE_OVERVIEW
+                    out_act.panel_h = BAR_HEIGHT_PT
+                    out_act.key_grab = 0
+                else
+                    out_act.kind = ACTION_LAUNCH_APP
+                    out_act.panel_h = BAR_HEIGHT_PT
+                    out_act.key_grab = 0
+                    out_act.path_len = copy_path(&out_act.path[0], app_path_ptr(idx), app_path_len(idx))
+                end
+                return out_act.kind
+            end
+
+            if pz == ZONE_QUICK_DARK then
+                if st.theme == (color.THEME_DARK as u32) then
+                    st.theme = color.THEME_LIGHT as u32
+                else
+                    st.theme = color.THEME_DARK as u32
+                end
+                st.dirty = 1
+                out_act.kind = ACTION_SET_APPEARANCE
+                out_act.theme = st.theme
+                out_act.accent = st.accent
+                out_act.scale_q16 = st.scale_q16
+                return out_act.kind
+            end
+
+            if pz >= ZONE_ACCENT_BASE and pz < (ZONE_ACCENT_BASE + 8) then
+                st.accent = (pz - ZONE_ACCENT_BASE) as u32
+                st.dirty = 1
+                out_act.kind = ACTION_SET_APPEARANCE
+                out_act.theme = st.theme
+                out_act.accent = st.accent
+                out_act.scale_q16 = st.scale_q16
+                return out_act.kind
+            end
+
+            if pz >= ZONE_SCALE_BASE and pz < (ZONE_SCALE_BASE + 3) then
+                local si: i32 = pz - ZONE_SCALE_BASE
+                if si == 0 then
+                    st.scale_q16 = 65536        // 100%
+                elseif si == 1 then
+                    st.scale_q16 = 98304        // 150%
+                else
+                    st.scale_q16 = 131072       // 200%
+                end
+                st.dirty = 1
+                out_act.kind = ACTION_SET_APPEARANCE
+                out_act.theme = st.theme
+                out_act.accent = st.accent
+                out_act.scale_q16 = st.scale_q16
+                return out_act.kind
+            end
+
+            if pz == ZONE_QUICK_SHUTDOWN then
+                st.popover = POPOVER_NONE
+                st.dirty = 1
+                out_act.kind = ACTION_POWER_OFF
+                out_act.panel_h = BAR_HEIGHT_PT
+                out_act.key_grab = 0
+                return out_act.kind
+            end
+        end
+
+        return ACTION_NONE
+    end
+
+    export function on_key(st: *PanelState, hid_code: u32, utf32: u32, modifiers: u32, key_flags: u32, out_act: *Action): u32
+        clear_action(out_act)
+        if (key_flags & KEY_DOWN_BIT) == 0 then
+            return ACTION_NONE
+        end
+
+        // Escape dismisses any open popover
+        if hid_code == HID_ESC then
+            if st.popover ~= POPOVER_NONE then
+                set_popover(st, POPOVER_NONE, out_act)
+                return out_act.kind
+            end
+            return ACTION_NONE
+        end
+
+        // Super key toggles Applications Launcher
+        if hid_code == HID_LEFT_GUI or hid_code == HID_RIGHT_GUI then
+            if st.popover == POPOVER_LAUNCHER then
+                set_popover(st, POPOVER_NONE, out_act)
+            else
+                set_popover(st, POPOVER_LAUNCHER, out_act)
+            end
+            return out_act.kind
+        end
+
+        if st.popover == POPOVER_LAUNCHER then
+            if hid_code == HID_BACKSPACE then
+                if st.search_len > 0 then
+                    st.search_len -= 1
+                    st.search_buf[st.search_len] = 0
+                    st.dirty = 1
+                end
+                return ACTION_NONE
+            end
+            if hid_code == HID_ENTER then
+                local i: u32 = 0
+                while i < APP_COUNT do
+                    if app_matches_search(st, i) then
+                        st.popover = POPOVER_NONE
+                        st.dirty = 1
+                        if i == 5 then
+                            out_act.kind = ACTION_TOGGLE_OVERVIEW
+                            out_act.panel_h = BAR_HEIGHT_PT
+                        else
+                            out_act.kind = ACTION_LAUNCH_APP
+                            out_act.panel_h = BAR_HEIGHT_PT
+                            out_act.path_len = copy_path(&out_act.path[0], app_path_ptr(i), app_path_len(i))
+                        end
+                        return out_act.kind
+                    end
+                    i += 1
+                end
+                return ACTION_NONE
+            end
+            if utf32 >= 32 and utf32 < 127 and modifiers == 0 then
+                if st.search_len < SEARCH_CAP then
+                    st.search_buf[st.search_len] = utf32 as u8
+                    st.search_len += 1
+                    st.search_buf[st.search_len] = 0
+                    st.dirty = 1
+                end
+            end
+        end
+
+        return ACTION_NONE
+    end
+
+    // ========================================================================
+    // Rendering Helpers (1:1 elementary / Pantheon Craft)
+    // ========================================================================
+
+    function fill_box(s: *blit.BlitSurface, r: *const BoxRect, rad: i32, fill_c: u32)
+        if r.w <= 0 or r.h <= 0 then return end
+        local spec: surf.RoundedBoxSpec
+        spec.x = r.x
+        spec.y = r.y
+        spec.width = r.w
+        spec.height = r.h
+        spec.radius_px = rad
+        spec._pad = 0
+        spec.fill_top = fill_c
+        spec.fill_bottom = fill_c
+        spec.border_color = 0
+        spec.highlight_color = 0
+        _gfx_draw_rounded(s, &spec)
+    end
+
+    function draw_card(s: *blit.BlitSurface, r: *const BoxRect, rad: i32, fill_c: u32, border_c: u32, hi_c: u32)
+        if r.w <= 0 or r.h <= 0 then return end
+        local spec: surf.RoundedBoxSpec
+        spec.x = r.x
+        spec.y = r.y
+        spec.width = r.w
+        spec.height = r.h
+        spec.radius_px = rad
+        spec._pad = 0
+        spec.fill_top = fill_c
+        spec.fill_bottom = fill_c
+        spec.border_color = border_c
+        spec.highlight_color = hi_c
+        _gfx_draw_bordered(s, &spec)
+    end
+
+    function draw_grad_rect(s: *blit.BlitSurface, r: *const BoxRect, top_c: u32, bot_c: u32)
+        if r.w <= 0 or r.h <= 0 then return end
+        local spec: surf.RoundedBoxSpec
+        spec.x = r.x
+        spec.y = r.y
+        spec.width = r.w
+        spec.height = r.h
+        spec.radius_px = 0
+        spec._pad = 0
+        spec.fill_top = top_c
+        spec.fill_bottom = bot_c
+        spec.border_color = 0
+        spec.highlight_color = 0
+        _gfx_draw_rounded(s, &spec)
+    end
+
+    function draw_text(env: *const RenderEnv, r: *const BoxRect, ts: *const TextStyle, ptr: *const u8, len: u64)
+        if (env.fonts as u64) == 0 or len == 0 then return end
+        local ppem_q6: u32 = ((ts.size_pt * ts.scale_q16) + 512) >> 10
+        local lm: font.LineMetrics
+        local asc: i32 = (ppem_q6 >> 6) as i32
+        local lh: i32 = asc + 4
+        if _gfx_line_metrics(env.fonts, ts.face, ppem_q6, &lm) == 0 then
+            asc = lm.ascent_px
+            if lm.line_h_px > 0 then lh = lm.line_h_px end
+        end
+        local base_y: i32 = r.y + ((r.h - lh) >> 1) + asc
+
+        local dp: font.DrawParams
+        dp.face = ts.face
+        dp.ppem_q6 = ppem_q6
+        dp.x_q6 = 0
+        dp.base_y = base_y
+        dp.fg_argb = ts.fg
+        dp.flags = 0
+        dp.cell_w = 0
+        dp._pad = 0
+
+        local tx: i32 = r.x
+        if (ts.flags & 2) ~= 0 then
+            local tw_px: i32 = _gfx_measure_text(env.fonts, &dp, ptr, len) >> 6
+            tx = r.x + ((r.w - tw_px) >> 1)
+        end
+
+        if (ts.flags & 1) ~= 0 then
+            local sh_off: i32 = sc1(1, ts.scale_q16)
+            dp.x_q6 = tx << 6
+            dp.base_y = base_y + sh_off
+            dp.fg_argb = 0xB8000000
+            _gfx_draw_text(env.fonts, env.surface, &dp, ptr, len)
+        end
+
+        dp.x_q6 = tx << 6
+        dp.base_y = base_y
+        dp.fg_argb = ts.fg
+        _gfx_draw_text(env.fonts, env.surface, &dp, ptr, len)
+    end
+
+    function draw_icon(env: *const RenderEnv, r: *const BoxRect, name: *const u8, nlen: u64, tint_argb: u32)
+        if (env.icons_pack as u64) == 0 or env.icons_len == 0 or (env.scratch as u64) == 0 or env.scratch_len == 0 then
+            return
+        end
+        local entry: vec.PackEntry
+        if _gfx_pack_find(env.icons_pack, env.icons_len, name, nlen, &entry) ~= 0 then
+            return
+        end
+        local rspec: vec.RenderSpec
+        rspec.src_ptr = entry.payload_ptr
+        rspec.src_len = entry.payload_len as u64
+        rspec.scratch_ptr = env.scratch as u64
+        rspec.scratch_len = env.scratch_len
+        rspec.dst_x = r.x
+        rspec.dst_y = r.y
+        rspec.dst_width = r.w
+        rspec.dst_height = r.h
+        if ((entry.flags as u32) & (vec.PACK_FLAG_SYMBOLIC as u32)) ~= 0 then
+            rspec.tint_argb = tint_argb
+        else
+            rspec.tint_argb = 0
+        end
+        if (entry.kind as u32) == (vec.PACK_KIND_DEFLATE as u32) then
+            rspec.flags = vec.RENDER_DEFLATE as u32
+        else
+            rspec.flags = 0
+        end
+        rspec.out_diag = 0
+        _gfx_vec_render(env.surface, &rspec)
+    end
+
+    function set_rect(r: *BoxRect, x: i32, y: i32, w: i32, h: i32)
+        r.x = x
+        r.y = y
+        r.w = w
+        r.h = h
+    end
+
+    function render_launcher_card(st: *const PanelState, env: *const RenderEnv)
+        local q: u32 = st.scale_q16
+        local is_dark: bool = (st.theme == (color.THEME_DARK as u32))
+        local accent500: u32 = _gfx_accent_shade(st.accent, color.SHADE_500 as u32)
+
+        local bg: u32 = 0xFAF7F7F7
+        local border_c: u32 = 0x38000000
+        local hi_c: u32 = 0xB8FFFFFF
+        local fg: u32 = 0xFF2E3436
+        local fg_muted: u32 = 0xFF7E8087
+        local entry_bg: u32 = 0xFFFFFFFF
+        local entry_bd: u32 = 0x30000000
+        local hover_bg: u32 = 0x1E000000 | (accent500 & 0x00FFFFFF)
+        if is_dark then
+            bg = 0xFA2C2C2C
+            border_c = 0x70000000
+            hi_c = 0x20FFFFFF
+            fg = 0xFFF2F2F2
+            fg_muted = 0xFF9E9E9E
+            entry_bg = 0xFF1E1E1E
+            entry_bd = 0x55000000
+            hover_bg = 0x30000000 | (accent500 & 0x00FFFFFF)
+        end
+
+        local r: BoxRect
+        local ts: TextStyle
+        ts.scale_q16 = q
+
+        // Card container
+        set_rect(&r, sc(LAUNCHER_X, q), sc(LAUNCHER_Y, q), sc1(LAUNCHER_W, q), sc1(LAUNCHER_H, q))
+        draw_card(env.surface, &r, sc1(8, q), bg, border_c, hi_c)
+
+        // Search input box
+        local sx: i32 = sc(LAUNCHER_X + 16, q)
+        local sy: i32 = sc(LAUNCHER_Y + 14, q)
+        local sw: i32 = sc1(LAUNCHER_W - 32, q)
+        local sh: i32 = sc1(30, q)
+        set_rect(&r, sx, sy, sw, sh)
+        draw_card(env.surface, &r, sc1(5, q), entry_bg, entry_bd, 0)
+
+        set_rect(&r, sx + sc(8, q), sy + sc(7, q), sc1(16, q), sc1(16, q))
+        draw_icon(env, &r, "system-search-symbolic", 22, fg_muted)
+
+        set_rect(&r, sx + sc(30, q), sy, sw - sc(36, q), sh)
+        ts.face = font.FACE_SANS_REGULAR as u32
+        ts.size_pt = 13
+        ts.flags = 0
+        if st.search_len > 0 then
+            ts.fg = fg
+            draw_text(env, &r, &ts, &st.search_buf[0], st.search_len as u64)
+        else
+            ts.fg = fg_muted
+            draw_text(env, &r, &ts, "Search Applications...", 22)
+        end
+
+        // 3x2 App Grid
+        local gx0: i32 = LAUNCHER_X + 16
+        local gy0: i32 = LAUNCHER_Y + 62
+        local vis: u32 = 0
+        local i: u32 = 0
+        ts.face = font.FACE_SANS_MEDIUM as u32
+        ts.size_pt = 12
+        ts.fg = fg
+        ts.flags = 2
+        while i < APP_COUNT do
+            if app_matches_search(st, i) then
+                local row: i32 = _gfx_udiv64(vis as u64, 3) as i32
+                local col: i32 = (vis as i32) - row * 3
+                local tx: i32 = gx0 + col * 136
+                local ty: i32 = gy0 + row * 124
+                if st.hover_zone == (ZONE_APP_BASE + (i as i32)) then
+                    set_rect(&r, sc(tx, q), sc(ty, q), sc1(128, q), sc1(114, q))
+                    fill_box(env.surface, &r, sc1(8, q), hover_bg)
+                end
+                set_rect(&r, sc(tx + 40, q), sc(ty + 14, q), sc1(48, q), sc1(48, q))
+                draw_icon(env, &r, app_icon_ptr(i), app_icon_len(i) as u64, fg)
+                set_rect(&r, sc(tx, q), sc(ty + 74, q), sc1(128, q), sc1(26, q))
+                draw_text(env, &r, &ts, app_name_ptr(i), app_name_len(i) as u64)
+                vis += 1
+            end
+            i += 1
+        end
+    end
+
+    function render_quick_card(st: *const PanelState, env: *const RenderEnv)
+        local q: u32 = st.scale_q16
+        local qx: i32 = quick_card_x(st)
+        local is_dark: bool = (st.theme == (color.THEME_DARK as u32))
+        local accent500: u32 = _gfx_accent_shade(st.accent, color.SHADE_500 as u32)
+
+        local bg: u32 = 0xFAF7F7F7
+        local border_c: u32 = 0x38000000
+        local hi_c: u32 = 0xB8FFFFFF
+        local fg: u32 = 0xFF2E3436
+        local fg_muted: u32 = 0xFF666666
+        local track_off: u32 = 0xFFD4D4D4
+        local pill_bg: u32 = 0xFFEAEAEA
+        local div_c: u32 = 0x20000000
+        if is_dark then
+            bg = 0xFA2C2C2C
+            border_c = 0x70000000
+            hi_c = 0x20FFFFFF
+            fg = 0xFFF2F2F2
+            fg_muted = 0xFFAAAAAA
+            track_off = 0xFF4D4D4D
+            pill_bg = 0xFF3A3A3A
+            div_c = 0x24FFFFFF
+        end
+
+        local r: BoxRect
+        local ts: TextStyle
+        ts.scale_q16 = q
+
+        // Card container
+        set_rect(&r, sc(qx, q), sc(QUICK_Y, q), sc1(QUICK_W, q), sc1(QUICK_H, q))
+        draw_card(env.surface, &r, sc1(8, q), bg, border_c, hi_c)
+
+        // Row 1: Dark Style toggle
+        ts.face = font.FACE_SANS_SEMIBOLD as u32
+        ts.size_pt = 13
+        ts.fg = fg
+        ts.flags = 0
+        set_rect(&r, sc(qx + 16, q), sc(QUICK_Y + 14, q), sc1(160, q), sc1(34, q))
+        draw_text(env, &r, &ts, "Dark Style", 10)
+
+        local sw_x: i32 = qx + QUICK_W - 58
+        local sw_y: i32 = QUICK_Y + 20
+        local sw_c: u32 = track_off
+        if is_dark then sw_c = accent500 end
+        set_rect(&r, sc(sw_x, q), sc(sw_y, q), sc1(42, q), sc1(22, q))
+        draw_card(env.surface, &r, sc1(11, q), sw_c, 0x28000000, 0)
+        local knob_x: i32 = sw_x + 2
+        if is_dark then knob_x = sw_x + 22 end
+        set_rect(&r, sc(knob_x, q), sc(sw_y + 2, q), sc1(18, q), sc1(18, q))
+        draw_card(env.surface, &r, sc1(9, q), 0xFFFFFFFF, 0x24000000, 0)
+
+        // Row 2: Accent Color (8 Aqua swatches)
+        ts.face = font.FACE_SANS_MEDIUM as u32
+        ts.size_pt = 11
+        ts.fg = fg_muted
+        set_rect(&r, sc(qx + 16, q), sc(QUICK_Y + 56, q), sc1(160, q), sc1(18, q))
+        draw_text(env, &r, &ts, "Accent Color", 12)
+        local ai: u32 = 0
+        while ai < 8 do
+            local ax: i32 = qx + 16 + (ai as i32) * 30
+            local ay: i32 = QUICK_Y + 80
+            local ac: u32 = _gfx_accent_shade(ai, color.SHADE_500 as u32)
+            local bd: u32 = 0x30000000
+            if ai == st.accent then bd = 0xFFFFFFFF end
+            set_rect(&r, sc(ax, q), sc(ay, q), sc1(22, q), sc1(22, q))
+            draw_card(env.surface, &r, sc1(11, q), ac, bd, 0)
+            if ai == st.accent then
+                set_rect(&r, sc(ax + 7, q), sc(ay + 7, q), sc1(8, q), sc1(8, q))
+                fill_box(env.surface, &r, sc1(4, q), 0xFFFFFFFF)
+            end
+            ai += 1
+        end
+
+        // Row 3: Display Scale segmented pills (100% / 150% / 200%)
+        set_rect(&r, sc(qx + 16, q), sc(QUICK_Y + 116, q), sc1(160, q), sc1(18, q))
+        draw_text(env, &r, &ts, "Display Scale", 13)
+        ts.face = font.FACE_SANS_SEMIBOLD as u32
+        ts.size_pt = 12
+        ts.flags = 2
+        local si: i32 = 0
+        while si < 3 do
+            local sx: i32 = qx + 16 + si * 80
+            local sy: i32 = QUICK_Y + 140
+            local active: bool = false
+            local lbl: *const u8 = "100%"
+            if si == 0 then
+                lbl = "100%"
+                active = (st.scale_q16 <= 75000)
+            elseif si == 1 then
+                lbl = "150%"
+                active = (st.scale_q16 > 75000 and st.scale_q16 <= 115000)
+            else
+                lbl = "200%"
+                active = (st.scale_q16 > 115000)
+            end
+            local pbg: u32 = pill_bg
+            ts.fg = fg
+            if active then
+                pbg = accent500
+                ts.fg = 0xFFFFFFFF
+            end
+            set_rect(&r, sc(sx, q), sc(sy, q), sc1(74, q), sc1(28, q))
+            draw_card(env.surface, &r, sc1(6, q), pbg, 0x22000000, 0)
+            draw_text(env, &r, &ts, lbl, 4)
+            si += 1
+        end
+
+        // Divider hairline
+        set_rect(&r, sc(qx + 14, q), sc(QUICK_Y + 182, q), sc1(QUICK_W - 28, q), sc1(1, q))
+        fill_box(env.surface, &r, 0, div_c)
+
+        // Row 4: Shut Down action button
+        local sbx: i32 = qx + 14
+        local sby: i32 = QUICK_Y + 194
+        local sbw: i32 = QUICK_W - 28
+        local sbh: i32 = 34
+        local red500: u32 = _gfx_accent_shade(color.ACCENT_RED as u32, color.SHADE_500 as u32)
+        if st.hover_zone == ZONE_QUICK_SHUTDOWN then
+            local rhov: u32 = 0x26000000 | (red500 & 0x00FFFFFF)
+            set_rect(&r, sc(sbx, q), sc(sby, q), sc1(sbw, q), sc1(sbh, q))
+            fill_box(env.surface, &r, sc1(6, q), rhov)
+        end
+        set_rect(&r, sc(sbx + 10, q), sc(sby + 9, q), sc1(16, q), sc1(16, q))
+        draw_icon(env, &r, "system-shutdown-symbolic", 24, red500)
+        ts.face = font.FACE_SANS_SEMIBOLD as u32
+        ts.size_pt = 13
+        ts.fg = fg
+        ts.flags = 0
+        set_rect(&r, sc(sbx + 34, q), sc(sby, q), sc1(sbw - 40, q), sc1(sbh, q))
+        draw_text(env, &r, &ts, "Shut Down...", 12)
+    end
+
+    export function render(st: *const PanelState, env: *const RenderEnv)
+        local s: *blit.BlitSurface = env.surface
+        local q: u32 = st.scale_q16
+        local w_px: i32 = s.width as i32
+        local h_px: i32 = s.height as i32
+        local bar_h_px: i32 = sc1(BAR_HEIGHT_PT as i32, q)
+
+        // 1. Clear full surface to transparent (0x00000000) so areas outside popover cards stay see-through
+        local total_px: u64 = (w_px as u64) * (h_px as u64)
+        local pixels: *u32 = s.pixels as *u32
+        local pi: u64 = 0
+        while pi < total_px do
+            pixels[pi] = 0
+            pi += 1
+        end
+
+        local r: BoxRect
+        local ts: TextStyle
+        ts.face = font.FACE_SANS_SEMIBOLD as u32
+        ts.size_pt = 13
+        ts.scale_q16 = q
+        ts.fg = 0xFFFFFFFF
+
+        // 2. Top 28pt Pantheon bar background: solid black when maximized, subtle top-down scrim when transparent
+        local shadow_bit: u32 = 0
+        set_rect(&r, 0, 0, w_px, bar_h_px)
+        if st.has_maximized ~= 0 then
+            fill_box(s, &r, 0, 0xFF000000)
+        else
+            shadow_bit = 1
+            draw_grad_rect(s, &r, 0x58000000, 0x08000000)
+        end
+
+        // 3. Left: "Applications" button
+        if st.hover_zone == ZONE_BAR_APPS or st.popover == POPOVER_LAUNCHER then
+            set_rect(&r, sc(4, q), sc(3, q), sc1(106, q), sc1(22, q))
+            fill_box(s, &r, sc1(5, q), 0x30FFFFFF)
+        end
+        ts.flags = shadow_bit
+        set_rect(&r, sc(14, q), 0, sc1(100, q), bar_h_px)
+        draw_text(env, &r, &ts, "Applications", 12)
+
+        // 4. Center: Live clock ("Dec 8  HH:MM")
+        ts.flags = shadow_bit | 2
+        set_rect(&r, 0, 0, w_px, bar_h_px)
+        draw_text(env, &r, &ts, &st.clock_buf[0], st.clock_len as u64)
+
+        // 5. Right: Symbolic GVEC indicators (network-wired, notification, system-shutdown)
+        local rx_pt: i32 = st.width_pt - 96
+        if st.hover_zone == ZONE_BAR_QUICK or st.popover == POPOVER_QUICK then
+            set_rect(&r, sc(rx_pt - 8, q), sc(3, q), sc1(100, q), sc1(22, q))
+            fill_box(s, &r, sc1(5, q), 0x30FFFFFF)
+        end
+        local ico_sz: i32 = sc1(16, q)
+        local ico_y: i32 = (bar_h_px - ico_sz) >> 1
+        set_rect(&r, sc(rx_pt, q), ico_y, ico_sz, ico_sz)
+        draw_icon(env, &r, "network-wired-symbolic", 22, 0xFFFFFFFF)
+        set_rect(&r, sc(rx_pt + 28, q), ico_y, ico_sz, ico_sz)
+        draw_icon(env, &r, "notification-symbolic", 21, 0xFFFFFFFF)
+        set_rect(&r, sc(rx_pt + 56, q), ico_y, ico_sz, ico_sz)
+        draw_icon(env, &r, "system-shutdown-symbolic", 24, 0xFFFFFFFF)
+
+        // 6. Optional Expanded Popover Card
+        if st.popover == POPOVER_LAUNCHER then
+            render_launcher_card(st, env)
+        elseif st.popover == POPOVER_QUICK then
+            render_quick_card(st, env)
+        end
+
+        // 7. Convert straight ARGB8888 surface to premultiplied ARGB8888 for Porygon FLAG_PREMUL_ALPHA
+        blit.premul_buffer(s.pixels as *u32, total_px)
+    end
+
+end
