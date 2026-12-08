@@ -392,6 +392,36 @@ region text, exec, align=16
             ret
         end
 
+    // win_send_action(arg0=chan, arg1=action_id) -> ret0=err
+    // Sends a 16-byte WIN_MSG_ACTION request (e.g., aux=1 -> open Activity Monitor) to the desktop compositor.
+    align 4
+    win_send_action:
+        do
+            let chan @ abi.s0, act @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, locals(hdr: u8[wmsg.WinMsgHeader.SIZE]), align 16
+                chan := a0
+                act := a1
+                addr_stack @t0, frame.hdr
+                t1 = wmsg.WIN_MSG_ACTION
+                mem16[t0 + wmsg.WinMsgHeader.kind] = t1
+                t1 = 0
+                mem16[t0 + wmsg.WinMsgHeader.flags] = t1
+                t1 = wmsg.WinMsgHeader.SIZE
+                mem32[t0 + wmsg.WinMsgHeader.size] = t1:32
+                t1 = 0
+                mem32[t0 + wmsg.WinMsgHeader.serial] = t1:32
+                mem32[t0 + wmsg.WinMsgHeader.aux] = act:32
+                a0 := chan
+                a1 := t0
+                a2 = wmsg.WinMsgHeader.SIZE
+                a3 = 0
+                invoke win_send_raw
+            end
+            ret
+        end
+
     // win_show_drawing(arg0=win_h, arg1=msg_buf_with_16B_hdr_reserved, arg2=draw_bytes, arg3=serial) -> ret0=err
     // Caller writes draw ops starting at msg_buf + 16; this stamps the 16B WinMsgHeader and sends!
     align 4

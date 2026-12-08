@@ -6150,8 +6150,14 @@ region text
             bz.spec_col = 0x28FFFFFF
             bz.shad_col = 0x38000000
         else
-            bz.fill_top = 0xFFFBFBFB
-            bz.fill_bot = 0xFFF3F3F3
+            if seg_count >= 3 then
+                // About This Mac / Tab strip recessed Light track (#E6E6E8 -> #DCDCE0) so crisp white active pill pops!
+                bz.fill_top = 0xFFE6E6E8
+                bz.fill_bot = 0xFFDCDCE0
+            else
+                bz.fill_top = 0xFFFBFBFB
+                bz.fill_bot = 0xFFF3F3F3
+            end
             bz.bdr_top = 0x2C000000
             bz.bdr_bot = 0x4C000000
             bz.spec_col = 0x44FFFFFF
@@ -6973,6 +6979,110 @@ region text
             end
         end
         ctx.text_lcd_ok = prev_lcd_s
+    end
+
+    // Case-insensitive ASCII substring matcher for live Catalina Search filtering!
+    function _str_contains_ci(hay: *const u8, needle: *const u8, nlen: u32): u32
+        if nlen == 0 then
+            return 1
+        end
+        local i: u32 = 0
+        while hay[i] ~= 0 do
+            local j: u32 = 0
+            while j < nlen do
+                local hc: u8 = hay[i + j]
+                if hc == 0 then
+                    return 0
+                end
+                if (hc >= 65) and (hc <= 90) then
+                    hc = hc + 32
+                end
+                local nc: u8 = needle[j]
+                if (nc >= 65) and (nc <= 90) then
+                    nc = nc + 32
+                end
+                if hc ~= nc then
+                    break
+                end
+                j = j + 1
+            end
+            if j == nlen then
+                return 1
+            end
+            i = i + 1
+        end
+        return 0
+    end
+
+    // ---- Authentic Frosted-Glass Catalina Pop-Up Menu Dropdown (Sidebar Style Picker!) ----
+    function _popup_damage(ctx: *DeskCtx)
+        local ph: i32 = _S(ctx, 10) + (3 * _S(ctx, 22))
+        local sp: i32 = _S(ctx, 18)
+        desk_add_damage(ctx, ctx.popup_x - sp, ctx.popup_y - sp, ctx.popup_w + (sp * 2), ph + (sp * 2))
+    end
+
+    function _popup_item_label(idx: i32): *const u8
+        if idx == 1 then
+            return "Tinted Accent"
+        elseif idx == 2 then
+            return "Classic Solid"
+        end
+        return "Vibrant Glass"
+    end
+
+    function _paint_popup_menu(ctx: *DeskCtx)
+        if ctx.popup_open == 0 then
+            return
+        end
+        local px: i32 = ctx.popup_x
+        local py: i32 = ctx.popup_y
+        local pw: i32 = ctx.popup_w
+        local row_h: i32 = _S(ctx, 22)
+        local ph: i32 = _S(ctx, 10) + (3 * row_h)
+        local mr: u32 = _S(ctx, 5) as u32
+        local m_sp: u32 = _S(ctx, 14) as u32
+        local m_ma: u32 = 42
+        if ctx.theme == THEME_DARK then
+            m_ma = 76
+        end
+        _paint_soft_shadow(ctx, _pack_xy(px, py), _pack_wh(pw, ph), (m_sp << 16) | mr, (m_ma << 24) | (m_sp << 12) | (_S(ctx, 3) as u32))
+
+        local tint: u32 = (176 << 24) | 0xF3F6FA
+        local fg: u32 = 0xFF14161A
+        local hl_col: u32 = 0xEA000000 | (_accent_sel(ctx) & 0x00FFFFFF)
+        if ctx.theme == THEME_DARK then
+            tint = (184 << 24) | 0x1E222C
+            fg = 0xFFF4F6FA
+        end
+        _paint_frosted_panel(ctx, _pack_xy(px, py), _pack_wh(pw, ph), mr, tint)
+
+        local prev_lcd: u32 = ctx.text_lcd_ok
+        ctx.text_lcd_ok = 0
+        local text_h: i32 = ctx.style_gh[STYLE_SANS_SMALL] as i32
+        if ctx.has_assets == 0 then
+            text_h = 14
+        end
+        local r: i32 = 0
+        while r < 3 do
+            local ry: i32 = py + _S(ctx, 5) + (r * row_h)
+            local rfg: u32 = fg
+            if ctx.popup_hover == r then
+                blit.blend_straight_rect(&ctx.surf, px + 1, ry, pw - 2, row_h, hl_col)
+                rfg = 0xFFFFFFFF
+            end
+            local ty: i32 = ry + ((row_h - text_h) >> 1)
+            if (ctx.sidebar_style as i32) == r then
+                local ck: [4]u8
+                ck[0] = 0xE2
+                ck[1] = 0x9C
+                ck[2] = 0x93
+                ck[3] = 0
+                _draw_str_styled(ctx, px + _S(ctx, 6), ty, &ck[0] as *const u8, 3 | (STYLE_SANS_SMALL << 16), rfg)
+            end
+            _draw_cstr_styled(ctx, px + _S(ctx, 20), ty, _popup_item_label(r), STYLE_SANS_SMALL, rfg)
+            r = r + 1
+        end
+        ctx.text_lcd_ok = prev_lcd
     end
 
     // ---- Authentic 1:1 macOS Catalina Modal Alert Dialog (420pt, r=5pt, 20pt Catalina top strip, 21pt buttons!) ----
@@ -7975,7 +8085,11 @@ region text
         _cat_seg2(ctx, _pack_xy(vw_x, ty_b), _pack_wh(_S(ctx, 96), bh_b), "List", "Icons", ctx.finder_view)
         if cw >= _S(ctx, 340) then
             local sw_p: i32 = _S(ctx, 130)
-            _cat_search_pill(ctx, cx + cw - sw_p - _S(ctx, 10), ty_b, _pack_wh(sw_p, bh_b))
+            local ffoc: u32 = 0
+            if (is_f ~= 0) and (ctx.search_app == APP_FILES) then
+                ffoc = 1 << 16
+            end
+            _ui_search_field_live(ctx, _pack_xy(cx + cw - sw_p - _S(ctx, 10), ty_b), _pack_wh(sw_p, bh_b), &ctx.finder_q[0] as *const u8, ctx.finder_qlen | ffoc)
         end
 
         // 2. Left Translucent-Vibrant Catalina Favorites Sidebar (live behind-window blur when focused per WWDC19 809!)
@@ -8064,35 +8178,40 @@ region text
             end
             _draw_cstr_styled(ctx, kx, body_y + _S(ctx, 4), "Kind", STYLE_SANS_SMALL, sec)
 
-            local row_h: i32 = _S(ctx, 26)
+            local row_h: i32 = _S(ctx, 22)
             local r0y: i32 = body_y + hdr_h
+            local vis_r: i32 = 0
             local ri: u32 = 0
             while ri < 5 do
-                local ry: i32 = r0y + ((ri as i32) * row_h)
-                if ry + row_h > body_y + body_h then
-                    break
-                end
-                local rfg: u32 = fg
-                local kfg: u32 = sec
-                if (ri as i32) == ctx.finder_sel then
-                    if is_f ~= 0 then
-                        blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, _accent_sel(ctx))
-                        rfg = 0xFFFFFFFF
-                        kfg = 0xFFE6F0FF
-                    else
-                        blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, unfocus_sel)
+                local nm_f: *const u8 = _finder_item_name(ctx.finder_tab, ri)
+                if _str_contains_ci(nm_f, &ctx.finder_q[0] as *const u8, ctx.finder_qlen) ~= 0 then
+                    local ry: i32 = r0y + (vis_r * row_h)
+                    if ry + row_h > body_y + body_h then
+                        break
                     end
-                elseif (ri & 1) ~= 0 then
-                    blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, stripe)
+                    local rfg: u32 = fg
+                    local kfg: u32 = sec
+                    if (ri as i32) == ctx.finder_sel then
+                        if is_f ~= 0 then
+                            blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, _accent_sel(ctx))
+                            rfg = 0xFFFFFFFF
+                            kfg = 0xFFE6F0FF
+                        else
+                            blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, unfocus_sel)
+                        end
+                    elseif (vis_r & 1) ~= 0 then
+                        blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, stripe)
+                    end
+                    local iid: u32 = _finder_item_icon(ctx.finder_tab, ri)
+                    _blit_role_icon(ctx, mx + _S(ctx, 12), ry + ((row_h - ctx.small_icon) >> 1), iid, ctx.small_icon)
+                    local th_r: i32 = ctx.style_gh[STYLE_SANS_UI] as i32
+                    if ctx.has_assets == 0 then
+                        th_r = 14
+                    end
+                    _draw_cstr_styled(ctx, mx + _S(ctx, 18) + ctx.small_icon, ry + ((row_h - th_r) >> 1), nm_f, STYLE_SANS_UI, rfg)
+                    _draw_cstr_styled(ctx, kx, ry + ((row_h - th_r) >> 1) + _S(ctx, 1), _finder_item_kind(ctx.finder_tab, ri), STYLE_SANS_SMALL, kfg)
+                    vis_r = vis_r + 1
                 end
-                local iid: u32 = _finder_item_icon(ctx.finder_tab, ri)
-                _blit_role_icon(ctx, mx + _S(ctx, 12), ry + ((row_h - ctx.small_icon) >> 1), iid, ctx.small_icon)
-                local th_r: i32 = ctx.style_gh[STYLE_SANS_UI] as i32
-                if ctx.has_assets == 0 then
-                    th_r = 14
-                end
-                _draw_cstr_styled(ctx, mx + _S(ctx, 18) + ctx.small_icon, ry + ((row_h - th_r) >> 1), _finder_item_name(ctx.finder_tab, ri), STYLE_SANS_UI, rfg)
-                _draw_cstr_styled(ctx, kx, ry + ((row_h - th_r) >> 1) + _S(ctx, 1), _finder_item_kind(ctx.finder_tab, ri), STYLE_SANS_SMALL, kfg)
                 ri = ri + 1
             end
         else
@@ -8166,7 +8285,11 @@ region text
         _cat_seg2(ctx, _pack_xy(cx + _S(ctx, 12), by_t), _pack_wh(seg_w, bh_t), "CPU", "Memory", ctx.act_tab)
         if cw >= _S(ctx, 320) then
             local sw_p: i32 = _S(ctx, 124)
-            _cat_search_pill(ctx, cx + cw - sw_p - _S(ctx, 10), by_t, _pack_wh(sw_p, bh_t))
+            local afoc: u32 = 0
+            if (is_f_a ~= 0) and (ctx.search_app == APP_INFO) then
+                afoc = 1 << 16
+            end
+            _ui_search_field_live(ctx, _pack_xy(cx + cw - sw_p - _S(ctx, 10), by_t), _pack_wh(sw_p, bh_t), &ctx.act_q[0] as *const u8, ctx.act_qlen | afoc)
         end
 
         // 2. Catalina Striped Process Table with vertical column dividers & sort chevron!
@@ -8221,7 +8344,7 @@ region text
             end
             local rfg: u32 = fg
             local sfg: u32 = sec
-            if ri == 0 then
+            if ri == ctx.act_sel then
                 if is_f_a ~= 0 then
                     blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, _accent_sel(ctx))
                     rfg = 0xFFFFFFFF
@@ -8623,44 +8746,51 @@ region text
         if side_w > (cw >> 1) then
             side_w = cw >> 1
         end
+        if ctx.notes_side_open == 0 then
+            side_w = 0
+        end
         blit.fill_rect(&ctx.surf, cx + side_w, body_y, cw - side_w, body_h, bg)
-        if is_f_n ~= 0 then
-            _paint_vibrant_sidebar(ctx, cx, body_y, side_w, body_h)
-        else
-            blit.fill_rect(&ctx.surf, cx, body_y, side_w, body_h, side_bg)
-        end
-        blit.fill_rect(&ctx.surf, cx + side_w, body_y, 1, body_h, line)
-
-        local sel_card: u32 = gold_bg
-        if is_f_n == 0 then
-            if ctx.theme == THEME_DARK then
-                sel_card = 0xFF3C3E46
+        if side_w > 0 then
+            if is_f_n ~= 0 then
+                _paint_vibrant_sidebar(ctx, cx, body_y, side_w, body_h)
             else
-                sel_card = 0xFFE0E2E7
+                blit.fill_rect(&ctx.surf, cx, body_y, side_w, body_h, side_bg)
             end
+            blit.fill_rect(&ctx.surf, cx + side_w, body_y, 1, body_h, line)
         end
-        local nr_h: i32 = _S(ctx, 56)
-        local ni: u32 = 0
-        while ni < 3 do
-            local nry: i32 = body_y + _S(ctx, 6) + ((ni as i32) * (nr_h + _S(ctx, 4)))
-            if nry + nr_h <= body_y + body_h then
-                if ctx.notes_sel == ni then
-                    blit.fill_round_rect_aa(&ctx.surf, cx + _S(ctx, 6), nry, _pack_wh(side_w - _S(ctx, 12), nr_h), (_S(ctx, 5) as u32), sel_card)
+
+        if side_w > 0 then
+            local sel_card: u32 = gold_bg
+            if is_f_n == 0 then
+                if ctx.theme == THEME_DARK then
+                    sel_card = 0xFF3C3E46
+                else
+                    sel_card = 0xFFE0E2E7
                 end
-                local nt: *const u8 = "Groudon Typography"
-                local ns: *const u8 = "IBM Plex Serif, Sans..."
-                if ni == 1 then
-                    nt = "Live Icon Ledger"
-                    ns = "Edit /icons.toml live"
-                elseif ni == 2 then
-                    nt = "Quick Shell Guide"
-                    ns = "ls, cat, cp, mv, rm..."
-                end
-                _draw_cstr_styled(ctx, cx + _S(ctx, 14), nry + _S(ctx, 8), nt, STYLE_SANS_BOLD, fg)
-                _draw_cstr_styled(ctx, cx + _S(ctx, 14), nry + _S(ctx, 28), ns, STYLE_SANS_SMALL, sec)
-                blit.fill_rect(&ctx.surf, cx + _S(ctx, 14), nry + nr_h + _S(ctx, 2), side_w - _S(ctx, 24), 1, line)
             end
-            ni = ni + 1
+            local nr_h: i32 = _S(ctx, 56)
+            local ni: u32 = 0
+            while ni < 3 do
+                local nry: i32 = body_y + _S(ctx, 6) + ((ni as i32) * (nr_h + _S(ctx, 4)))
+                if nry + nr_h <= body_y + body_h then
+                    if ctx.notes_sel == ni then
+                        blit.fill_round_rect_aa(&ctx.surf, cx + _S(ctx, 6), nry, _pack_wh(side_w - _S(ctx, 12), nr_h), (_S(ctx, 5) as u32), sel_card)
+                    end
+                    local nt: *const u8 = "Groudon Typography"
+                    local ns: *const u8 = "IBM Plex Serif, Sans..."
+                    if ni == 1 then
+                        nt = "Live Icon Ledger"
+                        ns = "Edit /icons.toml live"
+                    elseif ni == 2 then
+                        nt = "Quick Shell Guide"
+                        ns = "ls, cat, cp, mv, rm..."
+                    end
+                    _draw_cstr_styled(ctx, cx + _S(ctx, 14), nry + _S(ctx, 8), nt, STYLE_SANS_BOLD, fg)
+                    _draw_cstr_styled(ctx, cx + _S(ctx, 14), nry + _S(ctx, 28), ns, STYLE_SANS_SMALL, sec)
+                    blit.fill_rect(&ctx.surf, cx + _S(ctx, 14), nry + nr_h + _S(ctx, 2), side_w - _S(ctx, 24), 1, line)
+                end
+                ni = ni + 1
+            end
         end
 
         // 3. Right Note Editor Canvas
@@ -11041,6 +11171,30 @@ region text
                     _damage_win(ctx, w)
                 end
             end
+        elseif ctx.drag_mode == DRAG_SLIDER then
+            local pct: i32 = _sdiv32((px - ctx.slider_x) * 100, ctx.slider_w)
+            if pct < 0 then
+                pct = 0
+            elseif pct > 100 then
+                pct = 100
+            end
+            if (pct as u32) ~= ctx.glass_frost then
+                ctx.glass_frost = pct as u32
+                desk_add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+            end
+        elseif ctx.popup_open ~= 0 then
+            local ph_p: i32 = _S(ctx, 10) + (3 * _S(ctx, 22))
+            local nh_p: i32 = -1
+            if (px >= ctx.popup_x) and (px < ctx.popup_x + ctx.popup_w) and (py >= ctx.popup_y + _S(ctx, 5)) and (py < ctx.popup_y + ph_p - _S(ctx, 5)) then
+                nh_p = _udiv32((py - (ctx.popup_y + _S(ctx, 5))) as u32, _S(ctx, 22) as u32) as i32
+                if nh_p > 2 then
+                    nh_p = -1
+                end
+            end
+            if nh_p ~= ctx.popup_hover then
+                ctx.popup_hover = nh_p
+                _popup_damage(ctx)
+            end
         else
             // Live hover detection for traffic-light ×/−/+ glyphs & Dock icon hover lift!
             local new_tl: i32 = -1
@@ -11560,6 +11714,84 @@ region text
             return 1
         end
 
+        // 0b. Pop-Up Menu Escape dismiss
+        if ctx.popup_open ~= 0 then
+            if hid == 41 then
+                ctx.popup_open = 0
+                ctx.popup_hover = -1
+                _popup_damage(ctx)
+                return 1
+            end
+        end
+
+        // 0c. Live Interactive Search Box typing (Finder / Activity Monitor)!
+        if (ctx.search_app ~= 0) and (ctrl == 0) then
+            local fak: u32 = _focused_app_kind(ctx)
+            if fak == ctx.search_app then
+                local fw_s: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
+                if hid == 41 then
+                    if fak == APP_FILES then
+                        if ctx.finder_qlen > 0 then
+                            ctx.finder_qlen = 0
+                        else
+                            ctx.search_app = 0
+                        end
+                    elseif fak == APP_INFO then
+                        if ctx.act_qlen > 0 then
+                            ctx.act_qlen = 0
+                        else
+                            ctx.search_app = 0
+                        end
+                    end
+                    _damage_win(ctx, fw_s)
+                    return 1
+                elseif hid == 42 then
+                    if (fak == APP_FILES) and (ctx.finder_qlen > 0) then
+                        ctx.finder_qlen = ctx.finder_qlen - 1
+                    elseif (fak == APP_INFO) and (ctx.act_qlen > 0) then
+                        ctx.act_qlen = ctx.act_qlen - 1
+                    end
+                    _damage_win(ctx, fw_s)
+                    return 1
+                elseif (hid >= 4) and (hid <= 29) then
+                    local ch_s: u8 = (97 + (hid - 4)) as u8
+                    if (fak == APP_FILES) and (ctx.finder_qlen < 20) then
+                        ctx.finder_q[ctx.finder_qlen] = ch_s
+                        ctx.finder_qlen = ctx.finder_qlen + 1
+                    elseif (fak == APP_INFO) and (ctx.act_qlen < 20) then
+                        ctx.act_q[ctx.act_qlen] = ch_s
+                        ctx.act_qlen = ctx.act_qlen + 1
+                    end
+                    _damage_win(ctx, fw_s)
+                    return 1
+                elseif (hid >= 30) and (hid <= 39) then
+                    local ch_d: u8 = 48
+                    if hid <= 38 then
+                        ch_d = (49 + (hid - 30)) as u8
+                    end
+                    if (fak == APP_FILES) and (ctx.finder_qlen < 20) then
+                        ctx.finder_q[ctx.finder_qlen] = ch_d
+                        ctx.finder_qlen = ctx.finder_qlen + 1
+                    elseif (fak == APP_INFO) and (ctx.act_qlen < 20) then
+                        ctx.act_q[ctx.act_qlen] = ch_d
+                        ctx.act_qlen = ctx.act_qlen + 1
+                    end
+                    _damage_win(ctx, fw_s)
+                    return 1
+                elseif hid == 55 then
+                    if (fak == APP_FILES) and (ctx.finder_qlen < 20) then
+                        ctx.finder_q[ctx.finder_qlen] = 46
+                        ctx.finder_qlen = ctx.finder_qlen + 1
+                    elseif (fak == APP_INFO) and (ctx.act_qlen < 20) then
+                        ctx.act_q[ctx.act_qlen] = 46
+                        ctx.act_qlen = ctx.act_qlen + 1
+                    end
+                    _damage_win(ctx, fw_s)
+                    return 1
+                end
+            end
+        end
+
         // 1. Ctrl+Space toggles Catalina Spotlight Search!
         if ctrl ~= 0 then
             if hid == 44 then
@@ -11881,6 +12113,23 @@ region text
             _ctx_close(ctx)
             return 1
         end
+        if ctx.popup_open ~= 0 then
+            local ph_p: i32 = _S(ctx, 10) + (3 * _S(ctx, 22))
+            if (px >= ctx.popup_x) and (px < ctx.popup_x + ctx.popup_w) and (py >= ctx.popup_y + _S(ctx, 5)) and (py < ctx.popup_y + ph_p - _S(ctx, 5)) then
+                local sel_p: i32 = _udiv32((py - (ctx.popup_y + _S(ctx, 5))) as u32, _S(ctx, 22) as u32) as i32
+                if (sel_p >= 0) and (sel_p < 3) then
+                    ctx.sidebar_style = sel_p as u32
+                    ctx.popup_open = 0
+                    ctx.popup_hover = -1
+                    desk_add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                    return 1
+                end
+            end
+            ctx.popup_open = 0
+            ctx.popup_hover = -1
+            _popup_damage(ctx)
+            return 1
+        end
         if ctx.alert_open ~= 0 then
             local aw: i32 = _S(ctx, 420)
             local ah: i32 = _S(ctx, 174)
@@ -12145,6 +12394,21 @@ region text
                     return 1
                 end
             end
+            // Forward unified toolbar center clicks (e.g., About Groudon Overview|Displays|Storage tabs!)
+            if (w.app_kind == APP_EXTERNAL) and ((w.flags & WIN_F_UNIFIED_TITLE) ~= 0) then
+                local lx_log: i32 = _sdiv32((px - (w.x + 1)) << 8, ctx.ui_scale as i32)
+                local ly_log: i32 = _sdiv32((py - (w.y + ctx.title_h)) << 8, ctx.ui_scale as i32)
+                local lw_log: i32 = _sdiv32((w.w - 2) << 8, ctx.ui_scale as i32)
+                if (lx_log >= 136) and (lx_log <= lw_log - 136) then
+                    ctx.last_ev_win = hi
+                    ctx.last_ev_kind = 109
+                    ctx.last_ev_x = lx_log
+                    ctx.last_ev_y = ly_log
+                    ctx.last_ev_a = btn
+                    ctx.last_ev_b = down
+                    return 1
+                end
+            end
             // Double-click titlebar to zoom/restore (authentic macOS Catalina!), else begin drag
             if ctx.tb_last_win == hi then
                 if ctx.uptime_sec <= ctx.tb_last_sec + 1 then
@@ -12162,10 +12426,11 @@ region text
             return 1
         end
 
-        // Activity Monitor interactive toolbar (`CPU` | `Memory` segmented switcher)
+        // Activity Monitor interactive toolbar (`CPU` | `Memory` segmented switcher + Live Search + clickable rows!)
         if w.app_kind == APP_INFO then
             local cx: i32 = w.x + 1
             local cy: i32 = w.y + ctx.title_h
+            local cw: i32 = w.w - 2
             local tb_h: i32 = _S(ctx, 34)
             if py >= cy then
                 if py < cy + tb_h then
@@ -12182,11 +12447,33 @@ region text
                             return 1
                         end
                     end
+                    local sp_x: i32 = cx + cw - _S(ctx, 134)
+                    if (px >= sp_x) and (px < cx + cw - _S(ctx, 10)) then
+                        if (ctx.act_qlen > 0) and (px >= cx + cw - _S(ctx, 30)) then
+                            ctx.act_qlen = 0
+                        end
+                        ctx.search_app = APP_INFO
+                        _damage_win(ctx, w)
+                        return 1
+                    end
+                else
+                    // Clickable process rows!
+                    local r0y_a: i32 = cy + tb_h + _S(ctx, 22)
+                    local rh_a: i32 = _S(ctx, 22)
+                    if py >= r0y_a then
+                        local ra_i: i32 = _udiv32((py - r0y_a) as u32, rh_a as u32) as i32
+                        if (ra_i >= 0) and (ra_i < 6) then
+                            ctx.act_sel = ra_i as u32
+                            ctx.search_app = 0
+                            _damage_win(ctx, w)
+                            return 1
+                        end
+                    end
                 end
             end
         end
 
-        // Catalina Notes interactive toolbar (Compose icon button) & sidebar (click any of the 3 notes!)
+        // Catalina Notes interactive toolbar (Compose + List sidebar toggle!) & sidebar (click any of the 3 notes!)
         if w.app_kind == APP_NOTES then
             local cx: i32 = w.x + 1
             local cy: i32 = w.y + ctx.title_h
@@ -12204,6 +12491,10 @@ region text
                             if ctx.notes_sel >= 3 then
                                 ctx.notes_sel = 0
                             end
+                            _damage_win(ctx, w)
+                            return 1
+                        elseif (px >= cx + _S(ctx, 50)) and (px < cx + _S(ctx, 82)) then
+                            ctx.notes_side_open = 1 - ctx.notes_side_open
                             _damage_win(ctx, w)
                             return 1
                         end
@@ -12336,6 +12627,16 @@ region text
                             end
                             return 1
                         end
+                    end
+                    // Live Catalina Finder Search Field click-to-focus & clear 'x'!
+                    local fsp_x: i32 = cx + cw - _S(ctx, 140)
+                    if (px >= fsp_x) and (px < cx + cw - _S(ctx, 10)) then
+                        if (ctx.finder_qlen > 0) and (px >= cx + cw - _S(ctx, 30)) then
+                            ctx.finder_qlen = 0
+                        end
+                        ctx.search_app = APP_FILES
+                        _damage_win(ctx, w)
+                        return 1
                     end
                     return 1
                 end
@@ -12567,7 +12868,7 @@ region text
                         end
                         ai = ai + 1
                     end
-                    // Glass Frost Aqua Slider click (0..100%)
+                    // Glass Frost Aqua Slider click + smooth live drag (DRAG_SLIDER, 0..100%)
                     local sl_x: i32 = cx + cw - _S(ctx, 138)
                     local sl_w: i32 = _S(ctx, 114)
                     if (px >= sl_x - _S(ctx, 6)) and (px <= sl_x + sl_w + _S(ctx, 6)) then
@@ -12578,14 +12879,30 @@ region text
                             pct = 100
                         end
                         ctx.glass_frost = pct as u32
+                        ctx.drag_mode = DRAG_SLIDER
+                        ctx.drag_win = hi
+                        ctx.slider_x = sl_x
+                        ctx.slider_w = sl_w
                         desk_add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
                         return 1
                     end
                 end
-                // Row 2: Translucent Vibrant Sidebars Aqua Checkbox
-                if (py >= ay0 + _S(ctx, 29)) and (py < ay0 + _S(ctx, 52)) and (px >= cx + _S(ctx, 18)) and (px < cx + _S(ctx, 240)) then
+                // Row 2 Left: Translucent Vibrant Sidebars Aqua Checkbox
+                if (py >= ay0 + _S(ctx, 29)) and (py < ay0 + _S(ctx, 52)) and (px >= cx + _S(ctx, 18)) and (px < cx + _S(ctx, 210)) then
                     ctx.vibrant_sidebar = 1 - ctx.vibrant_sidebar
                     desk_add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                    return 1
+                end
+                // Row 2 Right: Authentic Catalina Sidebar Pop-Up Menu Button!
+                local pop_bx: i32 = cx + cw - _S(ctx, 158)
+                local pop_bw: i32 = _S(ctx, 134)
+                if (py >= ay0 + _S(ctx, 28)) and (py < ay0 + _S(ctx, 52)) and (px >= pop_bx) and (px < pop_bx + pop_bw) then
+                    ctx.popup_open = 1
+                    ctx.popup_x = pop_bx
+                    ctx.popup_y = ay0 + _S(ctx, 28) - ((ctx.sidebar_style as i32) * _S(ctx, 22))
+                    ctx.popup_w = pop_bw
+                    ctx.popup_hover = ctx.sidebar_style as i32
+                    _popup_damage(ctx)
                     return 1
                 end
             end
@@ -12683,6 +13000,17 @@ region text
                     return 1
                 end
             end
+        end
+
+        // Forward normal content clicks to external IPC clients (e.g. About Groudon buttons!)
+        if w.app_kind == APP_EXTERNAL then
+            ctx.last_ev_win = hi
+            ctx.last_ev_kind = 109
+            ctx.last_ev_x = _sdiv32((px - (w.x + 1)) << 8, ctx.ui_scale as i32)
+            ctx.last_ev_y = _sdiv32((py - (w.y + ctx.title_h)) << 8, ctx.ui_scale as i32)
+            ctx.last_ev_a = btn
+            ctx.last_ev_b = down
+            return 1
         end
 
         return 1
@@ -12837,6 +13165,10 @@ region text
                 blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
                 _paint_ctx_menu(ctx)
             end
+            if ctx.popup_open ~= 0 then
+                blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
+                _paint_popup_menu(ctx)
+            end
             if ctx.spot_open ~= 0 then
                 blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
                 _paint_spotlight(ctx)
@@ -12861,6 +13193,11 @@ region text
             return 0
         end
         return ctx.dmg_cnt
+    end
+
+    // Exported helper for external IPC clients (e.g. About Groudon "System Report...")
+    function desk_open_activity_monitor(ctx: *DeskCtx)
+        _open_or_focus_builtin(ctx, APP_INFO, _pack_xy(_S(ctx, 180), ctx.menubar_h + _S(ctx, 48)), _pack_xy(_S(ctx, 560), _S(ctx, 360)), "Activity Monitor")
     end
 
     // Returns 1 if Terminal (Window 0) currently has keyboard focus

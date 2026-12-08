@@ -29,6 +29,7 @@ WIN_MSG_SHOW_PIXELS    = 3                   // WinShowPixelsReq + inline RectU3
 WIN_MSG_SHOW_DRAWING   = 4                   // WinMsgHeader + packed draw-list op stream
 WIN_MSG_SET_TITLE      = 5                   // WinTitleReq
 WIN_MSG_CLOSE          = 6                   // WinMsgHeader (voluntary close)
+WIN_MSG_ACTION         = 7                   // WinMsgHeader (aux: 1 = open Activity Monitor)
 
 // ---- Desktop -> Client Message Kinds ----
 WIN_MSG_READY          = 101                 // WinConfigEv: initial window size & theme
@@ -39,6 +40,7 @@ WIN_MSG_PLEASE_CLOSE   = 105                 // WinMsgHeader: red traffic light 
 WIN_MSG_INPUT          = 106                 // WinMsgHeader + 48B InputEvent (window-local coords!)
 WIN_MSG_FRAME_SHOWN    = 107                 // WinFrameEv: frame presented on display
 WIN_MSG_PIXELS_FREE    = 108                 // WinFrameEv: pixel buffer slot safe to reuse
+WIN_MSG_MOUSE          = 109                 // WinMouseEv: logical window-local pointer press/release!
 
 // ---- Desktop <-> Supervisor Launch Message Kinds ----
 SUP_MSG_LAUNCH_APP     = 201                 // Desktop -> Supervisor: launch allowlisted app + attach window chan
@@ -185,3 +187,12 @@ struct WinLaunchReq, layout=c
     name:         u8[40]                     // +0x18 e.g. "clock", "info", "files"
 end
 assert WinLaunchReq.SIZE == 64
+
+struct WinMouseEv, layout=c
+    hdr:          WinMsgHeader               // +0x00 (16 B)
+    x:            i32                        // +0x10 logical content X (relative to w.x + 1)
+    y:            i32                        // +0x14 logical content Y (relative to w.y + title_h; <0 in unified bar!)
+    btn:          u32                        // +0x18 1 = left, 2 = right
+    down:         u32                        // +0x1C 1 = press, 0 = release
+end
+assert WinMouseEv.SIZE == 32

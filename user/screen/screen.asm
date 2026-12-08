@@ -993,12 +993,15 @@ region text, exec, align=16
                             need_draw |= r0
                             invoke flush_desk_log
                             invoke flush_ledger_save
-                            // Forward red-button close request to external IPC client if applicable!
+                            // Forward red-button close or mouse click events to external IPC client if applicable!
                             addr @t0, desk_ctx
                             a0:32 = mem32[t0 + desk.DeskCtx.last_ev_kind]
                             if a0 == wmsg.WIN_MSG_PLEASE_CLOSE then
                                 a0:32 = mem32[t0 + desk.DeskCtx.last_ev_win]
                                 invoke notify_client_close
+                            elseif a0 == wmsg.WIN_MSG_MOUSE then
+                                a0:32 = mem32[t0 + desk.DeskCtx.last_ev_win]
+                                invoke notify_client_mouse
                             end
                         end
                     .next_ev:
@@ -1819,6 +1822,70 @@ region text, exec, align=16
             ret
         end
 
+    // notify_client_mouse(arg0=win_idx) — sends 32B WIN_MSG_MOUSE to client owning win_idx
+    align 4
+    notify_client_mouse:
+        do
+            let wi @ abi.s0, c @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                wi = a0
+                c = 0
+                while c <u MAX_CLIENTS do
+                    addr @t0, cli_in_use
+                    t1 = mem64[t0 + c * 8]
+                    if t1 ~= 0 then
+                        addr @t0, cli_win_idx
+                        t1 = mem64[t0 + c * 8]
+                        if t1 == wi then
+                            addr @t0, cli_tx_buf
+                            t1 = wmsg.WIN_MSG_MOUSE
+                            mem16[t0 + wmsg.WinMsgHeader.kind] = t1
+                            t1 = 0
+                            mem16[t0 + wmsg.WinMsgHeader.flags] = t1
+                            t1 = wmsg.WinMouseEv.SIZE
+                            mem32[t0 + wmsg.WinMsgHeader.size] = t1:32
+                            t1 = 0
+                            mem32[t0 + wmsg.WinMsgHeader.serial] = t1:32
+                            mem32[t0 + wmsg.WinMsgHeader.aux] = t1:32
+                            addr @a2, desk_ctx
+                            t1:32 = mem32[a2 + desk.DeskCtx.last_ev_x]
+                            mem32[t0 + wmsg.WinMouseEv.x] = t1:32
+                            t1:32 = mem32[a2 + desk.DeskCtx.last_ev_y]
+                            mem32[t0 + wmsg.WinMouseEv.y] = t1:32
+                            t1:32 = mem32[a2 + desk.DeskCtx.last_ev_a]
+                            mem32[t0 + wmsg.WinMouseEv.btn] = t1:32
+                            t1:32 = mem32[a2 + desk.DeskCtx.last_ev_b]
+                            mem32[t0 + wmsg.WinMouseEv.down] = t1:32
+
+                            addr @t1, cli_desc
+                            mem64[t1 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                            a0 = wmsg.WinMouseEv.SIZE
+                            mem32[t1 + ipc.ChanMsgDesc.bytes_len] = a0:32
+                            a0 = 0
+                            mem64[t1 + ipc.ChanMsgDesc.handles_ptr] = a0
+                            mem32[t1 + ipc.ChanMsgDesc.handles_len] = a0:32
+                            mem32[t1 + ipc.ChanMsgDesc.flags] = a0:32
+                            mem32[t1 + ipc.ChanMsgDesc.pad] = a0:32
+
+                            a0 = sc.SYS_CHAN_SEND
+                            addr @t0, cli_chan_h
+                            a1 = mem64[t0 + c * 8]
+                            a2 := t1
+                            a3 = 0
+                            a4 = 0
+                            a5 = 0
+                            invoke usys.u_syscall5
+                            break
+                        end
+                    end
+                    c += 1
+                end
+            end
+            ret
+        end
+
     // drain_client(arg0=cslot) — drains framed window protocol messages from client slot c!
     align 4
     drain_client:
@@ -1994,11 +2061,15 @@ region text, exec, align=16
                         invoke stream_write_all
                     end
 
-                    // Reply WIN_MSG_READY
+                    // Reply WIN_MSG_READY with live display resolution packed in hdr.aux = (scr_w<<16)|scr_h!
                     a0 := chan
                     a1 = wmsg.WIN_MSG_READY
                     a2 = 0
-                    a3 = 0
+                    addr @t0, desk_ctx
+                    a3:32 = mem32[t0 + desk.DeskCtx.scr_w]
+                    a3 <<= 16
+                    t1:32 = mem32[t0 + desk.DeskCtx.scr_h]
+                    a3 |= t1
                     invoke client_send_simple
                 elseif a0 == wmsg.WIN_MSG_SHOW_DRAWING then
                     addr @t1, cli_win_idx
@@ -2135,6 +2206,14 @@ region text, exec, align=16
                         a2:32 = mem32[t0 + wmsg.WinMsgHeader.serial]
                         a3:32 = mem32[t0 + wmsg.WinShowPixelsReq.slot]
                         invoke client_send_simple
+                    end
+                elseif a0 == wmsg.WIN_MSG_ACTION then
+                    addr @t0, cli_rx_buf
+                    a1:32 = mem32[t0 + wmsg.WinMsgHeader.aux]
+                    if a1 == 1 then
+                        addr @a0, desk_ctx
+                        invoke desk.desk_open_activity_monitor
+                        need_draw = 1
                     end
                 elseif a0 == wmsg.WIN_MSG_CLOSE then
                     a0 := c
