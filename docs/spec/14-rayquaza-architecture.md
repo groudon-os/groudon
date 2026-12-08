@@ -1,4 +1,4 @@
-# 14 — Rayquaza Desktop Architecture, Protocol v3, Milotic UI & `.app` Bundles
+# 14 — Rayquaza Desktop Architecture, Protocol v1, Milotic UI & `.app` Bundles
 
 **Status:** Normative specification, v1.0  
 **Scope:** Bare-metal graphical desktop, pure-CSD compositor (**Porygon**), client UI framework (**Milotic** — UIML + CSS + Kahlua), standalone shell (**Wingull** + **Pelipper**), and self-contained `.app` bundles.
@@ -111,7 +111,7 @@ permissions = []            # optional: "console_stream", "storage_folder", "sys
 
 ---
 
-## 6. Rayquaza Protocol v3 Summary
+## 6. Rayquaza Protocol v1 Summary
 
 Pure-CSD surface protocol (zero retained draw-list or server-widget opcodes; namespace-local plain-English names under `rayquaza` / `window` / `shell`):
 - **Surface Roles:** `role.window` (toplevel CSD), `role.panel` (top/bottom/overlay layer with exclusive zone & backdrop blur), `role.popover` (anchored transient menu/popover/tooltip with pointer grab).
@@ -135,7 +135,7 @@ The finite, authoritative UIML grammar, tag set, selector syntax, CSS property a
 
 - **Phase 0:** Codify `AGENTS.md` + Specs 13 & 14; rename `supervisor` → `overseer` + `boot.toml`; drop Catalina stack, old UI kit, old assets, and legacy GVEC v1; keep kernel & headless CI 100% green.
 - **Phase 1:** Pure Kyogre `.asm` rendering foundation (`user/lib/gfx/`) including new **GVEC v1**, Inter + Roboto Mono `FontService`, upstream `elementary/icons` compiler, and `mkapp.py` bundle tool.
-- **Phase 2:** Pure Kyogre `.asm` Rayquaza Protocol v3 & **Porygon** compositor (VirtIO-GPU + OVMF UEFI GOP, workspaces, tiling, Multitasking View, live Retina scaling, CSD smoke suite).
+- **Phase 2:** Pure Kyogre `.asm` Rayquaza Protocol v1 & **Porygon** compositor (VirtIO-GPU + OVMF UEFI GOP, workspaces, tiling, Multitasking View, live Retina scaling, CSD smoke suite).
 - **Phase 3:** Hydro **Milotic** framework (UIML parser, Flex/Grid CSS engine, 1:1 elementary stylesheet, standard components, Kahlua runner) + **`Showcase.app`**.
 - **Phase 4:** Standalone Hydro shell processes (**`wingull.gex`** & **`pelipper.gex`**) + **`rayquaza.gex`** session coordinator.
 - **Phase 5:** Standalone core `.app` suite (**`Terminal.app`**, **`Settings.app`** / Klink, **`Files.app`**, **`Code.app`**) + drag-and-drop `.app` discovery in `overseer` → `rayquaza`.
