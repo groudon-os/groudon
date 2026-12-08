@@ -1,0 +1,10 @@
+name = "Settings"
+identifier = "groudon.settings"
+summary = "System appearance, displays, network, and hardware settings"
+category = "System"
+runtime = "kahlua"
+entry = "main.lua"
+view = "view.uiml"
+style = "style.css"
+icon = "icon.gvec"
+permissions = ["system_settings"]

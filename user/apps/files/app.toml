@@ -1,0 +1,10 @@
+name = "Files"
+identifier = "groudon.files"
+summary = "Browse folders and installed application bundles"
+category = "System"
+runtime = "kahlua"
+entry = "main.lua"
+view = "view.uiml"
+style = "style.css"
+icon = "icon.gvec"
+permissions = ["storage_folder"]

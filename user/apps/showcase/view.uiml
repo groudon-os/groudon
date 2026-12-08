@@ -1,0 +1,200 @@
+<window title="Milotic Showcase" width="880" height="580" min-width="640" min-height="420">
+    <header-bar>
+        <search-field id="showcase-search" slot="start" placeholder="Filter widgets..." on-input="on_search"/>
+        <mode-buttons id="section-tabs" slot="center" items="Controls|Inputs|Typography|Icons" selected="0" on-change="on_tab_change"/>
+        <button id="btn-toast-hdr" slot="end" class="suggested" on-click="on_show_toast">Show Toast</button>
+    </header-bar>
+
+    <overlay>
+        <split-pane position="210">
+            <box class="sidebar">
+                <label class="sidebar-heading">WIDGET CATEGORIES</label>
+                <list-box id="nav-list">
+                    <box id="nav-controls" checked="true" on-click="on_nav_controls">
+                        <icon name="preferences-system-symbolic" size="16"/>
+                        <label>Controls</label>
+                    </box>
+                    <box id="nav-inputs" on-click="on_nav_inputs">
+                        <icon name="edit-find-symbolic" size="16"/>
+                        <label>Inputs</label>
+                    </box>
+                    <box id="nav-typography" on-click="on_nav_typography">
+                        <icon name="text-x-generic-symbolic" size="16"/>
+                        <label>Typography</label>
+                    </box>
+                    <box id="nav-icons" on-click="on_nav_icons">
+                        <icon name="view-grid-symbolic" size="16"/>
+                        <label>Icons &amp; GVEC</label>
+                    </box>
+                </list-box>
+                <box class="status-card">
+                    <label class="caption">LAST EVENT</label>
+                    <label id="status-event" class="accent-label">Ready</label>
+                    <label id="status-count" class="caption">0 interactions</label>
+                </box>
+            </box>
+
+            <stack id="main-stack" active="page-controls">
+                <scroll-view id="page-controls">
+                    <box class="content-area">
+                        <box class="card">
+                            <label class="title-3">Buttons &amp; Linked Groups</label>
+                            <box class="row spaced wrap-row">
+                                <button id="btn-standard" on-click="on_btn_standard">Standard</button>
+                                <button id="btn-flat" class="flat" on-click="on_btn_flat">Flat Tool</button>
+                                <button id="btn-suggested" class="suggested" on-click="on_btn_suggested">Suggested</button>
+                                <button id="btn-destructive" class="destructive" on-click="on_btn_destructive">Destructive</button>
+                                <button id="btn-disabled" disabled="true">Disabled</button>
+                            </box>
+                            <box class="row spaced">
+                                <button id="btn-icon-save" icon="document-save-symbolic" on-click="on_btn_save">Save Copy</button>
+                                <box class="linked">
+                                    <button id="btn-align-left" on-click="on_align_left">Left</button>
+                                    <button id="btn-align-center" on-click="on_align_center">Center</button>
+                                    <button id="btn-align-right" on-click="on_align_right">Right</button>
+                                </box>
+                                <label id="align-status" class="caption">Aligned: Left</label>
+                            </box>
+                        </box>
+
+                        <box class="card">
+                            <label class="title-3">Toggles &amp; Selection</label>
+                            <box class="row spaced between">
+                                <label>Automatic dark style preview</label>
+                                <box class="row tight">
+                                    <label id="switch-status" class="badge">ON</label>
+                                    <switch id="demo-switch" checked="true" on-toggle="on_switch_toggle"/>
+                                </box>
+                            </box>
+                            <box class="separator"/>
+                            <grid columns="2" gap="12">
+                                <box class="tight">
+                                    <label class="title-4">CheckBoxes</label>
+                                    <check-box id="chk-a" checked="true" on-toggle="on_check_toggle">Enable Retina scaling</check-box>
+                                    <check-box id="chk-b" mixed="true" on-toggle="on_check_toggle">Mixed selection state</check-box>
+                                    <check-box id="chk-c" on-toggle="on_check_toggle">Show damage outlines</check-box>
+                                </box>
+                                <box class="tight">
+                                    <label class="title-4">RadioButtons</label>
+                                    <radio-button id="rad-1" group="pace" checked="true" on-toggle="on_radio_toggle">Balanced pacing</radio-button>
+                                    <radio-button id="rad-2" group="pace" on-toggle="on_radio_toggle">Low-latency scanout</radio-button>
+                                    <radio-button id="rad-3" group="pace" on-toggle="on_radio_toggle">Power saver</radio-button>
+                                </box>
+                            </grid>
+                        </box>
+
+                        <box class="card">
+                            <label class="title-3">Range, Progress &amp; Feedback</label>
+                            <box class="row spaced between">
+                                <label>Interactive Slider</label>
+                                <label id="slider-readout" class="accent-label">65%</label>
+                            </box>
+                            <slider id="demo-slider" min="0" max="100" value="65" on-change="on_slider_change"/>
+                            <progress-bar id="demo-progress" fraction="0.65"/>
+                            <box class="row spaced between">
+                                <box class="row tight">
+                                    <label>Step Count:</label>
+                                    <spin-button id="demo-spin" min="0" max="100" step="5" value="25" on-change="on_spin_change"/>
+                                </box>
+                                <button id="btn-toast-card" icon="notification-symbolic" on-click="on_show_toast">Trigger Toast</button>
+                            </box>
+                        </box>
+                    </box>
+                </scroll-view>
+
+                <scroll-view id="page-inputs">
+                    <box class="content-area">
+                        <box class="card">
+                            <label class="title-3">Text &amp; Search Entries</label>
+                            <label class="caption">Type directly into the field and press Enter to submit.</label>
+                            <text-field id="demo-text" placeholder="Type a window note..." on-input="on_text_input" on-submit="on_text_submit"/>
+                            <label id="text-echo" class="dim-label">Live value: (empty)</label>
+                            <box class="separator"/>
+                            <label class="title-4">Segmented ModeButtons</label>
+                            <mode-buttons id="density-mode" items="Compact|Comfortable|Spacious" selected="1" on-change="on_density_change"/>
+                            <label id="density-label" class="caption">Layout density: Comfortable</label>
+                        </box>
+
+                        <box class="card">
+                            <label class="title-3">Pantheon &amp; Apple HIG Ergonomics</label>
+                            <label class="dim-label">Buttons commit only when released inside their hit box. Press Tab or Shift+Tab to cycle keyboard focus across interactive controls with zero idle CPU usage.</label>
+                        </box>
+                    </box>
+                </scroll-view>
+
+                <scroll-view id="page-typography">
+                    <box class="content-area">
+                        <box class="card">
+                            <label class="title-1">Title 1 — Inter Bold 24pt</label>
+                            <label class="title-2">Title 2 — Inter SemiBold 18pt</label>
+                            <label class="title-3">Title 3 — Inter SemiBold 15pt</label>
+                            <label class="title-4">Title 4 — Section Heading 13pt</label>
+                            <box class="separator"/>
+                            <label>Body Regular 13pt — Linear-light grayscale antialiasing over Q16.16 Retina coordinates.</label>
+                            <label class="caption">Caption 11pt — Secondary explanatory copy with 6pt and 12pt HIG rhythm.</label>
+                            <box class="row spaced">
+                                <label class="accent-label">Aqua Accent Highlight</label>
+                                <label class="badge">GFNT1 v1</label>
+                            </box>
+                            <box class="code-well">
+                                <label class="monospace">ui_set_text("status-event", "Hello from Kahlua 5.5")</label>
+                            </box>
+                        </box>
+                    </box>
+                </scroll-view>
+
+                <scroll-view id="page-icons">
+                    <box class="content-area">
+                        <box class="card">
+                            <box class="row spaced">
+                                <vector src="icon.gvec" width="64" height="64"/>
+                                <box class="tight grow-col">
+                                    <label class="title-3">Direct Bundle GVEC v1 Artwork</label>
+                                    <label class="dim-label">Rendered analytically from this bundle&apos;s own icon.gvec using 12-bit IEC 61966-2-1 linear-light compositing.</label>
+                                </box>
+                            </box>
+                        </box>
+
+                        <box class="card">
+                            <label class="title-3">System Icon Pack (icons.gvp)</label>
+                            <grid columns="4" gap="12">
+                                <box class="icon-tile">
+                                    <icon name="applications-development" size="32"/>
+                                    <label class="caption">Showcase</label>
+                                </box>
+                                <box class="icon-tile">
+                                    <icon name="preferences-system" size="32"/>
+                                    <label class="caption">Settings</label>
+                                </box>
+                                <box class="icon-tile">
+                                    <icon name="system-file-manager" size="32"/>
+                                    <label class="caption">Files</label>
+                                </box>
+                                <box class="icon-tile">
+                                    <icon name="utilities-terminal" size="32"/>
+                                    <label class="caption">Terminal</label>
+                                </box>
+                                <box class="icon-tile">
+                                    <icon name="folder" size="32"/>
+                                    <label class="caption">Folder</label>
+                                </box>
+                                <box class="icon-tile">
+                                    <icon name="computer" size="32"/>
+                                    <label class="caption">System</label>
+                                </box>
+                                <box class="icon-tile">
+                                    <icon name="go-home-symbolic" size="24"/>
+                                    <label class="caption">Home Sym</label>
+                                </box>
+                                <box class="icon-tile">
+                                    <icon name="network-wired-symbolic" size="24"/>
+                                    <label class="caption">Network Sym</label>
+                                </box>
+                            </grid>
+                        </box>
+                    </box>
+                </scroll-view>
+            </stack>
+        </split-pane>
+    </overlay>
+</window>

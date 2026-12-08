@@ -1,0 +1,74 @@
+/* Settings.app (Klink) local style overlay */
+
+.between {
+    justify: between;
+}
+
+.plug-tile {
+    display: flex;
+    direction: row;
+    align: center;
+    justify: start;
+    padding: 16pt;
+    gap: 14pt;
+    min-height: 84pt;
+    background: @view-bg;
+    border: 1pt @border-subtle;
+    border-radius: 6pt;
+    inner-highlight: 1pt @inner-highlight;
+    shadow: 0pt 1pt 2pt @shadow-subtle;
+}
+
+.plug-tile:hover {
+    border: 1pt @accent-border;
+}
+
+.plug-text {
+    align: start;
+    grow: 1;
+}
+
+.swatch {
+    min-height: 34pt;
+    border-radius: 6pt;
+    color: #FFFFFF;
+    font-weight: semibold;
+    border: 1pt rgba(0, 0, 0, 0.25);
+}
+
+.swatch-active {
+    border: 2pt #FFFFFF;
+}
+
+.swatch-blue {
+    background: #3689E6;
+}
+
+.swatch-purple {
+    background: #A56DE2;
+}
+
+.swatch-pink {
+    background: #DE3E80;
+}
+
+.swatch-red {
+    background: #C6262E;
+}
+
+.swatch-orange {
+    background: #F37329;
+}
+
+.swatch-yellow {
+    background: #F9C440;
+    color: #262626;
+}
+
+.swatch-green {
+    background: #68B723;
+}
+
+.swatch-graphite {
+    background: #485A6C;
+}
