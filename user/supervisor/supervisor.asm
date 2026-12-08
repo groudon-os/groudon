@@ -106,7 +106,7 @@ str_about_gex:  byte "about.gex", 0
 str_uikit_gex:  byte "uikit.gex", 0
 str_fbterm_gex: byte "screen.gex", 0
 msg_k_agent:    byte "[supervisor] AI helper ready (no file or screen access)\n", 0
-msg_k_netd:     byte "[supervisor] network ready (10.0.2.15)\n", 0
+msg_k_netd:     byte "[supervisor] network ready\n", 0
 msg_k_fbterm:   byte "[supervisor] display ready\n", 0
 msg_k_gfs_ok:   byte "[supervisor] disk ready\n", 0
 msg_k_gfs_eph:  byte "[supervisor] no disk found; files will not be saved\n", 0
@@ -187,8 +187,8 @@ region bss, write, nobits, align=16
     k_job_h:        reserve u64
     k_proc_h:       reserve u64
     k_ctl_h:        reserve u64
-    k_msg_buf:      reserve u8[128]
-    k_rep_buf:      reserve u8[128]
+    k_msg_buf:      reserve u8[256]
+    k_rep_buf:      reserve u8[256]
     k_gr_one:       reserve u8[st.HandleGrant.SIZE]
     k_chan_desc:    reserve u8[ipc.ChanMsgDesc.SIZE]
     k_h_rx:         reserve u64[8]
@@ -210,7 +210,7 @@ region bss, write, nobits, align=16
     k_gfs_root_h:   reserve u64
     k_gfs_stat_buf: reserve u8[devt.FileStat.SIZE]
     k_shd_path:     reserve u8[16]
-    k_shd_sizes:    reserve u64[8]
+    k_shd_sizes:    reserve u64[32]
     k_ledger_buf:   reserve u8[4096]
     k_ledger_txop:  reserve u8[devt.FsTxOp.SIZE]
     k_ledger_ev:    reserve u8[ipc.PortEvent.SIZE]
@@ -231,6 +231,33 @@ region bss, write, nobits, align=16
 end
 
 region text, exec, align=16
+    // supervisor_scale_quota(arg0=min_bytes, arg1=ram_shift, arg2=max_bytes) -> ret0=page-aligned quota
+    // Scales Job memory quota proportionally from live GroudonSysPage.mem_total_bytes!
+    align 4
+    supervisor_scale_quota:
+        do
+            let in_min @ abi.arg0, in_sh @ abi.arg1, in_max @ abi.arg2
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            movi @t0, typ.SYSPAGE_VA
+            t1 = mem64[t0 + spg.GroudonSysPage.mem_total_bytes]
+            if_arch x86
+                mov ecx, @in_sh:32
+                shr @t1, cl
+            elseif_arch aarch64
+                lsr @t1, @t1, @in_sh
+            end
+            movi @t0, typ.PAGE_MASK
+            t1 &= t0
+            if t1 <u in_min then
+                t1 := in_min
+            end
+            if t1 >u in_max then
+                t1 := in_max
+            end
+            r0 := t1
+            ret
+        end
+
     // log_cstr(arg0=cstr) — write NUL-terminated string to pre-wired Console Stream (Slot 4)
     align 4
     log_cstr:
@@ -5201,7 +5228,7 @@ _start:
                 end
                 fh := r0
 
-                // 2. Stat file & enforce [64 .. 262144] byte bounds
+                // 2. Stat file & enforce [64 .. GFS_FILE_VMO_MAX_PAGES * 4096] (~1.97 MiB) byte bounds
                 a0 = sc.SYS_FILE_STAT
                 a1 := fh
                 addr @a2, k_gfs_stat_buf
@@ -5214,7 +5241,7 @@ _start:
                 if t1 <u gex_abi.GexHeader.SIZE then
                     goto .fail
                 end
-                movi @t0, 262144
+                movi @t0, devt.GFS_FILE_VMO_MAX_PAGES * typ.PAGE_SIZE
                 if t1 >u t0 then
                     goto .fail
                 end
@@ -5558,15 +5585,22 @@ _start:
                     t0 += 1
                 end
 
-                // Pass 1: Stat shards 00..07 to compute total pack bytes
+                // Pass 1: Stat shards 00..31 to compute total pack bytes
                 sh_i = 0
                 nshd = 0
                 tot = 0
-                while sh_i <u 8 do
+                while sh_i <u 32 do
                     addr @a2, k_shd_path
-                    t0 = '0'
-                    t0 += sh_i
-                    mem8[a2 + 7] = t0
+                    t0 = 0
+                    t1 := sh_i
+                    while t1 >=u 10 do
+                        t0 += 1
+                        t1 -= 10
+                    end
+                    t0 += '0'
+                    t1 += '0'
+                    mem8[a2 + 6] = t0
+                    mem8[a2 + 7] = t1
                     a0 = sc.SYS_FILE_OPEN
                     addr @t0, k_gfs_root_h
                     a1 = mem64[t0]
@@ -5604,7 +5638,7 @@ _start:
                 if nshd == 0 then
                     goto .done
                 end
-                movi @t0, 8380416                                   // <= 8 MiB VMO cap
+                movi @t0, 67108864                                  // <= 64 MiB icon pack VMO cap
                 if tot >u t0 then
                     goto .done
                 end
@@ -5650,9 +5684,16 @@ _start:
                 sh_i = 0
                 while sh_i <u nshd do
                     addr @a2, k_shd_path
-                    t0 = '0'
-                    t0 += sh_i
-                    mem8[a2 + 7] = t0
+                    t0 = 0
+                    t1 := sh_i
+                    while t1 >=u 10 do
+                        t0 += 1
+                        t1 -= 10
+                    end
+                    t0 += '0'
+                    t1 += '0'
+                    mem8[a2 + 6] = t0
+                    mem8[a2 + 7] = t1
                     a0 = sc.SYS_FILE_OPEN
                     addr @t0, k_gfs_root_h
                     a1 = mem64[t0]
@@ -6434,9 +6475,9 @@ _start:
                         t1 = mem64[t0]
                         mem64[stack + frame.img_h] = t1
                     else
-                        // Explicit disk-backed GEX1 path: "start /apps/<name>.gex" (17..39 bytes)
+                        // Explicit disk-backed GEX1 path: "start /apps/<name>.gex" (17..240 bytes)
                         if mlen >=u 17 then
-                            if mlen <=u 39 then
+                            if mlen <=u 240 then
                                 addr @a0, k_msg_buf
                                 a1 = 12
                                 addr @a2, str_verb_spawn_bin
@@ -6538,13 +6579,16 @@ _start:
                 end
                 cjob_h := r0
 
-                // Set quota on child_job_h: 4 MiB (4194304 bytes), 16 handles!
+                // Set RAM-scaled quota on child_job_h (4..128 MiB, 64 handles)
+                movi @a0, 4194304
+                a1 = 4
+                movi @a2, 134217728
+                invoke supervisor_scale_quota
                 addr @t0, quota_buf
-                movi @t1, 4194304
-                mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
+                mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
                 t1 = 100
                 mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
-                t1 = 16
+                t1 = 64
                 mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
                 t1 = 0
                 mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
@@ -6582,7 +6626,7 @@ _start:
                 t1 = 0
                 mem32[t0 + st.HandleGrant.pad] = t1:32
 
-                // 5. Spawn child suspended via SYS_PROC_SPAWN (stack_bytes = 32768, entry_arg = 0)
+                // 5. Spawn child suspended via SYS_PROC_SPAWN (stack_bytes = 65536, entry_arg = 0)
                 addr @t0, desc_buf
                 addr @t1, grants_buf
                 mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
@@ -6592,7 +6636,7 @@ _start:
                 mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
                 t1 = 0
                 mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
-                movi @t1, 32768
+                movi @t1, 65536
                 mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
                 t1 = 0
                 mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
@@ -6741,7 +6785,7 @@ _start:
                         t0 = mem64[t0]
                         mem64[stack + frame.img_h] = t0
                     elseif mlen >=u 16 then
-                        if mlen <=u 38 then
+                        if mlen <=u 240 then
                             addr @a0, k_msg_buf
                             a1 = 11
                             addr @a2, str_verb_open_bin
@@ -6780,7 +6824,7 @@ _start:
                 comp_h = mem64[t0 + 0]
                 app_h  = mem64[t0 + 8]
 
-                // Create bounded 4 MiB child Job (16 handles max)
+                // Create RAM-scaled child GUI Job (8..256 MiB, 64 handles max)
                 a0 = sc.SYS_JOB_CREATE
                 movi @a1, H_ROOT_JOB
                 a2 = 0
@@ -6789,12 +6833,15 @@ _start:
                     goto .fail
                 end
                 cjob_h := r0
+                movi @a0, 8388608
+                a1 = 4
+                movi @a2, 268435456
+                invoke supervisor_scale_quota
                 addr @t0, quota_buf
-                movi @t1, 4194304
-                mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
+                mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
                 t1 = 100
                 mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
-                t1 = 16
+                t1 = 64
                 mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
                 t1 = 0
                 mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
@@ -6827,7 +6874,7 @@ _start:
                 t1 = 0
                 mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
                 mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
-                movi @t1, 32768
+                movi @t1, 65536
                 mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
                 t1 = 0
                 mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
@@ -7215,12 +7262,15 @@ _start:
                         addr @t0, k_netd_job_h
                         mem64[t0] = r0
 
+                        movi @a0, 16777216                  // 16..256 MiB RAM-scaled cap for netd
+                        a1 = 4
+                        movi @a2, 268435456
+                        invoke supervisor_scale_quota
                         addr @t0, quota_buf
-                        movi @t1, 16777216                  // 16 MiB cap for netd
-                        mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
+                        mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
                         t1 = 100
                         mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
-                        t1 = 32
+                        t1 = 64
                         mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
                         t1 = 0
                         mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
@@ -7360,12 +7410,15 @@ _start:
                     addr @t0, k_agent_job_h
                     mem64[t0] = r0
 
+                    movi @a0, 16777216                      // 16..256 MiB RAM-scaled cap for agent
+                    a1 = 4
+                    movi @a2, 268435456
+                    invoke supervisor_scale_quota
                     addr @t0, quota_buf
-                    movi @t1, 16777216                      // 16 MiB cap for agent
-                    mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
+                    mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
                     t1 = 100
                     mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
-                    t1 = 32
+                    t1 = 64
                     mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
                     t1 = 0
                     mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
@@ -7524,12 +7577,15 @@ _start:
                         addr @t0, k_fbterm_job_h
                         mem64[t0] = r0
 
+                        movi @a0, 41943040                  // 40..512 MiB RAM-scaled cap for screen.gex (1080p..5K)
+                        a1 = 2
+                        movi @a2, 536870912
+                        invoke supervisor_scale_quota
                         addr @t0, quota_buf
-                        movi @t1, 41943040                  // 40 MiB (covers 1080p scanout + wallpaper cache + TTF + icons)
-                        mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
+                        mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
                         t1 = 100
                         mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
-                        t1 = 48
+                        t1 = 96
                         mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
                         t1 = 0
                         mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
@@ -7721,12 +7777,15 @@ _start:
                 addr @t0, k_job_h
                 mem64[t0] = r0
 
+                movi @a0, 50331648                          // 48..512 MiB RAM-scaled cap for shell.gex
+                a1 = 3
+                movi @a2, 536870912
+                invoke supervisor_scale_quota
                 addr @t0, quota_buf
-                movi @t1, 50331648                          // 48 MiB
-                mem64[t0 + st.JobQuotaDesc.mem_limit] = t1
+                mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
                 t1 = 100
                 mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
-                t1 = 64
+                t1 = 96
                 mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
                 t1 = 0
                 mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
@@ -7966,7 +8025,7 @@ _start:
                     addr @t0, k_chan_desc
                     addr @t1, k_msg_buf
                     mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
-                    t1 = 120
+                    t1 = 248
                     mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
                     addr @t1, k_h_rx
                     mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
@@ -7989,8 +8048,8 @@ _start:
                     r_e := r0
                     movi @t1, 0xffffffff
                     r_e &= t1
-                    if r_e >u 120 then
-                        r_e = 120
+                    if r_e >u 248 then
+                        r_e = 248
                     end
                     r_b := r0
                     r_b >>= 32
