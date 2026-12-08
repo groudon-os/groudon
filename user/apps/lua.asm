@@ -22,10 +22,10 @@ export _start
 KEY_CONSOLE = 1
 KEY_CTL     = 2
 
-HEAP_BYTES  = 262144
-LINE_CAP    = 255
-OUT_CAP     = 4096
-EVAL_FUEL   = 200000
+HEAP_BYTES  = 1048576
+LINE_CAP    = 1023
+OUT_CAP     = 16384
+EVAL_FUEL   = 2000000
 
 region rodata, alloc, align=8
     msg_banner:   byte "Groudon Lua (type 'exit' or Ctrl-D to quit)\nlua> ", 0
@@ -50,7 +50,7 @@ region bss, write, nobits, align=16
     con_ctrl_rx: reserve u8[pcon.ConCtrlFrame.SIZE]
     rx_handles:  reserve u64[8]
     echo_byte:   reserve u8[8]
-    line_buf:    reserve u8[256]
+    line_buf:    reserve u8[1024]
     kahlua_vm:   reserve u8[klua.KAHLUA_VM_SIZE]
     kahlua_out:  reserve u8[OUT_CAP]
 end

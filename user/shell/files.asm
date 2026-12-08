@@ -16,7 +16,7 @@ if_arch x86
     bits 64
 end
 
-FS_MAX_FILE_BYTES = 262144 // 256 KiB shell text/file cap
+FS_MAX_FILE_BYTES = devt.GFS_FILE_VMO_MAX_PAGES * typ.PAGE_SIZE // ~1.97 MiB (matches GFS v2 max)
 FS_CHUNK_BYTES    = devt.GFS_BLOCK_SIZE                               // 4 KiB per WRITE_EXTENT op
 FS_MAX_PATH_LEN   = 127
 FS_MAX_COMP_LEN   = 27

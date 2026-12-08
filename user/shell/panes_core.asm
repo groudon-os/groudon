@@ -3,10 +3,10 @@
 import "std/tui/vt.asm" as vt
 import "std/tui/ansi.asm" as ansi
 MAX_PANES = 4
-MAX_COLS = 120
-MAX_ROWS = 40
-MAX_CELLS = 4800
-SCROLL_LINES = 64
+MAX_COLS = 200
+MAX_ROWS = 64
+MAX_CELLS = 12800
+SCROLL_LINES = 256
 LINE_CAP = 256
 HIST_CAP = 16
 VT_STATE_SIZE = 320
@@ -161,121 +161,121 @@ assert MuxCtx.hists == 96
 contract _pane_cells
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract _pane_scroll
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract _pane_vt
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract _pane_clear_cells
     inputs    abi.arg0, abi.arg1
     outputs   none
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract _pane_clear_range
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   none
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract _pane_scroll_up
     inputs    abi.arg0, abi.arg1
     outputs   none
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract mux_recompute_layout
     inputs    abi.arg0
     outputs   none
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract mux_init
     inputs    abi.arg0
     outputs   none
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract mux_split
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract mux_focus_cycle
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract mux_focus_id
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract mux_find_or_open_ai
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract mux_close_pane
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract mux_close_active
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract mux_resize
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   none
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract mux_hist_push
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   none
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract pane_feed
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   none
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract pane_snapshot
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract _back_put
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   none
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 contract mux_compose_and_diff
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.volatile_gp, flags
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
 region text
@@ -291,7 +291,7 @@ _pane_cells:
             r_s1 := a1
             t0 := r_s1
             mem64[stack + frame.e0] = t0
-            t0 = 4800
+            t0 = 12800
             t1 = 2
             t0 *= t1
             t1 := t0
@@ -321,9 +321,9 @@ _pane_scroll:
             r_s1 := a1
             t0 := r_s1
             mem64[stack + frame.e0] = t0
-            t0 = 64
+            t0 = 256
             mem64[stack + frame.e1] = t0
-            t0 = 120
+            t0 = 200
             t1 := t0
             t0 = mem64[stack + frame.e1]
             t0 *= t1
@@ -387,7 +387,7 @@ _pane_clear_cells:
             invoke _pane_cells
             t0 := r0
             r_s1 := t0
-            t0 = 4800
+            t0 = 12800
             t1 = 2
             t0 *= t1
             r_s2 := t0
@@ -456,7 +456,7 @@ _pane_clear_range:
                 goto .L3
             end
             t0 := r_s0
-            t1 = 4800
+            t1 = 12800
             if t0 >=u t1 then
             goto .L3
             end
@@ -563,7 +563,7 @@ _pane_scroll_up:
             mem64[stack + frame.l7] = t0
             t0 = mem64[stack + frame.l7]
             mem64[stack + frame.e0] = t0
-            t0 = 120
+            t0 = 200
             t1 := t0
             t0 = mem64[stack + frame.e0]
             t0 *= t1
@@ -572,7 +572,7 @@ _pane_scroll_up:
             mem64[stack + frame.l9] = t0
             .L5:
             t0 = mem64[stack + frame.l9]
-            t1 = 120
+            t1 = 200
             if t0 >=u t1 then
                 goto .L6
             end
@@ -631,7 +631,7 @@ _pane_scroll_up:
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.e1] = t0
-            t0 = 64
+            t0 = 256
             t0 -= 1
             t0:32 := t0:32
             t1 := t0
@@ -642,7 +642,7 @@ _pane_scroll_up:
             t0 = mem64[stack + frame.l2]
             t0 += 48
             t0 = mem32[t0]
-            t1 = 64
+            t1 = 256
             if t0 <u t1 then
             t0 = mem64[stack + frame.l2]
             t0 += 48
@@ -653,7 +653,7 @@ _pane_scroll_up:
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             end
-            t0 = 120
+            t0 = 200
             t1 = 2
             t0 *= t1
             mem64[stack + frame.l11] = t0
@@ -749,7 +749,7 @@ _pane_scroll_up:
             mem64[stack + frame.l18] = t0
             .L11:
             t0 = mem64[stack + frame.l18]
-            t1 = 120
+            t1 = 200
             if t0 >=u t1 then
                 goto .L12
             end
@@ -814,9 +814,9 @@ mux_recompute_layout:
             mem64[stack + frame.l1] = t0
             end
             t0 = mem64[stack + frame.l1]
-            t1 = 120
+            t1 = 200
             if t0 >u t1 then
-            t0 = 120
+            t0 = 200
             mem64[stack + frame.l1] = t0
             end
             t0 = mem64[stack + frame.l2]
@@ -826,9 +826,9 @@ mux_recompute_layout:
             mem64[stack + frame.l2] = t0
             end
             t0 = mem64[stack + frame.l2]
-            t1 = 40
+            t1 = 64
             if t0 >u t1 then
-            t0 = 40
+            t0 = 64
             mem64[stack + frame.l2] = t0
             end
             t0 := r_s1
@@ -1674,7 +1674,7 @@ mux_init:
             r_s3 := t0
             goto .L17
             .L18:
-            t0 = 4800
+            t0 = 12800
             t1 = 2
             t0 *= t1
             mem64[stack + frame.l4] = t0
@@ -2877,7 +2877,7 @@ pane_feed:
             t0 += 36
             t0 = mem32[t0]
             mem64[stack + frame.e0] = t0
-            t0 = 120
+            t0 = 200
             t1 := t0
             t0 = mem64[stack + frame.e0]
             t0 *= t1
@@ -3341,7 +3341,7 @@ pane_feed:
             t0 := r_s0
             t0 += 36
             t0 = mem32[t0]
-            t1 = 120
+            t1 = 200
             t0 *= t1
             t0:32 := t0:32
             mem64[stack + frame.e0] = t0
@@ -3362,7 +3362,7 @@ pane_feed:
             t0 := r_s0
             t0 += 28
             t0 = mem32[t0]
-            t1 = 120
+            t1 = 200
             t0 *= t1
             t0:32 := t0:32
             a3 := t0
@@ -3374,7 +3374,7 @@ pane_feed:
             t0 := r_s0
             t0 += 36
             t0 = mem32[t0]
-            t1 = 120
+            t1 = 200
             t0 *= t1
             t0:32 := t0:32
             mem64[stack + frame.e0] = t0
@@ -3407,7 +3407,7 @@ pane_feed:
             t0 := r_s0
             t0 += 36
             t0 = mem32[t0]
-            t1 = 120
+            t1 = 200
             t0 *= t1
             t0:32 := t0:32
             mem64[stack + frame.l29] = t0
@@ -3673,7 +3673,7 @@ pane_snapshot:
             end
             t0 = mem64[stack + frame.l7]
             mem64[stack + frame.e0] = t0
-            t0 = 120
+            t0 = 200
             t1 := t0
             t0 = mem64[stack + frame.e0]
             t0 *= t1
@@ -3746,7 +3746,7 @@ pane_snapshot:
             end
             t0 = mem64[stack + frame.l12]
             mem64[stack + frame.e0] = t0
-            t0 = 120
+            t0 = 200
             t1 := t0
             t0 = mem64[stack + frame.e0]
             t0 *= t1
@@ -3922,7 +3922,7 @@ _back_put:
             end
             t0 := r_s2
             mem64[stack + frame.e0] = t0
-            t0 = 120
+            t0 = 200
             t1 := t0
             t0 = mem64[stack + frame.e0]
             t0 *= t1
@@ -4067,7 +4067,7 @@ mux_compose_and_diff:
             end
             t0 = mem64[stack + frame.l11]
             mem64[stack + frame.e0] = t0
-            t0 = 120
+            t0 = 200
             t1 := t0
             t0 = mem64[stack + frame.e0]
             t0 *= t1
@@ -4869,7 +4869,7 @@ mux_compose_and_diff:
             end
             t0 = mem64[stack + frame.l32]
             mem64[stack + frame.e0] = t0
-            t0 = 120
+            t0 = 200
             t1 := t0
             t0 = mem64[stack + frame.e0]
             t0 *= t1

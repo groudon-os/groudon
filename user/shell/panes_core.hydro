@@ -10,10 +10,10 @@ import "std/tui/vt.asm" as vt
 import "std/tui/ansi.asm" as ansi
 
 const MAX_PANES: u32 = 4
-const MAX_COLS: u32 = 120
-const MAX_ROWS: u32 = 40
-const MAX_CELLS: u32 = 4800
-const SCROLL_LINES: u32 = 64
+const MAX_COLS: u32 = 200
+const MAX_ROWS: u32 = 64
+const MAX_CELLS: u32 = 12800
+const SCROLL_LINES: u32 = 256
 const LINE_CAP: u32 = 256
 const HIST_CAP: u32 = 16
 const VT_STATE_SIZE: u32 = 320
@@ -373,7 +373,7 @@ region text
             p.h_job = 0
             _pane_clear_cells(ctx, i)
             local vtp: *u8 = _pane_vt(ctx, i)
-            vt.vt_init(vtp as *VtParser)
+            vt.vt_init(vtp as *vt.VtParser)
             i += 1
         end
 
@@ -435,7 +435,7 @@ region text
         p.h_job = 0
         _pane_clear_cells(ctx, id)
         local vtp: *u8 = _pane_vt(ctx, id)
-        vt.vt_init(vtp as *VtParser)
+        vt.vt_init(vtp as *vt.VtParser)
 
         if ctx.pane_count == 1 then
             if is_horiz ~= 0 then
@@ -580,7 +580,7 @@ region text
         if p.active == 0 then
             return
         end
-        local vtp: *VtParser = _pane_vt(ctx, pane_id) as *VtParser
+        local vtp: *vt.VtParser = _pane_vt(ctx, pane_id) as *vt.VtParser
         local cbuf: *u8 = _pane_cells(ctx, pane_id)
         local ev: VtEvent
         local pos: u64 = 0
@@ -588,7 +588,7 @@ region text
         while pos < len do
             local ptr: *const u8 = ((data as u64) + pos) as *const u8
             local rem: usize = (len - pos) as usize
-            local n: usize = vt.vt_next(vtp, ptr, rem, &ev)
+            local n: usize = vt.vt_next(vtp, ptr, rem, (&ev as u64) as *vt.VtEvent)
             pos += n as u64
 
             local kind: u8 = ev.kind

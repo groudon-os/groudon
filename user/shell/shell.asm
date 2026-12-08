@@ -172,7 +172,7 @@ region rodata, alloc, align=8
     str_spawn_pre:  byte "start ", 0
     msg_mux_size:   byte "[panes] resized to ", 0
     msg_mux_usage:  byte "Usage: panes [split right|down | list | focus <n> | close | peek <n> | off]\n", 0
-    msg_size_usage: byte "Usage: resize <cols> <rows> (20..120 x 6..40)\n", 0
+    msg_size_usage: byte "Usage: resize <cols> <rows> (20..200 x 6..64)\n", 0
     msg_ask_usage:  byte "Usage: random\n", 0
     msg_snap_hdr:   byte "--- pane ", 0
     msg_snap_hdr2:  byte " ---\n", 0
@@ -333,29 +333,29 @@ region bss, write, nobits, align=16
     pending_tool_id:          reserve u8[64]
     pending_tool_path:        reserve u8[136]
     pending_tool_content:     reserve u8[4096]
-    fs_io_buf:                reserve u8[16384]
+    fs_io_buf:                reserve u8[65536]
     net_tx_buf:       reserve u8[304]
     net_rx_buf:       reserve u8[256]
     tmp_buf:          reserve u8[512]
     dec_rev:          reserve u8[24]
     one_byte:         reserve u8[8]
-    snap_buf:         reserve u8[8192]
-    render_buf:       reserve u8[16384]
+    snap_buf:         reserve u8[16384]
+    render_buf:       reserve u8[32768]
 
-    // 4-Pane Multiplexer backing buffers (~115 KiB total)
+    // 4-Pane Multiplexer backing buffers (200x64 cells + 256-line scrollback)
     mux_ctx:          reserve u8[mux.MuxCtx.SIZE]
     mux_panes:        reserve u8[4 * mux.Pane.SIZE]
-    mux_cells:        reserve u8[4 * 4800 * 2]
-    mux_scroll:       reserve u8[4 * 64 * 120]
+    mux_cells:        reserve u8[4 * 12800 * 2]
+    mux_scroll:       reserve u8[4 * 256 * 200]
     mux_vts:          reserve u8[4 * 320]
-    mux_front:        reserve u8[4800 * 2]
-    mux_back:         reserve u8[4800 * 2]
+    mux_front:        reserve u8[12800 * 2]
+    mux_back:         reserve u8[12800 * 2]
     mux_lines:        reserve u8[4 * 256]
     mux_hists:        reserve u8[4 * 16 * 256]
-    // Kahlua Lua 5.5 VM state & output capture buffer (heap backed by 256 KiB VmObj!)
+    // Kahlua Lua 5.5 VM state & output capture buffer (heap backed by 1 MiB VmObj!)
     kahlua_vm:        reserve u8[klua.KAHLUA_VM_SIZE]
     kahlua_ready:     reserve u64
-    kahlua_out:       reserve u8[1024]
+    kahlua_out:       reserve u8[8192]
 end
 
 region text, exec, align=16
@@ -396,7 +396,8 @@ region text, exec, align=16
                         t0 = err.ERR_AGAIN
                         if r1 == t0 then
                             retries += 1
-                            if retries >u 256 then
+                            movi @t0, 4096
+                            if retries >u t0 then
                                 break
                             end
                             a0 = sc.SYS_THREAD_YIELD
@@ -504,7 +505,7 @@ region text, exec, align=16
                 end
                 addr @a0, mux_ctx
                 addr @a1, render_buf
-                movi @a2, 16384
+                movi @a2, 32768
                 invoke mux.mux_compose_and_diff
                 if r0 ~= 0 then
                     a1 := r0
@@ -3253,7 +3254,7 @@ region text, exec, align=16
                     a0 = mem64[t1 + 24]                 // KStr.ptr
                     a1:32 = mem32[t1 + 16]              // KStr.len
                     addr @a2, fs_io_buf
-                    movi @a3, 16384
+                    movi @a3, 65536
                     invoke gfs.fs_read
                     if r1 ~= err.OK then
                         goto .ret_nil
@@ -3426,9 +3427,9 @@ region text, exec, align=16
                 addr @a0, kahlua_vm
                 a1 := ptr
                 a2 := n
-                movi @a3, 200000
+                movi @a3, 2000000
                 addr @a4, kahlua_out
-                movi @a5, 1020
+                movi @a5, 8188
                 invoke klua.kahlua_eval
                 out_n := r0
                 kerr := r1
@@ -3504,7 +3505,7 @@ region text, exec, align=16
                     addr @a0, str_init_lua
                     a1 = 11
                     addr @a2, fs_io_buf
-                    movi @a3, 16384
+                    movi @a3, 65536
                     invoke gfs.fs_read
                     if r1 == err.OK then
                         t0 := r0
@@ -3594,9 +3595,9 @@ region text, exec, align=16
                 addr @a0, kahlua_vm
                 a1 := ptr
                 a2 := n
-                movi @a3, 200000                        // 200k instruction fuel budget!
+                movi @a3, 2000000                       // 2M instruction fuel budget!
                 addr @a4, kahlua_out
-                movi @a5, 1020
+                movi @a5, 8188
                 invoke klua.kahlua_eval
                 out_n := r0
                 kerr := r1
@@ -4824,7 +4825,7 @@ region text, exec, align=16
                     addr @a0, mux_ctx
                     a1 := sub_id
                     addr @a2, snap_buf
-                    movi @a3, 8192
+                    movi @a3, 16384
                     invoke mux.pane_snapshot
                     if r0 ~= 0 then
                         a2 := r0
@@ -5254,7 +5255,7 @@ region text, exec, align=16
                 a0 := ap
                 a1 := alen
                 addr @a2, fs_io_buf
-                movi @a3, 16384
+                movi @a3, 65536
                 invoke gfs.fs_read
                 if r1 ~= err.OK then
                     t0 := r1
@@ -5494,7 +5495,7 @@ region text, exec, align=16
                 a0 = mem64[stack + frame.s_ptr]
                 a1 = mem64[stack + frame.s_len]
                 addr @a2, fs_io_buf
-                movi @a3, 16384
+                movi @a3, 65536
                 invoke gfs.fs_read
                 if r1 ~= err.OK then
                     t0 := r1
@@ -5641,7 +5642,7 @@ region text, exec, align=16
                 a0 := p_ptr
                 a1 := p_len
                 addr @a2, fs_io_buf
-                movi @a3, 16384
+                movi @a3, 65536
                 invoke gfs.fs_read
                 if r1 ~= err.OK then
                     t0 := r1
@@ -5774,10 +5775,10 @@ region text, exec, align=16
                 mem64[stack + frame.sh_ctl_s] = t1
                 mem64[stack + frame.ch_ctl_s] = t1
 
-                // 4. Create full-duplex ByteStream pair (sh_io, ch_io), 16384 B
+                // 4. Create full-duplex ByteStream pair (sh_io, ch_io), 65536 B
                 a0 = sc.SYS_STREAM_CREATE
                 movi @a1, pcon.H_SLOT_SELF_JOB
-                movi @a2, 16384
+                movi @a2, 65536
                 a3 = 0
                 addr @a4, pair_ends
                 invoke usys.u_syscall5
@@ -7461,10 +7462,10 @@ _start:
             end
         end
 
-        // 5b. Initialize Kahlua Lua 5.5 VM backed by a 256 KiB VmObj heap!
+        // 5b. Initialize Kahlua Lua 5.5 VM backed by a 1 MiB VmObj heap!
         a0 = sc.SYS_VMOBJ_CREATE
         movi @a1, pcon.H_SLOT_SELF_JOB
-        movi @a2, 262144
+        movi @a2, 1048576
         a3 = 0
         invoke usys.u_syscall5
         if r1 == err.OK then
@@ -7472,13 +7473,13 @@ _start:
             movi @a0, pcon.H_SLOT_SELF_SPACE
             a1 = 0
             a3 = 0
-            movi @a4, 262144
+            movi @a4, 1048576
             a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
             invoke usys.u_sys_vm_map
             if r1 == err.OK then
                 a1 := r0
                 addr @a0, kahlua_vm
-                movi @a2, 262144
+                movi @a2, 1048576
                 invoke klua.kahlua_init
                 if r0 == 0 then
                     addr @a0, kahlua_vm
