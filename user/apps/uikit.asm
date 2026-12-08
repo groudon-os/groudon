@@ -139,7 +139,7 @@ region bss, write, nobits, align=16
     tick_pct:    reserve u64
     step_prs:    reserve u64
     frame_seq:   reserve u64
-    msg_buf:     reserve u8[4096]
+    msg_buf:     reserve u8[wmsg.WinMsgHeader.SIZE + wmsg.WIN_MAX_DRAW_BYTES]
     rx_buf:      reserve u8[128]
     ev_buf:      reserve u8[4 * ipc.PortEvent.SIZE]
 end

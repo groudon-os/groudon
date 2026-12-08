@@ -7,7 +7,8 @@ import "l0/types.asm" as typ
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "user/lib/system_calls.asm" as usys
-import "user/lib/console_messages.asm" as pcon
+import "user/lib/helpers.asm" as uuser
+import "user/lib/console.asm" as ucon
 
 if_arch x86
     bits 64
@@ -29,45 +30,6 @@ region bss, write, nobits, align=16
 end
 
 region text, exec, align=16
-
-    // con_write_all(arg0=ptr, arg1=len)
-    align 4
-    con_write_all:
-        do
-            let ptr @ abi.s0, rem @ abi.s1, chunk @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
-                ptr = a0
-                rem = a1
-                while rem ~= 0 do
-                    chunk = rem
-                    if chunk >u 240 then
-                        chunk = 240
-                    end
-                    a0 = sc.SYS_STREAM_WRITE
-                    movi @a1, pcon.H_PANE_CONSOLE
-                    a2 := ptr
-                    a3 := chunk
-                    invoke usys.u_syscall5
-                    if r1 == err.OK then
-                        if r0 == 0 then
-                            break
-                        end
-                        ptr += r0
-                        rem -= r0
-                    else
-                        t0 = err.ERR_AGAIN
-                        if r1 ~= t0 then
-                            break
-                        end
-                        a0 = sc.SYS_THREAD_YIELD
-                        invoke usys.u_syscall5
-                    end
-                end
-            end
-            ret
-        end
 
     // inspect_slot_char(arg0=slot_idx) -> ret0 = ASCII tag ('-', 'S', 'C', 'D', 'F', '?')
     align 4
@@ -111,16 +73,7 @@ region text, exec, align=16
 
             // 1. Write banner
             addr @a0, msg_banner
-            n = 0
-            while n <u 256 do
-                t0 = mem8[a0 + n]
-                if t0 == 0 then
-                    break
-                end
-                n += 1
-            end
-            a1 := n
-            invoke con_write_all
+            invoke ucon.con_write_cstr
 
             // 2. Copy audit template & fill slots 3..7 ('?' at offsets 27, 32, 37, 42, 47)
             addr @t0, msg_audit
@@ -152,7 +105,7 @@ region text, exec, align=16
 
             addr @a0, audit_buf
             a1 := n
-            invoke con_write_all
+            invoke ucon.con_write_all
 
             // 3. Exit cleanly (status 0) so shell drains output & reclaims child Job!
             a0 = sc.SYS_PROC_EXIT
@@ -164,5 +117,6 @@ region text, exec, align=16
                 goto .spin
         end
 
-    emit usys.text
+    emit ucon.text
+    emit uuser.text
 end

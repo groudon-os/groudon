@@ -1,7 +1,7 @@
 // user/apps/lua.asm — Groudon Standalone Isolated Kahlua Lua 5.5 REPL (GEX_KIND_USER, 100% PIC, Dual-Arch)
 // Strictly confined child pane application:
 //   - Uses ONLY Slots 0..2 (Self Proc/VmSpace/Job), Slot 4 (H_PANE_CONSOLE), Slot 5 (H_PANE_CTL).
-//   - Allocates private 256 KiB VmObj RW heap for Kahlua Lua 5.5 VM.
+//   - Allocates private 1 MiB VmObj RW heap for Kahlua Lua 5.5 VM.
 //   - Single Port (capacity 16): binds H_PANE_CONSOLE (key=1) and H_PANE_CTL (key=2).
 
 import "l0/types.asm" as typ
@@ -10,6 +10,8 @@ import "l0/ipc_types.asm" as ipc
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "user/lib/system_calls.asm" as usys
+import "user/lib/helpers.asm" as uuser
+import "user/lib/console.asm" as ucon
 import "user/lib/console_messages.asm" as pcon
 import "kahlua/kahlua_lib.asm" as klua
 
@@ -57,123 +59,14 @@ end
 
 region text, exec, align=16
 
-    // con_write_all(arg0=ptr, arg1=len)
-    align 4
-    con_write_all:
-        do
-            let ptr @ abi.s0, rem @ abi.s1, retries @ abi.s2, chunk @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
-                ptr = a0
-                rem = a1
-                retries = 0
-                while rem ~= 0 do
-                    chunk = rem
-                    if chunk >u 240 then
-                        chunk = 240
-                    end
-                    a0 = sc.SYS_STREAM_WRITE
-                    movi @a1, pcon.H_PANE_CONSOLE
-                    a2 := ptr
-                    a3 := chunk
-                    invoke usys.u_syscall5
-                    if r1 == err.OK then
-                        if r0 == 0 then
-                            break
-                        end
-                        ptr += r0
-                        rem -= r0
-                        retries = 0
-                    else
-                        t0 = err.ERR_AGAIN
-                        if r1 == t0 then
-                            retries += 1
-                            if retries >u 256 then
-                                break
-                            end
-                            a0 = sc.SYS_THREAD_YIELD
-                            invoke usys.u_syscall5
-                        else
-                            break
-                        end
-                    end
-                end
-            end
-            ret
-        end
-
-    // cstr_len(arg0=cstr) -> ret0=len (capped at 4095)
-    align 4
-    cstr_len:
-        do
-            let s @ abi.arg0, p @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0
-            p := s
-            r0 = 0
-            while r0 <u 4095 do
-                t0 = mem8[p + r0]
-                if t0 == 0 then
-                    break
-                end
-                r0 += 1
-            end
-            ret
-        end
-
-    // con_write_cstr(arg0=cstr)
-    align 4
-    con_write_cstr:
-        do
-            let s @ abi.s0
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0
-            frame save abi.lr, abi.s0, align 16
-                s = a0
-                invoke cstr_len
-                if r0 ~= 0 then
-                    a1 := r0
-                    a0 := s
-                    invoke con_write_all
-                end
-            end
-            ret
-        end
-
-    // close_rx_handles(arg0=arr_ptr, arg1=count)
-    align 4
-    close_rx_handles:
-        do
-            let arr @ abi.s0, idx @ abi.s1, lim @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
-                arr = a0
-                lim = a1
-                idx = 0
-                while idx <u lim do
-                    t0 := idx
-                    t0 <<= 3
-                    t0 += arr
-                    t1 = mem64[t0]
-                    if t1 ~= 0 then
-                        a0 = 0
-                        mem64[t0] = a0
-                        a0 = sc.SYS_HANDLE_CLOSE
-                        a1 := t1
-                        invoke usys.u_syscall5
-                    end
-                    idx += 1
-                end
-            end
-            ret
-        end
-
-    // bye_and_exit() — prints "[kahlua] bye\n" and calls SYS_PROC_EXIT(0)
+    // bye_and_exit() — prints "[lua] bye\n" and calls SYS_PROC_EXIT(0)
     align 4
     bye_and_exit:
         do
             let a0 @ abi.arg0, a1 @ abi.arg1
             frame save abi.lr, align 16
                 addr @a0, msg_bye
-                invoke con_write_cstr
+                invoke ucon.con_write_cstr
                 a0 = sc.SYS_PROC_EXIT
                 a1 = 0
                 invoke usys.u_syscall5
@@ -216,7 +109,7 @@ region text, exec, align=16
                     end
                 end
 
-                // Evaluate line via Kahlua Lua 5.5 VM with 200,000 fuel budget
+                // Evaluate line via Kahlua Lua 5.5 VM with 2,000,000 fuel budget
                 addr @a0, kahlua_vm
                 addr @a1, line_buf
                 a2 := llen
@@ -229,35 +122,35 @@ region text, exec, align=16
 
                 if kerr == klua.KAHLUA_ERR_FUEL then
                     addr @a0, msg_fuel
-                    invoke con_write_cstr
+                    invoke ucon.con_write_cstr
                     goto .prompt
                 end
 
                 if kerr ~= klua.KAHLUA_ERR_OK then
                     addr @a0, msg_err_pre
-                    invoke con_write_cstr
+                    invoke ucon.con_write_cstr
                 end
 
                 if out_n ~= 0 then
                     addr @a0, kahlua_out
                     a1 := out_n
-                    invoke con_write_all
+                    invoke ucon.con_write_all
                     addr @t0, kahlua_out
                     t0 += out_n
                     t0 -= 1
                     t0 = mem8[t0]
                     if t0 ~= 10 then
                         addr @a0, msg_nl
-                        invoke con_write_cstr
+                        invoke ucon.con_write_cstr
                     end
                 elseif kerr ~= klua.KAHLUA_ERR_OK then
                     addr @a0, msg_nl
-                    invoke con_write_cstr
+                    invoke ucon.con_write_cstr
                 end
 
             .prompt:
                 addr @a0, msg_prompt
-                invoke con_write_cstr
+                invoke ucon.con_write_cstr
             end
             ret
         end
@@ -282,7 +175,7 @@ region text, exec, align=16
                     t1 = 1
                     mem64[t0] = t1
                     addr @a0, msg_nl
-                    invoke con_write_cstr
+                    invoke ucon.con_write_cstr
                     invoke submit_line
                     goto .done
                 end
@@ -297,7 +190,7 @@ region text, exec, align=16
                         goto .done
                     end
                     addr @a0, msg_nl
-                    invoke con_write_cstr
+                    invoke ucon.con_write_cstr
                     invoke submit_line
                     goto .done
                 end
@@ -313,9 +206,9 @@ region text, exec, align=16
                     t1 = 0
                     mem64[t0] = t1
                     addr @a0, msg_ctrl_c
-                    invoke con_write_cstr
+                    invoke ucon.con_write_cstr
                     addr @a0, msg_prompt
-                    invoke con_write_cstr
+                    invoke ucon.con_write_cstr
                     goto .done
                 end
 
@@ -349,7 +242,7 @@ region text, exec, align=16
                     addr @a0, echo_byte
                     mem8[a0] = cbyte
                     a1 = 1
-                    invoke con_write_all
+                    invoke ucon.con_write_all
                 end
                 goto .done
 
@@ -360,7 +253,7 @@ region text, exec, align=16
                     llen -= 1
                     mem64[t0] = llen
                     addr @a0, msg_bs
-                    invoke con_write_cstr
+                    invoke ucon.con_write_cstr
                 end
 
             .done:
@@ -445,7 +338,7 @@ region text, exec, align=16
                 a1 >>= 32
                 if a1 ~= 0 then
                     addr @a0, rx_handles
-                    invoke close_rx_handles
+                    invoke ucon.close_rx_handles
                 end
 
                 if nbytes >=u pcon.ConCtrlFrame.SIZE then
@@ -471,7 +364,7 @@ region text, exec, align=16
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            // 1. Allocate private 256 KiB VmObj heap and map RW into self VmSpace
+            // 1. Allocate private 1 MiB VmObj heap and map RW into self VmSpace
             a0 = sc.SYS_VMOBJ_CREATE
             movi @a1, pcon.H_SLOT_SELF_JOB
             movi @a2, HEAP_BYTES
@@ -535,7 +428,7 @@ region text, exec, align=16
 
             // 6. Startup banner & prompt
             addr @a0, msg_banner
-            invoke con_write_cstr
+            invoke ucon.con_write_cstr
 
             // 7. Initial drain of any already-queued input/control messages
             invoke drain_console
@@ -592,12 +485,13 @@ region text, exec, align=16
 
         .init_fail:
             addr @a0, msg_init_err
-            invoke con_write_cstr
+            invoke ucon.con_write_cstr
             a0 = sc.SYS_PROC_EXIT
             a1 = 1
             invoke usys.u_syscall5
         end
 
-    emit usys.text
+    emit ucon.text
+    emit uuser.text
     emit klua.text
 end

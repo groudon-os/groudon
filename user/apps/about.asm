@@ -13,6 +13,8 @@ import "l0/ipc_types.asm" as ipc
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "user/lib/system_calls.asm" as usys
+import "user/lib/helpers.asm" as uuser
+import "user/lib/console.asm" as ucon
 import "user/lib/window_messages.asm" as wmsg
 import "user/lib/window.asm" as win
 
@@ -87,7 +89,7 @@ region bss, write, nobits, align=16
     buf_disp:     reserve u8[48]
     buf_disp_sub: reserve u8[64]
     buf_page:     reserve u8[32]
-    msg_buf:      reserve u8[2048]
+    msg_buf:      reserve u8[wmsg.WinMsgHeader.SIZE + wmsg.WIN_MAX_DRAW_BYTES]
     rx_buf:       reserve u8[128]
     ev_buf:       reserve u8[4 * ipc.PortEvent.SIZE]
 end
@@ -95,85 +97,18 @@ end
 region text, exec, align=16
 
     // fmt_u64(arg0=dst, arg1=val) -> ret0=end_ptr (writes decimal ASCII, no trailing NUL)
-    // Pure subtraction powers-of-10 formatter (zero hardware div, portable x86_64 + aarch64!)
+    // Formats full 64-bit unsigned range [0 .. UINT64_MAX] via ucon.u64_to_dec.
     align 4
     fmt_u64:
         do
-            let dst @ abi.s0, val @ abi.s1, started @ abi.s2, divv @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            let dst @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0
+            frame save abi.lr, abi.s0, align 16
                 dst = a0
-                val = a1
-                started = 0
-                if val == 0 then
-                    t0 = 48
-                    mem8[dst] = t0
-                    dst += 1
-                    r0 := dst
-                    goto .done
-                end
-                movi @divv, 1000000000
-                while divv >=u 1 do
-                    t0 = 0
-                    while val >=u divv do
-                        val -= divv
-                        t0 += 1
-                    end
-                    if t0 ~= 0 then
-                        started = 1
-                    end
-                    if started ~= 0 then
-                        t0 += 48
-                        mem8[dst] = t0
-                        dst += 1
-                    end
-                    // divv /= 10 via clean step ladder
-                    movi @t1, 1000000000
-                    if divv == t1 then
-                        movi @divv, 100000000
-                    else
-                        movi @t1, 100000000
-                        if divv == t1 then
-                            movi @divv, 10000000
-                        else
-                            movi @t1, 10000000
-                            if divv == t1 then
-                                movi @divv, 1000000
-                            else
-                                movi @t1, 1000000
-                                if divv == t1 then
-                                    movi @divv, 100000
-                                else
-                                    movi @t1, 100000
-                                    if divv == t1 then
-                                        movi @divv, 10000
-                                    else
-                                        movi @t1, 10000
-                                        if divv == t1 then
-                                            movi @divv, 1000
-                                        else
-                                            movi @t1, 1000
-                                            if divv == t1 then
-                                                movi @divv, 100
-                                            else
-                                                movi @t1, 100
-                                                if divv == t1 then
-                                                    divv = 10
-                                                elseif divv == 10 then
-                                                    divv = 1
-                                                else
-                                                    divv = 0
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-                r0 := dst
-            .done:
+                a0 := a1
+                a1 := dst
+                invoke ucon.u64_to_dec
+                r0 += dst
             end
             ret
         end
@@ -991,7 +926,7 @@ region text, exec, align=16
                                                         a5 = 1
                                                         mem64[t1] = a5
                                                         movi @a0, win.H_APP_WINDOW
-                                                        a1 = 1
+                                                        a1 = wmsg.WIN_ACT_OPEN_ACTMON
                                                         invoke win.win_send_action
                                                         invoke paint_scene
                                                         goto .drain_ev
@@ -1034,6 +969,7 @@ region text, exec, align=16
             invoke usys.u_syscall5
         end
 
-    emit usys.text
+    emit ucon.text
+    emit uuser.text
     emit win.text
 end

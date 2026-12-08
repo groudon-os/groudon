@@ -10,6 +10,7 @@ import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "user/lib/system_calls.asm" as usys
 import "user/lib/helpers.asm" as uuser
+import "user/lib/console.asm" as ucon
 import "user/lib/console_messages.asm" as pcon
 
 if_arch x86
@@ -46,97 +47,15 @@ region bss, write, nobits, align=16
     rows:        reserve u64
     tick_count:  reserve u64
     ev_buf:      reserve u8[8 * ipc.PortEvent.SIZE]
-    rx_chunk:    reserve u8[64]
+    rx_chunk:    reserve u8[256]
     chan_desc:   reserve u8[ipc.ChanMsgDesc.SIZE]
     con_ctrl_rx: reserve u8[pcon.ConCtrlFrame.SIZE]
     rx_handles:  reserve u64[8]
-    dec_rev:     reserve u8[32]
-    fmt_buf:     reserve u8[160]
+    fmt_buf:     reserve u8[256]
     conf_chars:  reserve u8[8]
 end
 
 region text, exec, align=16
-
-    // con_write_all(arg0=ptr, arg1=len)
-    align 4
-    con_write_all:
-        do
-            let ptr @ abi.s0, rem @ abi.s1, retries @ abi.s2, chunk @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
-                ptr = a0
-                rem = a1
-                retries = 0
-                while rem ~= 0 do
-                    chunk = rem
-                    if chunk >u 240 then
-                        chunk = 240
-                    end
-                    a0 = sc.SYS_STREAM_WRITE
-                    movi @a1, pcon.H_PANE_CONSOLE
-                    a2 := ptr
-                    a3 := chunk
-                    invoke usys.u_syscall5
-                    if r1 == err.OK then
-                        if r0 == 0 then
-                            break
-                        end
-                        ptr += r0
-                        rem -= r0
-                        retries = 0
-                    else
-                        t0 = err.ERR_AGAIN
-                        if r1 == t0 then
-                            retries += 1
-                            if retries >u 256 then
-                                break
-                            end
-                            a0 = sc.SYS_THREAD_YIELD
-                            invoke usys.u_syscall5
-                        else
-                            break
-                        end
-                    end
-                end
-            end
-            ret
-        end
-
-    // cstr_len(arg0=cstr) -> ret0=len (capped at 4095)
-    align 4
-    cstr_len:
-        do
-            let s @ abi.arg0, p @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0
-            p := s
-            r0 = 0
-            while r0 <u 4095 do
-                t0 = mem8[p + r0]
-                if t0 == 0 then
-                    break
-                end
-                r0 += 1
-            end
-            ret
-        end
-
-    // con_write_cstr(arg0=cstr)
-    align 4
-    con_write_cstr:
-        do
-            let s @ abi.s0
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0
-            frame save abi.lr, abi.s0, align 16
-                s = a0
-                invoke cstr_len
-                if r0 ~= 0 then
-                    a1 := r0
-                    a0 := s
-                    invoke con_write_all
-                end
-            end
-            ret
-        end
 
     // buf_append_cstr(arg0=dst_base, arg1=pos, arg2=cstr) -> ret0=new_pos
     align 4
@@ -145,7 +64,7 @@ region text, exec, align=16
             let dst @ abi.arg0, pos @ abi.arg1, s @ abi.arg2
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
             t0 = 0
-            while pos <u 159 do
+            while pos <u 255 do
                 t1 = mem8[s + t0]
                 if t1 == 0 then
                     break
@@ -158,51 +77,6 @@ region text, exec, align=16
             ret
         end
 
-    // u64_to_dec(arg0=val, arg1=dst) -> ret0=len (writes ASCII digits, no NUL)
-    align 4
-    u64_to_dec:
-        do
-            let val @ abi.s0, dst @ abi.s1, cnt @ abi.s2, i @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
-                val = a0
-                dst = a1
-                cnt = 0
-                if val == 0 then
-                    t0 = '0'
-                    mem8[dst] = t0
-                    r0 = 1
-                    goto .done
-                end
-                while val ~= 0 do
-                    a0 := val
-                    a1 = 10
-                    invoke uuser.g_umod_u64
-                    r0 += '0'
-                    addr @t0, dec_rev
-                    mem8[t0 + cnt] = r0
-                    cnt += 1
-                    a0 := val
-                    a1 = 10
-                    invoke uuser.g_udiv_u64
-                    val = r0
-                end
-                i = 0
-                while i <u cnt do
-                    addr @t0, dec_rev
-                    t1 = cnt
-                    t1 -= 1
-                    t1 -= i
-                    t0 = mem8[t0 + t1]
-                    mem8[dst + i] = t0
-                    i += 1
-                end
-                r0 := cnt
-            .done:
-            end
-            ret
-        end
-
     // buf_append_u64(arg0=dst_base, arg1=pos, arg2=val) -> ret0=new_pos
     align 4
     buf_append_u64:
@@ -212,39 +86,16 @@ region text, exec, align=16
             frame save abi.lr, abi.s0, abi.s1, align 16
                 dst = a0
                 pos = a1
+                if pos >u 235 then
+                    r0 := pos
+                    goto .done
+                end
                 a0 := a2
                 a1 := dst
                 a1 += pos
-                invoke u64_to_dec
+                invoke ucon.u64_to_dec
                 r0 += pos
-            end
-            ret
-        end
-
-    // close_rx_handles(arg0=arr_ptr, arg1=count)
-    align 4
-    close_rx_handles:
-        do
-            let arr @ abi.s0, idx @ abi.s1, lim @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
-                arr = a0
-                lim = a1
-                idx = 0
-                while idx <u lim do
-                    t0 := idx
-                    t0 <<= 3
-                    t0 += arr
-                    t1 = mem64[t0]
-                    if t1 ~= 0 then
-                        a0 = 0
-                        mem64[t0] = a0
-                        a0 = sc.SYS_HANDLE_CLOSE
-                        a1 := t1
-                        invoke usys.u_syscall5
-                    end
-                    idx += 1
-                end
+            .done:
             end
             ret
         end
@@ -256,7 +107,7 @@ region text, exec, align=16
             let a0 @ abi.arg0, a1 @ abi.arg1
             frame save abi.lr, align 16
                 addr @a0, msg_bye
-                invoke con_write_cstr
+                invoke ucon.con_write_cstr
                 a0 = sc.SYS_PROC_EXIT
                 a1 = 0
                 invoke usys.u_syscall5
@@ -368,7 +219,7 @@ region text, exec, align=16
 
                 addr @a0, fmt_buf
                 a1 := pos
-                invoke con_write_all
+                invoke ucon.con_write_all
 
                 a0 := now_ns
                 invoke arm_tick_timer_from
@@ -419,7 +270,7 @@ region text, exec, align=16
 
                 addr @a0, fmt_buf
                 a1 := pos
-                invoke con_write_all
+                invoke ucon.con_write_all
             end
             ret
         end
@@ -524,7 +375,7 @@ region text, exec, align=16
 
                 addr @a0, fmt_buf
                 a1 := pos
-                invoke con_write_all
+                invoke ucon.con_write_all
             end
             ret
         end
@@ -568,7 +419,7 @@ region text, exec, align=16
                 a0 = sc.SYS_STREAM_READ
                 movi @a1, pcon.H_PANE_CONSOLE
                 addr @a2, rx_chunk
-                a3 = 64
+                a3 = 256
                 invoke usys.u_syscall5
                 t0 = err.ERR_AGAIN
                 if r1 == t0 then
@@ -633,7 +484,7 @@ region text, exec, align=16
                 a1 >>= 32
                 if a1 ~= 0 then
                     addr @a0, rx_handles
-                    invoke close_rx_handles
+                    invoke ucon.close_rx_handles
                 end
 
                 if nbytes >=u pcon.ConCtrlFrame.SIZE then
@@ -714,7 +565,7 @@ region text, exec, align=16
 
             // 5. Startup banner & arm initial 250 ms timer (key=3)
             addr @a0, msg_online
-            invoke con_write_cstr
+            invoke ucon.con_write_cstr
 
             a0 = sc.SYS_CLOCK_MONOTONIC
             invoke usys.u_syscall5
@@ -777,5 +628,6 @@ region text, exec, align=16
             goto .event_loop
         end
 
+    emit ucon.text
     emit uuser.text
 end

@@ -67,18 +67,21 @@ region text, exec, align=16
             ret
         end
 
-    // win_open(arg0=win_h, arg1=w, arg2=h, arg3=flags, arg4=title_sptr) -> ret0=err
+    // win_open_ex(arg0=win_h, arg1=w, arg2=h, arg3=flags, arg4=title_sptr, arg5=min_wh) -> ret0=err
+    // min_wh = (min_w << 16) | (min_h & 0xFFFF)
     align 4
-    win_open:
+    win_open_ex:
         do
-            let h @ abi.s0, ww @ abi.s1, wh @ abi.s2, flg @ abi.s3, tp @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(req: u8[wmsg.WinOpenReq.SIZE]), align 16
+            let h @ abi.s0, ww @ abi.s1, wh @ abi.s2, flg @ abi.s3, tp @ abi.s4, mwh @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(req: u8[wmsg.WinOpenReq.SIZE]), align 16
                 h = a0
                 ww = a1
                 wh = a2
                 flg = a3
                 tp = a4
+                mwh = a5
 
                 addr_stack @t0, frame.req
                 a0 = 0
@@ -93,23 +96,29 @@ region text, exec, align=16
                 mem32[t0 + wmsg.WinMsgHeader.size] = t1:32
                 mem32[t0 + wmsg.WinOpenReq.width] = ww:32
                 mem32[t0 + wmsg.WinOpenReq.height] = wh:32
-                t1 = 220
+                movi @a0, 0xFFFF
+                t1 := mwh
+                t1 >>= 16
+                t1 &= a0
                 mem32[t0 + wmsg.WinOpenReq.min_w] = t1:32
-                t1 = 140
+                t1 := mwh
+                t1 &= a0
                 mem32[t0 + wmsg.WinOpenReq.min_h] = t1:32
                 mem32[t0 + wmsg.WinOpenReq.win_flags] = flg:32
 
                 // Copy NUL-terminated title (up to 47 bytes)
                 a0 = 0
-                a1 := t0
-                a1 += wmsg.WinOpenReq.title
-                while a0 <u 47 do
-                    t1 = mem8[tp + a0]
-                    if t1 == 0 then
-                        break
+                if tp ~= 0 then
+                    a1 := t0
+                    a1 += wmsg.WinOpenReq.title
+                    while a0 <u 47 do
+                        t1 = mem8[tp + a0]
+                        if t1 == 0 then
+                            break
+                        end
+                        mem8[a1 + a0] = t1
+                        a0 += 1
                     end
-                    mem8[a1 + a0] = t1
-                    a0 += 1
                 end
                 mem32[t0 + wmsg.WinOpenReq.title_len] = a0:32
 
@@ -122,12 +131,29 @@ region text, exec, align=16
             ret
         end
 
+    // win_open(arg0=win_h, arg1=w, arg2=h, arg3=flags, arg4=title_sptr) -> ret0=err
+    align 4
+    win_open:
+        do
+            let a5 @ abi.arg5
+            frame save abi.lr, align 16
+                movi @a5, (220 << 16) | 140
+                invoke win_open_ex
+            end
+            ret
+        end
+
     // win_draw_fill(arg0=buf, arg1=pos, arg2=(x<<16)|y, arg3=(w<<16)|h, arg4=color) -> ret0=new_pos
     align 4
     win_draw_fill:
         do
             let bptr @ abi.arg0, pos @ abi.arg1, xy @ abi.arg2, wh @ abi.arg3, col @ abi.arg4
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            movi @t0, wmsg.WIN_MAX_DRAW_BYTES - 16
+            if pos >u t0 then
+                r0 := pos
+                ret
+            end
             t0 := bptr
             t0 += pos
             t1 = wmsg.DRAW_OP_FILL
@@ -156,6 +182,11 @@ region text, exec, align=16
         do
             let bptr @ abi.arg0, pos @ abi.arg1, xy @ abi.arg2, wh @ abi.arg3, rad @ abi.arg4, col @ abi.arg5
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            movi @t0, wmsg.WIN_MAX_DRAW_BYTES - 20
+            if pos >u t0 then
+                r0 := pos
+                ret
+            end
             t0 := bptr
             t0 += pos
             t1 = wmsg.DRAW_OP_ROUND_RECT
@@ -187,6 +218,11 @@ region text, exec, align=16
         do
             let bptr @ abi.arg0, pos @ abi.arg1, xy @ abi.arg2, rad @ abi.arg3, col @ abi.arg4
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            movi @t0, wmsg.WIN_MAX_DRAW_BYTES - 16
+            if pos >u t0 then
+                r0 := pos
+                ret
+            end
             t0 := bptr
             t0 += pos
             t1 = wmsg.DRAW_OP_CIRCLE
@@ -215,6 +251,11 @@ region text, exec, align=16
         do
             let bptr @ abi.arg0, pos @ abi.arg1, xy @ abi.arg2, sz @ abi.arg3, iid @ abi.arg4
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            movi @t0, wmsg.WIN_MAX_DRAW_BYTES - 16
+            if pos >u t0 then
+                r0 := pos
+                ret
+            end
             t0 := bptr
             t0 += pos
             t1 = wmsg.DRAW_OP_ICON
@@ -247,37 +288,56 @@ region text, exec, align=16
                 bptr = a0
                 pos = a1
                 sptr = a4
-                dptr := bptr
-                dptr += pos
-                t1 = wmsg.DRAW_OP_TEXT
-                mem8[dptr + 0] = t1
-                mem8[dptr + 1] = a5
-                t1 := a2
-                t1 >>= 16
-                mem16[dptr + 4] = t1
-                mem16[dptr + 6] = a2
-                mem32[dptr + 8] = a3:32
-                n = 0
-                a0 := dptr
-                a0 += 16
-                while n <u 255 do
-                    t0 = mem8[sptr + n]
-                    if t0 == 0 then
-                        break
-                    end
-                    mem8[a0 + n] = t0
-                    n += 1
+                movi @t0, wmsg.WIN_MAX_DRAW_BYTES
+                if pos >u t0 then
+                    r0 := pos
+                    goto .done
                 end
-                mem16[dptr + 12] = n
-                t0 = 0
-                mem16[dptr + 14] = t0
+                n = 0
+                if sptr ~= 0 then
+                    while n <u 255 do
+                        t0 = mem8[sptr + n]
+                        if t0 == 0 then
+                            break
+                        end
+                        n += 1
+                    end
+                end
                 // Align record length up to 4 bytes
                 t1 := n
                 t1 += 19
                 t1 &= (~3)
+                movi @t0, wmsg.WIN_MAX_DRAW_BYTES
+                t0 -= pos
+                if t1 >u t0 then
+                    r0 := pos
+                    goto .done
+                end
+                dptr := bptr
+                dptr += pos
+                t0 = wmsg.DRAW_OP_TEXT
+                mem8[dptr + 0] = t0
+                mem8[dptr + 1] = a5
                 mem16[dptr + 2] = t1
+                t0 := a2
+                t0 >>= 16
+                mem16[dptr + 4] = t0
+                mem16[dptr + 6] = a2
+                mem32[dptr + 8] = a3:32
+                mem16[dptr + 12] = n
+                t0 = 0
+                mem16[dptr + 14] = t0
+                a0 := dptr
+                a0 += 16
+                a2 = 0
+                while a2 <u n do
+                    t0 = mem8[sptr + a2]
+                    mem8[a0 + a2] = t0
+                    a2 += 1
+                end
                 r0 := pos
                 r0 += t1
+            .done:
             end
             ret
         end
@@ -294,42 +354,61 @@ region text, exec, align=16
                 bptr = a0
                 pos = a1
                 sptr = a4
-                dptr := bptr
-                dptr += pos
-                t1 = wmsg.DRAW_OP_TEXT_STYLED
-                mem8[dptr + 0] = t1
-                t1 := a5
-                t1 &= 0xFF
-                mem8[dptr + 1] = t1
-                t1 := a2
-                t1 >>= 16
-                mem16[dptr + 4] = t1
-                mem16[dptr + 6] = a2
-                mem32[dptr + 8] = a3:32
-                t1 := a5
-                t1 >>= 8
-                t1 &= 0xFFFF
-                mem16[dptr + 12] = t1
-                t0 = 0
-                mem32[dptr + 16] = t0:32
-                n = 0
-                a0 := dptr
-                a0 += 20
-                while n <u 255 do
-                    t0 = mem8[sptr + n]
-                    if t0 == 0 then
-                        break
-                    end
-                    mem8[a0 + n] = t0
-                    n += 1
+                movi @t0, wmsg.WIN_MAX_DRAW_BYTES
+                if pos >u t0 then
+                    r0 := pos
+                    goto .done
                 end
-                mem16[dptr + 14] = n
+                n = 0
+                if sptr ~= 0 then
+                    while n <u 255 do
+                        t0 = mem8[sptr + n]
+                        if t0 == 0 then
+                            break
+                        end
+                        n += 1
+                    end
+                end
                 t1 := n
                 t1 += 23
                 t1 &= (~3)
+                movi @t0, wmsg.WIN_MAX_DRAW_BYTES
+                t0 -= pos
+                if t1 >u t0 then
+                    r0 := pos
+                    goto .done
+                end
+                dptr := bptr
+                dptr += pos
+                t0 = wmsg.DRAW_OP_TEXT_STYLED
+                mem8[dptr + 0] = t0
+                t0 := a5
+                t0 &= 0xFF
+                mem8[dptr + 1] = t0
                 mem16[dptr + 2] = t1
+                t0 := a2
+                t0 >>= 16
+                mem16[dptr + 4] = t0
+                mem16[dptr + 6] = a2
+                mem32[dptr + 8] = a3:32
+                t0 := a5
+                t0 >>= 8
+                t0 &= 0xFFFF
+                mem16[dptr + 12] = t0
+                mem16[dptr + 14] = n
+                t0 = 0
+                mem32[dptr + 16] = t0:32
+                a0 := dptr
+                a0 += 20
+                a2 = 0
+                while a2 <u n do
+                    t0 = mem8[sptr + a2]
+                    mem8[a0 + a2] = t0
+                    a2 += 1
+                end
                 r0 := pos
                 r0 += t1
+            .done:
             end
             ret
         end
@@ -341,6 +420,11 @@ region text, exec, align=16
         do
             let bptr @ abi.arg0, pos @ abi.arg1, xy @ abi.arg2, diam @ abi.arg3, sty @ abi.arg4
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            movi @t0, wmsg.WIN_MAX_DRAW_BYTES - 16
+            if pos >u t0 then
+                r0 := pos
+                ret
+            end
             t0 := bptr
             t0 += pos
             t1 = wmsg.DRAW_OP_OS_EMBLEM
@@ -369,6 +453,11 @@ region text, exec, align=16
         do
             let bptr @ abi.arg0, pos @ abi.arg1, xy @ abi.arg2, wh @ abi.arg3, kind @ abi.arg4, extra @ abi.arg5
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            movi @t0, wmsg.WIN_MAX_DRAW_BYTES - 20
+            if pos >u t0 then
+                r0 := pos
+                ret
+            end
             t0 := bptr
             t0 += pos
             t1 = wmsg.DRAW_OP_WIDGET
@@ -404,53 +493,68 @@ region text, exec, align=16
                 bptr = a0
                 pos = a1
                 sptr = a5
-                dptr := bptr
-                dptr += pos
-                t1 = wmsg.DRAW_OP_WIDGET
-                mem8[dptr + 0] = t1
-                t1 := a2
-                t1 >>= 16
-                mem16[dptr + 4] = t1
-                mem16[dptr + 6] = a2
-                t1 := a3
-                t1 >>= 16
-                mem16[dptr + 8] = t1
-                mem16[dptr + 10] = a3
-                t1 := a4
-                t1 &= 0xFF
-                mem32[dptr + 12] = t1:32
-                t1 := a4
-                t1 >>= 8
-                mem32[dptr + 16] = t1:32
-                if sptr == 0 then
-                    t0 = 0
-                    mem8[dptr + 1] = t0
-                    t1 = 20
-                    mem16[dptr + 2] = t1
+                movi @t0, wmsg.WIN_MAX_DRAW_BYTES
+                if pos >u t0 then
                     r0 := pos
-                    r0 += 20
+                    goto .done
+                end
+                if sptr == 0 then
+                    n = 0
+                    t1 = 20
                 else
                     n = 0
-                    a0 := dptr
-                    a0 += 20
                     while n <u 63 do
                         t0 = mem8[sptr + n]
                         if t0 == 0 then
                             break
                         end
-                        mem8[a0 + n] = t0
                         n += 1
                     end
-                    t0 = 0
-                    mem8[a0 + n] = t0
-                    mem8[dptr + 1] = n
                     t1 := n
                     t1 += 24
                     t1 &= (~3)
-                    mem16[dptr + 2] = t1
-                    r0 := pos
-                    r0 += t1
                 end
+                movi @t0, wmsg.WIN_MAX_DRAW_BYTES
+                t0 -= pos
+                if t1 >u t0 then
+                    r0 := pos
+                    goto .done
+                end
+                dptr := bptr
+                dptr += pos
+                t0 = wmsg.DRAW_OP_WIDGET
+                mem8[dptr + 0] = t0
+                mem8[dptr + 1] = n
+                mem16[dptr + 2] = t1
+                t0 := a2
+                t0 >>= 16
+                mem16[dptr + 4] = t0
+                mem16[dptr + 6] = a2
+                t0 := a3
+                t0 >>= 16
+                mem16[dptr + 8] = t0
+                mem16[dptr + 10] = a3
+                t0 := a4
+                t0 &= 0xFF
+                mem32[dptr + 12] = t0:32
+                t0 := a4
+                t0 >>= 8
+                mem32[dptr + 16] = t0:32
+                if sptr ~= 0 then
+                    a0 := dptr
+                    a0 += 20
+                    a2 = 0
+                    while a2 <u n do
+                        t0 = mem8[sptr + a2]
+                        mem8[a0 + a2] = t0
+                        a2 += 1
+                    end
+                    t0 = 0
+                    mem8[a0 + n] = t0
+                end
+                r0 := pos
+                r0 += t1
+            .done:
             end
             ret
         end
@@ -491,7 +595,12 @@ region text, exec, align=16
     win_show_drawing:
         do
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-            let t0 @ abi.t0, t1 @ abi.t1
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            movi @t0, wmsg.WIN_MAX_DRAW_BYTES
+            if a2 >u t0 then
+                r0 = err.ERR_INVAL
+                ret
+            end
             frame save abi.lr, align 16
                 t0 = wmsg.WIN_MSG_SHOW_DRAWING
                 mem16[a1 + wmsg.WinMsgHeader.kind] = t0
