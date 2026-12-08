@@ -70,6 +70,10 @@ WIDGET_CHECKBOX        = 6                   // Catalina 14pt checkbox (extra: 0
 WIDGET_RADIO           = 7                   // Catalina 14pt radio button (extra: 0=unselected, 1=selected)
 WIDGET_SEARCH          = 8                   // Catalina recessed search field with AA magnifying glass
 WIDGET_POPUP_BTN       = 9                   // Catalina pop-up menu button with blue double-chevron cap
+WIDGET_SLIDER          = 10                  // Catalina tinted Aqua slider + circular knob (extra = 0..100)
+WIDGET_PROGRESS        = 11                  // Catalina recessed capsule progress bar (extra = 0..100)
+WIDGET_DISCLOSURE      = 12                  // Catalina AA disclosure triangle (extra: 0=collapsed, 1=expanded)
+WIDGET_GROUP_BOX       = 13                  // Catalina subtle inset rounded group box
 
 // ---- General Desktop FontService Face IDs (for DRAW_OP_TEXT_STYLED) ----
 FONT_FACE_SANS         = 0                   // IBM Plex Sans Regular

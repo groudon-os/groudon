@@ -106,6 +106,10 @@ const WIDGET_CHECKBOX: u32 = 6
 const WIDGET_RADIO: u32 = 7
 const WIDGET_SEARCH: u32 = 8
 const WIDGET_POPUP_BTN: u32 = 9
+const WIDGET_SLIDER: u32 = 10
+const WIDGET_PROGRESS: u32 = 11
+const WIDGET_DISCLOSURE: u32 = 12
+const WIDGET_GROUP_BOX: u32 = 13
 
 const DRAW_COL_RAW: u32 = 0x80000000
 const THEME_COL_WINDOW_BG: u32 = 1
@@ -429,6 +433,12 @@ struct DeskCtx
     ctx_hover:       i32
     tb_last_win:     i32
     tb_last_sec:     u32
+    // Wave 9: Genuine macOS Catalina Aqua Accent Engine (8 Colors + Graphite TLs!), Vibrant Sidebars & Modal Alerts
+    accent_id:       u32
+    vibrant_sidebar: u32
+    glass_frost:     u32
+    alert_open:      u32
+    alert_reopen:    u32
 end
 
 region text
@@ -591,6 +601,202 @@ region text
             return 0xFFC2C2C6
         end
         return 0xFFECECEC
+    end
+
+    // ---- Wave 9: Genuine macOS Catalina 8-Color System Accent Engine (512 Pixels Calibrated!) ----
+    // 0=Blue, 1=Purple, 2=Pink, 3=Red, 4=Orange, 5=Yellow, 6=Green, 7=Graphite
+    function _accent_swatch(aid: u32): u32
+        if aid == 1 then
+            return 0xFF9A57A3
+        elseif aid == 2 then
+            return 0xFFE55D9D
+        elseif aid == 3 then
+            return 0xFFE55552
+        elseif aid == 4 then
+            return 0xFFF08833
+        elseif aid == 5 then
+            return 0xFFF3B94B
+        elseif aid == 6 then
+            return 0xFF72B652
+        elseif aid == 7 then
+            return 0xFF8E8E93
+        end
+        return 0xFF2F7BF7
+    end
+
+    function _accent_top(ctx: *DeskCtx): u32
+        local a: u32 = ctx.accent_id
+        if ctx.theme == THEME_DARK then
+            if a == 1 then
+                return 0xFFA65DAE
+            elseif a == 2 then
+                return 0xFFDC5492
+            elseif a == 3 then
+                return 0xFFDF524F
+            elseif a == 4 then
+                return 0xFFEA842E
+            elseif a == 5 then
+                return 0xFFE8B03C
+            elseif a == 6 then
+                return 0xFF66B247
+            elseif a == 7 then
+                return 0xFF8C8C90
+            end
+            return 0xFF2E6BDD
+        end
+        if a == 1 then
+            return 0xFFA859A8
+        elseif a == 2 then
+            return 0xFFEA67A4
+        elseif a == 3 then
+            return 0xFFE75E5B
+        elseif a == 4 then
+            return 0xFFF29644
+        elseif a == 5 then
+            return 0xFFF5C354
+        elseif a == 6 then
+            return 0xFF7ABD5B
+        elseif a == 7 then
+            return 0xFF9E9EA2
+        end
+        return 0xFF538EF5
+    end
+
+    function _accent_bot(ctx: *DeskCtx): u32
+        local a: u32 = ctx.accent_id
+        if ctx.theme == THEME_DARK then
+            if a == 1 then
+                return 0xFF88418E
+            elseif a == 2 then
+                return 0xFFBA4173
+            elseif a == 3 then
+                return 0xFFC23D36
+            elseif a == 4 then
+                return 0xFFD27020
+            elseif a == 5 then
+                return 0xFFD29B28
+            elseif a == 6 then
+                return 0xFF519835
+            elseif a == 7 then
+                return 0xFF727276
+            end
+            return 0xFF2A63CC
+        end
+        if a == 1 then
+            return 0xFF8B4592
+        elseif a == 2 then
+            return 0xFFD4438F
+        elseif a == 3 then
+            return 0xFFC73D39
+        elseif a == 4 then
+            return 0xFFDE7E2E
+        elseif a == 5 then
+            return 0xFFE1A132
+        elseif a == 6 then
+            return 0xFF5F9C3B
+        elseif a == 7 then
+            return 0xFF7E7E82
+        end
+        return 0xFF296EF6
+    end
+
+    function _accent_bdr(ctx: *DeskCtx): u32
+        local a: u32 = ctx.accent_id
+        if ctx.theme == THEME_DARK then
+            if a == 1 then
+                return 0xFF6B2D70
+            elseif a == 2 then
+                return 0xFF942E58
+            elseif a == 3 then
+                return 0xFF9C2D28
+            elseif a == 4 then
+                return 0xFFA85414
+            elseif a == 5 then
+                return 0xFFA67818
+            elseif a == 6 then
+                return 0xFF3E7826
+            elseif a == 7 then
+                return 0xFF58585C
+            end
+            return 0xFF1E4494
+        end
+        if a == 1 then
+            return 0xFF7A3880
+        elseif a == 2 then
+            return 0xFFBE347C
+        elseif a == 3 then
+            return 0xFFB0302C
+        elseif a == 4 then
+            return 0xFFC86C20
+        elseif a == 5 then
+            return 0xFFCA8C22
+        elseif a == 6 then
+            return 0xFF4F882E
+        elseif a == 7 then
+            return 0xFF6E6E72
+        end
+        return 0xFF2364E6
+    end
+
+    function _accent_spec(ctx: *DeskCtx): u32
+        local a: u32 = ctx.accent_id
+        if a == 1 then
+            return 0xCCCF8BD6
+        elseif a == 2 then
+            return 0xCCF598C4
+        elseif a == 3 then
+            return 0xCCF4908C
+        elseif a == 4 then
+            return 0xCCFAC082
+        elseif a == 5 then
+            return 0xCCFCE098
+        elseif a == 6 then
+            return 0xCCA8DC8E
+        elseif a == 7 then
+            return 0xCCBEBEC2
+        end
+        if ctx.theme == THEME_DARK then
+            return 0xCC6998E8
+        end
+        return 0x8899C2FF
+    end
+
+    function _accent_sel(ctx: *DeskCtx): u32
+        local a: u32 = ctx.accent_id
+        if ctx.theme == THEME_DARK then
+            if a == 1 then
+                return 0xFF8B4390
+            elseif a == 2 then
+                return 0xFFBA4372
+            elseif a == 3 then
+                return 0xFFCF483A
+            elseif a == 4 then
+                return 0xFFE27C28
+            elseif a == 5 then
+                return 0xFFD6A42E
+            elseif a == 6 then
+                return 0xFF5CAB3D
+            elseif a == 7 then
+                return 0xFF7D7D82
+            end
+            return 0xFF2474EA
+        end
+        if a == 1 then
+            return 0xFF984B9B
+        elseif a == 2 then
+            return 0xFFD9479D
+        elseif a == 3 then
+            return 0xFFD04745
+        elseif a == 4 then
+            return 0xFFE9873A
+        elseif a == 5 then
+            return 0xFFE4A938
+        elseif a == 6 then
+            return 0xFF68A642
+        elseif a == 7 then
+            return 0xFF8C8C90
+        end
+        return 0xFF2B7CF6
     end
 
     // ---- Wave 6B: Arbitrary UI Scale Engine (Fixed-Point x256) ----
@@ -4286,15 +4492,12 @@ region text
         local ty: i32 = (mb - text_h) >> 1
         local pad_x: i32 = _S(ctx, 8)
 
-        // Highlight active open top-level menu in authentic Catalina translucent accent blue!
+        // Highlight active open top-level menu in live Catalina System Accent Color!
         if ctx.open_menu >= 0 then
             if ctx.open_menu < 7 then
                 local hx: i32 = ctx.menu_x[ctx.open_menu as u32]
                 local hw: i32 = ctx.menu_x[(ctx.open_menu + 1) as u32] - hx
-                local hl_bar: u32 = 0xEA2B7CF6
-                if ctx.theme == THEME_DARK then
-                    hl_bar = 0xEA2474EA
-                end
+                local hl_bar: u32 = 0xEA000000 | (_accent_sel(ctx) & 0x00FFFFFF)
                 blit.blend_straight_rect(&ctx.surf, hx, 0, hw, mb - 1, hl_bar)
             end
         end
@@ -4959,13 +5162,12 @@ region text
         local fg: u32 = 0xFF14161A
         local sh_fg: u32 = 0xFF68707C
         local sep_col: u32 = 0x22000000
-        local hl_col: u32 = 0xEA2B7CF6
+        local hl_col: u32 = 0xEA000000 | (_accent_sel(ctx) & 0x00FFFFFF)
         if ctx.theme == THEME_DARK then
             tint = (176 << 24) | 0x1D222D
             fg = 0xFFF4F6FA
             sh_fg = 0xFFA2A9B8
             sep_col = 0x26FFFFFF
-            hl_col = 0xEA2474EA
         end
 
         // Real blurred Catalina frosted glass dropdown (square top, smooth AA rounded bottom!)
@@ -5410,20 +5612,21 @@ region text
         local st: u32 = STYLE_SANS_UI
 
         if style == 1 then
-            // Primary Default Catalina Accent Blue Button (#538EF5->#296EF6 Light / #2E6BDD->#2A63CC + #6998E8 top Dark)
+            // Primary Default Catalina Accent Button (tracks all 8 System Accent Colors live!)
             fg = 0xFFFFFFFF
             st = STYLE_SANS_BOLD
+            local a_top: u32 = _accent_top(ctx)
+            local a_bot: u32 = _accent_bot(ctx)
+            local a_bdr: u32 = _accent_bdr(ctx)
+            local a_spc: u32 = _accent_spec(ctx)
+            local a_sh: u32 = 0x1A000000
             if ctx.theme == THEME_DARK then
-                blit.blend_straight_rect(&ctx.surf, px + rad, py + ph, pw - (rad * 2), 1, 0x38000000)
-                blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), rad as u32, 0xFF1E4494)
-                _ui_vgrad_rrect(ctx, _pack_xy(px + 1, py + 1), _pack_wh(pw - 2, ph - 2), rad - 1, 0xFF2E6BDD, 0xFF2A63CC)
-                blit.blend_straight_rect(&ctx.surf, px + rad, py + 1, pw - (rad * 2), 1, 0xCC6998E8)
-            else
-                blit.blend_straight_rect(&ctx.surf, px + rad, py + ph, pw - (rad * 2), 1, 0x1A000000)
-                blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), rad as u32, 0xFF2364E6)
-                _ui_vgrad_rrect(ctx, _pack_xy(px + 1, py + 1), _pack_wh(pw - 2, ph - 2), rad - 1, 0xFF538EF5, 0xFF296EF6)
-                blit.blend_straight_rect(&ctx.surf, px + rad, py + 1, pw - (rad * 2), 1, 0x8899C2FF)
+                a_sh = 0x38000000
             end
+            blit.blend_straight_rect(&ctx.surf, px + rad, py + ph, pw - (rad * 2), 1, a_sh)
+            blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), rad as u32, a_bdr)
+            _ui_vgrad_rrect(ctx, _pack_xy(px + 1, py + 1), _pack_wh(pw - 2, ph - 2), rad - 1, a_top, a_bot)
+            blit.blend_straight_rect(&ctx.surf, px + rad, py + 1, pw - (rad * 2), 1, a_spc)
         elseif style == 2 then
             // Subtle Raised Catalina Toolbar Button (Finder < >, Notes, TextEdit toolbars)
             if ctx.theme == THEME_DARK then
@@ -5529,15 +5732,9 @@ region text
         local st: u32 = STYLE_SANS_BOLD
         if style == 1 then
             fg = 0xFFFFFFFF
-            if ctx.theme == THEME_DARK then
-                blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), rad as u32, 0xFF1E4494)
-                _ui_vgrad_rrect(ctx, _pack_xy(px + 1, py + 1), _pack_wh(pw - 2, ph - 2), rad - 1, 0xFF2E6BDD, 0xFF2A63CC)
-                blit.blend_straight_rect(&ctx.surf, px + rad, py + 1, pw - (rad * 2), 1, 0xCC6998E8)
-            else
-                blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), rad as u32, 0xFF2364E6)
-                _ui_vgrad_rrect(ctx, _pack_xy(px + 1, py + 1), _pack_wh(pw - 2, ph - 2), rad - 1, 0xFF538EF5, 0xFF296EF6)
-                blit.blend_straight_rect(&ctx.surf, px + rad, py + 1, pw - (rad * 2), 1, 0x8899C2FF)
-            end
+            blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), rad as u32, _accent_bdr(ctx))
+            _ui_vgrad_rrect(ctx, _pack_xy(px + 1, py + 1), _pack_wh(pw - 2, ph - 2), rad - 1, _accent_top(ctx), _accent_bot(ctx))
+            blit.blend_straight_rect(&ctx.surf, px + rad, py + 1, pw - (rad * 2), 1, _accent_spec(ctx))
         else
             if ctx.theme == THEME_DARK then
                 fg = 0xFFFFFFFF
@@ -5628,14 +5825,9 @@ region text
             rad = 2
         end
         if checked ~= 0 then
-            if ctx.theme == THEME_DARK then
-                blit.fill_round_rect_aa(&ctx.surf, x, y, _pack_wh(sz, sz), rad as u32, 0xFF1F4596)
-                _ui_vgrad_rrect(ctx, _pack_xy(x + 1, y + 1), _pack_wh(sz - 2, sz - 2), rad - 1, 0xFF2E6BDD, 0xFF2A63CC)
-                blit.blend_straight_rect(&ctx.surf, x + rad, y + 1, sz - (rad * 2), 1, 0xCC6998E8)
-            else
-                blit.fill_round_rect_aa(&ctx.surf, x, y, _pack_wh(sz, sz), rad as u32, 0xFF2364E6)
-                _ui_vgrad_rrect(ctx, _pack_xy(x + 1, y + 1), _pack_wh(sz - 2, sz - 2), rad - 1, 0xFF538EF5, 0xFF296EF6)
-            end
+            blit.fill_round_rect_aa(&ctx.surf, x, y, _pack_wh(sz, sz), rad as u32, _accent_bdr(ctx))
+            _ui_vgrad_rrect(ctx, _pack_xy(x + 1, y + 1), _pack_wh(sz - 2, sz - 2), rad - 1, _accent_top(ctx), _accent_bot(ctx))
+            blit.blend_straight_rect(&ctx.surf, x + rad, y + 1, sz - (rad * 2), 1, _accent_spec(ctx))
             // Crisp white checkmark (UTF-8 U+2713) centered in checkbox
             local prev_l: u32 = ctx.text_lcd_ok
             ctx.text_lcd_ok = 0
@@ -5683,14 +5875,8 @@ region text
         local cx_r: i32 = x + (r as i32)
         local cy_r: i32 = y + (r as i32)
         if selected ~= 0 then
-            local ring_c: u32 = 0xFF2364E6
-            local fill_c: u32 = 0xFF397DF6
-            if ctx.theme == THEME_DARK then
-                ring_c = 0xFF1E4494
-                fill_c = 0xFF2D69D8
-            end
-            blit.fill_disc_aa(&ctx.surf, cx_r, cy_r, r, ring_c)
-            blit.fill_disc_aa(&ctx.surf, cx_r, cy_r, r - 1, fill_c)
+            blit.fill_disc_aa(&ctx.surf, cx_r, cy_r, r, _accent_bdr(ctx))
+            blit.fill_disc_aa(&ctx.surf, cx_r, cy_r, r - 1, _accent_sel(ctx))
             local dot_r: u32 = _S(ctx, 3) as u32
             if dot_r < 2 then
                 dot_r = 2
@@ -5743,15 +5929,11 @@ region text
             rad = 6
         end
         local cx_p: i32 = px + pw - cap_w
-        if ctx.theme == THEME_DARK then
-            _ui_vgrad_rrect(ctx, _pack_xy(cx_p, py + 1), _pack_wh(cap_w - 1, ph - 2), rad - 1, 0xFF2E6BDD, 0xFF2A63CC)
-            blit.vgrad_rect(&ctx.surf, cx_p, py + 1, _pack_wh(rad, ph - 2), 0xFF2E6BDD, 0xFF2A63CC)
-            blit.blend_straight_rect(&ctx.surf, cx_p, py + 1, cap_w - rad, 1, 0xCC6998E8)
-        else
-            _ui_vgrad_rrect(ctx, _pack_xy(cx_p, py + 1), _pack_wh(cap_w - 1, ph - 2), rad - 1, 0xFF538EF5, 0xFF296EF6)
-            blit.vgrad_rect(&ctx.surf, cx_p, py + 1, _pack_wh(rad, ph - 2), 0xFF538EF5, 0xFF296EF6)
-            blit.blend_straight_rect(&ctx.surf, cx_p, py + 1, cap_w - rad, 1, 0x8899C2FF)
-        end
+        local p_top: u32 = _accent_top(ctx)
+        local p_bot: u32 = _accent_bot(ctx)
+        _ui_vgrad_rrect(ctx, _pack_xy(cx_p, py + 1), _pack_wh(cap_w - 1, ph - 2), rad - 1, p_top, p_bot)
+        blit.vgrad_rect(&ctx.surf, cx_p, py + 1, _pack_wh(rad, ph - 2), p_top, p_bot)
+        blit.blend_straight_rect(&ctx.surf, cx_p, py + 1, cap_w - rad, 1, _accent_spec(ctx))
         _ui_draw_chevrons(ctx, cx_p + (cap_w >> 1), py + (ph >> 1), 0xFFFFFFFF)
         if (label as u64) ~= 0 then
             local fg: u32 = 0xFF1D1D1F
@@ -5780,6 +5962,259 @@ region text
             col = blit.premul_rgb(0xFFFFFF, 0x46)
         end
         blit.fill_round_rect_aa(&ctx.surf, x, y + thumb_y_off, _pack_wh(sw_b, thumb_h), (sw_b >> 1) as u32, col)
+    end
+
+    // Authentic macOS Catalina Aqua Linear Slider (tinted accent track + circular AA knob with drop shadow!)
+    function _ui_slider(ctx: *DeskCtx, xy: u64, width_px: i32, val_pct: u32, show_ticks: u32)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        if width_px < 24 then
+            return
+        end
+        local v: u32 = val_pct
+        if v > 100 then
+            v = 100
+        end
+        local th: i32 = _S(ctx, 4)
+        if th < 3 then
+            th = 3
+        end
+        local tr: u32 = (th >> 1) as u32
+        local kr: i32 = _S(ctx, 7)
+        if kr < 6 then
+            kr = 6
+        end
+        local cy_s: i32 = py + kr
+        local track_y: i32 = cy_s - (th >> 1)
+        local track_bg: u32 = 0xFFD2D2D6
+        local track_bdr: u32 = 0xFFBCBCC2
+        if ctx.theme == THEME_DARK then
+            track_bg = 0xFF47484C
+            track_bdr = 0xFF28292C
+        end
+        blit.fill_round_rect_aa(&ctx.surf, px, track_y, _pack_wh(width_px, th), tr, track_bdr)
+        blit.fill_round_rect_aa(&ctx.surf, px + 1, track_y + 1, _pack_wh(width_px - 2, th - 2), tr, track_bg)
+        local fill_w: i32 = _sdiv32((width_px - (kr * 2)) * (v as i32), 100) + kr
+        if fill_w > th then
+            blit.fill_round_rect_aa(&ctx.surf, px, track_y, _pack_wh(fill_w, th), tr, _accent_sel(ctx))
+        end
+        if show_ticks ~= 0 then
+            local tick_c: u32 = 0xFFB8B8BE
+            if ctx.theme == THEME_DARK then
+                tick_c = 0xFF56575C
+            end
+            local ti: i32 = 0
+            while ti < 5 do
+                local tx_t: i32 = px + kr + _sdiv32((width_px - (kr * 2)) * ti, 4)
+                blit.fill_rect(&ctx.surf, tx_t, cy_s + kr + 2, 1, _S_min1(ctx, 4), tick_c)
+                ti = ti + 1
+            end
+        end
+        local kx: i32 = px + kr + _sdiv32((width_px - (kr * 2)) * (v as i32), 100)
+        // Soft Aqua knob drop shadow + crisp outer border + pure white/graphite face!
+        blit.fill_disc_aa(&ctx.surf, kx, cy_s + 2, kr as u32, blit.premul_rgb(0x000000, 0x24))
+        if ctx.theme == THEME_DARK then
+            blit.fill_disc_aa(&ctx.surf, kx, cy_s, kr as u32, 0xFF252628)
+            blit.fill_disc_aa(&ctx.surf, kx, cy_s, (kr - 1) as u32, 0xFF9E9FA2)
+            blit.fill_disc_aa(&ctx.surf, kx, cy_s + 1, (kr - 2) as u32, 0xFF88898C)
+        else
+            blit.fill_disc_aa(&ctx.surf, kx, cy_s, kr as u32, 0xFFB6B6BC)
+            blit.fill_disc_aa(&ctx.surf, kx, cy_s, (kr - 1) as u32, 0xFFFFFFFF)
+        end
+    end
+
+    // Authentic macOS Catalina Aqua Determinate Progress Bar (recessed capsule + live accent fill!)
+    function _ui_progress_bar(ctx: *DeskCtx, xy: u64, wh: u32, val_pct: u32)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        if pw < 10 then
+            return
+        end
+        if ph < 4 then
+            ph = 4
+        end
+        local rad: i32 = ph >> 1
+        local v: u32 = val_pct
+        if v > 100 then
+            v = 100
+        end
+        if ctx.theme == THEME_DARK then
+            blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), rad as u32, 0xFF252629)
+            blit.fill_round_rect_aa(&ctx.surf, px + 1, py + 1, _pack_wh(pw - 2, ph - 2), (rad - 1) as u32, 0xFF3E3F43)
+        else
+            blit.fill_round_rect_aa(&ctx.surf, px, py, _pack_wh(pw, ph), rad as u32, 0xFFC4C4C8)
+            blit.fill_round_rect_aa(&ctx.surf, px + 1, py + 1, _pack_wh(pw - 2, ph - 2), (rad - 1) as u32, 0xFFE2E2E6)
+        end
+        local fw: i32 = _sdiv32((pw - 2) * (v as i32), 100)
+        if fw >= ph then
+            _ui_vgrad_rrect(ctx, _pack_xy(px + 1, py + 1), _pack_wh(fw, ph - 2), rad - 1, _accent_top(ctx), _accent_bot(ctx))
+        end
+    end
+
+    // Authentic macOS Catalina Disclosure Triangle (collapsed '>' or expanded 'v')
+    function _ui_disclosure(ctx: *DeskCtx, cx_d: i32, cy_d: i32, expanded: u32, col: u32)
+        local sz: i32 = _S(ctx, 3)
+        if sz < 2 then
+            sz = 2
+        end
+        if expanded ~= 0 then
+            local r: i32 = 0
+            while r <= sz do
+                local hw: i32 = sz - r
+                blit.fill_rect(&ctx.surf, cx_d - hw, cy_d - (sz >> 1) + r, (hw * 2) + 1, 1, col)
+                r = r + 1
+            end
+        else
+            local c: i32 = 0
+            while c <= sz do
+                local hh: i32 = sz - c
+                blit.fill_rect(&ctx.surf, cx_d - (sz >> 1) + c, cy_d - hh, 1, (hh * 2) + 1, col)
+                c = c + 1
+            end
+        end
+    end
+
+    // Authentic macOS Catalina Inset Group Box (2014 OS X HIG NSBox)
+    function _ui_group_box(ctx: *DeskCtx, xy: u64, wh: u32)
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local pw: i32 = (wh & 0xFFFF) as i32
+        local ph: i32 = (wh >> 16) as i32
+        local rad: u32 = _S(ctx, 6) as u32
+        local bdr: u32 = 0xFFD2D4DA
+        local bg: u32 = 0xFFE4E5E8
+        if ctx.theme == THEME_DARK then
+            bdr = 0xFF3E4048
+            bg = 0xFF2B2D33
+        end
+        blit.fill_round_rect_aa(&ctx.surf, px, py, wh, rad, bdr)
+        blit.fill_round_rect_aa(&ctx.surf, px + 1, py + 1, _pack_wh(pw - 2, ph - 2), rad - 1, bg)
+    end
+
+    // Authentic macOS Catalina Translucent Vibrant Source-List Sidebar (WWDC19 809 + 2014 HIG!)
+    // Samples behind-window desktop wallpaper (ctx.wall_va) with 2-pass blur + BT.601 vibrancy when focused!
+    function _paint_vibrant_sidebar(ctx: *DeskCtx, x: i32, y: i32, w: i32, h: i32)
+        if w <= 2 then
+            return
+        end
+        if h <= 2 then
+            return
+        end
+        if (ctx.has_wall == 0) or (ctx.vibrant_sidebar == 0) or ((ctx.png_tmp_va as u64) == 0) or (((w as u32) * (h as u32)) > 524288) then
+            local fb_bg: u32 = 0xFFE7E8EC
+            if ctx.theme == THEME_DARK then
+                fb_bg = 0xFF282A30
+            end
+            blit.fill_rect(&ctx.surf, x, y, w, h, fb_bg)
+            return
+        end
+        local buf_a: *u32 = ctx.png_tmp_va as *u32
+        local buf_b: *u32 = ((ctx.png_tmp_va as u64) + 2097152) as *u32
+        local sw: i32 = ctx.scr_w
+        local sh: i32 = ctx.scr_h
+        local ly: i32 = 0
+        while ly < h do
+            local sy: i32 = y + ly
+            if sy < 0 then
+                sy = 0
+            elseif sy >= sh then
+                sy = sh - 1
+            end
+            local srow: i32 = sy * sw
+            local drow: i32 = ly * w
+            local lx: i32 = 0
+            while lx < w do
+                local sx: i32 = x + lx
+                if sx < 0 then
+                    sx = 0
+                elseif sx >= sw then
+                    sx = sw - 1
+                end
+                buf_a[drow + lx] = ctx.wall_va[srow + sx]
+                lx = lx + 1
+            end
+            ly = ly + 1
+        end
+        local br: i32 = _S(ctx, 8)
+        if br < 5 then
+            br = 5
+        end
+        if br > 12 then
+            br = 12
+        end
+        _box_blur_h(buf_a as *const u32, 0, buf_b, w, h, br)
+        _box_blur_v_raw(buf_b as *const u32, buf_a, w, h, br)
+        _box_blur_h(buf_a as *const u32, 0, buf_b, w, h, br)
+        _box_blur_v_raw(buf_b as *const u32, buf_a, w, h, br)
+
+        // Blend subtle Catalina desktop tint calibrated by ctx.glass_frost (178..232 Light / 184..234 Dark)
+        local ta: u32 = 178 + _udiv32(ctx.glass_frost * 52, 100)
+        local tr: u32 = 0xEE
+        local tg: u32 = 0xEF
+        local tb: u32 = 0xF3
+        if ctx.theme == THEME_DARK then
+            ta = 186 + _udiv32(ctx.glass_frost * 46, 100)
+            tr = 0x24
+            tg = 0x26
+            tb = 0x2B
+        end
+        local inv_ta: u32 = 255 - ta
+        local stride: i32 = ctx.surf.stride_px as i32
+        local cx0: i32 = x
+        local cy0: i32 = y
+        local cx1: i32 = x + w
+        local cy1: i32 = y + h
+        if cx0 < ctx.surf.clip_x0 then
+            cx0 = ctx.surf.clip_x0
+        end
+        if cy0 < ctx.surf.clip_y0 then
+            cy0 = ctx.surf.clip_y0
+        end
+        if cx1 > ctx.surf.clip_x1 then
+            cx1 = ctx.surf.clip_x1
+        end
+        if cy1 > ctx.surf.clip_y1 then
+            cy1 = ctx.surf.clip_y1
+        end
+        local yy: i32 = cy0
+        while yy < cy1 do
+            local srow: i32 = (yy - y) * w
+            local drow: i32 = yy * stride
+            local xx: i32 = cx0
+            while xx < cx1 do
+                local bp: u32 = buf_a[srow + (xx - x)]
+                local r0: i32 = ((bp >> 16) & 0xFF) as i32
+                local g0: i32 = ((bp >> 8) & 0xFF) as i32
+                local b0: i32 = (bp & 0xFF) as i32
+                local lum: i32 = ((r0 * 77) + (g0 * 150) + (b0 * 29) + 128) >> 8
+                r0 = r0 + ((r0 - lum) >> 2)
+                g0 = g0 + ((g0 - lum) >> 2)
+                b0 = b0 + ((b0 - lum) >> 2)
+                if r0 < 0 then
+                    r0 = 0
+                elseif r0 > 255 then
+                    r0 = 255
+                end
+                if g0 < 0 then
+                    g0 = 0
+                elseif g0 > 255 then
+                    g0 = 255
+                end
+                if b0 < 0 then
+                    b0 = 0
+                elseif b0 > 255 then
+                    b0 = 255
+                end
+                local fr: u32 = (((r0 as u32) * inv_ta) + (tr * ta) + 128) >> 8
+                local fg_c: u32 = (((g0 as u32) * inv_ta) + (tg * ta) + 128) >> 8
+                local fb_c: u32 = (((b0 as u32) * inv_ta) + (tb * ta) + 128) >> 8
+                ctx.fb_va[drow + xx] = 0xFF000000 | (fr << 16) | (fg_c << 8) | fb_c
+                xx = xx + 1
+            end
+            yy = yy + 1
+        end
     end
 
     function _paint_spotlight(ctx: *DeskCtx)
@@ -5812,13 +6247,12 @@ region text
         local sep: u32 = 0x22000000
         local fg: u32 = 0xFF14161A
         local ph: u32 = 0xFF727680
-        local hl_s: u32 = 0xEA2B7CF6
+        local hl_s: u32 = 0xEA000000 | (_accent_sel(ctx) & 0x00FFFFFF)
         if ctx.theme == THEME_DARK then
             tint = (182 << 24) | 0x1D212B
             sep = 0x28FFFFFF
             fg = 0xFFF4F6FA
             ph = 0xFF969AA6
-            hl_s = 0xEA2474EA
         end
         _paint_frosted_panel(ctx, _pack_xy(sx, sy), _pack_wh(sw_s, sh_s), rad, tint)
 
@@ -5834,19 +6268,20 @@ region text
         end
         _ui_draw_search_glyph(ctx, gcx, gcy, gr_s, ph)
 
-        // Query text or placeholder + Catalina accent caret
+        // Query text or placeholder + live Catalina System Accent caret
         local qx: i32 = sx + _S(ctx, 46)
         local qh: i32 = ctx.style_gh[STYLE_SANS_BOLD] as i32
         if ctx.has_assets == 0 then
             qh = 16
         end
         local qy: i32 = sy + ((bar_h - qh) >> 1)
+        local caret_c: u32 = _accent_sel(ctx)
         if ctx.spot_len == 0 then
             _draw_cstr_styled(ctx, qx, qy, "Spotlight Search", STYLE_SANS_UI, ph)
-            blit.fill_rect(&ctx.surf, qx - 1, qy - 1, _S_min1(ctx, 2), qh + 2, 0xFF2B7CF6)
+            blit.fill_rect(&ctx.surf, qx - 1, qy - 1, _S_min1(ctx, 2), qh + 2, caret_c)
         else
             local ex_q: i32 = _draw_str_styled(ctx, qx, qy, &ctx.spot_q[0], ctx.spot_len | (STYLE_SANS_BOLD << 16), fg)
-            blit.fill_rect(&ctx.surf, ex_q + 1, qy - 1, _S_min1(ctx, 2), qh + 2, 0xFF2B7CF6)
+            blit.fill_rect(&ctx.surf, ex_q + 1, qy - 1, _S_min1(ctx, 2), qh + 2, caret_c)
         end
 
         // Matched results list
@@ -5879,6 +6314,77 @@ region text
             end
         end
         ctx.text_lcd_ok = prev_lcd_s
+    end
+
+    // ---- Authentic macOS Catalina Modal Alert Dialog (2014 OS X HIG Alerts + 512 Pixels Calibrated!) ----
+    function _alert_damage(ctx: *DeskCtx)
+        local aw: i32 = _S(ctx, 412)
+        local ah: i32 = _S(ctx, 162)
+        local ax: i32 = (ctx.scr_w - aw) >> 1
+        local ay: i32 = ((ctx.scr_h - ah) >> 1) - _S(ctx, 28)
+        local sp: i32 = _S(ctx, 26)
+        desk_add_damage(ctx, ax - sp, ay - sp, aw + (sp * 2), ah + (sp * 2) + _S(ctx, 16))
+    end
+
+    function _paint_alert_dialog(ctx: *DeskCtx)
+        if ctx.alert_open == 0 then
+            return
+        end
+        local aw: i32 = _S(ctx, 412)
+        local ah: i32 = _S(ctx, 162)
+        local ax: i32 = (ctx.scr_w - aw) >> 1
+        local ay: i32 = ((ctx.scr_h - ah) >> 1) - _S(ctx, 28)
+        local rad: u32 = _S(ctx, 8) as u32
+        if rad < 6 then
+            rad = 6
+        end
+        local sp: u32 = _S(ctx, 22) as u32
+        local ma: u32 = 66
+        if ctx.theme == THEME_DARK then
+            ma = 96
+        end
+        _paint_soft_shadow(ctx, _pack_xy(ax, ay), _pack_wh(aw, ah), (sp << 16) | rad, (ma << 24) | ((_S(ctx, 12) as u32) << 12) | (_S(ctx, 4) as u32))
+
+        local bg: u32 = 0xFFECECEC
+        local bdr: u32 = 0xFFB4B6BC
+        local fg: u32 = 0xFF1D1D1F
+        local sec: u32 = 0xFF555860
+        if ctx.theme == THEME_DARK then
+            bg = 0xFF303032
+            bdr = 0xFF0A0B0E
+            fg = 0xFFF2F2F7
+            sec = 0xFFA5A8B2
+        end
+        blit.fill_round_rect_aa(&ctx.surf, ax, ay, _pack_wh(aw, ah), rad, bdr)
+        blit.fill_round_rect_aa(&ctx.surf, ax + 1, ay + 1, _pack_wh(aw - 2, ah - 2), rad - 1, bg)
+        if ctx.theme == THEME_DARK then
+            blit.blend_straight_rect(&ctx.surf, ax + (rad as i32), ay + 1, aw - ((rad as i32) * 2), 1, 0x36FFFFFF)
+            blit.blend_straight_rect(&ctx.surf, ax + (rad as i32), ay + ah - 2, aw - ((rad as i32) * 2), 1, 0x24FFFFFF)
+            blit.blend_straight_rect(&ctx.surf, ax + 1, ay + (rad as i32), 1, ah - ((rad as i32) * 2), 0x28FFFFFF)
+            blit.blend_straight_rect(&ctx.surf, ax + aw - 2, ay + (rad as i32), 1, ah - ((rad as i32) * 2), 0x28FFFFFF)
+        end
+
+        // Left Catalina 56pt System Icon
+        _blit_role_icon(ctx, ax + _S(ctx, 22), ay + _S(ctx, 22), ICON_ID_SETTINGS, _S(ctx, 56))
+
+        // Right Column: Bold Headline + Body Copy + Authentic Aqua Checkbox + [Cancel] [Shut Down]
+        local tx: i32 = ax + _S(ctx, 94)
+        _draw_cstr_styled(ctx, tx, ay + _S(ctx, 22), "Are you sure you want to shut down", STYLE_SANS_BOLD, fg)
+        _draw_cstr_styled(ctx, tx, ay + _S(ctx, 40), "your computer now?", STYLE_SANS_BOLD, fg)
+        _draw_cstr_styled(ctx, tx, ay + _S(ctx, 64), "Groudon will close all open apps cleanly.", STYLE_SANS_SMALL, sec)
+
+        // Authentic Catalina Aqua Checkbox
+        _ui_checkbox(ctx, tx, ay + _S(ctx, 88), ctx.alert_reopen, "Reopen windows when logging back in")
+
+        // Bottom-right Catalina Push Buttons: [ Cancel ]  [ Shut Down ] (Primary Accent!)
+        local bw_ok: i32 = _S(ctx, 98)
+        local bw_cn: i32 = _S(ctx, 82)
+        local bh_a: i32 = _S(ctx, 24)
+        local by_a: i32 = ay + ah - bh_a - _S(ctx, 16)
+        local bx_ok: i32 = ax + aw - bw_ok - _S(ctx, 18)
+        local bx_cn: i32 = bx_ok - bw_cn - _S(ctx, 10)
+        _ui_push_button(ctx, _pack_xy(bx_cn, by_a), _pack_wh(bw_cn, bh_a), 0, "Cancel")
+        _ui_push_button(ctx, _pack_xy(bx_ok, by_a), _pack_wh(bw_ok, bh_a), 1, "Shut Down")
     end
 
     // ---- Authentic Catalina Right-Click Desktop Context Menu ----
@@ -5984,12 +6490,11 @@ region text
         local tint: u32 = (164 << 24) | 0xF3F6FA
         local fg: u32 = 0xFF14161A
         local sep_col: u32 = 0x22000000
-        local hl_col: u32 = 0xEA2B7CF6
+        local hl_col: u32 = 0xEA000000 | (_accent_sel(ctx) & 0x00FFFFFF)
         if ctx.theme == THEME_DARK then
             tint = (176 << 24) | 0x1D222D
             fg = 0xFFF4F6FA
             sep_col = 0x26FFFFFF
-            hl_col = 0xEA2474EA
         end
         _paint_frosted_panel(ctx, _pack_xy(px, py), _pack_wh(pw, ph), mr, tint)
 
@@ -6437,7 +6942,7 @@ region text
         local lx: i32 = cx - (lw >> 1)
         local ly: i32 = iy + ico_sz + _S(ctx, 3)
         if ctx.desk_vol_sel ~= 0 then
-            blit.fill_round_rect_aa(&ctx.surf, lx - _S(ctx, 5), ly - _S(ctx, 2), _pack_wh(lw + _S(ctx, 10), lh + _S(ctx, 4)), _S(ctx, 4) as u32, 0xFF0063E1)
+            blit.fill_round_rect_aa(&ctx.surf, lx - _S(ctx, 5), ly - _S(ctx, 2), _pack_wh(lw + _S(ctx, 10), lh + _S(ctx, 4)), _S(ctx, 4) as u32, _accent_sel(ctx))
             local prev_l1: u32 = ctx.text_lcd_ok
             ctx.text_lcd_ok = 0
             _draw_cstr_styled(ctx, lx, ly, lbl, STYLE_SANS_BOLD, 0xFFFFFFFF)
@@ -6779,18 +7284,27 @@ region text
             _cat_search_pill(ctx, cx + cw - sw_p - _S(ctx, 10), ty_b, _pack_wh(sw_p, bh_b))
         end
 
-        // 2. Left Translucent-Tinted Catalina Favorites Sidebar (soft neutral pill selection!)
+        // 2. Left Translucent-Vibrant Catalina Favorites Sidebar (live behind-window blur when focused per WWDC19 809!)
         local body_y: i32 = cy + tb_h
         local body_h: i32 = ch - tb_h - sb_h
         local side_w: i32 = _S(ctx, 136)
         if side_w > (cw >> 1) then
             side_w = cw >> 1
         end
-        blit.fill_rect(&ctx.surf, cx, body_y, cw, body_h, bg)
-        blit.fill_rect(&ctx.surf, cx, body_y, side_w, body_h, side_bg)
+        blit.fill_rect(&ctx.surf, cx + side_w, body_y, cw - side_w, body_h, bg)
+        if is_f ~= 0 then
+            _paint_vibrant_sidebar(ctx, cx, body_y, side_w, body_h)
+        else
+            blit.fill_rect(&ctx.surf, cx, body_y, side_w, body_h, side_bg)
+        end
         blit.fill_rect(&ctx.surf, cx + side_w, body_y, 1, body_h, line)
 
-        _draw_cstr_styled(ctx, cx + _S(ctx, 12), body_y + _S(ctx, 8), "Favorites", STYLE_SANS_BOLD, sec)
+        local prev_lcd_f: u32 = ctx.text_lcd_ok
+        if (is_f ~= 0) and (ctx.vibrant_sidebar ~= 0) then
+            ctx.text_lcd_ok = 0
+        end
+        _ui_disclosure(ctx, cx + _S(ctx, 11), body_y + _S(ctx, 15), 1, sec)
+        _draw_cstr_styled(ctx, cx + _S(ctx, 20), body_y + _S(ctx, 8), "Favorites", STYLE_SANS_BOLD, sec)
         local s_row_h: i32 = _S(ctx, 26)
         local sy0: i32 = body_y + _S(ctx, 26)
         local side_sel: u32 = 0xFFD4D6DC
@@ -6825,6 +7339,7 @@ region text
             _draw_cstr_styled(ctx, cx + _S(ctx, 34), sry + ((s_row_h - th_u) >> 1), s_lbl, s_st, fg)
             si = si + 1
         end
+        ctx.text_lcd_ok = prev_lcd_f
 
         // 3. Main Content Area (List View OR Icon Grid View!)
         local mx: i32 = cx + side_w + 1
@@ -6865,11 +7380,7 @@ region text
                 local kfg: u32 = sec
                 if (ri as i32) == ctx.finder_sel then
                     if is_f ~= 0 then
-                        local sel_f: u32 = 0xFF2B7CF6
-                        if ctx.theme == THEME_DARK then
-                            sel_f = 0xFF226AE6
-                        end
-                        blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, sel_f)
+                        blit.fill_rect(&ctx.surf, mx, ry, mw, row_h, _accent_sel(ctx))
                         rfg = 0xFFFFFFFF
                         kfg = 0xFFE6F0FF
                     else
@@ -6902,11 +7413,7 @@ region text
                 if gy + g_ch <= body_y + body_h then
                     local gfg: u32 = fg
                     if (gi as i32) == ctx.finder_sel then
-                        local sel_c: u32 = 0xFF2B7CF6
-                        if ctx.theme == THEME_DARK then
-                            sel_c = 0xFF226AE6
-                        end
-                        blit.fill_round_rect_aa(&ctx.surf, gx + _S(ctx, 6), gy, _pack_wh(g_cw - _S(ctx, 12), g_ch - _S(ctx, 6)), (_S(ctx, 6) as u32), sel_c)
+                        blit.fill_round_rect_aa(&ctx.surf, gx + _S(ctx, 6), gy, _pack_wh(g_cw - _S(ctx, 12), g_ch - _S(ctx, 6)), (_S(ctx, 6) as u32), _accent_sel(ctx))
                         gfg = 0xFFFFFFFF
                     end
                     _blit_role_icon(ctx, gx + ((g_cw - ic_d) >> 1), gy + _S(ctx, 6), _finder_item_icon(ctx.finder_tab, gi), ic_d)
@@ -7020,11 +7527,7 @@ region text
             local sfg: u32 = sec
             if ri == 0 then
                 if is_f_a ~= 0 then
-                    local sel_a: u32 = 0xFF2B7CF6
-                    if ctx.theme == THEME_DARK then
-                        sel_a = 0xFF226AE6
-                    end
-                    blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, sel_a)
+                    blit.fill_rect(&ctx.surf, cx, ry, cw, row_h, _accent_sel(ctx))
                     rfg = 0xFFFFFFFF
                     sfg = 0xFFE6F0FF
                 else
@@ -7139,14 +7642,15 @@ region text
             end
         end
 
-        // Right hardware summary column
+        // Right hardware summary column + Catalina Aqua Memory Progress Bar
         local rx_s: i32 = cx + cw - _S(ctx, 134)
         local nx: i32 = _draw_u32_styled(ctx, rx_s, by0 + _S(ctx, 10), ctx.scr_w as u32, STYLE_MONO, fg)
         nx = _draw_cstr_styled(ctx, nx, by0 + _S(ctx, 10), "x", STYLE_MONO, sec)
         _draw_u32_styled(ctx, nx, by0 + _S(ctx, 10), ctx.scr_h as u32, STYLE_MONO, fg)
-        local ix_s: i32 = _draw_u32_styled(ctx, rx_s, by0 + _S(ctx, 30), ctx.gvp_num_ids, STYLE_MONO, _resolve_color(ctx.theme, THEME_COL_ACCENT))
-        _draw_cstr_styled(ctx, ix_s, by0 + _S(ctx, 30), " GVEC IDs", STYLE_SANS_SMALL, sec)
-        _draw_cstr_styled(ctx, rx_s, by0 + _S(ctx, 50), "4 CPUs  -  256 MB", STYLE_SANS_SMALL, sec)
+        local ix_s: i32 = _draw_u32_styled(ctx, rx_s, by0 + _S(ctx, 29), ctx.gvp_num_ids, STYLE_MONO, _accent_sel(ctx))
+        _draw_cstr_styled(ctx, ix_s, by0 + _S(ctx, 29), " GVEC IDs", STYLE_SANS_SMALL, sec)
+        _draw_cstr_styled(ctx, rx_s, by0 + _S(ctx, 46), "Memory Pressure", STYLE_SANS_SMALL, sec)
+        _ui_progress_bar(ctx, _pack_xy(rx_s, by0 + _S(ctx, 62)), _pack_wh(_S(ctx, 120), _S(ctx, 6)), 28)
     end
 
     // ---- Authentic macOS Catalina Analog + Digital Clock (12 Ticks + Orange #FF9500 Sweeping Second Hand!) ----
@@ -7416,15 +7920,19 @@ region text
             _cat_search_pill(ctx, cx + cw - sw_p - _S(ctx, 10), by_t, _pack_wh(sw_p, bh_t))
         end
 
-        // 2. Left Notes List Sidebar (3 selectable notes with focus-aware Catalina gold/gray active card!)
+        // 2. Left Notes List Sidebar (live translucent Catalina vibrancy when focused!)
         local body_y: i32 = cy + tb_h
         local body_h: i32 = ch - tb_h
         local side_w: i32 = _S(ctx, 170)
         if side_w > (cw >> 1) then
             side_w = cw >> 1
         end
-        blit.fill_rect(&ctx.surf, cx, body_y, cw, body_h, bg)
-        blit.fill_rect(&ctx.surf, cx, body_y, side_w, body_h, side_bg)
+        blit.fill_rect(&ctx.surf, cx + side_w, body_y, cw - side_w, body_h, bg)
+        if is_f_n ~= 0 then
+            _paint_vibrant_sidebar(ctx, cx, body_y, side_w, body_h)
+        else
+            blit.fill_rect(&ctx.surf, cx, body_y, side_w, body_h, side_bg)
+        end
         blit.fill_rect(&ctx.surf, cx + side_w, body_y, 1, body_h, line)
 
         local sel_card: u32 = gold_bg
@@ -7681,11 +8189,7 @@ region text
         local th: i32 = (wh >> 16) as i32
         local r: u32 = _S(ctx, 5) as u32
         if selected ~= 0 then
-            local ring_sel: u32 = 0xFF2B7CF6
-            if ctx.theme == THEME_DARK then
-                ring_sel = 0xFF2E6BDD
-            end
-            blit.fill_round_rect_aa(&ctx.surf, x - 3, y - 3, _pack_wh(tw + 6, th + 6), r + 2, ring_sel)
+            blit.fill_round_rect_aa(&ctx.surf, x - 3, y - 3, _pack_wh(tw + 6, th + 6), r + 2, _accent_sel(ctx))
         else
             local bdr: u32 = 0xFFC0C4CC
             if ctx.theme == THEME_DARK then
@@ -7829,6 +8333,44 @@ region text
                 _draw_cat_btn(ctx, bx_s + (seg_sw >> 1) + 1, by_s, _pack_wh((seg_sw >> 1) - 1, seg_sh), ">", 0)
             end
             s = s + 1
+        end
+
+        // 4. Bottom Catalina Aqua Accent Color (8 Colors + Graphite TLs!) & Controls Group Box!
+        local ay0: i32 = gy0 + (4 * (row_h + _S(ctx, 6))) + _S(ctx, 2)
+        local ah_box: i32 = _S(ctx, 56)
+        if ay0 + ah_box <= cy + ch - _S(ctx, 6) then
+            _ui_group_box(ctx, _pack_xy(cx + pad_x, ay0), _pack_wh(cw - (pad_x * 2), ah_box))
+            _draw_cstr_styled(ctx, cx + _S(ctx, 22), ay0 + _S(ctx, 10), "Accent:", STYLE_SANS_BOLD, fg)
+            local sw_x0: i32 = cx + _S(ctx, 84)
+            local sw_cy: i32 = ay0 + _S(ctx, 16)
+            local sw_step: i32 = _S(ctx, 21)
+            local sw_r: u32 = _S(ctx, 7) as u32
+            if sw_r < 5 then
+                sw_r = 5
+            end
+            local ai: u32 = 0
+            while ai < 8 do
+                local dcx: i32 = sw_x0 + ((ai as i32) * sw_step)
+                local col_a: u32 = _accent_swatch(ai)
+                blit.fill_disc_aa(&ctx.surf, dcx, sw_cy, sw_r, blit.premul_rgb(0x000000, 0x38))
+                blit.fill_disc_aa(&ctx.surf, dcx, sw_cy, sw_r - 1, col_a)
+                if ctx.accent_id == ai then
+                    local ir: u32 = _S(ctx, 2) as u32
+                    if ir < 2 then
+                        ir = 2
+                    end
+                    blit.fill_disc_aa(&ctx.surf, dcx, sw_cy, ir, 0xFFFFFFFF)
+                end
+                ai = ai + 1
+            end
+
+            // Right side: Live Catalina Aqua Glass Frost Slider!
+            local sl_lx: i32 = cx + cw - _S(ctx, 180)
+            _draw_cstr_styled(ctx, sl_lx, ay0 + _S(ctx, 10), "Frost:", STYLE_SANS_SMALL, sec)
+            _ui_slider(ctx, _pack_xy(sl_lx + _S(ctx, 42), ay0 + _S(ctx, 9)), _S(ctx, 114), ctx.glass_frost, 0)
+
+            // Row 2: Interactive Catalina Aqua Checkbox (Translucent vibrant sidebars!)
+            _ui_checkbox(ctx, cx + _S(ctx, 22), ay0 + _S(ctx, 33), ctx.vibrant_sidebar, "Translucent vibrant sidebars")
         end
     end
 
@@ -8556,6 +9098,15 @@ region text
                         _ui_search_field(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), 0 as *const u8, 0 as *const u8)
                     elseif wkind == WIDGET_POPUP_BTN then
                         _ui_popup_button(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), 0 as *const u8)
+                    elseif wkind == WIDGET_SLIDER then
+                        _ui_slider(ctx, _pack_xy(cx + rx, cy + ry), rw, extra & 0x7F, (extra >> 8) & 1)
+                    elseif wkind == WIDGET_PROGRESS then
+                        _ui_progress_bar(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), extra)
+                    elseif wkind == WIDGET_DISCLOSURE then
+                        local dcol: u32 = _resolve_color(ctx.theme, THEME_COL_SECONDARY)
+                        _ui_disclosure(ctx, cx + rx, cy + ry, extra, dcol)
+                    elseif wkind == WIDGET_GROUP_BOX then
+                        _ui_group_box(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh))
                     end
                 end
             end
@@ -8830,6 +9381,27 @@ region text
                 grn_fill = 0xFF72BF47
                 yel_sym = 0xFF7A5100
                 grn_sym = 0xFF005200
+            end
+            if ctx.accent_id == 7 then
+                // Authentic macOS Catalina Graphite Accent Mode -> sleek Graphite Silver Traffic Lights!
+                if ctx.theme == THEME_DARK then
+                    red_ring = 0xFF56575B
+                    red_fill = 0xFF727377
+                    yel_ring = 0xFF56575B
+                    yel_fill = 0xFF727377
+                    grn_ring = 0xFF56575B
+                    grn_fill = 0xFF727377
+                else
+                    red_ring = 0xFF76767A
+                    red_fill = 0xFF929297
+                    yel_ring = 0xFF76767A
+                    yel_fill = 0xFF929297
+                    grn_ring = 0xFF76767A
+                    grn_fill = 0xFF929297
+                end
+                red_sym = 0xFF28282C
+                yel_sym = 0xFF28282C
+                grn_sym = 0xFF28282C
             end
             if (is_focus ~= 0) or (show_glyphs ~= 0) then
                 blit.fill_disc_aa(&ctx.surf, x0, ty, r_out, red_ring)
@@ -9534,6 +10106,11 @@ region text
         ctx.ctx_hover = -1
         ctx.tb_last_win = -1
         ctx.tb_last_sec = 0
+        ctx.accent_id = 0
+        ctx.vibrant_sidebar = 1
+        ctx.glass_frost = 60
+        ctx.alert_open = 0
+        ctx.alert_reopen = 1
         ctx.icon_theme = ICON_THEME_WHITESUR
         ctx.gallery_page = 0
 
@@ -9889,7 +10466,7 @@ region text
         elseif row == 4 then
             _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 560), _S(ctx, 360)), "Finder")
         elseif row == 5 then
-            _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
+            _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 474)), "System Preferences")
         end
     end
 
@@ -9935,18 +10512,19 @@ region text
                 ctx.sup_action_req = 1
                 _log_cstr(ctx, "[screen] menu: about\n")
             elseif row == 2 then
-                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
+                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 474)), "System Preferences")
             elseif row == 3 then
                 _open_or_focus_builtin(ctx, APP_ICONS, _pack_xy(_S(ctx, 120), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 540), _S(ctx, 380)), "Icon Gallery")
             elseif row == 5 then
-                ctx.sup_action_req = 2
-                _log_cstr(ctx, "[screen] menu: shutdown\n")
+                ctx.alert_open = 1
+                _alert_damage(ctx)
+                _log_cstr(ctx, "[screen] alert: shutdown\n")
             end
         elseif menu_id == 1 then
             if row == 0 then
                 ctx.sup_action_req = 1
             elseif row == 2 then
-                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
+                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 474)), "System Preferences")
             elseif row == 4 then
                 _exec_window_menu_row(ctx, 0)
             elseif row == 5 then
@@ -10173,7 +10751,7 @@ region text
         elseif item_id == 1 then
             _open_or_focus_builtin(ctx, APP_FILES, _pack_xy(_S(ctx, 72), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 560), _S(ctx, 360)), "Finder")
         elseif item_id == 2 then
-            _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
+            _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 474)), "System Preferences")
         elseif item_id == 3 then
             _open_or_focus_builtin(ctx, APP_INFO, _pack_xy(_S(ctx, 420), ctx.menubar_h + _S(ctx, 44)), _pack_xy(_S(ctx, 500), _S(ctx, 316)), "Activity Monitor")
         elseif item_id == 4 then
@@ -10201,7 +10779,7 @@ region text
         elseif row == 3 then
             desk_toggle_theme(ctx)
         elseif row == 4 then
-            _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
+            _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 474)), "System Preferences")
         elseif row == 5 then
             _open_or_focus_builtin(ctx, APP_ICONS, _pack_xy(_S(ctx, 120), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 540), _S(ctx, 380)), "Icon Gallery")
         elseif row == 7 then
@@ -10218,6 +10796,22 @@ region text
         ctx.last_ev_kind = 0
         local ctrl: u32 = mods & 4
         local shift: u32 = mods & 1
+
+        // 0. Modal Catalina Shut Down Alert active: Escape cancels, Enter confirms poweroff!
+        if ctx.alert_open ~= 0 then
+            if hid == 41 then
+                ctx.alert_open = 0
+                _alert_damage(ctx)
+                return 1
+            elseif hid == 40 then
+                ctx.alert_open = 0
+                _alert_damage(ctx)
+                ctx.sup_action_req = 2
+                _log_cstr(ctx, "[screen] menu: shutdown\n")
+                return 1
+            end
+            return 1
+        end
 
         // 1. Ctrl+Space toggles Catalina Spotlight Search!
         if ctrl ~= 0 then
@@ -10419,7 +11013,7 @@ region text
         if ctrl ~= 0 then
             if hid == 54 then
                 // Ctrl+, -> System Preferences
-                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
+                _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 474)), "System Preferences")
                 return 1
             elseif hid == 26 then
                 // Ctrl+W -> Close focused window
@@ -10540,6 +11134,39 @@ region text
             _ctx_close(ctx)
             return 1
         end
+        if ctx.alert_open ~= 0 then
+            local aw: i32 = _S(ctx, 412)
+            local ah: i32 = _S(ctx, 162)
+            local ax: i32 = (ctx.scr_w - aw) >> 1
+            local ay: i32 = ((ctx.scr_h - ah) >> 1) - _S(ctx, 28)
+            local tx_a: i32 = ax + _S(ctx, 94)
+            // Checkbox toggle ("Reopen windows when logging back in")
+            if (px >= tx_a) and (px < ax + aw - _S(ctx, 16)) and (py >= ay + _S(ctx, 84)) and (py < ay + _S(ctx, 108)) then
+                ctx.alert_reopen = 1 - ctx.alert_reopen
+                _alert_damage(ctx)
+                return 1
+            end
+            local bw_ok: i32 = _S(ctx, 98)
+            local bw_cn: i32 = _S(ctx, 82)
+            local bh_a: i32 = _S(ctx, 24)
+            local by_a: i32 = ay + ah - bh_a - _S(ctx, 16)
+            local bx_ok: i32 = ax + aw - bw_ok - _S(ctx, 18)
+            local bx_cn: i32 = bx_ok - bw_cn - _S(ctx, 10)
+            if (py >= by_a) and (py < by_a + bh_a) then
+                if (px >= bx_cn) and (px < bx_cn + bw_cn) then
+                    ctx.alert_open = 0
+                    _alert_damage(ctx)
+                    return 1
+                elseif (px >= bx_ok) and (px < bx_ok + bw_ok) then
+                    ctx.alert_open = 0
+                    _alert_damage(ctx)
+                    ctx.sup_action_req = 2
+                    _log_cstr(ctx, "[screen] menu: shutdown\n")
+                    return 1
+                end
+            end
+            return 1
+        end
         if ctx.spot_open ~= 0 then
             local sw_s: i32 = _S(ctx, 480)
             if sw_s > ctx.scr_w - _S(ctx, 32) then
@@ -10647,7 +11274,7 @@ region text
                                     _open_or_focus_builtin(ctx, APP_ICONS, _pack_xy(_S(ctx, 120), ctx.menubar_h + _S(ctx, 36)), _pack_xy(_S(ctx, 540), _S(ctx, 380)), "Icon Gallery")
                                     return 1
                                 elseif di == 6 then
-                                    _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 412)), "System Preferences")
+                                    _open_or_focus_builtin(ctx, APP_PREFS, _pack_xy(_S(ctx, 140), ctx.menubar_h + _S(ctx, 32)), _pack_xy(_S(ctx, 540), _S(ctx, 474)), "System Preferences")
                                     return 1
                                 end
                                 return 0
@@ -11168,6 +11795,52 @@ region text
                 end
                 s = s + 1
             end
+
+            // Bottom Catalina Aqua Accent Swatches (0..7) + Glass Frost Slider + Vibrant Sidebars Checkbox!
+            local ay0: i32 = gy0 + (4 * (row_h + _S(ctx, 6))) + _S(ctx, 2)
+            local ah_box: i32 = _S(ctx, 56)
+            if (py >= ay0) and (py < ay0 + ah_box) then
+                // Row 1: 8 Catalina Accent Color Swatches (Blue..Graphite)
+                local sw_x0: i32 = cx + _S(ctx, 84)
+                local sw_cy: i32 = ay0 + _S(ctx, 16)
+                local sw_step: i32 = _S(ctx, 21)
+                if (py >= sw_cy - _S(ctx, 10)) and (py <= sw_cy + _S(ctx, 10)) then
+                    local ai: u32 = 0
+                    while ai < 8 do
+                        local dcx: i32 = sw_x0 + ((ai as i32) * sw_step)
+                        if (px >= dcx - _S(ctx, 9)) and (px <= dcx + _S(ctx, 9)) then
+                            ctx.accent_id = ai
+                            desk_add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                            _log_reset(ctx)
+                            _log_cstr(ctx, "[screen] accent: ")
+                            _log_u32(ctx, ai)
+                            _log_byte(ctx, 10)
+                            return 1
+                        end
+                        ai = ai + 1
+                    end
+                    // Glass Frost Aqua Slider click (0..100%)
+                    local sl_x: i32 = cx + cw - _S(ctx, 138)
+                    local sl_w: i32 = _S(ctx, 114)
+                    if (px >= sl_x - _S(ctx, 6)) and (px <= sl_x + sl_w + _S(ctx, 6)) then
+                        local pct: i32 = _sdiv32((px - sl_x) * 100, sl_w)
+                        if pct < 0 then
+                            pct = 0
+                        elseif pct > 100 then
+                            pct = 100
+                        end
+                        ctx.glass_frost = pct as u32
+                        desk_add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                        return 1
+                    end
+                end
+                // Row 2: Translucent Vibrant Sidebars Aqua Checkbox
+                if (py >= ay0 + _S(ctx, 29)) and (py < ay0 + _S(ctx, 52)) and (px >= cx + _S(ctx, 18)) and (px < cx + _S(ctx, 240)) then
+                    ctx.vibrant_sidebar = 1 - ctx.vibrant_sidebar
+                    desk_add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+                    return 1
+                end
+            end
         end
 
         // Live Catalina TextEdit / TOML Editor toolbar (Reload + Save & Apply) & click-to-place cursor!
@@ -11419,6 +12092,10 @@ region text
             if ctx.spot_open ~= 0 then
                 blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
                 _paint_spotlight(ctx)
+            end
+            if ctx.alert_open ~= 0 then
+                blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
+                _paint_alert_dialog(ctx)
             end
 
             ri = ri + 1
