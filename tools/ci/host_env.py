@@ -65,6 +65,7 @@ def _find_tool(env_var: str, binary_name: str) -> Path | None:
         return Path(found) if found else p
 
     candidates = [
+        ROOT / ".kyogre-pinned" / binary_name,
         ROOT.parent / "kyogre" / binary_name,
         Path.home() / "projects" / "kyogre" / binary_name,
         Path.home() / "Projects" / "kyogre" / binary_name,

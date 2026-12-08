@@ -21,5 +21,6 @@ out/
 __pycache__/
 *.pyc
 
-# Local reference assets (screenshots, design refs)
+# Local reference assets (screenshots, design refs) & pinned local toolchain
 reference/
+.kyogre-pinned/

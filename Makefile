@@ -3,10 +3,12 @@
 
 # Auto-discover toolchain & firmware across Linux distros and macOS; all remain overridable.
 _KYOGRE_DEFAULT := $(firstword $(abspath $(wildcard \
+	.kyogre-pinned/kyogre \
 	../kyogre/kyogre \
 	$(HOME)/projects/kyogre/kyogre \
 	$(HOME)/Projects/kyogre/kyogre)) $(shell command -v kyogre 2>/dev/null) $(abspath ../kyogre/kyogre))
 _HYDRO_DEFAULT  := $(firstword $(abspath $(wildcard \
+	.kyogre-pinned/hydro \
 	../kyogre/hydro \
 	$(HOME)/projects/kyogre/hydro \
 	$(HOME)/Projects/kyogre/hydro)) $(shell command -v hydro 2>/dev/null) $(abspath ../kyogre/hydro))
