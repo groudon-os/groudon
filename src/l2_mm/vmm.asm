@@ -54,7 +54,7 @@ elseif_arch aarch64
 end
 
 VMM_ADDR_MASK       = 0x0000fffffffff000
-VMM_PT_CACHE_CAP    = 512
+VMM_PT_CACHE_CAP    = 2048
 
 region bss, nobits, align=16
     vmm_lock:           reserve u8[lt.SpinLock.SIZE]

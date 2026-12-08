@@ -162,8 +162,8 @@ region text
                 a0 := r0
                 invoke pmm.pmm_set_cpu_table
 
-                // 9. Supply 64 runtime PT pages from PMM reserve to VMM for kstacks, APs, FW tables & MMIO
-                cnt = 64
+                // 9. Supply 128 runtime PT pages from PMM reserve to VMM for kstacks, APs, FW tables & MMIO
+                cnt = 128
                 while cnt ~= 0 do
                     a0 = 0
                     a1 = 1

@@ -46,8 +46,9 @@ elseif_arch aarch64
 end
 
 CORE_PT_ADDR_MASK  = 0x0000fffffffff000
-REAP_MAX_SPACES    = 4
-REAP_MAX_VMOS      = 16
+VMO_MAX_PAGES      = 131072                 // 512 MiB max single VmObj (order-8 PA array = 1 MiB)
+REAP_MAX_SPACES    = 16
+REAP_MAX_VMOS      = 64
 
 USER_PIC_BASE      = 0x0000000000400000
 USER_STACK_TOP     = 0x0000000020000000
@@ -329,16 +330,21 @@ region text
                 t1 = 0
                 mem32[t0] = t1:32
 
-                // Initialize Root Job (index 0): unlimited memory cap, weight=100, all CPUs permitted
+                // Initialize Root Job (index 0): live physical RAM ceiling, weight=100, all CPUs permitted
+                invoke pmm.pmm_get_total_pages
+                t0 := r0
+                t0 <<= typ.PAGE_SHIFT
+                if t0 == 0 then
+                    movi @t0, 0x0000000100000000
+                end
                 addr @p, jobs_pool
+                mem64[p + st.JobObj.mem_limit] = t0
                 t0 = 1
                 mem64[p + st.JobObj.id] = t0
                 t0 = -1
                 mem32[p + st.JobObj.parent_idx] = t0:32
                 t0 = 1
                 mem32[p + st.JobObj.in_use] = t0:32
-                movi @t0, 0x0000000100000000            // 4 GiB root ceiling
-                mem64[p + st.JobObj.mem_limit] = t0
                 t0 = 0
                 mem64[p + st.JobObj.mem_committed] = t0
                 t0 = st.BASE_WEIGHT
@@ -671,6 +677,28 @@ region text
             ret
         end
 
+    // ---- Helper: core_vmo_pa_order(arg0=npages) -> ret0=buddy order (0..8) for pages_pa_va ----
+    align 4
+    contract core_vmo_pa_order
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    core_vmo_pa_order:
+        do
+            let in_np @ abi.arg0, ord @ abi.ret0, cap @ abi.t0, np @ abi.t1
+            np := in_np
+            ord = 0
+            cap = 512
+            while cap <u np do
+                ord += 1
+                cap <<= 1
+            end
+            ret
+        end
+
     // ---- core_vmo_create_locked(arg0=job_idx, arg1=size_bytes, arg2=allow_reserve, cpu) -> (ret0=vmo_idx, ret1=err) ----
     // Dual-Gate Zero-Overcommit: Job ancestor quota + physical zeroed pages with 100% rollback on failure.
     align 4
@@ -702,7 +730,8 @@ region text
             end
             t0 = in_sz
             t0 >>= typ.PAGE_SHIFT
-            if t0 >u 2048 then
+            movi @t1, VMO_MAX_PAGES
+            if t0 >u t1 then
                 r0 = 0
                 r1 = err.ERR_OOM
                 ret
@@ -743,13 +772,11 @@ region text
                     goto .done
                 end
 
-                // Gate 2a: Allocate PA array (order 0: <=512, order 1: 513..1024, order 2: 1025..2048 pages)
-                if npages >u 1024 then
-                    a0 = 2
-                    a1 = mem64[stack + frame.resv_s]
-                    invoke pmm.pmm_alloc_order
-                elseif npages >u 512 then
-                    a0 = 1
+                // Gate 2a: Allocate PA array (dynamic buddy order 0..8 -> up to 512 MiB VmObj)
+                a0 := npages
+                invoke core_vmo_pa_order
+                if r0 ~= 0 then
+                    a0 := r0
                     a1 = mem64[stack + frame.resv_s]
                     invoke pmm.pmm_alloc_order
                 else
@@ -833,14 +860,10 @@ region text
                     a1 = 0
                     invoke pmm.pmm_free_order
                 end
+                a0 := npages
+                invoke core_vmo_pa_order
+                a1 := r0
                 a0 := arr_pa
-                if npages >u 1024 then
-                    a1 = 2
-                elseif npages >u 512 then
-                    a1 = 1
-                else
-                    a1 = 0
-                end
                 invoke pmm.pmm_free_order
                 a0 := jidx
                 a1 = npages
@@ -1311,10 +1334,12 @@ region text
                     goto .done
                 end
 
-                // If VmObj-backed, ensure PT cache headroom and map all pages (rollback on OOM!)
+                // If VmObj-backed, ensure PT cache headroom scaled to mapping length (rollback on OOM!)
                 movi @t1, 0xffffffff
                 if vidx ~= t1 then
-                    a0 = 16
+                    a0 = u_len
+                    a0 >>= 20
+                    a0 += 16
                     a1 = 0
                     invoke core_ensure_pt_pages
                     if r0 ~= err.OK then
@@ -3840,7 +3865,9 @@ end
                 end
                 mem64[stack + frame.vmo_i] = r0
 
-                a0 = 16
+                a0 = ulen
+                a0 >>= 20
+                a0 += 16
                 a1 = 0
                 invoke core_ensure_pt_pages
                 if r0 ~= err.OK then
@@ -9911,17 +9938,13 @@ end
                         j += 1
                     end
                     t0 = mem64[stack + frame.p_ptr]
+                    a0 = mem64[t0 + st.VmObjRec.page_count]
+                    invoke core_vmo_pa_order
+                    a1 := r0
+                    t0 = mem64[stack + frame.p_ptr]
                     a0 = mem64[t0 + st.VmObjRec.pages_pa_va]
                     movi @t1, typ.GROUDON_HHDM_BASE
                     a0 -= t1
-                    a2 = mem64[t0 + st.VmObjRec.page_count]
-                    if a2 >u 1024 then
-                        a1 = 2
-                    elseif a2 >u 512 then
-                        a1 = 1
-                    else
-                        a1 = 0
-                    end
                     invoke pmm.pmm_free_order
                     i += 1
                 end

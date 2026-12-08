@@ -16,8 +16,8 @@ elseif_arch aarch64
     PMM_SKIP_TRAMP_PFN = 0
 end
 
-PMM_MAG_CAP   = 32                          // Per-CPU order-0 magazine cap
-PMM_MAG_BATCH = 16                          // Refill / drain batch size
+PMM_MAG_CAP   = 64                          // Per-CPU order-0 magazine cap
+PMM_MAG_BATCH = 32                          // Refill / drain batch size
 
 region bss, nobits, align=64
     pmm_lock:           reserve u8[lt.SpinLock.SIZE]
@@ -388,7 +388,7 @@ region text
                 if a1 <u t0 then
                     a1 = t0
                 end
-                movi @t0, 32768                         // 128 MiB in 4 KiB pages
+                movi @t0, 131072                        // 512 MiB upper cap in 4 KiB pages
                 if a1 >u t0 then
                     a1 = t0
                 end
