@@ -18,30 +18,49 @@ H_APP_WINDOW = (1 << 16) | 3
 region text, exec, align=16
 
     // win_send_raw(arg0=win_h, arg1=buf_ptr, arg2=len, arg3=opt_ro_vmo_handle_or_0) -> ret0=err
+    // When opt_ro_vmo_handle_or_0 != 0, duplicates an attenuated RO handle (READ|MAP|INSPECT|TRANSFER)
+    // and transfers it atomically via GRANT_MOVE (required by SYS_CHAN_SEND) so the client keeps its writable VMO!
     align 4
     win_send_raw:
         do
-            let h @ abi.s0, bptr @ abi.s1, blen @ abi.s2, oh @ abi.s3
+            let h @ abi.s0, bptr @ abi.s1, blen @ abi.s2, oh @ abi.s3, dup_h @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(desc: u8[ipc.ChanMsgDesc.SIZE], gr: u8[st.HandleGrant.SIZE]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(desc: u8[ipc.ChanMsgDesc.SIZE], gr: u8[st.HandleGrant.SIZE]), align 16
                 h = a0
                 bptr = a1
                 blen = a2
                 oh = a3
+                dup_h = 0
+
+                if oh ~= 0 then
+                    a0 = sc.SYS_HANDLE_DUP
+                    a1 := oh
+                    movi @a2, typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT | typ.RIGHT_TRANSFER
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        r0 := r1
+                        goto .done
+                    end
+                    dup_h := r0
+                end
 
                 addr_stack @t0, frame.desc
                 mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = bptr
                 mem32[t0 + ipc.ChanMsgDesc.bytes_len] = blen:32
-                if oh ~= 0 then
+                if dup_h ~= 0 then
                     addr_stack @a0, frame.gr
-                    mem64[a0 + st.HandleGrant.src_handle] = oh
+                    mem64[a0 + st.HandleGrant.src_handle] = dup_h
                     t1 = 0
                     mem32[a0 + st.HandleGrant.dst_slot] = t1:32
                     movi @t1, typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT
                     mem32[a0 + st.HandleGrant.rights_mask] = t1:32
-                    t1 = 0                          // GRANT_DUP (client retains writable VMO; compositor gets RO!)
+                    t1 = st.GRANT_MOVE
                     mem32[a0 + st.HandleGrant.flags] = t1:32
+                    t1 = 0
                     mem32[a0 + st.HandleGrant.pad] = t1:32
                     mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = a0
                     a0 = 1
@@ -62,7 +81,22 @@ region text, exec, align=16
                 a4 = 0
                 a5 = 0
                 invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    if dup_h ~= 0 then
+                        h := r1                     // preserve send error across HANDLE_CLOSE
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        a1 := dup_h
+                        a2 = 0
+                        a3 = 0
+                        a4 = 0
+                        a5 = 0
+                        invoke usys.u_syscall5
+                        r0 := h
+                        goto .done
+                    end
+                end
                 r0 := r1
+            .done:
             end
             ret
         end
