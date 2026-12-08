@@ -51,7 +51,7 @@ end
 
 region bss, alloc, write, nobits, align=16
     ipv4_copy:  reserve u8[32]
-    arp_tbl:    reserve u8[tcp.ArpEntry.SIZE * 4]
+    arp_tbl:    reserve u8[tcp.ArpEntry.SIZE * tcp.ARP_CAP]
     mac_out:    reserve u8[8]
     tx_buf:     reserve u8[2048]
     rx_buf:     reserve u8[2048]
@@ -581,7 +581,7 @@ _start:
     mov dword [rdi + tcp.TcpSock.snd_una], 2000
     mov dword [rdi + tcp.TcpSock.snd_nxt], 2000
     mov dword [rdi + tcp.TcpSock.rcv_nxt], 7000
-    mov dword [rdi + tcp.TcpSock.rcv_wnd], 16384
+    mov dword [rdi + tcp.TcpSock.rcv_wnd], 32768
 
     // Feed 15-byte in-order segment WITH piggybacked FIN (PSH|FIN|ACK)
     lea rdi, [rip + tcp_parsed]
@@ -661,7 +661,7 @@ _start:
     jne .t14_fail
     cmp byte [rdi + tcp.TcpSock.rx_stalled], 0
     jne .t14_fail
-    cmp dword [rdi + tcp.TcpSock.rcv_wnd], 16384
+    cmp dword [rdi + tcp.TcpSock.rcv_wnd], 32768
     jne .t14_fail
     cmp dword [rdi + tcp.TcpSock.peer_fin], 1
     jne .t14_fail

@@ -48,7 +48,7 @@ RTO_NS          = 250000000                 // 250 ms RTO
 TICK_NS         = 50000000                  // 50 ms tick timer
 RETX_BUF_STRIDE = 1536                      // >= TCP_MSS (1400)
 STREAM_CAP      = 65536                     // 64 KiB ByteStream ring capacity
-TCP_RCV_WND     = 16384                     // 16 KiB advertised TCP receive window
+TCP_RCV_WND     = 32768                     // 32 KiB advertised TCP receive window
 
 region rodata, alloc, align=8
     msg_pkt1: byte "GROUDON-NETD-1!", 0
@@ -66,9 +66,9 @@ region bss, write, nobits, align=16
     rx_copy_buf: reserve u8[2048]           // copy-out RX frame so DMA RX buffer can be reposted BEFORE any TX!
 
     // Role 0 TCP/UDP/ARP/Control state
-    arp_tbl:     reserve u8[tcp.ArpEntry.SIZE * 4]
-    tcp_socks:   reserve u8[tcp.TcpSock.SIZE * 4]
-    retx_bufs:   reserve u8[RETX_BUF_STRIDE * 4]
+    arp_tbl:     reserve u8[tcp.ArpEntry.SIZE * tcp.ARP_CAP]
+    tcp_socks:   reserve u8[tcp.TcpSock.SIZE * tcp.TCP_MAX_SOCKS]
+    retx_bufs:   reserve u8[RETX_BUF_STRIDE * tcp.TCP_MAX_SOCKS]
     cli_active:  reserve u8[4]              // [0]=CTL0 active, [1]=CTL1 active
     ctl_rx_buf:  reserve u8[4096]
     ctl_rx_hnd:  reserve u64[8]
@@ -1989,7 +1989,19 @@ region text, exec, align=16
                                             mem64[sk + tcp.TcpSock.stream_h] = t1
                                         end
                                     else
+                                        // Exponential RTO backoff: 250ms * 2^min(retx_count-1, 4) -> 250ms..4s
+                                        a0 := t0
+                                        a0 -= 1
+                                        if a0 >u 4 then
+                                            a0 = 4
+                                        end
                                         movi @t0, RTO_NS
+                                        if_arch x86
+                                            mov ecx, @a0:32
+                                            shl @t0, cl
+                                        elseif_arch aarch64
+                                            lsl @t0, @t0, @a0
+                                        end
                                         t1 = acts
                                         t1 += t0
                                         mem64[sk + tcp.TcpSock.deadline_ns] = t1
@@ -2053,7 +2065,19 @@ region text, exec, align=16
                                     a5 = 0
                                     invoke ctl_send_resp
                                 else
+                                    // Exponential RTO backoff: 250ms * 2^min(udp_retx-1, 4) -> 250ms..4s
+                                    a0 := t1
+                                    a0 -= 1
+                                    if a0 >u 4 then
+                                        a0 = 4
+                                    end
                                     movi @t0, RTO_NS
+                                    if_arch x86
+                                        mov ecx, @a0:32
+                                        shl @t0, cl
+                                    elseif_arch aarch64
+                                        lsl @t0, @t0, @a0
+                                    end
                                     t1 = acts
                                     t1 += t0
                                     addr @t0, udp_deadline
@@ -2106,10 +2130,10 @@ _start:
         addr @t0, my_mac
         mem64[t0] = r0
 
-        // 2. Create Port (capacity 32) + 32 KiB VmObj + RW map + DmaBuf packet pool (7 RX + 1 TX page)!
+        // 2. Create Port (capacity 64 == PORT_MAX_CQ) + 32 KiB VmObj + RW map + DmaBuf packet pool (7 RX + 1 TX page)!
         a0 = sc.SYS_PORT_CREATE
         movi @a1, H_SELF_JOB
-        a2 = 32
+        a2 = 64
         a3 = 0
         invoke usys.u_syscall5
         addr @t0, port_h

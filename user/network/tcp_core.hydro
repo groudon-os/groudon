@@ -12,10 +12,10 @@ const DNS_IP_NBO: u32      = 0x0302000A   // 10.0.2.3
 const IP_PROTO_TCP: u8     = 6
 const IP_PROTO_UDP: u8     = 17
 
-const ARP_CAP: u32         = 4
-const TCP_MAX_SOCKS: u32   = 4
+const ARP_CAP: u32         = 32
+const TCP_MAX_SOCKS: u32   = 32
 const TCP_MSS: u32         = 1400
-const TCP_RETX_MAX: u32    = 5
+const TCP_RETX_MAX: u32    = 8
 
 // ---- TCP Socket States ----
 const TCP_CLOSED: u32      = 0
@@ -540,7 +540,7 @@ region text
         end
         if sock.rx_stalled ~= 0 then
             sock.rx_stalled = 0
-            sock.rcv_wnd = 16384
+            sock.rcv_wnd = 32768
         end
         if (got_fin ~= 0) and (sock.peer_fin == 0) then
             sock.peer_fin = 1
