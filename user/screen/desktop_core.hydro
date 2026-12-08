@@ -16,7 +16,7 @@ import "std/gfx/png.asm" as png
 import "user/screen/font_service.asm" as fsvc
 import "user/screen/aqua_gfx.asm" as agfx
 
-const MAX_WINS: u32 = 8
+const MAX_WINS: u32 = 32
 const MAX_DMG: u32 = 16
 const DRAW_BUF_SIZE: u32 = 4096
 const TERM_COLS: u32 = 80
@@ -383,7 +383,7 @@ struct DeskCtx
     uptime_sec:      u32
     log_len:         u32
     launch_req:      u32
-    z_order:         [8]u32
+    z_order:         [32]u32
     term_row_dirty:  [28]u8
     frames_total:    u64
     pixels_total:    u64
@@ -492,7 +492,7 @@ struct DeskCtx
     spot_open:       u32
     spot_len:        u32
     spot_sel:        i32
-    spot_q:          [32]u8
+    spot_q:          [64]u8
     ctx_open:        u32
     ctx_x:           i32
     ctx_y:           i32
@@ -518,12 +518,12 @@ struct DeskCtx
     last_ev_b:       u32
     search_app:      u32
     finder_qlen:     u32
-    finder_q:        [24]u8
+    finder_q:        [64]u8
     act_qlen:        u32
-    act_q:           [24]u8
+    act_q:           [64]u8
     act_sel:         u32
     icons_qlen:      u32
-    icons_q:         [24]u8
+    icons_q:         [64]u8
     sidebar_style:   u32
     popup_open:      u32
     popup_x:         i32
@@ -11780,10 +11780,10 @@ region text
                     return 1
                 elseif (hid >= 4) and (hid <= 29) then
                     local ch_s: u8 = (97 + (hid - 4)) as u8
-                    if (fak == APP_FILES) and (ctx.finder_qlen < 20) then
+                    if (fak == APP_FILES) and (ctx.finder_qlen < 60) then
                         ctx.finder_q[ctx.finder_qlen] = ch_s
                         ctx.finder_qlen = ctx.finder_qlen + 1
-                    elseif (fak == APP_INFO) and (ctx.act_qlen < 20) then
+                    elseif (fak == APP_INFO) and (ctx.act_qlen < 60) then
                         ctx.act_q[ctx.act_qlen] = ch_s
                         ctx.act_qlen = ctx.act_qlen + 1
                     end
@@ -11794,20 +11794,20 @@ region text
                     if hid <= 38 then
                         ch_d = (49 + (hid - 30)) as u8
                     end
-                    if (fak == APP_FILES) and (ctx.finder_qlen < 20) then
+                    if (fak == APP_FILES) and (ctx.finder_qlen < 60) then
                         ctx.finder_q[ctx.finder_qlen] = ch_d
                         ctx.finder_qlen = ctx.finder_qlen + 1
-                    elseif (fak == APP_INFO) and (ctx.act_qlen < 20) then
+                    elseif (fak == APP_INFO) and (ctx.act_qlen < 60) then
                         ctx.act_q[ctx.act_qlen] = ch_d
                         ctx.act_qlen = ctx.act_qlen + 1
                     end
                     _damage_win(ctx, fw_s)
                     return 1
                 elseif hid == 55 then
-                    if (fak == APP_FILES) and (ctx.finder_qlen < 20) then
+                    if (fak == APP_FILES) and (ctx.finder_qlen < 60) then
                         ctx.finder_q[ctx.finder_qlen] = 46
                         ctx.finder_qlen = ctx.finder_qlen + 1
-                    elseif (fak == APP_INFO) and (ctx.act_qlen < 20) then
+                    elseif (fak == APP_INFO) and (ctx.act_qlen < 60) then
                         ctx.act_q[ctx.act_qlen] = 46
                         ctx.act_qlen = ctx.act_qlen + 1
                     end
@@ -11890,7 +11890,7 @@ region text
                 end
             end
             if ch ~= 0 then
-                if ctx.spot_len < 28 then
+                if ctx.spot_len < 60 then
                     ctx.spot_q[ctx.spot_len] = ch
                     ctx.spot_len = ctx.spot_len + 1
                     ctx.spot_sel = 0

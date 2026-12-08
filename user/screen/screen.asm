@@ -59,16 +59,16 @@ KEY_RETRY_TIMER   = 4
 KEY_INPUT         = 5
 KEY_CLOCK_TIMER   = 6
 KEY_SUP           = 7
-KEY_CLIENT_BASE   = 10                      // 10..15 -> client slots 0..5
+KEY_CLIENT_BASE   = 10                      // 10..33 -> client slots 0..23
 
-MAX_CLIENTS       = 6
+MAX_CLIENTS       = 24
 
 // ---- Constants ----
 RETRY_DELAY_NS    = 8000000                 // 8 ms retry if present busy/ERR_AGAIN
 CLOCK_TICK_NS     = 1000000000              // 1 s menu bar / Clock window tick
-SH_TX_CAP         = 256
-SH_TX_MASK        = 255
-IN_READ_BATCH     = 8
+SH_TX_CAP         = 4096
+SH_TX_MASK        = 4095
+IN_READ_BATCH     = 16
 
 region rodata, alloc, align=8
     str_splash_1:
@@ -2025,23 +2025,35 @@ region text, exec, align=16
                         invoke client_disconnect
                         goto .finish
                     end
-                    // Validate dimensions (bounded 160..960 x 100..640)
+                    // Validate dimensions against live display work area (min 160x100, max scr_w x scr_h)
                     a1:32 = mem32[t0 + wmsg.WinOpenReq.width]
                     a2:32 = mem32[t0 + wmsg.WinOpenReq.height]
                     if a1 <u 160 then
                         a1 = 160
                     end
-                    if a1 >u 960 then
-                        a1 = 960
+                    addr @t1, scr_w
+                    t1 = mem64[t1]
+                    if t1 >u 32 then
+                        t1 -= 32
+                        if a1 >u t1 then
+                            a1 := t1
+                        end
                     end
                     if a2 <u 100 then
                         a2 = 100
                     end
-                    if a2 >u 640 then
-                        a2 = 640
+                    addr @t1, scr_h
+                    t1 = mem64[t1]
+                    if t1 >u 160 then
+                        t1 -= 160
+                        if a2 >u t1 then
+                            a2 := t1
+                        end
                     end
-                    // Add 24px Catalina titlebar height to content height!
-                    a2 += 24
+                    // Add live Catalina titlebar height to content height!
+                    addr @t1, desk_ctx
+                    t1:32 = mem32[t1 + desk.DeskCtx.title_h]
+                    a2 += t1
                     // NUL-terminate title safely at +title + min(title_len, 47)
                     a3:32 = mem32[t0 + wmsg.WinOpenReq.title_len]
                     if a3 >u 47 then
@@ -2174,8 +2186,8 @@ region text, exec, align=16
                     if a4 == 0 then
                         a4 = 1
                     end
-                    if a4 >u 2 then
-                        a4 = 2
+                    if a4 >u 4 then
+                        a4 = 4
                     end
                     addr @t1, cli_bufs
                     mem64[t1 + c * 8] = a4
@@ -2642,10 +2654,10 @@ region text, exec, align=16
                 invoke usys.u_syscall5
             end
 
-            // 4. Create single Port (capacity 32)
+            // 4. Create single Port (capacity 64 == PORT_MAX_CQ)
             a0 = sc.SYS_PORT_CREATE
             movi @a1, H_SLOT_SELF_JOB
-            a2 = 32
+            a2 = 64
             a3 = 0
             a4 = 0
             a5 = 0

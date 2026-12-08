@@ -260,7 +260,7 @@ region text, exec, align=16
                 n = 0
                 a0 := dptr
                 a0 += 16
-                while n <u 96 do
+                while n <u 255 do
                     t0 = mem8[sptr + n]
                     if t0 == 0 then
                         break
@@ -315,7 +315,7 @@ region text, exec, align=16
                 n = 0
                 a0 := dptr
                 a0 += 20
-                while n <u 128 do
+                while n <u 255 do
                     t0 = mem8[sptr + n]
                     if t0 == 0 then
                         break

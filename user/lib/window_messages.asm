@@ -7,7 +7,7 @@ WIN_PROTO_VER          = 1
 WIN_MAX_TITLE          = 48
 WIN_MAX_DAMAGE         = 16
 WIN_MAX_DRAW_BYTES     = 3968                // fits in one 4 KiB ChannelEnd message with header
-WIN_MAX_CLIENTS        = 6
+WIN_MAX_CLIENTS        = 24
 
 // ---- Theme Modes ----
 THEME_LIGHT            = 0
