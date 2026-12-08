@@ -1,0 +1,1203 @@
+// user/lib/milotic/render.hydro — 1:1 elementary OS 8 / Pantheon Pixel Renderer
+// Delegates 100% of graphics math, linear-light color, SDF boxes, shadows, typography, and GVEC vectors
+// directly to user/lib/gfx/{math,color,surface,blur_shadow,font,vector}.asm and std/gfx/blit.asm.
+
+import "std/gfx/blit.asm" as blit
+import "user/lib/gfx/math.asm" as math
+import "user/lib/gfx/color.asm" as color
+import "user/lib/gfx/surface.asm" as surf
+import "user/lib/gfx/blur_shadow.asm" as effects
+import "user/lib/gfx/font.asm" as font
+import "user/lib/gfx/vector.asm" as vec
+import "user/lib/milotic/types.hydro" as types
+import "user/lib/milotic/layout.hydro" as layout
+
+struct TextDrawSpec
+    rect:      types.Rect
+    fg:        u32
+    scale_q16: u32
+    align:     u8
+    _p0:       u8
+    _p1:       u16
+end
+
+region text
+
+    function i32_max(a: i32, b: i32): i32
+        if a > b then return a end
+        return b
+    end
+
+    function i32_min(a: i32, b: i32): i32
+        if a < b then return a end
+        return b
+    end
+
+    function apply_opacity(argb: u32, op: u8): u32
+        if argb == 0 then return 0 end
+        if op == 255 then return argb end
+        local a: u32 = (argb >> 24) & 0xFF
+        local na: u32 = blit.mul255(a, op as u32)
+        return (na << 24) | (argb & 0x00FFFFFF)
+    end
+
+    function fill_solid_rect(s: *blit.BlitSurface, x: i32, y: i32, w: i32, h: i32, argb: u32)
+        if w <= 0 or h <= 0 or ((argb >> 24) & 0xFF) == 0 then
+            return
+        end
+        local spec: surf.RoundedBoxSpec
+        spec.x = x
+        spec.y = y
+        spec.width = w
+        spec.height = h
+        spec.radius_px = 0
+        spec._pad = 0
+        spec.fill_top = argb
+        spec.fill_bottom = argb
+        spec.border_color = 0
+        spec.highlight_color = 0
+        types.gfx_draw_rounded(s, &spec)
+    end
+
+    function make_rect(x: i32, y: i32, w: i32, h: i32, out: *types.Rect)
+        out.x = x
+        out.y = y
+        out.w = w
+        out.h = h
+    end
+
+    function make_text_spec(out: *TextDrawSpec, x: i32, y: i32, w: i32, h: i32, fg: u32)
+        out.rect.x = x
+        out.rect.y = y
+        out.rect.w = w
+        out.rect.h = h
+        out.fg = fg
+        out.scale_q16 = math.SCALE_ONE as u32
+        out.align = types.TEXT_START
+        out._p0 = 0
+        out._p1 = 0
+    end
+
+    function draw_icon_named(ctx: *const types.PaintContext, name_ptr: *const u8, name_len: u64, dst: *const types.Rect, tint_argb: u32): bool
+        if (ctx.icons_pack as u64) == 0 or ctx.icons_len == 0 or name_len == 0 or dst.w <= 0 or dst.h <= 0 then
+            return false
+        end
+        if (ctx.scratch as u64) == 0 or ctx.scratch_len == 0 then
+            return false
+        end
+        local entry: vec.PackEntry
+        if types.gfx_pack_find(ctx.icons_pack, ctx.icons_len, name_ptr, name_len, &entry) ~= 0 then
+            return false
+        end
+        local rspec: vec.RenderSpec
+        rspec.src_ptr = entry.payload_ptr
+        rspec.src_len = entry.payload_len as u64
+        rspec.scratch_ptr = ctx.scratch as u64
+        rspec.scratch_len = ctx.scratch_len
+        rspec.dst_x = dst.x
+        rspec.dst_y = dst.y
+        rspec.dst_width = dst.w
+        rspec.dst_height = dst.h
+        if ((entry.flags as u32) & (vec.PACK_FLAG_SYMBOLIC as u32)) ~= 0 then
+            rspec.tint_argb = tint_argb
+        else
+            rspec.tint_argb = 0
+        end
+        if (entry.kind as u32) == (vec.PACK_KIND_DEFLATE as u32) then
+            rspec.flags = vec.RENDER_DEFLATE as u32
+        else
+            rspec.flags = 0
+        end
+        rspec.out_diag = 0
+        return types.gfx_vec_render(ctx.surface, &rspec) == 0
+    end
+
+    // Draw single-line or aligned text clipped to spec.rect using FontService
+    function draw_text_in_rect(ctx: *const types.PaintContext, st: *const types.ComputedStyle, ptr: *const u8, len: u64, spec: *const TextDrawSpec)
+        local rx: i32 = spec.rect.x
+        local ry: i32 = spec.rect.y
+        local rw: i32 = spec.rect.w
+        local rh: i32 = spec.rect.h
+        local fg: u32 = spec.fg
+        local scale_q16: u32 = spec.scale_q16
+        local align: u8 = spec.align
+        if (ctx.fonts as u64) == 0 or len == 0 or rw <= 0 or rh <= 0 then
+            return
+        end
+        local fs: u32 = st.font_size as u32
+        if fs < 8 then fs = 13 end
+        // ppem_q6 = round(fs * 64 * scale_q16 / 65536) = (fs * scale_q16 + 512) >> 10
+        local ppem_q6: u32 = ((fs * scale_q16) + 512) >> 10
+        local face: u32 = layout.style_font_face(st)
+
+        local lm: font.LineMetrics
+        local asc: i32 = (ppem_q6 >> 6) as i32
+        local lh: i32 = asc + 4
+        if types.gfx_line_metrics(ctx.fonts, face, ppem_q6, &lm) == 0 then
+            asc = lm.ascent_px
+            if lm.line_h_px > 0 then lh = lm.line_h_px end
+        end
+
+        local dp: font.DrawParams
+        dp.face = face
+        dp.ppem_q6 = ppem_q6
+        dp.x_q6 = rx << 6
+        dp.base_y = ry + ((rh - lh) >> 1) + asc
+        dp.fg_argb = fg
+        dp.flags = 0
+        dp.cell_w = 0
+        dp._pad = 0
+
+        local tw_q6: i32 = types.gfx_measure_text(ctx.fonts, &dp, ptr, len)
+        local tw: i32 = (tw_q6 + 63) >> 6
+
+        // Clip strictly to text box
+        local old_x0: i32 = ctx.surface.clip_x0
+        local old_y0: i32 = ctx.surface.clip_y0
+        local old_x1: i32 = ctx.surface.clip_x1
+        local old_y1: i32 = ctx.surface.clip_y1
+        local nx0: i32 = i32_max(old_x0, rx)
+        local ny0: i32 = i32_max(old_y0, ry)
+        local nx1: i32 = i32_min(old_x1, rx + rw)
+        local ny1: i32 = i32_min(old_y1, ry + rh)
+        if nx0 >= nx1 or ny0 >= ny1 then
+            return
+        end
+        blit.blit_set_clip(ctx.surface, nx0, ny0, nx1, ny1)
+
+        if st.text_overflow == types.TEXT_WRAP and tw > rw then
+            // Multi-line word wrap inside rect
+            local cur_y: i32 = ry + asc
+            local line_start: u64 = 0
+            while line_start < len and cur_y - asc < ry + rh do
+                local best_end: u64 = line_start
+                local last_space: u64 = 0
+                local i: u64 = line_start
+                while i < len do
+                    if ptr[i] == 10 then
+                        best_end = i
+                        break
+                    end
+                    if ptr[i] == 32 then
+                        last_space = i
+                    end
+                    local sub_w: i32 = (types.gfx_measure_text(ctx.fonts, &dp, ((ptr as u64) + line_start) as *const u8, (i - line_start) + 1) + 63) >> 6
+                    if sub_w > rw and i > line_start then
+                        if last_space > line_start then
+                            best_end = last_space
+                        else
+                            best_end = i
+                        end
+                        break
+                    end
+                    best_end = i + 1
+                    i += 1
+                end
+                dp.x_q6 = rx << 6
+                dp.base_y = cur_y
+                types.gfx_draw_text(ctx.fonts, ctx.surface, &dp, ((ptr as u64) + line_start) as *const u8, best_end - line_start)
+                line_start = best_end
+                if line_start < len and (ptr[line_start] == 32 or ptr[line_start] == 10) then
+                    line_start += 1
+                end
+                cur_y += lh
+            end
+        else
+            local draw_x: i32 = rx
+            if align == types.TEXT_CENTER and tw < rw then
+                draw_x = rx + ((rw - tw) >> 1)
+            elseif align == types.TEXT_END and tw < rw then
+                draw_x = rx + rw - tw
+            end
+            dp.x_q6 = draw_x << 6
+
+            if st.text_overflow == types.TEXT_ELLIPSIS and tw > rw then
+                local dots_w: i32 = (types.gfx_measure_text(ctx.fonts, &dp, "...", 3) + 63) >> 6
+                local avail: i32 = i32_max(0, rw - dots_w)
+                local fit: u64 = 0
+                while fit < len do
+                    local sw: i32 = (types.gfx_measure_text(ctx.fonts, &dp, ptr, fit + 1) + 63) >> 6
+                    if sw > avail then break end
+                    fit += 1
+                end
+                local end_x_q6: i32 = types.gfx_draw_text(ctx.fonts, ctx.surface, &dp, ptr, fit)
+                dp.x_q6 = end_x_q6
+                types.gfx_draw_text(ctx.fonts, ctx.surface, &dp, "...", 3)
+            else
+                types.gfx_draw_text(ctx.fonts, ctx.surface, &dp, ptr, len)
+            end
+        end
+
+        blit.blit_set_clip(ctx.surface, old_x0, old_y0, old_x1, old_y1)
+    end
+
+    // Format signed i32 as decimal string into caller buffer; returns byte length
+    function format_i32(buf: *u8, val: i32): u64
+        local p: u64 = 0
+        local v: i64 = val as i64
+        if v < 0 then
+            buf[0] = '-'
+            p = 1
+            v = -v
+        end
+        if v == 0 then
+            buf[p] = '0'
+            return p + 1
+        end
+        local start: u64 = p
+        while v > 0 do
+            local q: i64 = types.gfx_div_s64(v, 10)
+            local r: i64 = v - (q * 10)
+            buf[p] = ('0' + (r as u8))
+            p += 1
+            v = q
+        end
+        local lo: u64 = start
+        local hi: u64 = p - 1
+        while lo < hi do
+            local t: u8 = buf[lo]
+            buf[lo] = buf[hi]
+            buf[hi] = t
+            lo += 1
+            hi -= 1
+        end
+        return p
+    end
+
+    // Paint elevation shadows, background (solid or linear-gradient), border, and inner highlight
+    function paint_box_chrome(ctx: *const types.PaintContext, n: *const types.Node, sc: u32)
+        local st: *const types.ComputedStyle = &n.style
+        local px: i32 = n.box_px.x
+        local py: i32 = n.box_px.y
+        local pw: i32 = n.box_px.w
+        local ph: i32 = n.box_px.h
+        if pw <= 0 or ph <= 0 then return end
+
+        local op: u8 = st.opacity
+        if op == 0 then return end
+
+        local rad_pt: i32 = i32_max(i32_max(st.radius.top, st.radius.right), i32_max(st.radius.bottom, st.radius.left))
+        local rad_px: i32 = types.gfx_scale_q16(rad_pt, sc)
+
+        // 1. Elevation drop shadow layers (up to 2)
+        if st.shadow_count >= 1 then
+            local sh: effects.ShadowSpec
+            sh.x = px + types.gfx_scale_q16(st.shadow0_dx, sc)
+            sh.y = py
+            sh.width = pw
+            sh.height = ph
+            sh.corner_radius = rad_px
+            sh.offset_y = types.gfx_scale_q16(st.shadow0_dy, sc)
+            sh.spread = types.gfx_scale_min1(st.shadow0_blur, sc)
+            local sc0: u32 = apply_opacity(st.shadow0_color, op)
+            sh.alpha = (sc0 >> 24) & 0xFF
+            if sh.alpha > 0 then
+                types.gfx_draw_shadow(ctx.surface, &sh)
+            end
+        end
+        if st.shadow_count >= 2 then
+            local sh2: effects.ShadowSpec
+            sh2.x = px + types.gfx_scale_q16(st.shadow1_dx, sc)
+            sh2.y = py
+            sh2.width = pw
+            sh2.height = ph
+            sh2.corner_radius = rad_px
+            sh2.offset_y = types.gfx_scale_q16(st.shadow1_dy, sc)
+            sh2.spread = types.gfx_scale_min1(st.shadow1_blur, sc)
+            local sc1: u32 = apply_opacity(st.shadow1_color, op)
+            sh2.alpha = (sc1 >> 24) & 0xFF
+            if sh2.alpha > 0 then
+                types.gfx_draw_shadow(ctx.surface, &sh2)
+            end
+        end
+
+        // Determine uniform border vs per-side borders
+        local uniform_border: bool = (st.border_w.top > 0 and st.border_w.right > 0 and st.border_w.bottom > 0 and st.border_w.left > 0 and st.border_c_top == st.border_c_bottom and st.border_c_left == st.border_c_right and st.border_c_top == st.border_c_left)
+        local bg0: u32 = apply_opacity(st.bg_color0, op)
+        local bg1: u32 = apply_opacity(st.bg_color1, op)
+        local bdr_c: u32 = 0
+        if uniform_border then
+            bdr_c = apply_opacity(st.border_c_top, op)
+        end
+        local hi_c: u32 = 0
+        if st.highlight_w > 0 then
+            hi_c = apply_opacity(st.highlight_color, op)
+        end
+
+        // 2. Background + uniform border + 1px inner top highlight
+        if st.bg_kind == types.BG_GRAD_H then
+            // Horizontal linear gradient via linear-light color interpolation
+            local col_step: i32 = 2
+            local cx: i32 = 0
+            local denom: i64 = i32_max(1, pw - 1) as i64
+            while cx < pw do
+                local sw: i32 = i32_min(col_step, pw - cx)
+                local t16: u32 = types.gfx_div_s64((cx as i64) * 65535, denom) as u32
+                local col: u32 = types.gfx_lerp_rgb(bg0, bg1, t16)
+                fill_solid_rect(ctx.surface, px + cx, py, sw, ph, col)
+                cx += sw
+            end
+            if uniform_border or hi_c ~= 0 then
+                local bspec: surf.RoundedBoxSpec
+                bspec.x = px
+                bspec.y = py
+                bspec.width = pw
+                bspec.height = ph
+                bspec.radius_px = rad_px
+                bspec._pad = 0
+                bspec.fill_top = 0
+                bspec.fill_bottom = 0
+                bspec.border_color = bdr_c
+                bspec.highlight_color = hi_c
+                types.gfx_draw_bordered(ctx.surface, &bspec)
+            end
+        elseif st.bg_kind ~= types.BG_NONE or uniform_border or hi_c ~= 0 then
+            local spec: surf.RoundedBoxSpec
+            spec.x = px
+            spec.y = py
+            spec.width = pw
+            spec.height = ph
+            spec.radius_px = rad_px
+            spec._pad = 0
+            if st.bg_kind == types.BG_NONE then
+                spec.fill_top = 0
+                spec.fill_bottom = 0
+            else
+                spec.fill_top = bg0
+                spec.fill_bottom = bg1
+            end
+            spec.border_color = bdr_c
+            spec.highlight_color = hi_c
+            if uniform_border or hi_c ~= 0 then
+                types.gfx_draw_bordered(ctx.surface, &spec)
+            else
+                types.gfx_draw_rounded(ctx.surface, &spec)
+            end
+        end
+
+        // 3. Per-side borders when non-uniform (e.g. HeaderBar bottom hairline, Sidebar right hairline)
+        if not uniform_border then
+            if st.border_w.top > 0 then
+                local bt: i32 = types.gfx_scale_min1(st.border_w.top, sc)
+                fill_solid_rect(ctx.surface, px, py, pw, bt, apply_opacity(st.border_c_top, op))
+            end
+            if st.border_w.bottom > 0 then
+                local bb: i32 = types.gfx_scale_min1(st.border_w.bottom, sc)
+                fill_solid_rect(ctx.surface, px, py + ph - bb, pw, bb, apply_opacity(st.border_c_bottom, op))
+            end
+            if st.border_w.left > 0 then
+                local bl: i32 = types.gfx_scale_min1(st.border_w.left, sc)
+                fill_solid_rect(ctx.surface, px, py, bl, ph, apply_opacity(st.border_c_left, op))
+            end
+            if st.border_w.right > 0 then
+                local br: i32 = types.gfx_scale_min1(st.border_w.right, sc)
+                fill_solid_rect(ctx.surface, px + pw - br, py, br, ph, apply_opacity(st.border_c_right, op))
+            end
+        end
+    end
+
+    // Paint CSD Close-left & Maximize-right buttons + default window title on HeaderBar
+    function paint_header_chrome(tree: *const types.Tree, ctx: *const types.PaintContext, node_id: i32, sc: u32)
+        local n: *const types.Node = types.node_const(tree, node_id)
+        local fg: u32 = apply_opacity(n.style.color, n.style.opacity)
+        local dark: bool = (tree.theme == (color.THEME_DARK as u32))
+
+        if node_id == tree.header_id and tree.close_rect_pt.w > 0 then
+            // Close button (LEFT)
+            local cx: i32 = types.gfx_scale_q16(tree.close_rect_pt.x, sc)
+            local cy: i32 = types.gfx_scale_q16(tree.close_rect_pt.y, sc)
+            local cw: i32 = types.gfx_scale_q16(tree.close_rect_pt.w, sc)
+            local ch: i32 = types.gfx_scale_q16(tree.close_rect_pt.h, sc)
+
+            if tree.chrome_hover == types.CHROME_CLOSE or (tree.chrome_press == types.CHROME_CLOSE and tree.chrome_inside ~= 0) then
+                local pill: surf.RoundedBoxSpec
+                pill.x = cx
+                pill.y = cy
+                pill.width = cw
+                pill.height = ch
+                pill.radius_px = cw >> 1
+                pill._pad = 0
+                local tint: u32 = 0x16000000
+                if dark then tint = 0x1CFFFFFF end
+                if tree.chrome_press == types.CHROME_CLOSE and tree.chrome_inside ~= 0 then
+                    if dark then tint = 0x30FFFFFF else tint = 0x26000000 end
+                end
+                pill.fill_top = tint
+                pill.fill_bottom = tint
+                pill.border_color = 0
+                pill.highlight_color = 0
+                types.gfx_draw_rounded(ctx.surface, &pill)
+            end
+
+            local isz: i32 = types.gfx_scale_q16(14, sc)
+            local ir: types.Rect
+            make_rect(cx + ((cw - isz) >> 1), cy + ((ch - isz) >> 1), isz, isz, &ir)
+            if not draw_icon_named(ctx, "window-close-symbolic", 21, &ir, fg) then
+                local ts: TextDrawSpec
+                make_text_spec(&ts, cx, cy, cw, ch, fg)
+                ts.scale_q16 = sc
+                ts.align = types.TEXT_CENTER
+                draw_text_in_rect(ctx, &n.style, "x", 1, &ts)
+            end
+
+            // Maximize / Restore button (RIGHT)
+            if tree.max_rect_pt.w > 0 then
+                local mx: i32 = types.gfx_scale_q16(tree.max_rect_pt.x, sc)
+                local my: i32 = types.gfx_scale_q16(tree.max_rect_pt.y, sc)
+                local mw: i32 = types.gfx_scale_q16(tree.max_rect_pt.w, sc)
+                local mh: i32 = types.gfx_scale_q16(tree.max_rect_pt.h, sc)
+
+                if tree.chrome_hover == types.CHROME_MAXIMIZE or (tree.chrome_press == types.CHROME_MAXIMIZE and tree.chrome_inside ~= 0) then
+                    local pill2: surf.RoundedBoxSpec
+                    pill2.x = mx
+                    pill2.y = my
+                    pill2.width = mw
+                    pill2.height = mh
+                    pill2.radius_px = mw >> 1
+                    pill2._pad = 0
+                    local tint2: u32 = 0x16000000
+                    if dark then tint2 = 0x1CFFFFFF end
+                    if tree.chrome_press == types.CHROME_MAXIMIZE and tree.chrome_inside ~= 0 then
+                        if dark then tint2 = 0x30FFFFFF else tint2 = 0x26000000 end
+                    end
+                    pill2.fill_top = tint2
+                    pill2.fill_bottom = tint2
+                    pill2.border_color = 0
+                    pill2.highlight_color = 0
+                    types.gfx_draw_rounded(ctx.surface, &pill2)
+                end
+
+                local mix: i32 = mx + ((mw - isz) >> 1)
+                local miy: i32 = my + ((mh - isz) >> 1)
+                local mir: types.Rect
+                make_rect(mix, miy, isz, isz, &mir)
+                local drew_max: bool = false
+                if tree.maximized ~= 0 then
+                    drew_max = draw_icon_named(ctx, "window-restore-symbolic", 23, &mir, fg)
+                else
+                    drew_max = draw_icon_named(ctx, "window-maximize-symbolic", 24, &mir, fg)
+                end
+                if not drew_max then
+                    local bsq: surf.RoundedBoxSpec
+                    bsq.x = mix + 2
+                    bsq.y = miy + 2
+                    bsq.width = i32_max(4, isz - 4)
+                    bsq.height = i32_max(4, isz - 4)
+                    bsq.radius_px = 1
+                    bsq._pad = 0
+                    bsq.fill_top = 0
+                    bsq.fill_bottom = 0
+                    bsq.border_color = fg
+                    bsq.highlight_color = 0
+                    types.gfx_draw_bordered(ctx.surface, &bsq)
+                end
+            end
+        end
+
+        // If HeaderBar has no SLOT_CENTER child and root window has a title, render centered title
+        local has_center: bool = false
+        local c: i32 = n.first_child
+        while c >= 0 do
+            local ch: *const types.Node = types.node_const(tree, c)
+            if ch.slot == types.SLOT_CENTER or ch.slot == types.SLOT_NONE then
+                has_center = true
+                break
+            end
+            c = ch.next_sibling
+        end
+        if (not has_center) and tree.root >= 0 then
+            local rn: *const types.Node = types.node_const(tree, tree.root)
+            if rn.text.len > 0 then
+                local title_st: types.ComputedStyle
+                types.reset_style(&title_st)
+                title_st.font_family = n.style.font_family
+                title_st.font_size = n.style.font_size
+                title_st.font_weight = types.WEIGHT_SEMIBOLD
+                title_st.text_overflow = types.TEXT_ELLIPSIS
+                local tptr: *const u8 = types.span_ptr(tree, &rn.text)
+                local ts: TextDrawSpec
+                make_text_spec(&ts, n.box_px.x + 48, n.box_px.y, i32_max(0, n.box_px.w - 96), n.box_px.h, fg)
+                ts.scale_q16 = sc
+                ts.align = types.TEXT_CENTER
+                draw_text_in_rect(ctx, &title_st, tptr, rn.text.len as u64, &ts)
+            end
+        end
+    end
+
+    // Paint widget-specific foreground & controls
+    function paint_widget_content(tree: *const types.Tree, ctx: *const types.PaintContext, node_id: i32, sc: u32)
+        local n: *const types.Node = types.node_const(tree, node_id)
+        local st: *const types.ComputedStyle = &n.style
+        local px: i32 = n.box_px.x
+        local py: i32 = n.box_px.y
+        local pw: i32 = n.box_px.w
+        local ph: i32 = n.box_px.h
+        local fg: u32 = apply_opacity(st.color, st.opacity)
+        local accent500: u32 = types.gfx_accent_shade(tree.accent, color.SHADE_500 as u32)
+        local accent700: u32 = types.gfx_accent_shade(tree.accent, color.SHADE_700 as u32)
+        local accent300: u32 = types.gfx_accent_shade(tree.accent, color.SHADE_300 as u32)
+        local dark: bool = (tree.theme == (color.THEME_DARK as u32))
+
+        local pad_l: i32 = types.gfx_scale_q16(st.padding.left + st.border_w.left, sc)
+        local pad_r: i32 = types.gfx_scale_q16(st.padding.right + st.border_w.right, sc)
+        local pad_t: i32 = types.gfx_scale_q16(st.padding.top + st.border_w.top, sc)
+        local pad_b: i32 = types.gfx_scale_q16(st.padding.bottom + st.border_w.bottom, sc)
+        local ix: i32 = px + pad_l
+        local iy: i32 = py + pad_t
+        local iw: i32 = i32_max(0, pw - pad_l - pad_r)
+        local ih: i32 = i32_max(0, ph - pad_t - pad_b)
+
+        if n.tag == types.Tag.HeaderBar then
+            paint_header_chrome(tree, ctx, node_id, sc)
+
+        elseif n.tag == types.Tag.Label then
+            if n.text.len > 0 then
+                local ptr: *const u8 = types.span_ptr(tree, &n.text)
+                local ts: TextDrawSpec
+                make_text_spec(&ts, ix, iy, iw, ih, fg)
+                ts.scale_q16 = sc
+                ts.align = st.text_align
+                draw_text_in_rect(ctx, st, ptr, n.text.len as u64, &ts)
+            end
+
+        elseif n.tag == types.Tag.Icon then
+            if n.icon_name.len > 0 then
+                local ptr: *const u8 = types.span_ptr(tree, &n.icon_name)
+                local sz: i32 = i32_min(iw, ih)
+                local ir: types.Rect
+                make_rect(ix + ((iw - sz) >> 1), iy + ((ih - sz) >> 1), sz, sz, &ir)
+                draw_icon_named(ctx, ptr, n.icon_name.len as u64, &ir, fg)
+            end
+
+        elseif n.tag == types.Tag.Vector then
+            if (ctx.vector_src as u64) ~= 0 and ctx.vector_len > 0 and (ctx.scratch as u64) ~= 0 then
+                local vspec: vec.RenderSpec
+                vspec.src_ptr = ctx.vector_src as u64
+                vspec.src_len = ctx.vector_len
+                vspec.scratch_ptr = ctx.scratch as u64
+                vspec.scratch_len = ctx.scratch_len
+                vspec.dst_x = ix
+                vspec.dst_y = iy
+                vspec.dst_width = iw
+                vspec.dst_height = ih
+                vspec.tint_argb = 0
+                vspec.flags = 0
+                vspec.out_diag = 0
+                types.gfx_vec_render(ctx.surface, &vspec)
+            end
+
+        elseif n.tag == types.Tag.Button or n.tag == types.Tag.BackButton then
+            if n.first_child < 0 then
+                local tx: i32 = ix
+                local tw: i32 = iw
+                if n.tag == types.Tag.BackButton then
+                    local isz: i32 = types.gfx_scale_q16(14, sc)
+                    local ir: types.Rect
+                    make_rect(tx, iy + ((ih - isz) >> 1), isz, isz, &ir)
+                    if not draw_icon_named(ctx, "go-previous-symbolic", 20, &ir, fg) then
+                        local ts: TextDrawSpec
+                        make_text_spec(&ts, tx, iy, isz, ih, fg)
+                        ts.scale_q16 = sc
+                        ts.align = types.TEXT_CENTER
+                        draw_text_in_rect(ctx, st, "<", 1, &ts)
+                    end
+                    local step: i32 = isz + types.gfx_scale_q16(4, sc)
+                    tx += step
+                    tw = i32_max(0, tw - step)
+                elseif n.icon_name.len > 0 then
+                    local isz: i32 = types.gfx_scale_q16(16, sc)
+                    local icy: i32 = iy + ((ih - isz) >> 1)
+                    local iptr: *const u8 = types.span_ptr(tree, &n.icon_name)
+                    local ir: types.Rect
+                    if n.text.len == 0 then
+                        make_rect(ix + ((iw - isz) >> 1), icy, isz, isz, &ir)
+                        draw_icon_named(ctx, iptr, n.icon_name.len as u64, &ir, fg)
+                    else
+                        make_rect(tx, icy, isz, isz, &ir)
+                        draw_icon_named(ctx, iptr, n.icon_name.len as u64, &ir, fg)
+                        local step: i32 = isz + types.gfx_scale_q16(6, sc)
+                        tx += step
+                        tw = i32_max(0, tw - step)
+                    end
+                end
+                if n.text.len > 0 then
+                    local ptr: *const u8 = types.span_ptr(tree, &n.text)
+                    local ts: TextDrawSpec
+                    make_text_spec(&ts, tx, iy, tw, ih, fg)
+                    ts.scale_q16 = sc
+                    ts.align = types.TEXT_CENTER
+                    if n.tag == types.Tag.BackButton or n.icon_name.len > 0 then
+                        ts.align = types.TEXT_START
+                    end
+                    draw_text_in_rect(ctx, st, ptr, n.text.len as u64, &ts)
+                end
+            end
+
+        elseif n.tag == types.Tag.ModeButtons then
+            local cnt: i32 = layout.mode_buttons_count(tree, node_id)
+            if cnt > 0 then
+                local seg_w: i32 = types.gfx_div_s64(pw as i64, cnt as i64) as i32
+                local rad_px: i32 = types.gfx_scale_q16(i32_max(3, st.radius.top), sc)
+                local bdr_div: u32 = 0x2E000000
+                if dark then bdr_div = 0x73000000 end
+
+                for k in 0 ..< cnt do
+                    local sx: i32 = px + (k * seg_w)
+                    local sw: i32 = seg_w
+                    if k == cnt - 1 then sw = (px + pw) - sx end
+
+                    if k == n.num_val then
+                        local sel: surf.RoundedBoxSpec
+                        sel.x = sx + 1
+                        sel.y = py + 1
+                        sel.width = i32_max(0, sw - 2)
+                        sel.height = i32_max(0, ph - 2)
+                        sel.radius_px = i32_max(1, rad_px - 1)
+                        sel._pad = 0
+                        if dark then
+                            sel.fill_top = (accent300 & 0x00FFFFFF) | 0x40000000
+                            sel.fill_bottom = (accent500 & 0x00FFFFFF) | 0x30000000
+                            sel.border_color = (accent300 & 0x00FFFFFF) | 0xB0000000
+                        else
+                            sel.fill_top = (accent500 & 0x00FFFFFF) | 0x26000000
+                            sel.fill_bottom = (accent500 & 0x00FFFFFF) | 0x34000000
+                            sel.border_color = (accent700 & 0x00FFFFFF) | 0x99000000
+                        end
+                        sel.highlight_color = 0
+                        types.gfx_draw_bordered(ctx.surface, &sel)
+                    end
+                    if k > 0 then
+                        fill_solid_rect(ctx.surface, sx, py + 2, 1, i32_max(0, ph - 4), bdr_div)
+                    end
+                    local off, slen = layout.mode_buttons_item(tree, node_id, k)
+                    local sptr: *const u8 = ((tree.strings as u64) + (off as u64)) as *const u8
+                    local lfg: u32 = fg
+                    if k == n.num_val then
+                        if dark then lfg = types.gfx_accent_shade(tree.accent, color.SHADE_100 as u32)
+                        else lfg = accent700 end
+                    end
+                    local ts: TextDrawSpec
+                    make_text_spec(&ts, sx, py, sw, ph, lfg)
+                    ts.scale_q16 = sc
+                    ts.align = types.TEXT_CENTER
+                    draw_text_in_rect(ctx, st, sptr, slen as u64, &ts)
+                end
+            end
+
+        elseif n.tag == types.Tag.Switch then
+            local checked: bool = (n.state_flags & types.STATE_CHECKED) ~= 0
+            local track: surf.RoundedBoxSpec
+            track.x = px
+            track.y = py
+            track.width = pw
+            track.height = ph
+            track.radius_px = ph >> 1
+            track._pad = 0
+            if checked then
+                track.fill_top = apply_opacity(accent500, st.opacity)
+                track.fill_bottom = apply_opacity(accent700, st.opacity)
+                track.border_color = apply_opacity((accent700 & 0x00FFFFFF) | 0xD0000000, st.opacity)
+                track.highlight_color = 0x38FFFFFF
+            else
+                if dark then
+                    track.fill_top = 0xFF1F1F1F
+                    track.fill_bottom = 0xFF282828
+                    track.border_color = 0x80000000
+                    track.highlight_color = 0x10FFFFFF
+                else
+                    track.fill_top = 0xFFD4D4D4
+                    track.fill_bottom = 0xFFE2E2E2
+                    track.border_color = 0x3A000000
+                    track.highlight_color = 0x40FFFFFF
+                end
+            end
+            types.gfx_draw_bordered(ctx.surface, &track)
+
+            // Elementary crisp white circular thumb
+            local pad_k: i32 = types.gfx_scale_min1(2, sc)
+            local kd: i32 = i32_max(6, ph - (pad_k << 1))
+            local kx: i32 = px + pad_k
+            if checked then
+                kx = px + pw - pad_k - kd
+            end
+            local ky: i32 = py + pad_k
+            local ksh: effects.ShadowSpec
+            ksh.x = kx
+            ksh.y = ky
+            ksh.width = kd
+            ksh.height = kd
+            ksh.corner_radius = kd >> 1
+            ksh.offset_y = types.gfx_scale_min1(1, sc)
+            ksh.spread = types.gfx_scale_min1(2, sc)
+            ksh.alpha = 52
+            types.gfx_draw_shadow(ctx.surface, &ksh)
+
+            local knob: surf.RoundedBoxSpec
+            knob.x = kx
+            knob.y = ky
+            knob.width = kd
+            knob.height = kd
+            knob.radius_px = kd >> 1
+            knob._pad = 0
+            knob.fill_top = 0xFFFFFFFF
+            knob.fill_bottom = 0xFFF2F2F2
+            knob.border_color = 0x33000000
+            knob.highlight_color = 0xCCFFFFFF
+            types.gfx_draw_bordered(ctx.surface, &knob)
+
+        elseif n.tag == types.Tag.CheckBox then
+            local checked: bool = (n.state_flags & types.STATE_CHECKED) ~= 0
+            local mixed: bool = (n.widget_flags & types.WFLAG_MIXED) ~= 0
+            local bsz: i32 = types.gfx_scale_q16(16, sc)
+            local bx: i32 = ix
+            local by: i32 = py + ((ph - bsz) >> 1)
+
+            local cb: surf.RoundedBoxSpec
+            cb.x = bx
+            cb.y = by
+            cb.width = bsz
+            cb.height = bsz
+            cb.radius_px = types.gfx_scale_min1(3, sc)
+            cb._pad = 0
+            if checked or mixed then
+                cb.fill_top = accent500
+                cb.fill_bottom = accent700
+                cb.border_color = (accent700 & 0x00FFFFFF) | 0xD0000000
+                cb.highlight_color = 0x40FFFFFF
+            else
+                if dark then
+                    cb.fill_top = 0xFF383838
+                    cb.fill_bottom = 0xFF303030
+                    cb.border_color = 0x50FFFFFF
+                    cb.highlight_color = 0x1AFFFFFF
+                else
+                    cb.fill_top = 0xFFFFFFFF
+                    cb.fill_bottom = 0xFFF4F4F4
+                    cb.border_color = 0x47000000
+                    cb.highlight_color = 0xCCFFFFFF
+                end
+            end
+            types.gfx_draw_bordered(ctx.surface, &cb)
+
+            if mixed then
+                local dw: i32 = i32_max(6, bsz - 6)
+                local dh: i32 = types.gfx_scale_min1(2, sc)
+                fill_solid_rect(ctx.surface, bx + ((bsz - dw) >> 1), by + ((bsz - dh) >> 1), dw, dh, 0xFFFFFFFF)
+            elseif checked then
+                local isz: i32 = i32_max(8, bsz - 4)
+                local ir: types.Rect
+                make_rect(bx + 2, by + 2, isz, isz, &ir)
+                if not draw_icon_named(ctx, "object-select-symbolic", 22, &ir, 0xFFFFFFFF) then
+                    fill_solid_rect(ctx.surface, bx + 4, by + 4, i32_max(4, bsz - 8), i32_max(4, bsz - 8), 0xFFFFFFFF)
+                end
+            end
+
+            if n.text.len > 0 then
+                local gap_px: i32 = types.gfx_scale_q16(8, sc)
+                local ptr: *const u8 = types.span_ptr(tree, &n.text)
+                local ts: TextDrawSpec
+                make_text_spec(&ts, bx + bsz + gap_px, py, i32_max(0, pw - (bx + bsz + gap_px - px)), ph, fg)
+                ts.scale_q16 = sc
+                draw_text_in_rect(ctx, st, ptr, n.text.len as u64, &ts)
+            end
+
+        elseif n.tag == types.Tag.RadioButton then
+            local checked: bool = (n.state_flags & types.STATE_CHECKED) ~= 0
+            local bsz: i32 = types.gfx_scale_q16(16, sc)
+            local bx: i32 = ix
+            local by: i32 = py + ((ph - bsz) >> 1)
+
+            local rb: surf.RoundedBoxSpec
+            rb.x = bx
+            rb.y = by
+            rb.width = bsz
+            rb.height = bsz
+            rb.radius_px = bsz >> 1
+            rb._pad = 0
+            if checked then
+                rb.fill_top = accent500
+                rb.fill_bottom = accent700
+                rb.border_color = (accent700 & 0x00FFFFFF) | 0xD0000000
+                rb.highlight_color = 0x40FFFFFF
+            else
+                if dark then
+                    rb.fill_top = 0xFF383838
+                    rb.fill_bottom = 0xFF303030
+                    rb.border_color = 0x50FFFFFF
+                    rb.highlight_color = 0x1AFFFFFF
+                else
+                    rb.fill_top = 0xFFFFFFFF
+                    rb.fill_bottom = 0xFFF4F4F4
+                    rb.border_color = 0x47000000
+                    rb.highlight_color = 0xCCFFFFFF
+                end
+            end
+            types.gfx_draw_bordered(ctx.surface, &rb)
+
+            if checked then
+                local dot_d: i32 = types.gfx_scale_q16(6, sc)
+                local dot: surf.RoundedBoxSpec
+                dot.x = bx + ((bsz - dot_d) >> 1)
+                dot.y = by + ((bsz - dot_d) >> 1)
+                dot.width = dot_d
+                dot.height = dot_d
+                dot.radius_px = dot_d >> 1
+                dot._pad = 0
+                dot.fill_top = 0xFFFFFFFF
+                dot.fill_bottom = 0xFFF0F0F0
+                dot.border_color = 0
+                dot.highlight_color = 0
+                types.gfx_draw_rounded(ctx.surface, &dot)
+            end
+
+            if n.text.len > 0 then
+                local gap_px: i32 = types.gfx_scale_q16(8, sc)
+                local ptr: *const u8 = types.span_ptr(tree, &n.text)
+                local ts: TextDrawSpec
+                make_text_spec(&ts, bx + bsz + gap_px, py, i32_max(0, pw - (bx + bsz + gap_px - px)), ph, fg)
+                ts.scale_q16 = sc
+                draw_text_in_rect(ctx, st, ptr, n.text.len as u64, &ts)
+            end
+
+        elseif n.tag == types.Tag.TextField or n.tag == types.Tag.SearchField then
+            // Crisp 2px accent focus ring when focused
+            if (n.state_flags & types.STATE_FOCUS) ~= 0 then
+                local ring: surf.RoundedBoxSpec
+                local rw_pad: i32 = types.gfx_scale_min1(2, sc)
+                ring.x = px - rw_pad
+                ring.y = py - rw_pad
+                ring.width = pw + (rw_pad << 1)
+                ring.height = ph + (rw_pad << 1)
+                ring.radius_px = types.gfx_scale_q16(i32_max(3, st.radius.top) + 2, sc)
+                ring._pad = 0
+                ring.fill_top = 0
+                ring.fill_bottom = 0
+                ring.border_color = (accent500 & 0x00FFFFFF) | 0x90000000
+                ring.highlight_color = 0
+                types.gfx_draw_bordered(ctx.surface, &ring)
+            end
+
+            local tx: i32 = ix
+            local tw: i32 = iw
+            local isz: i32 = types.gfx_scale_q16(14, sc)
+            local muted: u32 = 0xFF7A7A7A
+            if dark then muted = 0xFF9A9A9A end
+
+            if n.tag == types.Tag.SearchField then
+                local ir: types.Rect
+                make_rect(tx, py + ((ph - isz) >> 1), isz, isz, &ir)
+                draw_icon_named(ctx, "edit-find-symbolic", 18, &ir, muted)
+                local step: i32 = isz + types.gfx_scale_q16(6, sc)
+                tx += step
+                tw = i32_max(0, tw - step)
+                if n.value.len > 0 then
+                    local clr_r: types.Rect
+                    make_rect(ix + iw - isz, py + ((ph - isz) >> 1), isz, isz, &clr_r)
+                    draw_icon_named(ctx, "edit-clear-symbolic", 19, &clr_r, muted)
+                    tw = i32_max(0, tw - step)
+                end
+            end
+
+            if n.value.len > 0 then
+                local vptr: *const u8 = types.span_ptr(tree, &n.value)
+                local ts: TextDrawSpec
+                make_text_spec(&ts, tx, py, tw, ph, fg)
+                ts.scale_q16 = sc
+                draw_text_in_rect(ctx, st, vptr, n.value.len as u64, &ts)
+            elseif n.placeholder.len > 0 then
+                local pptr: *const u8 = types.span_ptr(tree, &n.placeholder)
+                local ts: TextDrawSpec
+                make_text_spec(&ts, tx, py, tw, ph, muted)
+                ts.scale_q16 = sc
+                draw_text_in_rect(ctx, st, pptr, n.placeholder.len as u64, &ts)
+            end
+
+            if (n.state_flags & types.STATE_FOCUS) ~= 0 and (ctx.fonts as u64) ~= 0 then
+                // Draw 1px accent text caret at end of value
+                local fs: u32 = st.font_size as u32
+                if fs < 8 then fs = 13 end
+                local dp: font.DrawParams
+                dp.face = layout.style_font_face(st)
+                dp.ppem_q6 = ((fs * sc) + 512) >> 10
+                dp.x_q6 = 0
+                dp.base_y = 0
+                dp.fg_argb = fg
+                dp.flags = 0
+                dp.cell_w = 0
+                dp._pad = 0
+                local cw_px: i32 = 0
+                if n.value.len > 0 then
+                    cw_px = (types.gfx_measure_text(ctx.fonts, &dp, types.span_ptr(tree, &n.value), n.value.len as u64) + 63) >> 6
+                end
+                local caret_x: i32 = i32_min(tx + tw - 2, tx + cw_px + 1)
+                local caret_h: i32 = i32_max(8, ph - types.gfx_scale_q16(10, sc))
+                fill_solid_rect(ctx.surface, caret_x, py + ((ph - caret_h) >> 1), types.gfx_scale_min1(1, sc), caret_h, accent500)
+            end
+
+        elseif n.tag == types.Tag.Slider then
+            local track_h: i32 = types.gfx_scale_min1(4, sc)
+            local knob_d: i32 = types.gfx_scale_q16(14, sc)
+            local knob_r: i32 = knob_d >> 1
+            local track_x: i32 = px + knob_r
+            local track_w: i32 = i32_max(1, pw - knob_d)
+            local track_y: i32 = py + ((ph - track_h) >> 1)
+
+            // Trough
+            local tr: surf.RoundedBoxSpec
+            tr.x = track_x
+            tr.y = track_y
+            tr.width = track_w
+            tr.height = track_h
+            tr.radius_px = track_h >> 1
+            tr._pad = 0
+            if dark then tr.fill_top = 0xFF1C1C1C else tr.fill_top = 0xFFD4D4D4 end
+            tr.fill_bottom = tr.fill_top
+            tr.border_color = 0x28000000
+            tr.highlight_color = 0
+            types.gfx_draw_bordered(ctx.surface, &tr)
+
+            // Filled accent portion
+            local span_v: i32 = n.max_val - n.min_val
+            local fill_w: i32 = 0
+            if span_v > 0 then
+                local rel: i32 = n.num_val - n.min_val
+                if rel < 0 then rel = 0 end
+                if rel > span_v then rel = span_v end
+                fill_w = types.gfx_div_s64((rel as i64) * (track_w as i64), span_v as i64) as i32
+            end
+            if fill_w > 0 then
+                local fl: surf.RoundedBoxSpec
+                fl.x = track_x
+                fl.y = track_y
+                fl.width = fill_w
+                fl.height = track_h
+                fl.radius_px = track_h >> 1
+                fl._pad = 0
+                fl.fill_top = accent500
+                fl.fill_bottom = accent700
+                fl.border_color = 0
+                fl.highlight_color = 0
+                types.gfx_draw_rounded(ctx.surface, &fl)
+            end
+
+            // Knob thumb
+            local kx: i32 = track_x + fill_w - knob_r
+            local ky: i32 = py + ((ph - knob_d) >> 1)
+            local ksh: effects.ShadowSpec
+            ksh.x = kx
+            ksh.y = ky
+            ksh.width = knob_d
+            ksh.height = knob_d
+            ksh.corner_radius = knob_r
+            ksh.offset_y = types.gfx_scale_min1(1, sc)
+            ksh.spread = types.gfx_scale_min1(2, sc)
+            ksh.alpha = 56
+            types.gfx_draw_shadow(ctx.surface, &ksh)
+
+            local kn: surf.RoundedBoxSpec
+            kn.x = kx
+            kn.y = ky
+            kn.width = knob_d
+            kn.height = knob_d
+            kn.radius_px = knob_r
+            kn._pad = 0
+            kn.fill_top = 0xFFFFFFFF
+            kn.fill_bottom = 0xFFEFEFEF
+            kn.border_color = 0x45000000
+            kn.highlight_color = 0xCCFFFFFF
+            types.gfx_draw_bordered(ctx.surface, &kn)
+
+        elseif n.tag == types.Tag.ProgressBar then
+            local rad: i32 = ph >> 1
+            local tr: surf.RoundedBoxSpec
+            tr.x = px
+            tr.y = py
+            tr.width = pw
+            tr.height = ph
+            tr.radius_px = rad
+            tr._pad = 0
+            if dark then tr.fill_top = 0xFF1E1E1E else tr.fill_top = 0xFFDCDCDC end
+            tr.fill_bottom = tr.fill_top
+            tr.border_color = 0x26000000
+            tr.highlight_color = 0
+            types.gfx_draw_bordered(ctx.surface, &tr)
+
+            local frac: i32 = n.num_val
+            if frac < 0 then frac = 0 end
+            if frac > 1000 then frac = 1000 end
+            local fw: i32 = types.gfx_div_s64((pw as i64) * (frac as i64), 1000) as i32
+            if fw > 0 then
+                local fl: surf.RoundedBoxSpec
+                fl.x = px
+                fl.y = py
+                fl.width = fw
+                fl.height = ph
+                fl.radius_px = rad
+                fl._pad = 0
+                fl.fill_top = accent300
+                fl.fill_bottom = accent500
+                fl.border_color = 0
+                fl.highlight_color = 0
+                types.gfx_draw_rounded(ctx.surface, &fl)
+            end
+
+        elseif n.tag == types.Tag.SpinButton then
+            local btn_w: i32 = types.gfx_scale_q16(24, sc)
+            local val_w: i32 = i32_max(0, pw - (btn_w << 1))
+            local bdr_c: u32 = 0x2E000000
+            if dark then bdr_c = 0x73000000 end
+
+            local num_buf: [24]u8
+            local nlen: u64 = format_i32(&num_buf[0], n.num_val)
+            local ts: TextDrawSpec
+            make_text_spec(&ts, px + types.gfx_scale_q16(8, sc), py, i32_max(0, val_w - types.gfx_scale_q16(12, sc)), ph, fg)
+            ts.scale_q16 = sc
+            draw_text_in_rect(ctx, st, &num_buf[0], nlen, &ts)
+
+            local mx: i32 = px + val_w
+            local plx: i32 = mx + btn_w
+            fill_solid_rect(ctx.surface, mx, py + 1, 1, i32_max(0, ph - 2), bdr_c)
+            fill_solid_rect(ctx.surface, plx, py + 1, 1, i32_max(0, ph - 2), bdr_c)
+            make_text_spec(&ts, mx, py, btn_w, ph, fg)
+            ts.scale_q16 = sc
+            ts.align = types.TEXT_CENTER
+            draw_text_in_rect(ctx, st, "-", 1, &ts)
+            make_text_spec(&ts, plx, py, btn_w, ph, fg)
+            ts.scale_q16 = sc
+            ts.align = types.TEXT_CENTER
+            draw_text_in_rect(ctx, st, "+", 1, &ts)
+
+        elseif n.tag == types.Tag.SplitPane then
+            local c0: i32 = n.first_child
+            if c0 >= 0 then
+                local ch0: *const types.Node = types.node_const(tree, c0)
+                if ch0.next_sibling >= 0 then
+                    local div_c: u32 = 0x26000000
+                    if dark then div_c = 0x66000000 end
+                    if st.direction == types.DIR_ROW then
+                        fill_solid_rect(ctx.surface, ch0.box_px.x + ch0.box_px.w, py, types.gfx_scale_min1(1, sc), ph, div_c)
+                    else
+                        fill_solid_rect(ctx.surface, px, ch0.box_px.y + ch0.box_px.h, pw, types.gfx_scale_min1(1, sc), div_c)
+                    end
+                end
+            end
+        end
+    end
+
+    // Paint subtle elementary overlay scrollbar thumb on ScrollView when content overflows
+    function paint_scrollbar(tree: *const types.Tree, ctx: *const types.PaintContext, node_id: i32, sc: u32)
+        local n: *const types.Node = types.node_const(tree, node_id)
+        if n.tag ~= types.Tag.ScrollView and n.style.overflow ~= types.OVERFLOW_SCROLL then
+            return
+        end
+        if n.content_h <= n.box_pt.h or n.box_pt.h <= 0 then
+            return
+        end
+        local thumb_h_pt: i32 = types.gfx_div_s64((n.box_pt.h as i64) * (n.box_pt.h as i64), n.content_h as i64) as i32
+        if thumb_h_pt < 20 then thumb_h_pt = 20 end
+        local max_scroll: i32 = i32_max(1, n.content_h - n.box_pt.h)
+        local track_travel: i32 = i32_max(0, n.box_pt.h - thumb_h_pt - 8)
+        local thumb_y_pt: i32 = n.box_pt.y + 4 + (types.gfx_div_s64((n.scroll_y as i64) * (track_travel as i64), max_scroll as i64) as i32)
+
+        local sb: surf.RoundedBoxSpec
+        local sb_w: i32 = types.gfx_scale_q16(4, sc)
+        sb.x = n.box_px.x + n.box_px.w - sb_w - types.gfx_scale_q16(3, sc)
+        sb.y = types.gfx_scale_q16(thumb_y_pt, sc)
+        sb.width = sb_w
+        sb.height = types.gfx_scale_q16(thumb_h_pt, sc)
+        sb.radius_px = sb_w >> 1
+        sb._pad = 0
+        if tree.theme == (color.THEME_DARK as u32) then
+            sb.fill_top = 0x55FFFFFF
+        else
+            sb.fill_top = 0x45000000
+        end
+        sb.fill_bottom = sb.fill_top
+        sb.border_color = 0
+        sb.highlight_color = 0
+        types.gfx_draw_rounded(ctx.surface, &sb)
+    end
+
+    // Public API: Paint the entire retained Styled Box Tree into ctx.surface (iterative pre-order with clip stack)
+    export function paint(tree: *const types.Tree, ctx: *const types.PaintContext)
+        if (tree as u64) == 0 or (ctx as u64) == 0 or (ctx.surface as u64) == 0 or tree.root < 0 then
+            return
+        end
+        local sc: u32 = tree.scale_q16
+        if sc == 0 then sc = math.SCALE_ONE as u32 end
+
+        // Iterative DFS stack with explicit enter/exit phases so clip rectangles push & restore cleanly
+        local stk_id: [64]i32
+        local stk_exit: [64]u8
+        local clip_x0: [64]i32
+        local clip_y0: [64]i32
+        local clip_x1: [64]i32
+        local clip_y1: [64]i32
+        local clip_pushed: [64]u8
+
+        local sp: u32 = 1
+        stk_id[0] = tree.root
+        stk_exit[0] = 0
+        clip_pushed[0] = 0
+
+        while sp > 0 do
+            local top: u64 = (sp - 1) as u64
+            local id: i32 = stk_id[top]
+
+            if stk_exit[top] == 0 then
+                stk_exit[top] = 1
+                local n: *const types.Node = types.node_const(tree, id)
+                if n.style.display == types.DISPLAY_NONE or (n.widget_flags & types.WFLAG_HIDDEN) ~= 0 then
+                    sp -= 1
+                    continue
+                end
+                if n.box_px.w <= 0 or n.box_px.h <= 0 then
+                    sp -= 1
+                    continue
+                end
+
+                // Paint self chrome & content
+                paint_box_chrome(ctx, n, sc)
+                paint_widget_content(tree, ctx, id, sc)
+
+                // Push clip rect if overflow == clip | scroll
+                clip_pushed[top] = 0
+                if n.first_child >= 0 and (n.style.overflow == types.OVERFLOW_CLIP or n.style.overflow == types.OVERFLOW_SCROLL) then
+                    local ox0: i32 = ctx.surface.clip_x0
+                    local oy0: i32 = ctx.surface.clip_y0
+                    local ox1: i32 = ctx.surface.clip_x1
+                    local oy1: i32 = ctx.surface.clip_y1
+                    clip_x0[top] = ox0
+                    clip_y0[top] = oy0
+                    clip_x1[top] = ox1
+                    clip_y1[top] = oy1
+                    clip_pushed[top] = 1
+                    local nx0: i32 = i32_max(ox0, n.box_px.x)
+                    local ny0: i32 = i32_max(oy0, n.box_px.y)
+                    local nx1: i32 = i32_min(ox1, n.box_px.x + n.box_px.w)
+                    local ny1: i32 = i32_min(oy1, n.box_px.y + n.box_px.h)
+                    blit.blit_set_clip(ctx.surface, nx0, ny0, i32_max(nx0, nx1), i32_max(ny0, ny1))
+                end
+
+                // Push children in reverse so first_child paints first (and overlay children paint last on top!)
+                local c: i32 = n.last_child
+                while c >= 0 do
+                    if sp < 64 then
+                        stk_id[sp as u64] = c
+                        stk_exit[sp as u64] = 0
+                        clip_pushed[sp as u64] = 0
+                        sp += 1
+                    end
+                    c = types.node_const(tree, c).prev_sibling
+                end
+            else
+                if clip_pushed[top] ~= 0 then
+                    blit.blit_set_clip(ctx.surface, clip_x0[top], clip_y0[top], clip_x1[top], clip_y1[top])
+                end
+                paint_scrollbar(tree, ctx, id, sc)
+                sp -= 1
+            end
+        end
+    end
+
+end

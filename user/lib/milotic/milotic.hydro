@@ -1,0 +1,702 @@
+// user/lib/milotic/milotic.hydro — Unified Milotic Public Facade & Interaction State Machine
+// Combines UIML parsing, Scoped CSS resolution, 2-pass Layout, 1:1 Pantheon Rendering,
+// AppKit press-tracking, Tab focus cycling, HeaderBar CSD chrome, and 8-edge resize detection.
+
+import "user/lib/gfx/math.asm" as math
+import "user/lib/gfx/font.asm" as font
+import "user/lib/rayquaza/protocol.asm" as proto
+import "user/lib/milotic/types.hydro" as types
+import "user/lib/milotic/uiml.hydro" as uiml
+import "user/lib/milotic/css.hydro" as css
+import "user/lib/milotic/layout.hydro" as lay
+import "user/lib/milotic/render.hydro" as ren
+
+const RESIZE_BORDER_PT: i32 = 6
+
+// USB HID Usage IDs (Keyboard/Keypad page 0x07)
+const HID_ENTER: u32     = 0x28
+const HID_BACKSPACE: u32 = 0x2A
+const HID_TAB: u32       = 0x2B
+const HID_SPACE: u32     = 0x2C
+const HID_RIGHT: u32     = 0x4F
+const HID_LEFT: u32      = 0x50
+
+region text
+
+    // ========================================================================
+    // Unified Facade Wrappers
+    // ========================================================================
+
+    export function init_tree(tree: *types.Tree, nodes: *types.Node, node_cap: u32, strings: *u8, str_cap: u32): u32
+        return types.tree_init(tree, nodes, node_cap, strings, str_cap)
+    end
+
+    export function init_stylesheet(sheet: *types.Stylesheet, rules: *types.CssRule, rule_cap: u32, decls: *types.StyleDecl, decl_cap: u32): u32
+        return types.stylesheet_init(sheet, rules, rule_cap, decls, decl_cap)
+    end
+
+    export function set_stylesheet_tracks(sheet: *types.Stylesheet, tracks: *types.GridTrack, track_cap: u32)
+        types.stylesheet_set_tracks(sheet, tracks, track_cap)
+    end
+
+    export function load_uiml(tree: *types.Tree, src: *const u8, src_len: u64, out_diag: *types.Diagnostic): u32
+        return uiml.parse(tree, src, src_len, out_diag)
+    end
+
+    export function load_css(sheet: *types.Stylesheet, src: *const u8, src_len: u64, out_diag: *types.Diagnostic): u32
+        return css.parse(sheet, src, src_len, out_diag)
+    end
+
+    export function append_css(sheet: *types.Stylesheet, src: *const u8, src_len: u64, out_diag: *types.Diagnostic): u32
+        return css.parse_append(sheet, src, src_len, out_diag)
+    end
+
+    export function resolve(tree: *types.Tree, sheet: *const types.Stylesheet, theme: u32, accent: u32)
+        css.resolve_tree(tree, sheet, theme, accent)
+    end
+
+    export function layout(tree: *types.Tree, viewport_w: i32, viewport_h: i32, scale_q16: u32, fonts: *font.Service)
+        lay.compute(tree, viewport_w, viewport_h, scale_q16, fonts)
+    end
+
+    export function paint(tree: *const types.Tree, ctx: *const types.PaintContext)
+        ren.paint(tree, ctx)
+    end
+
+    export function set_backdrop(tree: *types.Tree, is_backdrop: u32)
+        if tree.backdrop ~= is_backdrop then
+            tree.backdrop = is_backdrop
+            tree.dirty_full = 1
+        end
+    end
+
+    export function set_maximized(tree: *types.Tree, is_max: u32)
+        if tree.maximized ~= is_max then
+            tree.maximized = is_max
+            tree.dirty_full = 1
+        end
+    end
+
+    // Dynamic tree operation pass-throughs
+    export function find_by_id(tree: *const types.Tree, id_ptr: *const u8, id_len: u64): i32
+        return types.find_by_id(tree, id_ptr, id_len)
+    end
+
+    export function add_node(tree: *types.Tree, parent_id: i32, tag: types.Tag): i32
+        return types.add_node(tree, parent_id, tag)
+    end
+
+    export function clear_children(tree: *types.Tree, node_id: i32)
+        types.clear_children(tree, node_id)
+    end
+
+    export function set_text(tree: *types.Tree, node_id: i32, ptr: *const u8, len: u64): u32
+        return types.set_text(tree, node_id, ptr, len)
+    end
+
+    export function set_class(tree: *types.Tree, node_id: i32, ptr: *const u8, len: u64): u32
+        return types.set_class(tree, node_id, ptr, len)
+    end
+
+    export function add_class(tree: *types.Tree, node_id: i32, ptr: *const u8, len: u64): u32
+        return types.add_class(tree, node_id, ptr, len)
+    end
+
+    export function remove_class(tree: *types.Tree, node_id: i32, ptr: *const u8, len: u64): u32
+        return types.remove_class(tree, node_id, ptr, len)
+    end
+
+    export function set_checked(tree: *types.Tree, node_id: i32, checked: u32)
+        types.set_checked(tree, node_id, checked)
+    end
+
+    export function set_value(tree: *types.Tree, node_id: i32, val: i32)
+        types.set_value(tree, node_id, val)
+    end
+
+    export function set_active_child(tree: *types.Tree, stack_id: i32, child_id_ptr: *const u8, child_id_len: u64): u32
+        return types.set_active_child(tree, stack_id, child_id_ptr, child_id_len)
+    end
+
+    // ========================================================================
+    // Geometry, Hit-Test & CSD Resize Region Detection
+    // ========================================================================
+
+    function point_in_rect(x: i32, y: i32, r: *const types.Rect): bool
+        if r.w <= 0 or r.h <= 0 then
+            return false
+        end
+        return x >= r.x and x < (r.x + r.w) and y >= r.y and y < (r.y + r.h)
+    end
+
+    function emit_event(tree: *types.Tree, kind: u32, node_id: i32, val: i32, aux: u32): u32
+        tree.last_event.kind = kind
+        tree.last_event.node_id = node_id
+        tree.last_event.value = val
+        tree.last_event.aux = aux
+        if node_id >= 0 and (node_id as u32) < tree.node_count then
+            local n: *const types.Node = types.node_const(tree, node_id)
+            if kind == types.EVENT_SUBMIT then
+                tree.last_event.handler.off = n.on_secondary.off
+                tree.last_event.handler.len = n.on_secondary.len
+            else
+                tree.last_event.handler.off = n.on_primary.off
+                tree.last_event.handler.len = n.on_primary.len
+            end
+        else
+            tree.last_event.handler.off = 0
+            tree.last_event.handler.len = 0
+        end
+        return kind
+    end
+
+    // Detect 8-edge resize border hit (returns protocol.EDGE_* bitmask or 0)
+    export function detect_resize_edge(tree: *const types.Tree, x_pt: i32, y_pt: i32): u32
+        if tree.root < 0 or tree.maximized ~= 0 then
+            return 0
+        end
+        local rn: *const types.Node = types.node_const(tree, tree.root)
+        if (rn.widget_flags & types.WFLAG_RESIZABLE) == 0 then
+            return 0
+        end
+        local w: i32 = tree.viewport_w
+        local h: i32 = tree.viewport_h
+        if w <= 0 or h <= 0 then
+            return 0
+        end
+        if x_pt < 0 or y_pt < 0 or x_pt >= w or y_pt >= h then
+            return 0
+        end
+        local edges: u32 = 0
+        if x_pt < RESIZE_BORDER_PT then
+            edges |= proto.EDGE_LEFT as u32
+        elseif x_pt >= w - RESIZE_BORDER_PT then
+            edges |= proto.EDGE_RIGHT as u32
+        end
+        if y_pt < RESIZE_BORDER_PT then
+            edges |= proto.EDGE_TOP as u32
+        elseif y_pt >= h - RESIZE_BORDER_PT then
+            edges |= proto.EDGE_BOTTOM as u32
+        end
+        return edges
+    end
+
+    // Deepest visible node containing logical point (x_pt, y_pt) (topmost overlay/sibling wins)
+    export function hit_test(tree: *const types.Tree, x_pt: i32, y_pt: i32): i32
+        if tree.root < 0 then
+            return -1
+        end
+        local cur: i32 = tree.root
+        local rn: *const types.Node = types.node_const(tree, cur)
+        if rn.style.display == types.DISPLAY_NONE or (rn.widget_flags & types.WFLAG_HIDDEN) ~= 0 then
+            return -1
+        end
+        if not point_in_rect(x_pt, y_pt, &rn.box_pt) then
+            return -1
+        end
+
+        while true do
+            local n: *const types.Node = types.node_const(tree, cur)
+            local found: i32 = -1
+            // Walk last_child -> first_child so later siblings (and overlays!) win hit-test
+            local c: i32 = n.last_child
+            while c >= 0 do
+                local ch: *const types.Node = types.node_const(tree, c)
+                if ch.style.display ~= types.DISPLAY_NONE and (ch.widget_flags & types.WFLAG_HIDDEN) == 0 then
+                    if point_in_rect(x_pt, y_pt, &ch.box_pt) then
+                        found = c
+                        break
+                    end
+                end
+                c = ch.prev_sibling
+            end
+            if found < 0 then
+                return cur
+            end
+            cur = found
+        end
+        return cur
+    end
+
+    function is_listbox_row(tree: *const types.Tree, node_id: i32): bool
+        if node_id < 0 then return false end
+        local n: *const types.Node = types.node_const(tree, node_id)
+        if n.parent < 0 then return false end
+        return types.node_const(tree, n.parent).tag == types.Tag.ListBox
+    end
+
+    function is_focusable(tree: *const types.Tree, node_id: i32): bool
+        if node_id < 0 or (node_id as u32) >= tree.node_count then
+            return false
+        end
+        local n: *const types.Node = types.node_const(tree, node_id)
+        if n.style.display == types.DISPLAY_NONE or (n.widget_flags & types.WFLAG_HIDDEN) ~= 0 then
+            return false
+        end
+        if (n.state_flags & types.STATE_DISABLED) ~= 0 then
+            return false
+        end
+        if n.box_pt.w <= 0 or n.box_pt.h <= 0 then
+            return false
+        end
+        return types.is_interactive_tag(n.tag) or is_listbox_row(tree, node_id)
+    end
+
+    // Walk up from hit node to nearest interactive target (or -1)
+    function find_interactive_target(tree: *const types.Tree, start_id: i32): i32
+        local cur: i32 = start_id
+        while cur >= 0 do
+            local n: *const types.Node = types.node_const(tree, cur)
+            if types.is_interactive_tag(n.tag) or is_listbox_row(tree, cur) then
+                return cur
+            end
+            if n.tag == types.Tag.HeaderBar then
+                return cur
+            end
+            cur = n.parent
+        end
+        return -1
+    end
+
+    function set_focused_node(tree: *types.Tree, new_id: i32)
+        if tree.focused_id == new_id then
+            return
+        end
+        if tree.focused_id >= 0 and (tree.focused_id as u32) < tree.node_count then
+            local old: *types.Node = types.node_ptr(tree, tree.focused_id)
+            old.state_flags &= (~types.STATE_FOCUS)
+            types.mark_dirty(tree, tree.focused_id)
+        end
+        tree.focused_id = new_id
+        if new_id >= 0 and (new_id as u32) < tree.node_count then
+            local nw: *types.Node = types.node_ptr(tree, new_id)
+            nw.state_flags |= types.STATE_FOCUS
+            types.mark_dirty(tree, new_id)
+        end
+    end
+
+    function update_slider_from_x(tree: *types.Tree, node_id: i32, x_pt: i32): u32
+        local n: *types.Node = types.node_ptr(tree, node_id)
+        local track_x: i32 = n.box_pt.x + 7
+        local track_w: i32 = n.box_pt.w - 14
+        if track_w < 1 then track_w = 1 end
+        local rel: i32 = x_pt - track_x
+        if rel < 0 then rel = 0 end
+        if rel > track_w then rel = track_w end
+        local span_v: i32 = n.max_val - n.min_val
+        local nv: i32 = n.min_val
+        if span_v > 0 then
+            nv = n.min_val + (types.gfx_div_s64(((rel as i64) * (span_v as i64)) + ((track_w >> 1) as i64), track_w as i64) as i32)
+        end
+        if nv < n.min_val then nv = n.min_val end
+        if nv > n.max_val then nv = n.max_val end
+        if nv ~= n.num_val then
+            n.num_val = nv
+            types.mark_dirty(tree, node_id)
+            return emit_event(tree, types.EVENT_CHANGE, node_id, nv, 0)
+        end
+        return emit_event(tree, types.EVENT_NONE, -1, 0, 0)
+    end
+
+    function select_radio(tree: *types.Tree, node_id: i32)
+        local target: *types.Node = types.node_ptr(tree, node_id)
+        local g_len: u32 = target.group.len
+        local g_ptr: *const u8 = types.span_ptr(tree, &target.group)
+        local cnt: u32 = tree.node_count
+        for i in 0 ..< cnt do
+            local other: *types.Node = types.node_ptr(tree, i as i32)
+            if other.tag == types.Tag.RadioButton then
+                local same: bool = false
+                if g_len > 0 then
+                    same = types.span_equal(tree, &other.group, g_ptr, g_len as u64)
+                else
+                    same = (other.parent == target.parent)
+                end
+                if same then
+                    if (i as i32) == node_id then
+                        other.state_flags |= types.STATE_CHECKED
+                    else
+                        other.state_flags &= (~types.STATE_CHECKED)
+                    end
+                    types.mark_dirty(tree, i as i32)
+                end
+            end
+        end
+    end
+
+    // ========================================================================
+    // Pointer & Keyboard Input State Machine
+    // ========================================================================
+
+    export function on_pointer_move(tree: *types.Tree, x_pt: i32, y_pt: i32): u32
+        emit_event(tree, types.EVENT_NONE, -1, 0, 0)
+
+        // Update HeaderBar CSD chrome hover & press-inside state
+        local new_ch_hover: u8 = types.CHROME_NONE
+        if point_in_rect(x_pt, y_pt, &tree.close_rect_pt) then
+            new_ch_hover = types.CHROME_CLOSE
+        elseif point_in_rect(x_pt, y_pt, &tree.max_rect_pt) then
+            new_ch_hover = types.CHROME_MAXIMIZE
+        end
+        if new_ch_hover ~= tree.chrome_hover then
+            tree.chrome_hover = new_ch_hover
+            types.mark_dirty(tree, tree.header_id)
+        end
+        if tree.chrome_press ~= types.CHROME_NONE then
+            local inside_ch: u8 = 0
+            if tree.chrome_press == types.CHROME_CLOSE and point_in_rect(x_pt, y_pt, &tree.close_rect_pt) then
+                inside_ch = 1
+            elseif tree.chrome_press == types.CHROME_MAXIMIZE and point_in_rect(x_pt, y_pt, &tree.max_rect_pt) then
+                inside_ch = 1
+            end
+            if inside_ch ~= tree.chrome_inside then
+                tree.chrome_inside = inside_ch
+                types.mark_dirty(tree, tree.header_id)
+            end
+            return types.EVENT_NONE
+        end
+
+        // Active press tracking (AppKit release-inside semantics + continuous slider drag)
+        if tree.pressed_id >= 0 and (tree.pressed_id as u32) < tree.node_count then
+            local pn: *types.Node = types.node_ptr(tree, tree.pressed_id)
+            if pn.tag == types.Tag.Slider then
+                return update_slider_from_x(tree, tree.pressed_id, x_pt)
+            end
+            local inside: bool = point_in_rect(x_pt, y_pt, &pn.box_pt)
+            local was_active: bool = (pn.state_flags & types.STATE_ACTIVE) ~= 0
+            if inside and (not was_active) then
+                pn.state_flags |= types.STATE_ACTIVE
+                types.mark_dirty(tree, tree.pressed_id)
+            elseif (not inside) and was_active then
+                pn.state_flags &= (~types.STATE_ACTIVE)
+                types.mark_dirty(tree, tree.pressed_id)
+            end
+            return types.EVENT_NONE
+        end
+
+        // Standard hover update
+        local hit: i32 = hit_test(tree, x_pt, y_pt)
+        local target: i32 = find_interactive_target(tree, hit)
+        if target >= 0 and types.node_const(tree, target).tag == types.Tag.HeaderBar then
+            target = -1
+        end
+        if target ~= tree.hovered_id then
+            if tree.hovered_id >= 0 and (tree.hovered_id as u32) < tree.node_count then
+                local old: *types.Node = types.node_ptr(tree, tree.hovered_id)
+                old.state_flags &= (~types.STATE_HOVER)
+                types.mark_dirty(tree, tree.hovered_id)
+            end
+            tree.hovered_id = target
+            if target >= 0 then
+                local nw: *types.Node = types.node_ptr(tree, target)
+                if (nw.state_flags & types.STATE_DISABLED) == 0 then
+                    nw.state_flags |= types.STATE_HOVER
+                    types.mark_dirty(tree, target)
+                end
+            end
+        end
+        return types.EVENT_NONE
+    end
+
+    export function on_pointer_button(tree: *types.Tree, x_pt: i32, y_pt: i32, button: u32, is_down: u32): u32
+        emit_event(tree, types.EVENT_NONE, -1, 0, 0)
+        if button ~= 1 then
+            return types.EVENT_NONE
+        end
+
+        if is_down ~= 0 then
+            // 1. 8-edge resize border check
+            local edge: u32 = detect_resize_edge(tree, x_pt, y_pt)
+            if edge ~= 0 then
+                return emit_event(tree, types.EVENT_BEGIN_RESIZE, tree.root, edge as i32, edge)
+            end
+
+            // 2. HeaderBar Close-left & Maximize-right CSD chrome buttons
+            if point_in_rect(x_pt, y_pt, &tree.close_rect_pt) then
+                tree.chrome_press = types.CHROME_CLOSE
+                tree.chrome_inside = 1
+                types.mark_dirty(tree, tree.header_id)
+                return types.EVENT_NONE
+            end
+            if point_in_rect(x_pt, y_pt, &tree.max_rect_pt) then
+                tree.chrome_press = types.CHROME_MAXIMIZE
+                tree.chrome_inside = 1
+                types.mark_dirty(tree, tree.header_id)
+                return types.EVENT_NONE
+            end
+
+            // 3. Hit-test widgets
+            local hit: i32 = hit_test(tree, x_pt, y_pt)
+            local target: i32 = find_interactive_target(tree, hit)
+            if target < 0 then
+                set_focused_node(tree, -1)
+                return types.EVENT_NONE
+            end
+
+            local tn: *types.Node = types.node_ptr(tree, target)
+            if tn.tag == types.Tag.HeaderBar then
+                // Empty HeaderBar background -> initiate window drag-move!
+                return emit_event(tree, types.EVENT_BEGIN_MOVE, target, 0, 0)
+            end
+            if (tn.state_flags & types.STATE_DISABLED) ~= 0 then
+                return types.EVENT_NONE
+            end
+
+            set_focused_node(tree, target)
+            tree.pressed_id = target
+            tn.state_flags |= types.STATE_ACTIVE
+            types.mark_dirty(tree, target)
+
+            if tn.tag == types.Tag.Slider then
+                return update_slider_from_x(tree, target, x_pt)
+            end
+            return types.EVENT_NONE
+        else
+            // Mouse release: commit ONLY if released inside pressed target!
+            if tree.chrome_press ~= types.CHROME_NONE then
+                local cp: u8 = tree.chrome_press
+                tree.chrome_press = types.CHROME_NONE
+                tree.chrome_inside = 0
+                types.mark_dirty(tree, tree.header_id)
+                if cp == types.CHROME_CLOSE and point_in_rect(x_pt, y_pt, &tree.close_rect_pt) then
+                    return emit_event(tree, types.EVENT_CLOSE_REQUESTED, tree.root, 0, 0)
+                elseif cp == types.CHROME_MAXIMIZE and point_in_rect(x_pt, y_pt, &tree.max_rect_pt) then
+                    if tree.maximized ~= 0 then tree.maximized = 0 else tree.maximized = 1 end
+                    tree.dirty_full = 1
+                    return emit_event(tree, types.EVENT_TOGGLE_MAXIMIZE, tree.root, tree.maximized as i32, 0)
+                end
+                return types.EVENT_NONE
+            end
+
+            if tree.pressed_id < 0 or (tree.pressed_id as u32) >= tree.node_count then
+                tree.pressed_id = -1
+                return types.EVENT_NONE
+            end
+
+            local pid: i32 = tree.pressed_id
+            tree.pressed_id = -1
+            local pn: *types.Node = types.node_ptr(tree, pid)
+            pn.state_flags &= (~types.STATE_ACTIVE)
+            types.mark_dirty(tree, pid)
+
+            if pn.tag == types.Tag.Slider then
+                // Slider already committed continuously during drag
+                return types.EVENT_NONE
+            end
+
+            // AppKit release-inside guard: release outside cancels cleanly!
+            if not point_in_rect(x_pt, y_pt, &pn.box_pt) then
+                return types.EVENT_NONE
+            end
+
+            if pn.tag == types.Tag.Button or pn.tag == types.Tag.BackButton then
+                return emit_event(tree, types.EVENT_CLICK, pid, 1, 0)
+
+            elseif pn.tag == types.Tag.Switch or pn.tag == types.Tag.CheckBox then
+                pn.widget_flags &= (~types.WFLAG_MIXED)
+                local now_chk: i32 = 0
+                if (pn.state_flags & types.STATE_CHECKED) ~= 0 then
+                    pn.state_flags &= (~types.STATE_CHECKED)
+                    now_chk = 0
+                else
+                    pn.state_flags |= types.STATE_CHECKED
+                    now_chk = 1
+                end
+                types.mark_dirty(tree, pid)
+                return emit_event(tree, types.EVENT_TOGGLE, pid, now_chk, 0)
+
+            elseif pn.tag == types.Tag.RadioButton then
+                select_radio(tree, pid)
+                return emit_event(tree, types.EVENT_TOGGLE, pid, 1, 0)
+
+            elseif pn.tag == types.Tag.ModeButtons then
+                local cnt: i32 = lay.mode_buttons_count(tree, pid)
+                if cnt > 0 and pn.box_pt.w > 0 then
+                    local rel_x: i32 = x_pt - pn.box_pt.x
+                    local idx: i32 = types.gfx_div_s64((rel_x as i64) * (cnt as i64), pn.box_pt.w as i64) as i32
+                    if idx < 0 then idx = 0 end
+                    if idx >= cnt then idx = cnt - 1 end
+                    pn.num_val = idx
+                    types.mark_dirty(tree, pid)
+                    return emit_event(tree, types.EVENT_CHANGE, pid, idx, 0)
+                end
+
+            elseif pn.tag == types.Tag.SpinButton then
+                local right_edge: i32 = pn.box_pt.x + pn.box_pt.w
+                local step: i32 = pn.step_val
+                if step <= 0 then step = 1 end
+                if x_pt >= right_edge - 24 then
+                    local nv: i32 = pn.num_val + step
+                    if nv > pn.max_val then nv = pn.max_val end
+                    pn.num_val = nv
+                    types.mark_dirty(tree, pid)
+                    return emit_event(tree, types.EVENT_CHANGE, pid, nv, 0)
+                elseif x_pt >= right_edge - 48 then
+                    local nv: i32 = pn.num_val - step
+                    if nv < pn.min_val then nv = pn.min_val end
+                    pn.num_val = nv
+                    types.mark_dirty(tree, pid)
+                    return emit_event(tree, types.EVENT_CHANGE, pid, nv, 0)
+                end
+
+            elseif pn.tag == types.Tag.SearchField then
+                if pn.value.len > 0 and x_pt >= (pn.box_pt.x + pn.box_pt.w - 26) then
+                    pn.value.len = 0
+                    types.mark_dirty(tree, pid)
+                    return emit_event(tree, types.EVENT_INPUT, pid, 0, 0)
+                end
+
+            elseif is_listbox_row(tree, pid) then
+                // Exclusive row selection inside ListBox
+                local pnode: *const types.Node = types.node_const(tree, pn.parent)
+                local c: i32 = pnode.first_child
+                local row_idx: i32 = 0
+                local sel_idx: i32 = 0
+                while c >= 0 do
+                    local ch: *types.Node = types.node_ptr(tree, c)
+                    if c == pid then
+                        ch.state_flags |= types.STATE_CHECKED
+                        sel_idx = row_idx
+                    else
+                        ch.state_flags &= (~types.STATE_CHECKED)
+                    end
+                    types.mark_dirty(tree, c)
+                    c = ch.next_sibling
+                    row_idx += 1
+                end
+                return emit_event(tree, types.EVENT_CHANGE, pid, sel_idx, 0)
+            end
+            return types.EVENT_NONE
+        end
+    end
+
+    // Cycle keyboard focus forward (dir = +1) or backward (dir = -1) across visible enabled widgets
+    function cycle_focus(tree: *types.Tree, reverse: bool)
+        local cnt: i32 = tree.node_count as i32
+        if cnt <= 0 then return end
+        local start: i32 = tree.focused_id
+        if start < 0 or start >= cnt then
+            if reverse then start = 0 else start = cnt - 1 end
+        end
+        local step: i32 = 1
+        if reverse then step = -1 end
+
+        local cur: i32 = start
+        for k in 0 ..< (cnt as u32) do
+            cur += step
+            if cur >= cnt then cur = 0 end
+            if cur < 0 then cur = cnt - 1 end
+            if is_focusable(tree, cur) then
+                set_focused_node(tree, cur)
+                return
+            end
+        end
+    end
+
+    export function on_key(tree: *types.Tree, hid_code: u32, utf32: u32, modifiers: u32, is_down: u32): u32
+        emit_event(tree, types.EVENT_NONE, -1, 0, 0)
+        if is_down == 0 then
+            return types.EVENT_NONE
+        end
+
+        // Tab focus cycling (Shift+Tab reverses direction)
+        if hid_code == HID_TAB or utf32 == 9 then
+            local shift: bool = (modifiers & 0x03) ~= 0
+            cycle_focus(tree, shift)
+            return types.EVENT_NONE
+        end
+
+        local fid: i32 = tree.focused_id
+        if fid < 0 or (fid as u32) >= tree.node_count then
+            return types.EVENT_NONE
+        end
+        local fn: *types.Node = types.node_ptr(tree, fid)
+        if (fn.state_flags & types.STATE_DISABLED) ~= 0 then
+            return types.EVENT_NONE
+        end
+
+        // Text / Search field editing
+        if fn.tag == types.Tag.TextField or fn.tag == types.Tag.SearchField then
+            if hid_code == HID_ENTER or utf32 == 13 or utf32 == 10 then
+                return emit_event(tree, types.EVENT_SUBMIT, fid, fn.value.len as i32, 0)
+            elseif hid_code == HID_BACKSPACE or utf32 == 8 then
+                if fn.value.len > 0 then
+                    fn.value.len -= 1
+                    types.mark_dirty(tree, fid)
+                    return emit_event(tree, types.EVENT_INPUT, fid, fn.value.len as i32, 0)
+                end
+                return types.EVENT_NONE
+            elseif utf32 >= 32 and utf32 < 127 then
+                local old_len: u64 = fn.value.len as u64
+                if (tree.str_used as u64) + old_len + 1 <= (tree.str_cap as u64) then
+                    local new_off: u32 = tree.str_used
+                    local dst: *u8 = ((tree.strings as u64) + (new_off as u64)) as *u8
+                    local src: *const u8 = types.span_ptr(tree, &fn.value)
+                    for i in 0 ..< old_len do
+                        dst[i] = src[i]
+                    end
+                    dst[old_len] = utf32 as u8
+                    tree.str_used = new_off + ((old_len + 1) as u32)
+                    fn.value.off = new_off
+                    fn.value.len = (old_len + 1) as u32
+                    types.mark_dirty(tree, fid)
+                    return emit_event(tree, types.EVENT_INPUT, fid, fn.value.len as i32, 0)
+                end
+                return types.EVENT_NONE
+            end
+        end
+
+        // Space / Enter activates buttons & toggles
+        if hid_code == HID_SPACE or hid_code == HID_ENTER or utf32 == 32 or utf32 == 13 then
+            if fn.tag == types.Tag.Button or fn.tag == types.Tag.BackButton then
+                return emit_event(tree, types.EVENT_CLICK, fid, 1, 0)
+            elseif fn.tag == types.Tag.Switch or fn.tag == types.Tag.CheckBox then
+                local now_chk: i32 = 0
+                if (fn.state_flags & types.STATE_CHECKED) ~= 0 then
+                    fn.state_flags &= (~types.STATE_CHECKED)
+                else
+                    fn.state_flags |= types.STATE_CHECKED
+                    now_chk = 1
+                end
+                types.mark_dirty(tree, fid)
+                return emit_event(tree, types.EVENT_TOGGLE, fid, now_chk, 0)
+            elseif fn.tag == types.Tag.RadioButton then
+                select_radio(tree, fid)
+                return emit_event(tree, types.EVENT_TOGGLE, fid, 1, 0)
+            end
+        end
+
+        // Left / Right arrows adjust Slider, ModeButtons, SpinButton
+        if hid_code == HID_LEFT or hid_code == HID_RIGHT then
+            local delta: i32 = 1
+            if hid_code == HID_LEFT then delta = -1 end
+            if fn.tag == types.Tag.ModeButtons then
+                local cnt: i32 = lay.mode_buttons_count(tree, fid)
+                if cnt > 0 then
+                    local nv: i32 = fn.num_val + delta
+                    if nv < 0 then nv = 0 end
+                    if nv >= cnt then nv = cnt - 1 end
+                    if nv ~= fn.num_val then
+                        fn.num_val = nv
+                        types.mark_dirty(tree, fid)
+                        return emit_event(tree, types.EVENT_CHANGE, fid, nv, 0)
+                    end
+                end
+            elseif fn.tag == types.Tag.Slider or fn.tag == types.Tag.SpinButton then
+                local step: i32 = fn.step_val
+                if step <= 0 then step = 1 end
+                local nv: i32 = fn.num_val + (delta * step)
+                if nv < fn.min_val then nv = fn.min_val end
+                if nv > fn.max_val then nv = fn.max_val end
+                if nv ~= fn.num_val then
+                    fn.num_val = nv
+                    types.mark_dirty(tree, fid)
+                    return emit_event(tree, types.EVENT_CHANGE, fid, nv, 0)
+                end
+            end
+        end
+
+        return types.EVENT_NONE
+    end
+
+end

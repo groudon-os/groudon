@@ -1,0 +1,1866 @@
+// user/lib/milotic/css.hydro — Strict Scoped CSS v1 Parser & Integer-Indexed Style Resolver
+// Normative Spec: docs/spec/15-milotic-uiml-and-css.md §4–§6
+// Zero runtime string matching per frame; live Light/Dark & 8 Aqua accent ramps via user/lib/gfx/color.asm.
+
+import "user/lib/gfx/color.asm" as color
+import "user/lib/milotic/types.hydro" as types
+
+// Built-in dynamic semantic token IDs (stored in ColorRef._p0)
+const TOK_ACCENT: u8             = 1
+const TOK_ACCENT_100: u8         = 2
+const TOK_ACCENT_300: u8         = 3
+const TOK_ACCENT_500: u8         = 4
+const TOK_ACCENT_700: u8         = 5
+const TOK_ACCENT_900: u8         = 6
+const TOK_ACCENT_TEXT: u8        = 7
+const TOK_ACCENT_BG: u8          = 8
+const TOK_ACCENT_BORDER: u8      = 9
+const TOK_ACCENT_FOCUS: u8       = 10
+const TOK_WINDOW_BG: u8          = 11
+const TOK_VIEW_BG: u8            = 12
+const TOK_SIDEBAR_BG: u8         = 13
+const TOK_HEADER_BG: u8          = 14
+const TOK_HEADER_BG_TOP: u8      = 15
+const TOK_HEADER_BG_BOTTOM: u8   = 16
+const TOK_HEADER_BACKDROP: u8    = 17
+const TOK_BUTTON_BG_TOP: u8      = 18
+const TOK_BUTTON_BG_BOTTOM: u8   = 19
+const TOK_BUTTON_HOVER_TOP: u8   = 20
+const TOK_BUTTON_HOVER_BOT: u8   = 21
+const TOK_BUTTON_ACTIVE_BG: u8   = 22
+const TOK_BORDER_SUBTLE: u8      = 23
+const TOK_BORDER_STRONG: u8      = 24
+const TOK_INNER_HIGHLIGHT: u8    = 25
+const TOK_TEXT_PRIMARY: u8       = 26
+const TOK_TEXT_SECONDARY: u8     = 27
+const TOK_TEXT_BACKDROP: u8      = 28
+const TOK_TEXT_DISABLED: u8      = 29
+const TOK_HOVER_TINT: u8         = 30
+const TOK_ACTIVE_TINT: u8        = 31
+const TOK_TROUGH_BG: u8          = 32
+const TOK_DESTRUCTIVE: u8        = 33
+const TOK_DESTRUCTIVE_TEXT: u8   = 34
+const TOK_DESTRUCTIVE_BG: u8     = 35
+const TOK_DESTRUCTIVE_BDR: u8    = 36
+const TOK_TOAST_BG: u8           = 37
+const TOK_TOAST_TEXT: u8         = 38
+const TOK_SHADOW_SUBTLE: u8      = 39
+const TOK_SHADOW_ELEVATED: u8    = 40
+
+struct CssParser
+    src:      *const u8
+    len:      u64
+    pos:      u64
+    line:     u32
+    col:      u32
+    err:      u32
+    sheet:    *types.Stylesheet
+end
+
+region text
+
+    function is_lower(b: u8): bool
+        return b >= 'a' and b <= 'z'
+    end
+
+    function is_upper(b: u8): bool
+        return b >= 'A' and b <= 'Z'
+    end
+
+    function is_digit(b: u8): bool
+        return b >= '0' and b <= '9'
+    end
+
+    function is_ident_start(b: u8): bool
+        return is_lower(b) or is_upper(b) or b == '_' or b == '-'
+    end
+
+    function is_ident_cont(b: u8): bool
+        return is_lower(b) or is_upper(b) or is_digit(b) or b == '-' or b == '_'
+    end
+
+    function is_ws(b: u8): bool
+        return b == 32 or b == 9 or b == 10
+    end
+
+    function hex_digit(b: u8): u32
+        if b >= '0' and b <= '9' then
+            return (b - '0') as u32
+        end
+        if b >= 'a' and b <= 'f' then
+            return ((b - 'a') as u32) + 10
+        end
+        if b >= 'A' and b <= 'F' then
+            return ((b - 'A') as u32) + 10
+        end
+        return 255
+    end
+
+    function advance(p: *CssParser): u8
+        local b: u8 = p.src[p.pos]
+        p.pos += 1
+        if b == 10 then
+            p.line += 1
+            p.col = 1
+        else
+            p.col += 1
+        end
+        return b
+    end
+
+    function skip_ws_and_comments(p: *CssParser): bool
+        while p.pos < p.len do
+            local b: u8 = p.src[p.pos]
+            if b == 13 then
+                p.err = types.ERR_BARE_CR
+                return false
+            end
+            if is_ws(b) then
+                advance(p)
+                continue
+            end
+            // /* ... */ block comments
+            if b == '/' and p.pos + 1 < p.len and p.src[p.pos + 1] == '*' then
+                advance(p)
+                advance(p)
+                local closed: bool = false
+                while p.pos + 1 < p.len do
+                    if p.src[p.pos] == 13 then
+                        p.err = types.ERR_BARE_CR
+                        return false
+                    end
+                    if p.src[p.pos] == '*' and p.src[p.pos + 1] == '/' then
+                        advance(p)
+                        advance(p)
+                        closed = true
+                        break
+                    end
+                    advance(p)
+                end
+                if not closed then
+                    p.err = types.ERR_SYNTAX
+                    return false
+                end
+                continue
+            end
+            break
+        end
+        return true
+    end
+
+    // Skip horizontal spaces/tabs/newlines without entering comments
+    function skip_ws_only(p: *CssParser): bool
+        while p.pos < p.len do
+            local b: u8 = p.src[p.pos]
+            if b == 13 then
+                p.err = types.ERR_BARE_CR
+                return false
+            end
+            if is_ws(b) then
+                advance(p)
+            else
+                break
+            end
+        end
+        return true
+    end
+
+    function parse_ident(p: *CssParser): (u64, u64)
+        local start: u64 = p.pos
+        if p.pos >= p.len or (not is_ident_start(p.src[p.pos])) then
+            return start, 0
+        end
+        advance(p)
+        while p.pos < p.len and is_ident_cont(p.src[p.pos]) do
+            advance(p)
+        end
+        return start, p.pos - start
+    end
+
+    function lookup_builtin_token(ptr: *const u8, len: u64): u8
+        if len < 6 or len > 20 then
+            return 0
+        end
+        local b0: u8 = ptr[0]
+        if b0 == 'a' then
+            if types.bytes_equal(ptr, len, "accent", 6) then return TOK_ACCENT end
+            if types.bytes_equal(ptr, len, "accent-100", 10) then return TOK_ACCENT_100 end
+            if types.bytes_equal(ptr, len, "accent-300", 10) then return TOK_ACCENT_300 end
+            if types.bytes_equal(ptr, len, "accent-500", 10) then return TOK_ACCENT_500 end
+            if types.bytes_equal(ptr, len, "accent-700", 10) then return TOK_ACCENT_700 end
+            if types.bytes_equal(ptr, len, "accent-900", 10) then return TOK_ACCENT_900 end
+            if types.bytes_equal(ptr, len, "accent-bg", 9) then return TOK_ACCENT_BG end
+            if types.bytes_equal(ptr, len, "accent-text", 11) then return TOK_ACCENT_TEXT end
+            if types.bytes_equal(ptr, len, "accent-focus", 12) then return TOK_ACCENT_FOCUS end
+            if types.bytes_equal(ptr, len, "accent-border", 13) then return TOK_ACCENT_BORDER end
+            if types.bytes_equal(ptr, len, "active-tint", 11) then return TOK_ACTIVE_TINT end
+        elseif b0 == 'b' then
+            if types.bytes_equal(ptr, len, "border-subtle", 13) then return TOK_BORDER_SUBTLE end
+            if types.bytes_equal(ptr, len, "border-strong", 13) then return TOK_BORDER_STRONG end
+            if types.bytes_equal(ptr, len, "button-bg-top", 13) then return TOK_BUTTON_BG_TOP end
+            if types.bytes_equal(ptr, len, "button-bg-bottom", 16) then return TOK_BUTTON_BG_BOTTOM end
+            if types.bytes_equal(ptr, len, "button-hover-top", 16) then return TOK_BUTTON_HOVER_TOP end
+            if types.bytes_equal(ptr, len, "button-hover-bottom", 19) then return TOK_BUTTON_HOVER_BOT end
+            if types.bytes_equal(ptr, len, "button-active-bg", 16) then return TOK_BUTTON_ACTIVE_BG end
+        elseif b0 == 'd' then
+            if types.bytes_equal(ptr, len, "destructive", 11) then return TOK_DESTRUCTIVE end
+            if types.bytes_equal(ptr, len, "destructive-bg", 14) then return TOK_DESTRUCTIVE_BG end
+            if types.bytes_equal(ptr, len, "destructive-text", 16) then return TOK_DESTRUCTIVE_TEXT end
+            if types.bytes_equal(ptr, len, "destructive-border", 18) then return TOK_DESTRUCTIVE_BDR end
+        elseif b0 == 'h' then
+            if types.bytes_equal(ptr, len, "header-bg", 9) then return TOK_HEADER_BG end
+            if types.bytes_equal(ptr, len, "header-bg-top", 13) then return TOK_HEADER_BG_TOP end
+            if types.bytes_equal(ptr, len, "header-bg-bottom", 16) then return TOK_HEADER_BG_BOTTOM end
+            if types.bytes_equal(ptr, len, "header-backdrop-bg", 18) then return TOK_HEADER_BACKDROP end
+            if types.bytes_equal(ptr, len, "hover-tint", 10) then return TOK_HOVER_TINT end
+        elseif b0 == 'i' then
+            if types.bytes_equal(ptr, len, "inner-highlight", 15) then return TOK_INNER_HIGHLIGHT end
+        elseif b0 == 's' then
+            if types.bytes_equal(ptr, len, "sidebar-bg", 10) then return TOK_SIDEBAR_BG end
+            if types.bytes_equal(ptr, len, "shadow-subtle", 13) then return TOK_SHADOW_SUBTLE end
+            if types.bytes_equal(ptr, len, "shadow-elevated", 15) then return TOK_SHADOW_ELEVATED end
+        elseif b0 == 't' then
+            if types.bytes_equal(ptr, len, "text-primary", 12) then return TOK_TEXT_PRIMARY end
+            if types.bytes_equal(ptr, len, "text-secondary", 14) then return TOK_TEXT_SECONDARY end
+            if types.bytes_equal(ptr, len, "text-backdrop", 13) then return TOK_TEXT_BACKDROP end
+            if types.bytes_equal(ptr, len, "text-disabled", 13) then return TOK_TEXT_DISABLED end
+            if types.bytes_equal(ptr, len, "trough-bg", 9) then return TOK_TROUGH_BG end
+            if types.bytes_equal(ptr, len, "toast-bg", 8) then return TOK_TOAST_BG end
+            if types.bytes_equal(ptr, len, "toast-text", 10) then return TOK_TOAST_TEXT end
+        elseif b0 == 'v' then
+            if types.bytes_equal(ptr, len, "view-bg", 7) then return TOK_VIEW_BG end
+        elseif b0 == 'w' then
+            if types.bytes_equal(ptr, len, "window-bg", 9) then return TOK_WINDOW_BG end
+        end
+        return 0
+    end
+
+    function resolve_builtin_token(tok_id: u8, theme: u32, accent: u32): u32
+        local dark: bool = (theme == (color.THEME_DARK as u32))
+        if tok_id == TOK_ACCENT or tok_id == TOK_ACCENT_500 then
+            return types.gfx_accent_shade(accent, color.SHADE_500 as u32)
+        elseif tok_id == TOK_ACCENT_100 then
+            return types.gfx_accent_shade(accent, color.SHADE_100 as u32)
+        elseif tok_id == TOK_ACCENT_300 then
+            return types.gfx_accent_shade(accent, color.SHADE_300 as u32)
+        elseif tok_id == TOK_ACCENT_700 then
+            return types.gfx_accent_shade(accent, color.SHADE_700 as u32)
+        elseif tok_id == TOK_ACCENT_900 then
+            return types.gfx_accent_shade(accent, color.SHADE_900 as u32)
+        elseif tok_id == TOK_ACCENT_TEXT then
+            if dark then
+                return types.gfx_accent_shade(accent, color.SHADE_100 as u32)
+            end
+            return types.gfx_accent_shade(accent, color.SHADE_700 as u32)
+        elseif tok_id == TOK_ACCENT_BG then
+            if dark then
+                local c: u32 = types.gfx_accent_shade(accent, color.SHADE_300 as u32)
+                return (c & 0x00FFFFFF) | 0x38000000
+            end
+            local c: u32 = types.gfx_accent_shade(accent, color.SHADE_500 as u32)
+            return (c & 0x00FFFFFF) | 0x26000000
+        elseif tok_id == TOK_ACCENT_BORDER then
+            if dark then
+                local c: u32 = types.gfx_accent_shade(accent, color.SHADE_300 as u32)
+                return (c & 0x00FFFFFF) | 0xCC000000
+            end
+            local c: u32 = types.gfx_accent_shade(accent, color.SHADE_700 as u32)
+            return (c & 0x00FFFFFF) | 0xB8000000
+        elseif tok_id == TOK_ACCENT_FOCUS then
+            local c: u32 = types.gfx_accent_shade(accent, color.SHADE_500 as u32)
+            return (c & 0x00FFFFFF) | 0x80000000
+        elseif tok_id == TOK_WINDOW_BG then
+            if dark then return 0xFF333333 end
+            return 0xFFFAFAFA
+        elseif tok_id == TOK_VIEW_BG then
+            if dark then return 0xFF272727 end
+            return 0xFFFFFFFF
+        elseif tok_id == TOK_SIDEBAR_BG then
+            if dark then return 0xFF2D2D2D end
+            return 0xFFF2F2F2
+        elseif tok_id == TOK_HEADER_BG then
+            if dark then return 0xFF383838 end
+            return 0xFFECECEC
+        elseif tok_id == TOK_HEADER_BG_TOP then
+            if dark then return 0xFF3E3E3E end
+            return 0xFFF5F5F5
+        elseif tok_id == TOK_HEADER_BG_BOTTOM then
+            if dark then return 0xFF323232 end
+            return 0xFFE5E5E5
+        elseif tok_id == TOK_HEADER_BACKDROP then
+            if dark then return 0xFF333333 end
+            return 0xFFF4F4F4
+        elseif tok_id == TOK_BUTTON_BG_TOP then
+            if dark then return 0xFF454545 end
+            return 0xFFFFFFFF
+        elseif tok_id == TOK_BUTTON_BG_BOTTOM then
+            if dark then return 0xFF3A3A3A end
+            return 0xFFF0F0F0
+        elseif tok_id == TOK_BUTTON_HOVER_TOP then
+            if dark then return 0xFF4F4F4F end
+            return 0xFFFFFFFF
+        elseif tok_id == TOK_BUTTON_HOVER_BOT then
+            if dark then return 0xFF434343 end
+            return 0xFFF7F7F7
+        elseif tok_id == TOK_BUTTON_ACTIVE_BG then
+            if dark then return 0xFF2B2B2B end
+            return 0xFFDFDFDF
+        elseif tok_id == TOK_BORDER_SUBTLE then
+            if dark then return 0x73000000 end
+            return 0x2E000000
+        elseif tok_id == TOK_BORDER_STRONG then
+            if dark then return 0xA6000000 end
+            return 0x47000000
+        elseif tok_id == TOK_INNER_HIGHLIGHT then
+            if dark then return 0x17FFFFFF end
+            return 0xCCFFFFFF
+        elseif tok_id == TOK_TEXT_PRIMARY then
+            if dark then return 0xFFF0F0F0 end
+            return 0xFF262626
+        elseif tok_id == TOK_TEXT_SECONDARY then
+            if dark then return 0xFFB0B0B0 end
+            return 0xFF666666
+        elseif tok_id == TOK_TEXT_BACKDROP then
+            if dark then return 0xFF8F8F8F end
+            return 0xFF7A7A7A
+        elseif tok_id == TOK_TEXT_DISABLED then
+            if dark then return 0xFF6B6B6B end
+            return 0xFF9A9A9A
+        elseif tok_id == TOK_HOVER_TINT then
+            if dark then return 0x14FFFFFF end
+            return 0x10000000
+        elseif tok_id == TOK_ACTIVE_TINT then
+            if dark then return 0x24FFFFFF end
+            return 0x1F000000
+        elseif tok_id == TOK_TROUGH_BG then
+            if dark then return 0xFF1E1E1E end
+            return 0xFFDCDCDC
+        elseif tok_id == TOK_DESTRUCTIVE then
+            return types.gfx_accent_shade(color.ACCENT_RED as u32, color.SHADE_500 as u32)
+        elseif tok_id == TOK_DESTRUCTIVE_TEXT then
+            if dark then
+                return types.gfx_accent_shade(color.ACCENT_RED as u32, color.SHADE_100 as u32)
+            end
+            return types.gfx_accent_shade(color.ACCENT_RED as u32, color.SHADE_700 as u32)
+        elseif tok_id == TOK_DESTRUCTIVE_BG then
+            if dark then return 0x38ED5353 end
+            return 0x24C6262E
+        elseif tok_id == TOK_DESTRUCTIVE_BDR then
+            if dark then return 0xBFED5353 end
+            return 0xA6C6262E
+        elseif tok_id == TOK_TOAST_BG then
+            if dark then return 0xF0181818 end
+            return 0xEB222222
+        elseif tok_id == TOK_TOAST_TEXT then
+            return 0xFFFFFFFF
+        elseif tok_id == TOK_SHADOW_SUBTLE then
+            if dark then return 0x38000000 end
+            return 0x14000000
+        elseif tok_id == TOK_SHADOW_ELEVATED then
+            if dark then return 0x73000000 end
+            return 0x3D000000
+        end
+        return 0
+    end
+
+    export function resolve_color(sheet: *const types.Stylesheet, cref: *const types.ColorRef, theme: u32, accent: u32): u32
+        if cref.kind == types.COLOR_NONE then
+            return 0
+        end
+        if cref.kind == types.COLOR_SOLID then
+            return cref.val
+        end
+        // COLOR_TOKEN: check overlay overrides first
+        local cnt: u32 = sheet.token_count
+        local i: i32 = (cnt as i32) - 1
+        while i >= 0 do
+            if sheet.tokens[i as u64].hash == cref.val and sheet.tokens[i as u64].from_overlay ~= 0 then
+                return sheet.tokens[i as u64].argb
+            end
+            i -= 1
+        end
+        // Dynamic built-in theme/accent token
+        if cref._p0 ~= 0 then
+            return resolve_builtin_token(cref._p0, theme, accent)
+        end
+        // Base stylesheet custom token
+        i = (cnt as i32) - 1
+        while i >= 0 do
+            if sheet.tokens[i as u64].hash == cref.val then
+                return sheet.tokens[i as u64].argb
+            end
+            i -= 1
+        end
+        return 0
+    end
+
+    // Parse signed integer at p.pos; returns (val, ok)
+    function parse_signed_int(p: *CssParser): (i32, bool)
+        local neg: bool = false
+        if p.pos < p.len and p.src[p.pos] == '-' then
+            neg = true
+            advance(p)
+        end
+        if p.pos >= p.len or (not is_digit(p.src[p.pos])) then
+            return 0, false
+        end
+        local acc: i32 = 0
+        while p.pos < p.len and is_digit(p.src[p.pos]) do
+            acc = (acc * 10) + ((advance(p) - '0') as i32)
+        end
+        if neg then
+            return -acc, true
+        end
+        return acc, true
+    end
+
+    // Parse 0.0..1.0 decimal into 0..255 alpha/opacity byte; returns (byte_val, ok)
+    function parse_unit_alpha(p: *CssParser): (u32, bool)
+        if p.pos >= p.len or (not is_digit(p.src[p.pos])) then
+            return 0, false
+        end
+        local whole: u32 = 0
+        while p.pos < p.len and is_digit(p.src[p.pos]) do
+            whole = (whole * 10) + ((advance(p) - '0') as u32)
+        end
+        local frac: u32 = 0
+        local scale: u32 = 100
+        if p.pos < p.len and p.src[p.pos] == '.' then
+            advance(p)
+            while p.pos < p.len and is_digit(p.src[p.pos]) do
+                local d: u32 = (advance(p) - '0') as u32
+                if scale > 0 then
+                    frac += d * scale
+                    if scale == 100 then
+                        scale = 10
+                    elseif scale == 10 then
+                        scale = 1
+                    else
+                        scale = 0
+                    end
+                end
+            end
+        end
+        local milli: u32 = (whole * 1000) + frac
+        if milli > 1000 then
+            return 0, false
+        end
+        // round(milli * 255 / 1000) using exact integer multiply-shift: (milli * 255 + 500) * 65536 / 1000 >> 16
+        // Simpler: exact (milli * 255 + 500) divided by 1000 via loop or multiply: 255/1000 = 0.255; (milli * 16712 + 32768) >> 16
+        // Verify: milli=0 -> 0; milli=500 -> (8356000+32768)>>16 = 128; milli=1000 -> (16712000+32768)>>16 = 255!
+        local a: u32 = ((milli * 16712) + 32768) >> 16
+        if a > 255 then a = 255 end
+        return a, true
+    end
+
+    // Parse a <pt> value (accepts `<int>pt` or `0` bare); returns (pt, ok)
+    function parse_pt(p: *CssParser): (i32, bool)
+        local v, ok = parse_signed_int(p)
+        if not ok then
+            return 0, false
+        end
+        if p.pos + 1 < p.len and p.src[p.pos] == 'p' and p.src[p.pos + 1] == 't' then
+            advance(p)
+            advance(p)
+            return v, true
+        end
+        // Accept bare 0 without unit
+        if v == 0 then
+            // Reject bogus units like 0px or 0em
+            if p.pos < p.len and is_lower(p.src[p.pos]) then
+                return 0, false
+            end
+            return 0, true
+        end
+        return 0, false
+    end
+
+    // Parse Length: `auto` | `<pt>` | `<pct>%`; returns ok
+    function parse_length(p: *CssParser, out: *types.Length): bool
+        if not skip_ws_and_comments(p) then return false end
+        if p.pos + 3 < p.len and p.src[p.pos] == 'a' then
+            local st, ln = parse_ident(p)
+            if types.bytes_equal(((p.src as u64) + st) as *const u8, ln, "auto", 4) then
+                out.kind = types.LEN_AUTO
+                out.val = 0
+                return true
+            end
+            return false
+        end
+        local v, ok = parse_signed_int(p)
+        if not ok or v < 0 then
+            return false
+        end
+        if p.pos < p.len and p.src[p.pos] == '%' then
+            advance(p)
+            out.kind = types.LEN_PCT
+            out.val = v
+            return true
+        end
+        if p.pos + 1 < p.len and p.src[p.pos] == 'p' and p.src[p.pos + 1] == 't' then
+            advance(p)
+            advance(p)
+            out.kind = types.LEN_PT
+            out.val = v
+            return true
+        end
+        if v == 0 then
+            if p.pos < p.len and is_lower(p.src[p.pos]) then
+                return false
+            end
+            out.kind = types.LEN_PT
+            out.val = 0
+            return true
+        end
+        return false
+    end
+
+    // Parse a color: `#RGB`, `#RRGGBB`, `#RRGGBBAA`, `rgb(r,g,b)`, `rgba(r,g,b,a)`, `transparent`, `@token`
+    function parse_color(p: *CssParser, out: *types.ColorRef): bool
+        if not skip_ws_and_comments(p) then return false end
+        if p.pos >= p.len then return false end
+        local c: u8 = p.src[p.pos]
+
+        // @token
+        if c == '@' then
+            advance(p)
+            local st, ln = parse_ident(p)
+            if ln == 0 then return false end
+            local tptr: *const u8 = ((p.src as u64) + st) as *const u8
+            out.kind = types.COLOR_TOKEN
+            out._p0 = lookup_builtin_token(tptr, ln)
+            out._p1 = 0
+            out._p2 = 0
+            out.val = types.hash_bytes(tptr, ln)
+            return true
+        end
+
+        // #hex
+        if c == '#' then
+            advance(p)
+            local start: u64 = p.pos
+            while p.pos < p.len and hex_digit(p.src[p.pos]) < 16 do
+                advance(p)
+            end
+            local hlen: u64 = p.pos - start
+            local hptr: *const u8 = ((p.src as u64) + start) as *const u8
+            local argb: u32 = 0
+            if hlen == 3 then
+                local r: u32 = hex_digit(hptr[0]) * 17
+                local g: u32 = hex_digit(hptr[1]) * 17
+                local b: u32 = hex_digit(hptr[2]) * 17
+                argb = 0xFF000000 | (r << 16) | (g << 8) | b
+            elseif hlen == 6 then
+                local r: u32 = (hex_digit(hptr[0]) << 4) | hex_digit(hptr[1])
+                local g: u32 = (hex_digit(hptr[2]) << 4) | hex_digit(hptr[3])
+                local b: u32 = (hex_digit(hptr[4]) << 4) | hex_digit(hptr[5])
+                argb = 0xFF000000 | (r << 16) | (g << 8) | b
+            elseif hlen == 8 then
+                local r: u32 = (hex_digit(hptr[0]) << 4) | hex_digit(hptr[1])
+                local g: u32 = (hex_digit(hptr[2]) << 4) | hex_digit(hptr[3])
+                local b: u32 = (hex_digit(hptr[4]) << 4) | hex_digit(hptr[5])
+                local a: u32 = (hex_digit(hptr[6]) << 4) | hex_digit(hptr[7])
+                argb = (a << 24) | (r << 16) | (g << 8) | b
+            else
+                return false
+            end
+            out.kind = types.COLOR_SOLID
+            out._p0 = 0
+            out._p1 = 0
+            out._p2 = 0
+            out.val = argb
+            return true
+        end
+
+        // Named / functional colors
+        local st, ln = parse_ident(p)
+        if ln == 0 then return false end
+        local nptr: *const u8 = ((p.src as u64) + st) as *const u8
+        if types.bytes_equal(nptr, ln, "transparent", 11) then
+            out.kind = types.COLOR_SOLID
+            out._p0 = 0
+            out.val = 0x00000000
+            return true
+        elseif types.bytes_equal(nptr, ln, "rgb", 3) or types.bytes_equal(nptr, ln, "rgba", 4) then
+            local has_a: bool = (ln == 4)
+            if p.pos >= p.len or p.src[p.pos] ~= '(' then return false end
+            advance(p)
+            if not skip_ws_and_comments(p) then return false end
+            local r, ok_r = parse_signed_int(p)
+            if (not ok_r) or r < 0 or r > 255 then return false end
+            if not skip_ws_and_comments(p) then return false end
+            if p.pos >= p.len or p.src[p.pos] ~= ',' then return false end
+            advance(p)
+            if not skip_ws_and_comments(p) then return false end
+            local g, ok_g = parse_signed_int(p)
+            if (not ok_g) or g < 0 or g > 255 then return false end
+            if not skip_ws_and_comments(p) then return false end
+            if p.pos >= p.len or p.src[p.pos] ~= ',' then return false end
+            advance(p)
+            if not skip_ws_and_comments(p) then return false end
+            local b, ok_b = parse_signed_int(p)
+            if (not ok_b) or b < 0 or b > 255 then return false end
+            local a: u32 = 255
+            if has_a then
+                if not skip_ws_and_comments(p) then return false end
+                if p.pos >= p.len or p.src[p.pos] ~= ',' then return false end
+                advance(p)
+                if not skip_ws_and_comments(p) then return false end
+                local av, ok_a = parse_unit_alpha(p)
+                if not ok_a then return false end
+                a = av
+            end
+            if not skip_ws_and_comments(p) then return false end
+            if p.pos >= p.len or p.src[p.pos] ~= ')' then return false end
+            advance(p)
+            out.kind = types.COLOR_SOLID
+            out._p0 = 0
+            out.val = (a << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+            return true
+        end
+        return false
+    end
+
+    // Parse `@color name <value>;` — reject all other `@...` rules (`@media`, `@supports`, `@keyframes`, etc.)
+    function parse_at_rule(p: *CssParser): bool
+        advance(p) // consume '@'
+        local st, ln = parse_ident(p)
+        local kw: *const u8 = ((p.src as u64) + st) as *const u8
+        if not types.bytes_equal(kw, ln, "color", 5) then
+            p.err = types.ERR_CSS_FORBIDDEN_AT
+            return false
+        end
+        if not skip_ws_and_comments(p) then return false end
+        local nst, nln = parse_ident(p)
+        if nln == 0 then
+            p.err = types.ERR_SYNTAX
+            return false
+        end
+        local name_ptr: *const u8 = ((p.src as u64) + nst) as *const u8
+        local name_hash: u32 = types.hash_bytes(name_ptr, nln)
+
+        local cref: types.ColorRef
+        if not parse_color(p, &cref) then
+            if p.err == types.OK then p.err = types.ERR_CSS_BAD_VALUE end
+            return false
+        end
+        if not skip_ws_and_comments(p) then return false end
+        if p.pos >= p.len or p.src[p.pos] ~= ';' then
+            p.err = types.ERR_SYNTAX
+            return false
+        end
+        advance(p)
+
+        // Resolve token value immediately (referencing previously defined tokens if needed)
+        local argb: u32 = resolve_color(p.sheet, &cref, color.THEME_LIGHT as u32, color.ACCENT_BLUE as u32)
+        if p.sheet.token_count >= types.MAX_TOKENS then
+            p.err = types.ERR_CSS_MAX_TOKENS
+            return false
+        end
+        local idx: u32 = p.sheet.token_count
+        p.sheet.tokens[idx as u64].hash = name_hash
+        p.sheet.tokens[idx as u64].argb = argb
+        p.sheet.tokens[idx as u64].from_overlay = p.sheet.is_overlay
+        p.sheet.tokens[idx as u64]._pad = 0
+        p.sheet.token_count = idx + 1
+        return true
+    end
+
+    // Parse one compound selector: (tag | "*") { "." ident } [ "#" ident ] { ":" state }
+    function parse_compound(p: *CssParser, out: *types.SelectorCompound): (u16, bool)
+        out.tag = 0
+        out.class_count = 0
+        out.state_mask = 0
+        out.has_id = 0
+        out.id_hash = 0
+        for i in 0 ..< 8 do
+            out.class_hashes[i] = 0
+        end
+
+        local spec: u16 = 0
+        local got_any: bool = false
+
+        if p.pos < p.len then
+            local b: u8 = p.src[p.pos]
+            if b == '*' then
+                advance(p)
+                out.tag = 0
+                got_any = true
+            elseif is_lower(b) then
+                local st, ln = parse_ident(p)
+                local tptr: *const u8 = ((p.src as u64) + st) as *const u8
+                local tag: types.Tag = types.lookup_tag(tptr, ln)
+                if tag == types.Tag.None then
+                    p.err = types.ERR_CSS_FORBIDDEN_SEL
+                    return 0, false
+                end
+                out.tag = tag as u8
+                spec += 1
+                got_any = true
+            end
+        end
+
+        // Zero or more .class, optional #id, zero or more :state (strictly no spaces inside compound)
+        while p.pos < p.len do
+            local c: u8 = p.src[p.pos]
+            if c == '.' then
+                advance(p)
+                local st, ln = parse_ident(p)
+                if ln == 0 then
+                    p.err = types.ERR_CSS_FORBIDDEN_SEL
+                    return 0, false
+                end
+                if (out.class_count as u32) >= types.MAX_CLASSES_PER_NODE then
+                    p.err = types.ERR_MAX_CLASSES
+                    return 0, false
+                end
+                local cptr: *const u8 = ((p.src as u64) + st) as *const u8
+                out.class_hashes[out.class_count as u64] = types.hash_bytes(cptr, ln)
+                out.class_count += 1
+                spec += 10
+                got_any = true
+            elseif c == '#' then
+                if out.has_id ~= 0 then
+                    p.err = types.ERR_CSS_FORBIDDEN_SEL
+                    return 0, false
+                end
+                advance(p)
+                local st, ln = parse_ident(p)
+                if ln == 0 then
+                    p.err = types.ERR_CSS_FORBIDDEN_SEL
+                    return 0, false
+                end
+                local iptr: *const u8 = ((p.src as u64) + st) as *const u8
+                out.has_id = 1
+                out.id_hash = types.hash_bytes(iptr, ln)
+                spec += 100
+                got_any = true
+            elseif c == ':' then
+                advance(p)
+                // Reject pseudo-elements `::before` / `::after`
+                if p.pos < p.len and p.src[p.pos] == ':' then
+                    p.err = types.ERR_CSS_FORBIDDEN_SEL
+                    return 0, false
+                end
+                local st, ln = parse_ident(p)
+                if ln == 0 then
+                    p.err = types.ERR_CSS_FORBIDDEN_SEL
+                    return 0, false
+                end
+                // Reject functional pseudo-classes like `:has(...)`, `:not(...)`, `:nth-child(...)`
+                if p.pos < p.len and p.src[p.pos] == '(' then
+                    p.err = types.ERR_CSS_FORBIDDEN_SEL
+                    return 0, false
+                end
+                local sptr: *const u8 = ((p.src as u64) + st) as *const u8
+                if types.bytes_equal(sptr, ln, "hover", 5) then
+                    out.state_mask |= types.STATE_HOVER
+                elseif types.bytes_equal(sptr, ln, "active", 6) then
+                    out.state_mask |= types.STATE_ACTIVE
+                elseif types.bytes_equal(sptr, ln, "focus", 5) then
+                    out.state_mask |= types.STATE_FOCUS
+                elseif types.bytes_equal(sptr, ln, "checked", 7) then
+                    out.state_mask |= types.STATE_CHECKED
+                elseif types.bytes_equal(sptr, ln, "disabled", 8) then
+                    out.state_mask |= types.STATE_DISABLED
+                elseif types.bytes_equal(sptr, ln, "backdrop", 8) then
+                    out.state_mask |= types.STATE_BACKDROP
+                elseif types.bytes_equal(sptr, ln, "first", 5) then
+                    out.state_mask |= types.STATE_FIRST
+                elseif types.bytes_equal(sptr, ln, "last", 4) then
+                    out.state_mask |= types.STATE_LAST
+                else
+                    p.err = types.ERR_CSS_FORBIDDEN_SEL
+                    return 0, false
+                end
+                spec += 10
+                got_any = true
+            elseif c == '[' or c == '+' or c == '~' then
+                // Explicitly forbidden attribute & sibling selectors
+                p.err = types.ERR_CSS_FORBIDDEN_SEL
+                return 0, false
+            else
+                break
+            end
+        end
+
+        if not got_any then
+            p.err = types.ERR_CSS_FORBIDDEN_SEL
+            return 0, false
+        end
+        return spec, true
+    end
+
+    // Lookup allowed CSS property name -> PROP_* (0 if unknown / forbidden)
+    function lookup_prop(ptr: *const u8, len: u64): u16
+        if len < 3 or len > 16 then
+            return 0
+        end
+        local b0: u8 = ptr[0]
+        if b0 == 'a' then
+            if types.bytes_equal(ptr, len, "align", 5) then return types.PROP_ALIGN end
+        elseif b0 == 'b' then
+            if types.bytes_equal(ptr, len, "border", 6) then return types.PROP_BORDER end
+            if types.bytes_equal(ptr, len, "background", 10) then return types.PROP_BACKGROUND end
+            if types.bytes_equal(ptr, len, "border-top", 10) then return types.PROP_BORDER_TOP end
+            if types.bytes_equal(ptr, len, "border-left", 11) then return types.PROP_BORDER_LEFT end
+            if types.bytes_equal(ptr, len, "border-right", 12) then return types.PROP_BORDER_RIGHT end
+            if types.bytes_equal(ptr, len, "border-bottom", 13) then return types.PROP_BORDER_BOTTOM end
+            if types.bytes_equal(ptr, len, "border-radius", 13) then return types.PROP_BORDER_RADIUS end
+            if types.bytes_equal(ptr, len, "backdrop-blur", 13) then return types.PROP_BACKDROP_BLUR end
+        elseif b0 == 'c' then
+            if types.bytes_equal(ptr, len, "color", 5) then return types.PROP_COLOR end
+            if types.bytes_equal(ptr, len, "cursor", 6) then return types.PROP_CURSOR end
+        elseif b0 == 'd' then
+            if types.bytes_equal(ptr, len, "display", 7) then return types.PROP_DISPLAY end
+            if types.bytes_equal(ptr, len, "direction", 9) then return types.PROP_DIRECTION end
+        elseif b0 == 'f' then
+            if types.bytes_equal(ptr, len, "font-size", 9) then return types.PROP_FONT_SIZE end
+            if types.bytes_equal(ptr, len, "font-family", 11) then return types.PROP_FONT_FAMILY end
+            if types.bytes_equal(ptr, len, "font-weight", 11) then return types.PROP_FONT_WEIGHT end
+        elseif b0 == 'g' then
+            if types.bytes_equal(ptr, len, "gap", 3) then return types.PROP_GAP end
+            if types.bytes_equal(ptr, len, "grow", 4) then return types.PROP_GROW end
+            if types.bytes_equal(ptr, len, "grid-columns", 12) then return types.PROP_GRID_COLUMNS end
+        elseif b0 == 'h' then
+            if types.bytes_equal(ptr, len, "height", 6) then return types.PROP_HEIGHT end
+        elseif b0 == 'i' then
+            if types.bytes_equal(ptr, len, "inner-highlight", 15) then return types.PROP_INNER_HIGHLIGHT end
+        elseif b0 == 'j' then
+            if types.bytes_equal(ptr, len, "justify", 7) then return types.PROP_JUSTIFY end
+        elseif b0 == 'm' then
+            if types.bytes_equal(ptr, len, "margin", 6) then return types.PROP_MARGIN end
+            if types.bytes_equal(ptr, len, "min-width", 9) then return types.PROP_MIN_WIDTH end
+            if types.bytes_equal(ptr, len, "max-width", 9) then return types.PROP_MAX_WIDTH end
+            if types.bytes_equal(ptr, len, "min-height", 10) then return types.PROP_MIN_HEIGHT end
+            if types.bytes_equal(ptr, len, "max-height", 10) then return types.PROP_MAX_HEIGHT end
+        elseif b0 == 'o' then
+            if types.bytes_equal(ptr, len, "opacity", 7) then return types.PROP_OPACITY end
+            if types.bytes_equal(ptr, len, "overflow", 8) then return types.PROP_OVERFLOW end
+        elseif b0 == 'p' then
+            if types.bytes_equal(ptr, len, "padding", 7) then return types.PROP_PADDING end
+        elseif b0 == 's' then
+            if types.bytes_equal(ptr, len, "shrink", 6) then return types.PROP_SHRINK end
+            if types.bytes_equal(ptr, len, "shadow", 6) then return types.PROP_SHADOW end
+        elseif b0 == 't' then
+            if types.bytes_equal(ptr, len, "text-align", 10) then return types.PROP_TEXT_ALIGN end
+            if types.bytes_equal(ptr, len, "text-overflow", 13) then return types.PROP_TEXT_OVERFLOW end
+        elseif b0 == 'w' then
+            if types.bytes_equal(ptr, len, "wrap", 4) then return types.PROP_WRAP end
+            if types.bytes_equal(ptr, len, "width", 5) then return types.PROP_WIDTH end
+        end
+        return 0
+    end
+
+    function copy_compound(dst: *types.SelectorCompound, src: *const types.SelectorCompound)
+        dst.tag = src.tag
+        dst.class_count = src.class_count
+        dst.state_mask = src.state_mask
+        dst.has_id = src.has_id
+        dst.id_hash = src.id_hash
+        for i in 0 ..< 8 do
+            dst.class_hashes[i] = src.class_hashes[i]
+        end
+    end
+
+    function push_decl(sheet: *types.Stylesheet, d: *const types.StyleDecl): bool
+        if sheet.decl_count >= sheet.decl_cap then
+            return false
+        end
+        local dst: *types.StyleDecl = &sheet.decls[sheet.decl_count as u64]
+        dst.prop = d.prop
+        dst.flags = d.flags
+        dst.v0 = d.v0
+        dst.v1 = d.v1
+        dst.v2 = d.v2
+        dst.v3 = d.v3
+        dst.c0.kind = d.c0.kind
+        dst.c0._p0 = d.c0._p0
+        dst.c0._p1 = d.c0._p1
+        dst.c0._p2 = d.c0._p2
+        dst.c0.val = d.c0.val
+        dst.c1.kind = d.c1.kind
+        dst.c1._p0 = d.c1._p0
+        dst.c1._p1 = d.c1._p1
+        dst.c1._p2 = d.c1._p2
+        dst.c1.val = d.c1.val
+        sheet.decl_count += 1
+        return true
+    end
+
+    // Parse 1..4 `<pt>` values into CSS shorthand (top, right, bottom, left)
+    function parse_four_pts(p: *CssParser, out_v: *types.StyleDecl): bool
+        local vals: [4]i32
+        local n: u32 = 0
+        while n < 4 do
+            if not skip_ws_and_comments(p) then return false end
+            if p.pos >= p.len or p.src[p.pos] == ';' or p.src[p.pos] == '}' then
+                break
+            end
+            local v, ok = parse_pt(p)
+            if not ok then return false end
+            vals[n as u64] = v
+            n += 1
+        end
+        if n == 0 then return false end
+        if n == 1 then
+            out_v.v0 = vals[0]
+            out_v.v1 = vals[0]
+            out_v.v2 = vals[0]
+            out_v.v3 = vals[0]
+        elseif n == 2 then
+            out_v.v0 = vals[0]
+            out_v.v1 = vals[1]
+            out_v.v2 = vals[0]
+            out_v.v3 = vals[1]
+        elseif n == 3 then
+            out_v.v0 = vals[0]
+            out_v.v1 = vals[1]
+            out_v.v2 = vals[2]
+            out_v.v3 = vals[1]
+        else
+            out_v.v0 = vals[0]
+            out_v.v1 = vals[1]
+            out_v.v2 = vals[2]
+            out_v.v3 = vals[3]
+        end
+        return true
+    end
+
+    // Parse one declaration `prop: value;` into sheet.decls (shadow may push 1 or 2 decls)
+    function parse_declaration(p: *CssParser): bool
+        if not skip_ws_and_comments(p) then return false end
+        local pst, pln = parse_ident(p)
+        if pln == 0 then
+            p.err = types.ERR_SYNTAX
+            return false
+        end
+        local pptr: *const u8 = ((p.src as u64) + pst) as *const u8
+        local prop: u16 = lookup_prop(pptr, pln)
+        if prop == 0 then
+            p.err = types.ERR_CSS_UNKNOWN_PROP
+            return false
+        end
+
+        if not skip_ws_and_comments(p) then return false end
+        if p.pos >= p.len or p.src[p.pos] ~= ':' then
+            p.err = types.ERR_SYNTAX
+            return false
+        end
+        advance(p)
+        if not skip_ws_and_comments(p) then return false end
+
+        local d: types.StyleDecl
+        d.prop = prop
+        d.flags = 0
+        d.v0 = 0
+        d.v1 = 0
+        d.v2 = 0
+        d.v3 = 0
+        d.c0.kind = types.COLOR_NONE
+        d.c0._p0 = 0
+        d.c0.val = 0
+        d.c1.kind = types.COLOR_NONE
+        d.c1._p0 = 0
+        d.c1.val = 0
+
+        local ok: bool = true
+
+        if prop == types.PROP_DISPLAY then
+            local st, ln = parse_ident(p)
+            local vp: *const u8 = ((p.src as u64) + st) as *const u8
+            if types.bytes_equal(vp, ln, "flex", 4) then d.flags = types.DISPLAY_FLEX as u16
+            elseif types.bytes_equal(vp, ln, "grid", 4) then d.flags = types.DISPLAY_GRID as u16
+            elseif types.bytes_equal(vp, ln, "none", 4) then d.flags = types.DISPLAY_NONE as u16
+            else ok = false end
+
+        elseif prop == types.PROP_DIRECTION then
+            local st, ln = parse_ident(p)
+            local vp: *const u8 = ((p.src as u64) + st) as *const u8
+            if types.bytes_equal(vp, ln, "row", 3) then d.flags = types.DIR_ROW as u16
+            elseif types.bytes_equal(vp, ln, "column", 6) then d.flags = types.DIR_COLUMN as u16
+            else ok = false end
+
+        elseif prop == types.PROP_WRAP then
+            local st, ln = parse_ident(p)
+            local vp: *const u8 = ((p.src as u64) + st) as *const u8
+            if types.bytes_equal(vp, ln, "nowrap", 6) then d.flags = types.WRAP_NOWRAP as u16
+            elseif types.bytes_equal(vp, ln, "wrap", 4) then d.flags = types.WRAP_WRAP as u16
+            else ok = false end
+
+        elseif prop == types.PROP_GAP then
+            local g0, ok0 = parse_pt(p)
+            if (not ok0) or g0 < 0 then
+                ok = false
+            else
+                d.v0 = g0
+                d.v1 = g0
+                if skip_ws_and_comments(p) and p.pos < p.len and p.src[p.pos] ~= ';' and p.src[p.pos] ~= '}' then
+                    local g1, ok1 = parse_pt(p)
+                    if (not ok1) or g1 < 0 then ok = false
+                    else d.v1 = g1 end
+                end
+            end
+
+        elseif prop == types.PROP_ALIGN then
+            local st, ln = parse_ident(p)
+            local vp: *const u8 = ((p.src as u64) + st) as *const u8
+            if types.bytes_equal(vp, ln, "stretch", 7) then d.flags = types.ALIGN_STRETCH as u16
+            elseif types.bytes_equal(vp, ln, "start", 5) then d.flags = types.ALIGN_START as u16
+            elseif types.bytes_equal(vp, ln, "center", 6) then d.flags = types.ALIGN_CENTER as u16
+            elseif types.bytes_equal(vp, ln, "end", 3) then d.flags = types.ALIGN_END as u16
+            else ok = false end
+
+        elseif prop == types.PROP_JUSTIFY then
+            local st, ln = parse_ident(p)
+            local vp: *const u8 = ((p.src as u64) + st) as *const u8
+            if types.bytes_equal(vp, ln, "start", 5) then d.flags = types.JUSTIFY_START as u16
+            elseif types.bytes_equal(vp, ln, "center", 6) then d.flags = types.JUSTIFY_CENTER as u16
+            elseif types.bytes_equal(vp, ln, "end", 3) then d.flags = types.JUSTIFY_END as u16
+            elseif types.bytes_equal(vp, ln, "between", 7) then d.flags = types.JUSTIFY_BETWEEN as u16
+            elseif types.bytes_equal(vp, ln, "around", 6) then d.flags = types.JUSTIFY_AROUND as u16
+            else ok = false end
+
+        elseif prop == types.PROP_GROW then
+            local gv, okv = parse_signed_int(p)
+            if (not okv) or gv < 0 or gv > 16 then ok = false
+            else d.flags = gv as u16 end
+
+        elseif prop == types.PROP_SHRINK then
+            local sv, okv = parse_signed_int(p)
+            if (not okv) or (sv ~= 0 and sv ~= 1) then ok = false
+            else d.flags = sv as u16 end
+
+        elseif prop == types.PROP_GRID_COLUMNS then
+            local tr_start: u32 = p.sheet.track_count
+            local tr_n: u32 = 0
+            if p.pos < p.len and p.src[p.pos] == 'r' then
+                local st, ln = parse_ident(p)
+                local vp: *const u8 = ((p.src as u64) + st) as *const u8
+                if not types.bytes_equal(vp, ln, "repeat", 6) then
+                    ok = false
+                elseif p.pos >= p.len or p.src[p.pos] ~= '(' then
+                    ok = false
+                else
+                    advance(p)
+                    skip_ws_and_comments(p)
+                    local cnt, okc = parse_signed_int(p)
+                    skip_ws_and_comments(p)
+                    if (not okc) or cnt < 1 or cnt > 16 or p.pos >= p.len or p.src[p.pos] ~= ',' then
+                        ok = false
+                    else
+                        advance(p)
+                        skip_ws_and_comments(p)
+                        local tv, okt = parse_signed_int(p)
+                        if (not okt) or tv <= 0 then
+                            ok = false
+                        elseif p.pos + 1 < p.len and p.src[p.pos] == 'f' and p.src[p.pos + 1] == 'r' then
+                            advance(p)
+                            advance(p)
+                            skip_ws_and_comments(p)
+                            if p.pos >= p.len or p.src[p.pos] ~= ')' then
+                                ok = false
+                            else
+                                advance(p)
+                                for k in 0 ..< (cnt as u32) do
+                                    if (p.sheet.tracks as u64) ~= 0 and p.sheet.track_count < p.sheet.track_cap then
+                                        p.sheet.tracks[p.sheet.track_count as u64].kind = types.TRACK_FR
+                                        p.sheet.tracks[p.sheet.track_count as u64].val = tv
+                                        p.sheet.track_count += 1
+                                        tr_n += 1
+                                    end
+                                end
+                                d.flags = cnt as u16
+                                d.v0 = tr_start as i32
+                                d.v1 = tr_n as i32
+                                d.v2 = tv // fallback uniform repeat count when track pool is omitted
+                            end
+                        else
+                            ok = false
+                        end
+                    end
+                end
+            else
+                // Explicit tracks list: `<pt|fr> ...` up to 16
+                while tr_n < 16 do
+                    if not skip_ws_and_comments(p) then ok = false break end
+                    if p.pos >= p.len or p.src[p.pos] == ';' or p.src[p.pos] == '}' then break end
+                    local tv, okt = parse_signed_int(p)
+                    if (not okt) or tv <= 0 then ok = false break end
+                    local tkind: u8 = types.TRACK_PT
+                    if p.pos + 1 < p.len and p.src[p.pos] == 'p' and p.src[p.pos + 1] == 't' then
+                        advance(p)
+                        advance(p)
+                        tkind = types.TRACK_PT
+                    elseif p.pos + 1 < p.len and p.src[p.pos] == 'f' and p.src[p.pos + 1] == 'r' then
+                        advance(p)
+                        advance(p)
+                        tkind = types.TRACK_FR
+                    else
+                        ok = false
+                        break
+                    end
+                    if (p.sheet.tracks as u64) ~= 0 and p.sheet.track_count < p.sheet.track_cap then
+                        p.sheet.tracks[p.sheet.track_count as u64].kind = tkind
+                        p.sheet.tracks[p.sheet.track_count as u64].val = tv
+                        p.sheet.track_count += 1
+                    end
+                    tr_n += 1
+                end
+                if tr_n == 0 then ok = false end
+                d.flags = tr_n as u16
+                d.v0 = tr_start as i32
+                d.v1 = tr_n as i32
+                d.v2 = 0
+            end
+
+        elseif prop == types.PROP_WIDTH or prop == types.PROP_HEIGHT or prop == types.PROP_MIN_WIDTH or prop == types.PROP_MIN_HEIGHT or prop == types.PROP_MAX_WIDTH or prop == types.PROP_MAX_HEIGHT then
+            local ln_val: types.Length
+            if not parse_length(p, &ln_val) then
+                ok = false
+            else
+                d.flags = ln_val.kind as u16
+                d.v0 = ln_val.val
+            end
+
+        elseif prop == types.PROP_PADDING or prop == types.PROP_MARGIN or prop == types.PROP_BORDER_RADIUS then
+            ok = parse_four_pts(p, &d)
+
+        elseif prop == types.PROP_OVERFLOW then
+            local st, ln = parse_ident(p)
+            local vp: *const u8 = ((p.src as u64) + st) as *const u8
+            if types.bytes_equal(vp, ln, "visible", 7) then d.flags = types.OVERFLOW_VISIBLE as u16
+            elseif types.bytes_equal(vp, ln, "clip", 4) then d.flags = types.OVERFLOW_CLIP as u16
+            elseif types.bytes_equal(vp, ln, "scroll", 6) then d.flags = types.OVERFLOW_SCROLL as u16
+            else ok = false end
+
+        elseif prop == types.PROP_BACKGROUND then
+            // `none` | `linear-gradient(vertical|horizontal, <color>, <color>)` | `<color>`
+            local save_pos: u64 = p.pos
+            local save_line: u32 = p.line
+            local save_col: u32 = p.col
+            local st, ln = parse_ident(p)
+            local vp: *const u8 = ((p.src as u64) + st) as *const u8
+            if ln == 4 and types.bytes_equal(vp, ln, "none", 4) then
+                d.flags = types.BG_NONE as u16
+            elseif ln == 15 and types.bytes_equal(vp, ln, "linear-gradient", 15) then
+                if p.pos >= p.len or p.src[p.pos] ~= '(' then
+                    ok = false
+                else
+                    advance(p)
+                    skip_ws_and_comments(p)
+                    local dst_i, dln = parse_ident(p)
+                    local dvp: *const u8 = ((p.src as u64) + dst_i) as *const u8
+                    if types.bytes_equal(dvp, dln, "vertical", 8) then
+                        d.flags = types.BG_GRAD_V as u16
+                    elseif types.bytes_equal(dvp, dln, "horizontal", 10) then
+                        d.flags = types.BG_GRAD_H as u16
+                    else
+                        ok = false
+                    end
+                    if ok then
+                        skip_ws_and_comments(p)
+                        if p.pos >= p.len or p.src[p.pos] ~= ',' then ok = false
+                        else
+                            advance(p)
+                            if not parse_color(p, &d.c0) then ok = false
+                            else
+                                skip_ws_and_comments(p)
+                                if p.pos >= p.len or p.src[p.pos] ~= ',' then ok = false
+                                else
+                                    advance(p)
+                                    if not parse_color(p, &d.c1) then ok = false
+                                    else
+                                        skip_ws_and_comments(p)
+                                        if p.pos >= p.len or p.src[p.pos] ~= ')' then ok = false
+                                        else advance(p) end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            else
+                // Rewind and parse as <color>
+                p.pos = save_pos
+                p.line = save_line
+                p.col = save_col
+                if parse_color(p, &d.c0) then
+                    d.flags = types.BG_SOLID as u16
+                else
+                    ok = false
+                end
+            end
+
+        elseif prop == types.PROP_COLOR then
+            ok = parse_color(p, &d.c0)
+
+        elseif prop == types.PROP_BORDER or prop == types.PROP_BORDER_TOP or prop == types.PROP_BORDER_RIGHT or prop == types.PROP_BORDER_BOTTOM or prop == types.PROP_BORDER_LEFT or prop == types.PROP_INNER_HIGHLIGHT then
+            if p.pos + 3 < p.len and p.src[p.pos] == 'n' then
+                local st, ln = parse_ident(p)
+                if types.bytes_equal(((p.src as u64) + st) as *const u8, ln, "none", 4) then
+                    d.v0 = 0
+                    d.c0.kind = types.COLOR_NONE
+                else
+                    ok = false
+                end
+            else
+                local bw, okw = parse_pt(p)
+                if (not okw) or bw < 0 then
+                    ok = false
+                else
+                    d.v0 = bw
+                    ok = parse_color(p, &d.c0)
+                end
+            end
+
+        elseif prop == types.PROP_SHADOW then
+            if p.pos + 3 < p.len and p.src[p.pos] == 'n' then
+                local st, ln = parse_ident(p)
+                if types.bytes_equal(((p.src as u64) + st) as *const u8, ln, "none", 4) then
+                    d.flags = 0
+                else
+                    ok = false
+                end
+            else
+                // Parse layer 0: `<dx> <dy> <blur> <color>`
+                local dx0, ok_dx = parse_pt(p)
+                skip_ws_and_comments(p)
+                local dy0, ok_dy = parse_pt(p)
+                skip_ws_and_comments(p)
+                local bl0, ok_bl = parse_pt(p)
+                if (not ok_dx) or (not ok_dy) or (not ok_bl) or bl0 < 0 or (not parse_color(p, &d.c0)) then
+                    ok = false
+                else
+                    d.flags = 1
+                    d.v0 = dx0
+                    d.v1 = dy0
+                    d.v2 = bl0
+                    if not push_decl(p.sheet, &d) then
+                        p.err = types.ERR_CSS_MAX_DECLS
+                        return false
+                    end
+                    skip_ws_and_comments(p)
+                    // Optional second stacked shadow layer separated by ','
+                    if p.pos < p.len and p.src[p.pos] == ',' then
+                        advance(p)
+                        skip_ws_and_comments(p)
+                        local d2: types.StyleDecl
+                        d2.prop = types.PROP_SHADOW
+                        d2.flags = 2
+                        local dx1, ok_dx1 = parse_pt(p)
+                        skip_ws_and_comments(p)
+                        local dy1, ok_dy1 = parse_pt(p)
+                        skip_ws_and_comments(p)
+                        local bl1, ok_bl1 = parse_pt(p)
+                        d2.c1.kind = types.COLOR_NONE
+                        d2.c1._p0 = 0
+                        d2.c1.val = 0
+                        d2.v3 = 0
+                        if (not ok_dx1) or (not ok_dy1) or (not ok_bl1) or bl1 < 0 or (not parse_color(p, &d2.c0)) then
+                            ok = false
+                        else
+                            d2.v0 = dx1
+                            d2.v1 = dy1
+                            d2.v2 = bl1
+                            if not push_decl(p.sheet, &d2) then
+                                p.err = types.ERR_CSS_MAX_DECLS
+                                return false
+                            end
+                        end
+                    end
+                    // Consume trailing ';' and return early (already pushed!)
+                    if ok then
+                        if not skip_ws_and_comments(p) then return false end
+                        if p.pos < p.len and p.src[p.pos] == ';' then
+                            advance(p)
+                            return true
+                        elseif p.pos < p.len and p.src[p.pos] == '}' then
+                            return true
+                        end
+                        p.err = types.ERR_SYNTAX
+                        return false
+                    end
+                end
+            end
+
+        elseif prop == types.PROP_BACKDROP_BLUR then
+            if p.pos + 3 < p.len and p.src[p.pos] == 'n' then
+                local st, ln = parse_ident(p)
+                if types.bytes_equal(((p.src as u64) + st) as *const u8, ln, "none", 4) then
+                    d.v0 = 0
+                else
+                    ok = false
+                end
+            else
+                local br, okb = parse_pt(p)
+                if (not okb) or br < 0 then ok = false
+                else d.v0 = br end
+            end
+
+        elseif prop == types.PROP_OPACITY then
+            local av, oka = parse_unit_alpha(p)
+            if not oka then ok = false
+            else d.flags = av as u16 end
+
+        elseif prop == types.PROP_FONT_FAMILY then
+            local st, ln = parse_ident(p)
+            local vp: *const u8 = ((p.src as u64) + st) as *const u8
+            if types.bytes_equal(vp, ln, "sans", 4) then d.flags = types.FONT_SANS as u16
+            elseif types.bytes_equal(vp, ln, "mono", 4) then d.flags = types.FONT_MONO as u16
+            else ok = false end
+
+        elseif prop == types.PROP_FONT_SIZE then
+            local fs, okf = parse_pt(p)
+            if (not okf) or fs < 8 or fs > 72 then ok = false
+            else d.flags = fs as u16 end
+
+        elseif prop == types.PROP_FONT_WEIGHT then
+            if p.pos < p.len and is_digit(p.src[p.pos]) then
+                local w, okw = parse_signed_int(p)
+                if not okw then ok = false
+                elseif w == 400 then d.flags = types.WEIGHT_REGULAR as u16
+                elseif w == 500 then d.flags = types.WEIGHT_MEDIUM as u16
+                elseif w == 600 then d.flags = types.WEIGHT_SEMIBOLD as u16
+                elseif w == 700 then d.flags = types.WEIGHT_BOLD as u16
+                else ok = false end
+            else
+                local st, ln = parse_ident(p)
+                local vp: *const u8 = ((p.src as u64) + st) as *const u8
+                if types.bytes_equal(vp, ln, "regular", 7) then d.flags = types.WEIGHT_REGULAR as u16
+                elseif types.bytes_equal(vp, ln, "medium", 6) then d.flags = types.WEIGHT_MEDIUM as u16
+                elseif types.bytes_equal(vp, ln, "semibold", 8) then d.flags = types.WEIGHT_SEMIBOLD as u16
+                elseif types.bytes_equal(vp, ln, "bold", 4) then d.flags = types.WEIGHT_BOLD as u16
+                else ok = false end
+            end
+
+        elseif prop == types.PROP_TEXT_ALIGN then
+            local st, ln = parse_ident(p)
+            local vp: *const u8 = ((p.src as u64) + st) as *const u8
+            if types.bytes_equal(vp, ln, "start", 5) then d.flags = types.TEXT_START as u16
+            elseif types.bytes_equal(vp, ln, "center", 6) then d.flags = types.TEXT_CENTER as u16
+            elseif types.bytes_equal(vp, ln, "end", 3) then d.flags = types.TEXT_END as u16
+            else ok = false end
+
+        elseif prop == types.PROP_TEXT_OVERFLOW then
+            local st, ln = parse_ident(p)
+            local vp: *const u8 = ((p.src as u64) + st) as *const u8
+            if types.bytes_equal(vp, ln, "clip", 4) then d.flags = types.TEXT_CLIP as u16
+            elseif types.bytes_equal(vp, ln, "ellipsis", 8) then d.flags = types.TEXT_ELLIPSIS as u16
+            elseif types.bytes_equal(vp, ln, "wrap", 4) then d.flags = types.TEXT_WRAP as u16
+            else ok = false end
+
+        elseif prop == types.PROP_CURSOR then
+            local st, ln = parse_ident(p)
+            local vp: *const u8 = ((p.src as u64) + st) as *const u8
+            if types.bytes_equal(vp, ln, "default", 7) then d.flags = types.CURSOR_DEFAULT as u16
+            elseif types.bytes_equal(vp, ln, "pointer", 7) then d.flags = types.CURSOR_POINTER as u16
+            elseif types.bytes_equal(vp, ln, "text", 4) then d.flags = types.CURSOR_TEXT as u16
+            elseif types.bytes_equal(vp, ln, "move", 4) then d.flags = types.CURSOR_MOVE as u16
+            elseif ln >= 7 and types.bytes_equal(vp, 7, "resize-", 7) then d.flags = types.CURSOR_RESIZE_EW as u16
+            else ok = false end
+        end
+
+        if not ok then
+            if p.err == types.OK then p.err = types.ERR_CSS_BAD_VALUE end
+            return false
+        end
+
+        if not push_decl(p.sheet, &d) then
+            p.err = types.ERR_CSS_MAX_DECLS
+            return false
+        end
+
+        if not skip_ws_and_comments(p) then return false end
+        if p.pos < p.len and p.src[p.pos] == ';' then
+            advance(p)
+            return true
+        elseif p.pos < p.len and p.src[p.pos] == '}' then
+            return true
+        end
+        p.err = types.ERR_SYNTAX
+        return false
+    end
+
+    // Parse a rule block: `selector (, selector)* { decl* }`
+    function parse_rule(p: *CssParser): bool
+        local first_rule: u32 = p.sheet.rule_count
+        local sel_count: u32 = 0
+
+        while true do
+            if not skip_ws_and_comments(p) then return false end
+            if p.sheet.rule_count >= p.sheet.rule_cap then
+                p.err = types.ERR_CSS_MAX_RULES
+                return false
+            end
+            local rule: *types.CssRule = &p.sheet.rules[p.sheet.rule_count as u64]
+            rule.has_parent = 0
+            rule._pad0 = 0
+            rule.specificity = 0
+            rule.decl_start = 0
+            rule.decl_count = 0
+            rule._pad1 = 0
+
+            local c1: types.SelectorCompound
+            local s1, ok1 = parse_compound(p, &c1)
+            if not ok1 then return false end
+
+            if not skip_ws_and_comments(p) then return false end
+            if p.pos < p.len and p.src[p.pos] == '>' then
+                // Direct child combinator `parent > self`
+                advance(p)
+                if not skip_ws_and_comments(p) then return false end
+                local c2: types.SelectorCompound
+                local s2, ok2 = parse_compound(p, &c2)
+                if not ok2 then return false end
+                copy_compound(&rule.parent_sel, &c1)
+                copy_compound(&rule.self_sel, &c2)
+                rule.has_parent = 1
+                rule.specificity = s1 + s2
+                if not skip_ws_and_comments(p) then return false end
+            else
+                copy_compound(&rule.self_sel, &c1)
+                rule.has_parent = 0
+                rule.specificity = s1
+            end
+
+            p.sheet.rule_count += 1
+            sel_count += 1
+
+            if p.pos >= p.len then
+                p.err = types.ERR_SYNTAX
+                return false
+            end
+            local delim: u8 = p.src[p.pos]
+            if delim == ',' then
+                advance(p)
+                continue
+            elseif delim == '{' then
+                advance(p)
+                break
+            else
+                // Any whitespace-separated second compound (`a b`), chained `>`, `+`, `~` is forbidden!
+                p.err = types.ERR_CSS_FORBIDDEN_SEL
+                return false
+            end
+        end
+
+        local decl_start: u32 = p.sheet.decl_count
+        while true do
+            if not skip_ws_and_comments(p) then return false end
+            if p.pos >= p.len then
+                p.err = types.ERR_SYNTAX
+                return false
+            end
+            if p.src[p.pos] == '}' then
+                advance(p)
+                break
+            end
+            if not parse_declaration(p) then
+                return false
+            end
+        end
+
+        local decl_cnt: u16 = (p.sheet.decl_count - decl_start) as u16
+        for k in 0 ..< sel_count do
+            local r: *types.CssRule = &p.sheet.rules[(first_rule + k) as u64]
+            r.decl_start = decl_start
+            r.decl_count = decl_cnt
+        end
+        return true
+    end
+
+    function parse_impl(sheet: *types.Stylesheet, src: *const u8, src_len: u64, out_diag: *types.Diagnostic, overlay: u32): u32
+        if (sheet as u64) == 0 or (src as u64) == 0 then
+            return types.ERR_INVALID_ARG
+        end
+        if (out_diag as u64) ~= 0 then
+            out_diag.error_code = types.OK
+            out_diag.line = 1
+            out_diag.column = 1
+            out_diag.detail = 0
+        end
+        if src_len > types.MAX_CSS_BYTES then
+            if (out_diag as u64) ~= 0 then out_diag.error_code = types.ERR_SIZE_LIMIT end
+            return types.ERR_SIZE_LIMIT
+        end
+        if src_len >= 3 and src[0] == 0xEF and src[1] == 0xBB and src[2] == 0xBF then
+            if (out_diag as u64) ~= 0 then out_diag.error_code = types.ERR_BOM end
+            return types.ERR_BOM
+        end
+
+        if overlay == 0 then
+            sheet.rule_count = 0
+            sheet.decl_count = 0
+            sheet.track_count = 0
+            sheet.token_count = 0
+        end
+        sheet.is_overlay = overlay
+
+        local p: CssParser
+        p.src = src
+        p.len = src_len
+        p.pos = 0
+        p.line = 1
+        p.col = 1
+        p.err = types.OK
+        p.sheet = sheet
+
+        while true do
+            if not skip_ws_and_comments(&p) then
+                break
+            end
+            if p.pos >= p.len then
+                break
+            end
+            if p.src[p.pos] == '@' then
+                if not parse_at_rule(&p) then
+                    break
+                end
+            else
+                if not parse_rule(&p) then
+                    break
+                end
+            end
+        end
+
+        if p.err ~= types.OK then
+            if (out_diag as u64) ~= 0 then
+                out_diag.error_code = p.err
+                out_diag.line = p.line
+                out_diag.column = p.col
+            end
+            return p.err
+        end
+        return types.OK
+    end
+
+    export function parse(sheet: *types.Stylesheet, src: *const u8, src_len: u64, out_diag: *types.Diagnostic): u32
+        return parse_impl(sheet, src, src_len, out_diag, 0)
+    end
+
+    export function parse_append(sheet: *types.Stylesheet, src: *const u8, src_len: u64, out_diag: *types.Diagnostic): u32
+        return parse_impl(sheet, src, src_len, out_diag, 1)
+    end
+
+    // ========================================================================
+    // Integer-Indexed Style Resolution (Zero Runtime String Matching)
+    // ========================================================================
+
+    function node_effective_states(tree: *const types.Tree, n: *const types.Node): u8
+        local st: u8 = n.state_flags
+        if tree.backdrop ~= 0 then
+            st |= types.STATE_BACKDROP
+        end
+        if n.prev_sibling < 0 then
+            st |= types.STATE_FIRST
+        end
+        if n.next_sibling < 0 then
+            st |= types.STATE_LAST
+        end
+        return st
+    end
+
+    function match_compound(tree: *const types.Tree, n: *const types.Node, sel: *const types.SelectorCompound): bool
+        if sel.tag ~= 0 and sel.tag ~= (n.tag as u8) then
+            return false
+        end
+        if sel.has_id ~= 0 and sel.id_hash ~= n.id_hash then
+            return false
+        end
+        if sel.state_mask ~= 0 then
+            local eff: u8 = node_effective_states(tree, n)
+            if (eff & sel.state_mask) ~= sel.state_mask then
+                return false
+            end
+        end
+        local ccnt: u32 = sel.class_count as u32
+        for i in 0 ..< ccnt do
+            if not types.has_class_hash(n, sel.class_hashes[i as u64]) then
+                return false
+            end
+        end
+        return true
+    end
+
+    function apply_decl(sheet: *const types.Stylesheet, st: *types.ComputedStyle, d: *const types.StyleDecl, theme: u32, accent: u32)
+        local prop: u16 = d.prop
+        if prop == types.PROP_DISPLAY then
+            st.display = d.flags as u8
+        elseif prop == types.PROP_DIRECTION then
+            st.direction = d.flags as u8
+        elseif prop == types.PROP_WRAP then
+            st.wrap = d.flags as u8
+        elseif prop == types.PROP_GAP then
+            st.gap_row = d.v0
+            st.gap_col = d.v1
+        elseif prop == types.PROP_ALIGN then
+            st.align = d.flags as u8
+        elseif prop == types.PROP_JUSTIFY then
+            st.justify = d.flags as u8
+        elseif prop == types.PROP_GROW then
+            st.grow = d.flags as u8
+        elseif prop == types.PROP_SHRINK then
+            st.shrink = d.flags as u8
+        elseif prop == types.PROP_GRID_COLUMNS then
+            local cnt: u32 = d.flags as u32
+            if cnt > 16 then cnt = 16 end
+            st.grid_col_count = cnt as u8
+            if (sheet.tracks as u64) ~= 0 and d.v1 > 0 then
+                for k in 0 ..< cnt do
+                    local ti: u64 = ((d.v0 as u32) + k) as u64
+                    st.grid_cols[k as u64].kind = sheet.tracks[ti].kind
+                    st.grid_cols[k as u64].val = sheet.tracks[ti].val
+                end
+            else
+                local fr_val: i32 = d.v2
+                if fr_val <= 0 then fr_val = 1 end
+                for k in 0 ..< cnt do
+                    st.grid_cols[k as u64].kind = types.TRACK_FR
+                    st.grid_cols[k as u64].val = fr_val
+                end
+            end
+        elseif prop == types.PROP_WIDTH then
+            st.width.kind = d.flags as u8
+            st.width.val = d.v0
+        elseif prop == types.PROP_HEIGHT then
+            st.height.kind = d.flags as u8
+            st.height.val = d.v0
+        elseif prop == types.PROP_MIN_WIDTH then
+            st.min_width.kind = d.flags as u8
+            st.min_width.val = d.v0
+        elseif prop == types.PROP_MIN_HEIGHT then
+            st.min_height.kind = d.flags as u8
+            st.min_height.val = d.v0
+        elseif prop == types.PROP_MAX_WIDTH then
+            st.max_width.kind = d.flags as u8
+            st.max_width.val = d.v0
+        elseif prop == types.PROP_MAX_HEIGHT then
+            st.max_height.kind = d.flags as u8
+            st.max_height.val = d.v0
+        elseif prop == types.PROP_PADDING then
+            st.padding.top = d.v0
+            st.padding.right = d.v1
+            st.padding.bottom = d.v2
+            st.padding.left = d.v3
+        elseif prop == types.PROP_MARGIN then
+            st.margin.top = d.v0
+            st.margin.right = d.v1
+            st.margin.bottom = d.v2
+            st.margin.left = d.v3
+        elseif prop == types.PROP_OVERFLOW then
+            st.overflow = d.flags as u8
+        elseif prop == types.PROP_BACKGROUND then
+            st.bg_kind = d.flags as u8
+            if st.bg_kind == types.BG_SOLID then
+                st.bg_color0 = resolve_color(sheet, &d.c0, theme, accent)
+                st.bg_color1 = st.bg_color0
+            elseif st.bg_kind == types.BG_GRAD_V or st.bg_kind == types.BG_GRAD_H then
+                st.bg_color0 = resolve_color(sheet, &d.c0, theme, accent)
+                st.bg_color1 = resolve_color(sheet, &d.c1, theme, accent)
+            else
+                st.bg_color0 = 0
+                st.bg_color1 = 0
+            end
+        elseif prop == types.PROP_COLOR then
+            st.color = resolve_color(sheet, &d.c0, theme, accent)
+        elseif prop == types.PROP_BORDER then
+            local c: u32 = resolve_color(sheet, &d.c0, theme, accent)
+            st.border_w.top = d.v0
+            st.border_w.right = d.v0
+            st.border_w.bottom = d.v0
+            st.border_w.left = d.v0
+            st.border_c_top = c
+            st.border_c_right = c
+            st.border_c_bottom = c
+            st.border_c_left = c
+        elseif prop == types.PROP_BORDER_TOP then
+            st.border_w.top = d.v0
+            st.border_c_top = resolve_color(sheet, &d.c0, theme, accent)
+        elseif prop == types.PROP_BORDER_RIGHT then
+            st.border_w.right = d.v0
+            st.border_c_right = resolve_color(sheet, &d.c0, theme, accent)
+        elseif prop == types.PROP_BORDER_BOTTOM then
+            st.border_w.bottom = d.v0
+            st.border_c_bottom = resolve_color(sheet, &d.c0, theme, accent)
+        elseif prop == types.PROP_BORDER_LEFT then
+            st.border_w.left = d.v0
+            st.border_c_left = resolve_color(sheet, &d.c0, theme, accent)
+        elseif prop == types.PROP_BORDER_RADIUS then
+            st.radius.top = d.v0
+            st.radius.right = d.v1
+            st.radius.bottom = d.v2
+            st.radius.left = d.v3
+        elseif prop == types.PROP_INNER_HIGHLIGHT then
+            st.highlight_w = d.v0
+            st.highlight_color = resolve_color(sheet, &d.c0, theme, accent)
+        elseif prop == types.PROP_SHADOW then
+            if d.flags == 0 then
+                st.shadow_count = 0
+            elseif d.flags == 1 then
+                st.shadow_count = 1
+                st.shadow0_dx = d.v0
+                st.shadow0_dy = d.v1
+                st.shadow0_blur = d.v2
+                st.shadow0_color = resolve_color(sheet, &d.c0, theme, accent)
+            elseif d.flags == 2 then
+                st.shadow_count = 2
+                st.shadow1_dx = d.v0
+                st.shadow1_dy = d.v1
+                st.shadow1_blur = d.v2
+                st.shadow1_color = resolve_color(sheet, &d.c0, theme, accent)
+            end
+        elseif prop == types.PROP_BACKDROP_BLUR then
+            st.backdrop_blur = d.v0 as u16
+        elseif prop == types.PROP_OPACITY then
+            st.opacity = d.flags as u8
+        elseif prop == types.PROP_FONT_FAMILY then
+            st.font_family = d.flags as u8
+        elseif prop == types.PROP_FONT_SIZE then
+            st.font_size = d.flags as u8
+        elseif prop == types.PROP_FONT_WEIGHT then
+            st.font_weight = d.flags as u8
+        elseif prop == types.PROP_TEXT_ALIGN then
+            st.text_align = d.flags as u8
+        elseif prop == types.PROP_TEXT_OVERFLOW then
+            st.text_overflow = d.flags as u8
+        elseif prop == types.PROP_CURSOR then
+            st.cursor = d.flags as u8
+        end
+    end
+
+    function apply_tag_defaults(n: *types.Node, theme: u32)
+        local st: *types.ComputedStyle = &n.style
+        if n.tag == types.Tag.HeaderBar or n.tag == types.Tag.SplitPane or n.tag == types.Tag.ModeButtons or n.tag == types.Tag.Button or n.tag == types.Tag.BackButton or n.tag == types.Tag.CheckBox or n.tag == types.Tag.RadioButton or n.tag == types.Tag.SpinButton then
+            st.direction = types.DIR_ROW
+        end
+        if (n.widget_flags & types.WFLAG_ROW_DIR) ~= 0 then
+            st.direction = types.DIR_ROW
+        end
+        if n.tag == types.Tag.Grid then
+            st.display = types.DISPLAY_GRID
+            if n.attr_cols > 0 then
+                local c: u32 = n.attr_cols as u32
+                if c > 16 then c = 16 end
+                st.grid_col_count = c as u8
+                for k in 0 ..< c do
+                    st.grid_cols[k as u64].kind = types.TRACK_FR
+                    st.grid_cols[k as u64].val = 1
+                end
+            end
+        end
+        if n.attr_gap > 0 then
+            st.gap_row = n.attr_gap
+            st.gap_col = n.attr_gap
+        end
+        if n.tag == types.Tag.ScrollView then
+            st.overflow = types.OVERFLOW_SCROLL
+        end
+        if n.tag == types.Tag.HeaderBar then
+            st.align = types.ALIGN_CENTER
+        end
+        if n.tag == types.Tag.Window then
+            if theme == (color.THEME_DARK as u32) then
+                st.color = 0xFFF0F0F0
+            else
+                st.color = 0xFF262626
+            end
+        end
+    end
+
+    function resolve_node(tree: *types.Tree, sheet: *const types.Stylesheet, node_id: i32, theme: u32, accent: u32)
+        local n: *types.Node = types.node_ptr(tree, node_id)
+        types.reset_style(&n.style)
+
+        // Inherit typography & color from parent before applying tag defaults & CSS rules
+        if n.parent >= 0 then
+            local p: *const types.Node = types.node_const(tree, n.parent)
+            n.style.color = p.style.color
+            n.style.font_family = p.style.font_family
+            n.style.font_size = p.style.font_size
+            n.style.font_weight = p.style.font_weight
+            n.style.text_align = p.style.text_align
+            n.style.text_overflow = p.style.text_overflow
+        end
+
+        apply_tag_defaults(n, theme)
+
+        // Collect all matching rules & sort by (specificity << 12) | rule_index
+        local match_idx: [64]u32
+        local match_key: [64]u32
+        local match_cnt: u32 = 0
+        local rcnt: u32 = sheet.rule_count
+
+        for r in 0 ..< rcnt do
+            local rule: *const types.CssRule = &sheet.rules[r as u64]
+            if not match_compound(tree, n, &rule.self_sel) then
+                continue
+            end
+            if rule.has_parent ~= 0 then
+                if n.parent < 0 then
+                    continue
+                end
+                local pnode: *const types.Node = types.node_const(tree, n.parent)
+                if not match_compound(tree, pnode, &rule.parent_sel) then
+                    continue
+                end
+            end
+            if match_cnt < 64 then
+                local key: u32 = ((rule.specificity as u32) << 12) | (r & 0x0FFF)
+                // Insertion sort keeps cascade order exact
+                local j: u32 = match_cnt
+                while j > 0 and match_key[(j - 1) as u64] > key do
+                    match_key[j as u64] = match_key[(j - 1) as u64]
+                    match_idx[j as u64] = match_idx[(j - 1) as u64]
+                    j -= 1
+                end
+                match_key[j as u64] = key
+                match_idx[j as u64] = r
+                match_cnt += 1
+            end
+        end
+
+        for m in 0 ..< match_cnt do
+            local ridx: u32 = match_idx[m as u64]
+            local rule: *const types.CssRule = &sheet.rules[ridx as u64]
+            local dstart: u32 = rule.decl_start
+            local dcnt: u32 = rule.decl_count as u32
+            for k in 0 ..< dcnt do
+                local d: *const types.StyleDecl = &sheet.decls[(dstart + k) as u64]
+                apply_decl(sheet, &n.style, d, theme, accent)
+            end
+        end
+    end
+
+    // Resolve the entire Tree in pre-order (iterative stack, zero recursion)
+    export function resolve_tree(tree: *types.Tree, sheet: *const types.Stylesheet, theme: u32, accent: u32)
+        if (tree as u64) == 0 or (sheet as u64) == 0 or tree.root < 0 then
+            return
+        end
+        tree.theme = theme
+        tree.accent = accent
+
+        local stack: [64]i32
+        local sp: u32 = 0
+        stack[0] = tree.root
+        sp = 1
+
+        while sp > 0 do
+            sp -= 1
+            local id: i32 = stack[sp as u64]
+            resolve_node(tree, sheet, id, theme, accent)
+            // Push children in reverse so first_child is resolved first
+            local n: *const types.Node = types.node_const(tree, id)
+            local c: i32 = n.last_child
+            while c >= 0 do
+                if sp < 64 then
+                    stack[sp as u64] = c
+                    sp += 1
+                end
+                local ch: *const types.Node = types.node_const(tree, c)
+                c = ch.prev_sibling
+            end
+        end
+    end
+
+end

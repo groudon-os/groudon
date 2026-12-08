@@ -1,0 +1,581 @@
+/* ============================================================================
+ * assets/rayquaza/styles/system.css — Rayquaza / Milotic System Stylesheet
+ * 1:1 elementary OS 8 (Pantheon) Light & Dark theme + 8 Aqua 5-shade Accents
+ * Strictly conforms to docs/spec/15-milotic-uiml-and-css.md (finite v1 scope)
+ * ============================================================================ */
+
+/* Semantic Tokens — Light defaults; resolved dynamically for Dark & all 8 Aqua accents */
+@color accent             #3689E6;
+@color accent-100         #8CD5FF;
+@color accent-300         #64BAFF;
+@color accent-500         #3689E6;
+@color accent-700         #0D52BF;
+@color accent-900         #002E99;
+@color window-bg          #FAFAFA;
+@color view-bg            #FFFFFF;
+@color sidebar-bg         #F2F2F2;
+@color header-bg          #ECECEC;
+@color header-bg-top      #F5F5F5;
+@color header-bg-bottom   #E5E5E5;
+@color header-backdrop-bg #F4F4F4;
+@color border-subtle      rgba(0, 0, 0, 0.18);
+@color border-strong      rgba(0, 0, 0, 0.28);
+@color inner-highlight    rgba(255, 255, 255, 0.80);
+@color text-primary       #262626;
+@color text-secondary     #666666;
+@color text-backdrop      #7A7A7A;
+@color text-disabled      #9A9A9A;
+@color trough-bg          #DCDCDC;
+@color toast-bg           rgba(34, 34, 34, 0.92);
+@color toast-text         #FFFFFF;
+
+/* ---- Root Window & Containers ---- */
+
+window {
+    display: flex;
+    direction: column;
+    background: @window-bg;
+    color: @text-primary;
+    font-family: sans;
+    font-size: 13pt;
+    font-weight: regular;
+    overflow: clip;
+}
+
+window:backdrop {
+    color: @text-backdrop;
+}
+
+box {
+    display: flex;
+    direction: column;
+}
+
+.row {
+    direction: row;
+    align: center;
+}
+
+.col {
+    direction: column;
+}
+
+.spaced {
+    gap: 12pt;
+}
+
+.tight {
+    gap: 6pt;
+}
+
+.padded {
+    padding: 12pt;
+}
+
+.content-area {
+    padding: 18pt;
+    gap: 12pt;
+    grow: 1;
+}
+
+.view {
+    background: @view-bg;
+}
+
+.card {
+    background: @view-bg;
+    border: 1pt @border-subtle;
+    border-radius: 6pt;
+    inner-highlight: 1pt @inner-highlight;
+    padding: 12pt;
+    gap: 8pt;
+    shadow: 0pt 1pt 2pt @shadow-subtle;
+}
+
+.sidebar {
+    background: @sidebar-bg;
+    padding: 6pt;
+    gap: 2pt;
+}
+
+.separator {
+    height: 1pt;
+    background: @border-subtle;
+    margin: 6pt 0pt;
+}
+
+grid {
+    display: grid;
+    gap: 12pt;
+}
+
+split-pane {
+    display: flex;
+    direction: row;
+    grow: 1;
+}
+
+stack {
+    display: flex;
+    direction: column;
+    grow: 1;
+}
+
+scroll-view {
+    display: flex;
+    direction: column;
+    overflow: scroll;
+    grow: 1;
+}
+
+overlay {
+    display: flex;
+    direction: column;
+    grow: 1;
+}
+
+/* ---- Pantheon CSD HeaderBar ---- */
+
+header-bar {
+    display: flex;
+    direction: row;
+    align: center;
+    height: 38pt;
+    min-height: 38pt;
+    padding: 0pt 10pt;
+    gap: 6pt;
+    background: linear-gradient(vertical, @header-bg-top, @header-bg-bottom);
+    color: @text-primary;
+    border-bottom: 1pt @border-subtle;
+    inner-highlight: 1pt @inner-highlight;
+    font-size: 13pt;
+    font-weight: semibold;
+    cursor: move;
+}
+
+header-bar:backdrop {
+    background: @header-backdrop-bg;
+    color: @text-backdrop;
+    inner-highlight: none;
+}
+
+header-bar.flat {
+    background: transparent;
+    border-bottom: none;
+    inner-highlight: none;
+}
+
+header-bar.flat:backdrop {
+    background: transparent;
+    color: @text-backdrop;
+}
+
+header-bar > label {
+    font-size: 13pt;
+    font-weight: semibold;
+    text-align: center;
+}
+
+header-bar:backdrop > label {
+    color: @text-backdrop;
+}
+
+/* ---- Buttons (Standard, Flat, Suggested, Destructive, Linked, BackButton) ---- */
+
+button {
+    display: flex;
+    direction: row;
+    align: center;
+    justify: center;
+    min-height: 28pt;
+    padding: 4pt 12pt;
+    gap: 6pt;
+    background: linear-gradient(vertical, @button-bg-top, @button-bg-bottom);
+    color: @text-primary;
+    border: 1pt @border-subtle;
+    border-radius: 4pt;
+    inner-highlight: 1pt @inner-highlight;
+    shadow: 0pt 1pt 1pt @shadow-subtle;
+    font-size: 13pt;
+    font-weight: medium;
+    cursor: pointer;
+}
+
+button:hover {
+    background: linear-gradient(vertical, @button-hover-top, @button-hover-bottom);
+    border: 1pt @border-strong;
+}
+
+button:active {
+    background: @button-active-bg;
+    border: 1pt @border-strong;
+    inner-highlight: none;
+    shadow: none;
+}
+
+button:focus {
+    border: 1pt @accent;
+}
+
+button:disabled {
+    opacity: 0.45;
+    color: @text-disabled;
+    shadow: none;
+    cursor: default;
+}
+
+button.flat {
+    background: transparent;
+    border: none;
+    inner-highlight: none;
+    shadow: none;
+    padding: 4pt 8pt;
+}
+
+button.flat:hover {
+    background: @hover-tint;
+    border: none;
+}
+
+button.flat:active {
+    background: @active-tint;
+    border: none;
+}
+
+/* elementary OS 6-8 HIG: Suggested action uses high-contrast accent tint + strong accent border & text */
+button.suggested {
+    background: @accent-bg;
+    color: @accent-text;
+    border: 1pt @accent-border;
+    inner-highlight: 1pt @inner-highlight;
+    font-weight: semibold;
+}
+
+button.suggested:hover {
+    background: @accent-bg;
+    border: 1pt @accent;
+}
+
+button.suggested:active {
+    background: @accent;
+    color: #FFFFFF;
+    border: 1pt @accent-700;
+    inner-highlight: none;
+}
+
+/* Destructive action uses Red 5-shade contrast ramp */
+button.destructive {
+    background: @destructive-bg;
+    color: @destructive-text;
+    border: 1pt @destructive-border;
+    inner-highlight: 1pt @inner-highlight;
+    font-weight: semibold;
+}
+
+button.destructive:hover {
+    background: @destructive-bg;
+    border: 1pt @destructive;
+}
+
+button.destructive:active {
+    background: @destructive;
+    color: #FFFFFF;
+    border: 1pt @destructive;
+    inner-highlight: none;
+}
+
+/* Linked segmented button groups */
+.linked {
+    display: flex;
+    direction: row;
+    gap: 0pt;
+}
+
+.linked > button {
+    border-radius: 0pt;
+}
+
+.linked > button:first {
+    border-radius: 4pt 0pt 0pt 4pt;
+}
+
+.linked > button:last {
+    border-radius: 0pt 4pt 4pt 0pt;
+}
+
+/* Pantheon BackButton */
+back-button {
+    display: flex;
+    direction: row;
+    align: center;
+    min-height: 26pt;
+    padding: 3pt 10pt 3pt 6pt;
+    gap: 4pt;
+    background: linear-gradient(vertical, @button-bg-top, @button-bg-bottom);
+    color: @text-primary;
+    border: 1pt @border-subtle;
+    border-radius: 4pt;
+    inner-highlight: 1pt @inner-highlight;
+    shadow: 0pt 1pt 1pt @shadow-subtle;
+    font-size: 12pt;
+    font-weight: medium;
+    cursor: pointer;
+}
+
+back-button:hover {
+    background: linear-gradient(vertical, @button-hover-top, @button-hover-bottom);
+    border: 1pt @border-strong;
+}
+
+back-button:active {
+    background: @button-active-bg;
+    inner-highlight: none;
+    shadow: none;
+}
+
+/* ---- Segmented ModeButtons ---- */
+
+mode-buttons {
+    display: flex;
+    direction: row;
+    align: center;
+    min-height: 28pt;
+    background: linear-gradient(vertical, @button-bg-top, @button-bg-bottom);
+    color: @text-primary;
+    border: 1pt @border-subtle;
+    border-radius: 4pt;
+    inner-highlight: 1pt @inner-highlight;
+    shadow: 0pt 1pt 1pt @shadow-subtle;
+    font-size: 12pt;
+    font-weight: medium;
+    cursor: pointer;
+}
+
+mode-buttons:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+/* ---- Toggle Controls: Switch, CheckBox, RadioButton ---- */
+
+switch {
+    width: 40pt;
+    height: 22pt;
+    min-width: 40pt;
+    min-height: 22pt;
+    border-radius: 11pt;
+    cursor: pointer;
+}
+
+switch:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+check-box, radio-button {
+    display: flex;
+    direction: row;
+    align: center;
+    min-height: 22pt;
+    padding: 2pt 0pt;
+    color: @text-primary;
+    font-size: 13pt;
+    cursor: pointer;
+}
+
+check-box:disabled, radio-button:disabled {
+    opacity: 0.45;
+    color: @text-disabled;
+    cursor: default;
+}
+
+/* ---- Text Inputs: TextField & SearchField ---- */
+
+text-field, search-field {
+    display: flex;
+    direction: row;
+    align: center;
+    min-height: 30pt;
+    padding: 4pt 10pt;
+    background: @view-bg;
+    color: @text-primary;
+    border: 1pt @border-subtle;
+    border-radius: 4pt;
+    inner-highlight: 1pt @inner-highlight;
+    font-size: 13pt;
+    cursor: text;
+}
+
+text-field:hover, search-field:hover {
+    border: 1pt @border-strong;
+}
+
+text-field:focus, search-field:focus {
+    border: 1pt @accent;
+}
+
+text-field:disabled, search-field:disabled {
+    opacity: 0.45;
+    color: @text-disabled;
+    cursor: default;
+}
+
+search-field {
+    border-radius: 15pt;
+    padding: 4pt 12pt;
+}
+
+/* ---- Range & Numeric Controls: Slider, ProgressBar, SpinButton ---- */
+
+slider {
+    min-height: 22pt;
+    cursor: pointer;
+}
+
+slider:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+progress-bar {
+    height: 6pt;
+    min-height: 6pt;
+    border-radius: 3pt;
+}
+
+spin-button {
+    display: flex;
+    direction: row;
+    align: center;
+    min-height: 28pt;
+    min-width: 96pt;
+    background: @view-bg;
+    color: @text-primary;
+    border: 1pt @border-subtle;
+    border-radius: 4pt;
+    inner-highlight: 1pt @inner-highlight;
+    font-size: 13pt;
+    cursor: pointer;
+}
+
+spin-button:focus {
+    border: 1pt @accent;
+}
+
+/* ---- Selectable ListBox & Sidebar Rows ---- */
+
+list-box {
+    display: flex;
+    direction: column;
+    gap: 2pt;
+    padding: 4pt;
+}
+
+list-box > box {
+    display: flex;
+    direction: row;
+    align: center;
+    min-height: 32pt;
+    padding: 6pt 10pt;
+    gap: 8pt;
+    border-radius: 4pt;
+    color: @text-primary;
+    cursor: pointer;
+}
+
+list-box > box:hover {
+    background: @hover-tint;
+}
+
+list-box > box:checked {
+    background: @accent-bg;
+    color: @accent-text;
+    border: 1pt @accent-border;
+}
+
+/* ---- Floating Dark Toast Pill (inside <overlay>) ---- */
+
+.toast {
+    display: flex;
+    direction: row;
+    align: center;
+    padding: 8pt 16pt;
+    gap: 10pt;
+    background: @toast-bg;
+    color: @toast-text;
+    border: 1pt rgba(255, 255, 255, 0.14);
+    border-radius: 18pt;
+    shadow: 0pt 2pt 6pt @shadow-subtle, 0pt 6pt 18pt @shadow-elevated;
+    font-size: 13pt;
+    font-weight: medium;
+}
+
+.toast > label {
+    color: @toast-text;
+    font-weight: medium;
+}
+
+/* ---- Inter & Roboto Mono Typography Scale (6pt / 12pt HIG Rhythm) ---- */
+
+label {
+    color: @text-primary;
+    font-size: 13pt;
+    font-weight: regular;
+    text-align: start;
+}
+
+.title-1 {
+    font-size: 24pt;
+    font-weight: bold;
+}
+
+.title-2 {
+    font-size: 18pt;
+    font-weight: semibold;
+}
+
+.title-3 {
+    font-size: 15pt;
+    font-weight: semibold;
+}
+
+.title-4 {
+    font-size: 13pt;
+    font-weight: semibold;
+    color: @text-secondary;
+}
+
+.caption {
+    font-size: 11pt;
+    font-weight: regular;
+    color: @text-secondary;
+}
+
+.dim-label {
+    color: @text-secondary;
+}
+
+.accent-label {
+    color: @accent-text;
+    font-weight: semibold;
+}
+
+.monospace {
+    font-family: mono;
+    font-size: 12pt;
+}
+
+.badge {
+    padding: 2pt 8pt;
+    border-radius: 10pt;
+    background: @accent-bg;
+    color: @accent-text;
+    border: 1pt @accent-border;
+    font-size: 11pt;
+    font-weight: semibold;
+}
+
+icon {
+    align: center;
+    justify: center;
+}

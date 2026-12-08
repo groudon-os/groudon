@@ -1,0 +1,1059 @@
+// user/lib/milotic/layout.hydro — Strict 2-Pass (Measure -> Arrange) Flex/Grid Layout Engine
+// Normative Spec: docs/spec/15-milotic-uiml-and-css.md §5–§6
+// Unconditional border-box, zero collapsing margins, zero iterative reflow loops, exact Q16.16 Retina scaling.
+
+import "user/lib/gfx/math.asm" as math
+import "user/lib/gfx/font.asm" as font
+import "user/lib/milotic/types.hydro" as types
+
+region text
+
+    function i32_max(a: i32, b: i32): i32
+        if a > b then return a end
+        return b
+    end
+
+    function i32_min(a: i32, b: i32): i32
+        if a < b then return a end
+        return b
+    end
+
+    export function style_font_face(st: *const types.ComputedStyle): u32
+        if st.font_family == types.FONT_MONO then
+            return font.FACE_MONO_REGULAR as u32
+        end
+        if st.font_weight == types.WEIGHT_MEDIUM then
+            return font.FACE_SANS_MEDIUM as u32
+        elseif st.font_weight == types.WEIGHT_SEMIBOLD then
+            return font.FACE_SANS_SEMIBOLD as u32
+        elseif st.font_weight == types.WEIGHT_BOLD then
+            return font.FACE_SANS_BOLD as u32
+        end
+        return font.FACE_SANS_REGULAR as u32
+    end
+
+    // Measure text width & line height in logical points using real FontService when available
+    export function measure_text_pt(fonts: *font.Service, st: *const types.ComputedStyle, ptr: *const u8, len: u64): (i32, i32)
+        local fs: i32 = st.font_size as i32
+        if fs < 8 then fs = 13 end
+        local default_h: i32 = fs + 5
+
+        if (fonts as u64) == 0 then
+            // Deterministic fallback when no FontService is attached
+            local w_est: i32 = (len as i32) * ((fs * 3) >> 2)
+            return w_est, default_h
+        end
+
+        local face: u32 = style_font_face(st)
+        local ppem_q6: u32 = (fs as u32) << 6
+        local lm: font.LineMetrics
+        local lh: i32 = default_h
+        if types.gfx_line_metrics(fonts, face, ppem_q6, &lm) == 0 then
+            if lm.line_h_px > 0 then
+                lh = lm.line_h_px
+            end
+        end
+
+        if len == 0 then
+            return 0, lh
+        end
+
+        local dp: font.DrawParams
+        dp.face = face
+        dp.ppem_q6 = ppem_q6
+        dp.x_q6 = 0
+        dp.base_y = 0
+        dp.fg_argb = st.color
+        dp.flags = 0
+        dp.cell_w = 0
+        dp._pad = 0
+        local w_q6: i32 = types.gfx_measure_text(fonts, &dp, ptr, len)
+        local w_pt: i32 = (w_q6 + 63) >> 6
+        if w_pt < 0 then w_pt = 0 end
+        return w_pt, lh
+    end
+
+    function resolve_len(ln: *const types.Length, parent_avail: i32, fallback: i32): i32
+        if ln.kind == types.LEN_PT then
+            return ln.val
+        elseif ln.kind == types.LEN_PCT then
+            if parent_avail <= 0 then return fallback end
+            local num: i64 = (parent_avail as i64) * (ln.val as i64)
+            return types.gfx_div_s64(num + 50, 100) as i32
+        end
+        return fallback
+    end
+
+    function clamp_size(val: i32, min_l: *const types.Length, max_l: *const types.Length, parent_avail: i32): i32
+        local out: i32 = val
+        if min_l.kind ~= types.LEN_AUTO then
+            local mn: i32 = resolve_len(min_l, parent_avail, 0)
+            if out < mn then out = mn end
+        end
+        if max_l.kind ~= types.LEN_AUTO then
+            local mx: i32 = resolve_len(max_l, parent_avail, out)
+            if out > mx then out = mx end
+        end
+        if out < 0 then out = 0 end
+        return out
+    end
+
+    // Find active child node index for a <stack> container
+    export function stack_active_child(tree: *const types.Tree, stack_id: i32): i32
+        local n: *const types.Node = types.node_const(tree, stack_id)
+        if n.first_child < 0 then
+            return -1
+        end
+        if n.value.len == 0 then
+            return n.first_child
+        end
+        local vptr: *const u8 = types.span_ptr(tree, &n.value)
+        local vlen: u64 = n.value.len as u64
+        local target_hash: u32 = types.hash_bytes(vptr, vlen)
+        local c: i32 = n.first_child
+        while c >= 0 do
+            local ch: *const types.Node = types.node_const(tree, c)
+            if ch.id_hash == target_hash and types.span_equal(tree, &ch.id, vptr, vlen) then
+                return c
+            end
+            c = ch.next_sibling
+        end
+        return n.first_child
+    end
+
+    // Count items separated by '|' in <mode-buttons items="A|B|C">
+    export function mode_buttons_count(tree: *const types.Tree, node_id: i32): i32
+        local n: *const types.Node = types.node_const(tree, node_id)
+        if n.value.len == 0 then
+            return 0
+        end
+        local ptr: *const u8 = types.span_ptr(tree, &n.value)
+        local len: u64 = n.value.len as u64
+        local count: i32 = 1
+        for i in 0 ..< len do
+            if ptr[i] == '|' then
+                count += 1
+            end
+        end
+        return count
+    end
+
+    // Extract byte slice (offset within n.value, length) of segment `idx` in <mode-buttons>
+    export function mode_buttons_item(tree: *const types.Tree, node_id: i32, idx: i32): (u32, u32)
+        local n: *const types.Node = types.node_const(tree, node_id)
+        local ptr: *const u8 = types.span_ptr(tree, &n.value)
+        local len: u32 = n.value.len
+        local cur: i32 = 0
+        local start: u32 = 0
+        for i in 0 ..< len do
+            if ptr[i as u64] == '|' then
+                if cur == idx then
+                    return n.value.off + start, i - start
+                end
+                cur += 1
+                start = i + 1
+            end
+        end
+        if cur == idx and start <= len then
+            return n.value.off + start, len - start
+        end
+        return n.value.off, 0
+    end
+
+    // ========================================================================
+    // Pass 1: Bottom-Up Intrinsic Measurement
+    // ========================================================================
+
+    function measure_node(tree: *types.Tree, node_id: i32, fonts: *font.Service)
+        local n: *types.Node = types.node_ptr(tree, node_id)
+        local st: *const types.ComputedStyle = &n.style
+
+        if st.display == types.DISPLAY_NONE then
+            n.pref_w = 0
+            n.pref_h = 0
+            return
+        end
+
+        local inset_x: i32 = st.padding.left + st.padding.right + st.border_w.left + st.border_w.right
+        local inset_y: i32 = st.padding.top + st.padding.bottom + st.border_w.top + st.border_w.bottom
+        local content_w: i32 = 0
+        local content_h: i32 = 0
+
+        if n.tag == types.Tag.Label then
+            local ptr: *const u8 = types.span_ptr(tree, &n.text)
+            local tw, lh = measure_text_pt(fonts, st, ptr, n.text.len as u64)
+            content_w = tw
+            content_h = lh
+
+        elseif n.tag == types.Tag.Icon then
+            local sz: i32 = n.icon_size as i32
+            if sz <= 0 then sz = 16 end
+            content_w = sz
+            content_h = sz
+
+        elseif n.tag == types.Tag.Vector or n.tag == types.Tag.Canvas then
+            content_w = n.attr_w
+            content_h = n.attr_h
+            if content_w <= 0 then content_w = 32 end
+            if content_h <= 0 then content_h = 32 end
+
+        elseif n.tag == types.Tag.Switch then
+            content_w = 40
+            content_h = 22
+            inset_x = 0
+            inset_y = 0
+
+        elseif n.tag == types.Tag.CheckBox or n.tag == types.Tag.RadioButton then
+            local ptr: *const u8 = types.span_ptr(tree, &n.text)
+            local tw, lh = measure_text_pt(fonts, st, ptr, n.text.len as u64)
+            content_w = 18
+            if tw > 0 then
+                content_w += 8 + tw
+            end
+            content_h = i32_max(18, lh)
+
+        elseif n.tag == types.Tag.Button or n.tag == types.Tag.BackButton then
+            if n.first_child >= 0 then
+                // Container-style button (e.g. <icon/> + <label/>)
+                local c: i32 = n.first_child
+                local vis: i32 = 0
+                while c >= 0 do
+                    local ch: *const types.Node = types.node_const(tree, c)
+                    if ch.style.display ~= types.DISPLAY_NONE then
+                        if vis > 0 then content_w += i32_max(st.gap_col, 6) end
+                        content_w += ch.pref_w + ch.style.margin.left + ch.style.margin.right
+                        content_h = i32_max(content_h, ch.pref_h + ch.style.margin.top + ch.style.margin.bottom)
+                        vis += 1
+                    end
+                    c = ch.next_sibling
+                end
+            else
+                local ptr: *const u8 = types.span_ptr(tree, &n.text)
+                local tw, lh = measure_text_pt(fonts, st, ptr, n.text.len as u64)
+                content_w = tw
+                content_h = lh
+                if n.icon_name.len > 0 then
+                    content_w += 16
+                    if tw > 0 then content_w += 6 end
+                    content_h = i32_max(content_h, 16)
+                end
+                if n.tag == types.Tag.BackButton then
+                    content_w += 22
+                    content_h = i32_max(content_h, 16)
+                end
+            end
+
+        elseif n.tag == types.Tag.ModeButtons then
+            local cnt: i32 = mode_buttons_count(tree, node_id)
+            local seg_w: i32 = 0
+            local max_lh: i32 = 18
+            for k in 0 ..< cnt do
+                local off, slen = mode_buttons_item(tree, node_id, k)
+                local sptr: *const u8 = ((tree.strings as u64) + (off as u64)) as *const u8
+                local tw, lh = measure_text_pt(fonts, st, sptr, slen as u64)
+                seg_w = i32_max(seg_w, tw + 20)
+                max_lh = i32_max(max_lh, lh)
+            end
+            content_w = seg_w * cnt
+            content_h = i32_max(26, max_lh + 8)
+
+        elseif n.tag == types.Tag.TextField or n.tag == types.Tag.SearchField then
+            local _, lh = measure_text_pt(fonts, st, "Ag", 2)
+            content_w = 140
+            content_h = i32_max(20, lh)
+
+        elseif n.tag == types.Tag.Slider then
+            content_w = 120
+            content_h = 22
+
+        elseif n.tag == types.Tag.ProgressBar then
+            content_w = 120
+            content_h = 6
+
+        elseif n.tag == types.Tag.SpinButton then
+            content_w = 96
+            content_h = 28
+
+        elseif n.tag == types.Tag.HeaderBar then
+            local c: i32 = n.first_child
+            local max_h: i32 = 24
+            local sum_w: i32 = 80 // reserve close + maximize chrome
+            while c >= 0 do
+                local ch: *const types.Node = types.node_const(tree, c)
+                if ch.style.display ~= types.DISPLAY_NONE then
+                    sum_w += ch.pref_w + 6
+                    max_h = i32_max(max_h, ch.pref_h)
+                end
+                c = ch.next_sibling
+            end
+            content_w = sum_w
+            content_h = i32_max(38 - inset_y, max_h)
+
+        elseif n.tag == types.Tag.Stack then
+            local act: i32 = stack_active_child(tree, node_id)
+            if act >= 0 then
+                local ch: *const types.Node = types.node_const(tree, act)
+                content_w = ch.pref_w
+                content_h = ch.pref_h
+            end
+
+        elseif n.tag == types.Tag.Overlay then
+            if n.first_child >= 0 then
+                local base: *const types.Node = types.node_const(tree, n.first_child)
+                content_w = base.pref_w
+                content_h = base.pref_h
+            end
+
+        elseif n.tag == types.Tag.SplitPane then
+            local c0: i32 = n.first_child
+            local c1: i32 = -1
+            if c0 >= 0 then
+                c1 = types.node_const(tree, c0).next_sibling
+            end
+            local w0: i32 = 0
+            local h0: i32 = 0
+            local w1: i32 = 0
+            local h1: i32 = 0
+            if c0 >= 0 then
+                w0 = types.node_const(tree, c0).pref_w
+                h0 = types.node_const(tree, c0).pref_h
+            end
+            if c1 >= 0 then
+                w1 = types.node_const(tree, c1).pref_w
+                h1 = types.node_const(tree, c1).pref_h
+            end
+            if st.direction == types.DIR_ROW then
+                content_w = w0 + w1 + 1
+                content_h = i32_max(h0, h1)
+            else
+                content_w = i32_max(w0, w1)
+                content_h = h0 + h1 + 1
+            end
+
+        elseif st.display == types.DISPLAY_GRID then
+            local cols: i32 = st.grid_col_count as i32
+            if cols <= 0 then cols = n.attr_cols end
+            if cols <= 0 then cols = 1 end
+            if cols > 16 then cols = 16 end
+
+            local col_w: [16]i32
+            for k in 0 ..< 16 do
+                col_w[k] = 0
+            end
+            local cur_col: i32 = 0
+            local row_h: i32 = 0
+            local total_h: i32 = 0
+            local rows: i32 = 0
+            local c: i32 = n.first_child
+            while c >= 0 do
+                local ch: *const types.Node = types.node_const(tree, c)
+                if ch.style.display ~= types.DISPLAY_NONE then
+                    local cw: i32 = ch.pref_w + ch.style.margin.left + ch.style.margin.right
+                    local ch_h: i32 = ch.pref_h + ch.style.margin.top + ch.style.margin.bottom
+                    if cw > col_w[cur_col as u64] then
+                        col_w[cur_col as u64] = cw
+                    end
+                    if ch_h > row_h then
+                        row_h = ch_h
+                    end
+                    cur_col += 1
+                    if cur_col >= cols then
+                        if rows > 0 then total_h += st.gap_row end
+                        total_h += row_h
+                        rows += 1
+                        cur_col = 0
+                        row_h = 0
+                    end
+                end
+                c = ch.next_sibling
+            end
+            if cur_col > 0 then
+                if rows > 0 then total_h += st.gap_row end
+                total_h += row_h
+            end
+            local sum_w: i32 = 0
+            for k in 0 ..< cols do
+                if k > 0 then sum_w += st.gap_col end
+                sum_w += col_w[k as u64]
+            end
+            content_w = sum_w
+            content_h = total_h
+
+        else
+            // Flex container (Window, Box, ListBox, ScrollView)
+            local is_row: bool = (st.direction == types.DIR_ROW)
+            local main_sum: i32 = 0
+            local cross_max: i32 = 0
+            local vis: i32 = 0
+            local c: i32 = n.first_child
+            while c >= 0 do
+                local ch: *const types.Node = types.node_const(tree, c)
+                if ch.style.display ~= types.DISPLAY_NONE then
+                    local cw: i32 = ch.pref_w + ch.style.margin.left + ch.style.margin.right
+                    local ch_h: i32 = ch.pref_h + ch.style.margin.top + ch.style.margin.bottom
+                    if is_row then
+                        if vis > 0 then main_sum += st.gap_col end
+                        main_sum += cw
+                        cross_max = i32_max(cross_max, ch_h)
+                    else
+                        if vis > 0 then main_sum += st.gap_row end
+                        main_sum += ch_h
+                        cross_max = i32_max(cross_max, cw)
+                    end
+                    vis += 1
+                end
+                c = ch.next_sibling
+            end
+            if is_row then
+                content_w = main_sum
+                content_h = cross_max
+            else
+                content_w = cross_max
+                content_h = main_sum
+            end
+        end
+
+        local pref_w: i32 = content_w + inset_x
+        local pref_h: i32 = content_h + inset_y
+
+        // Explicit UIML width/height attributes act as base if CSS width/height is auto
+        if st.width.kind == types.LEN_PT then
+            pref_w = st.width.val
+        elseif n.attr_w > 0 and n.tag ~= types.Tag.Window then
+            pref_w = n.attr_w
+        end
+        if st.height.kind == types.LEN_PT then
+            pref_h = st.height.val
+        elseif n.attr_h > 0 and n.tag ~= types.Tag.Window then
+            pref_h = n.attr_h
+        end
+
+        pref_w = clamp_size(pref_w, &st.min_width, &st.max_width, 0)
+        pref_h = clamp_size(pref_h, &st.min_height, &st.max_height, 0)
+
+        n.pref_w = pref_w
+        n.pref_h = pref_h
+    end
+
+    function run_measure_pass(tree: *types.Tree, fonts: *font.Service)
+        if tree.root < 0 then return end
+        local stk_id: [64]i32
+        local stk_vis: [64]u8
+        local sp: u32 = 1
+        stk_id[0] = tree.root
+        stk_vis[0] = 0
+
+        while sp > 0 do
+            local top: u64 = (sp - 1) as u64
+            local id: i32 = stk_id[top]
+            if stk_vis[top] == 0 then
+                stk_vis[top] = 1
+                local n: *const types.Node = types.node_const(tree, id)
+                if n.style.display ~= types.DISPLAY_NONE then
+                    local c: i32 = n.last_child
+                    while c >= 0 do
+                        if sp < 64 then
+                            stk_id[sp as u64] = c
+                            stk_vis[sp as u64] = 0
+                            sp += 1
+                        end
+                        c = types.node_const(tree, c).prev_sibling
+                    end
+                end
+            else
+                sp -= 1
+                measure_node(tree, id, fonts)
+            end
+        end
+    end
+
+    // ========================================================================
+    // Pass 2: Top-Down Arrangement & Edge-Snapped Retina Scaling
+    // ========================================================================
+
+    function assign_rect(tree: *types.Tree, node_id: i32, x: i32, y: i32, w: i32, h: i32)
+        local n: *types.Node = types.node_ptr(tree, node_id)
+        local cw: i32 = w
+        local ch: i32 = h
+        if cw < 0 then cw = 0 end
+        if ch < 0 then ch = 0 end
+        n.box_pt.x = x
+        n.box_pt.y = y
+        n.box_pt.w = cw
+        n.box_pt.h = ch
+
+        local sc: u32 = tree.scale_q16
+        local px0: i32 = types.gfx_scale_q16(x, sc)
+        local py0: i32 = types.gfx_scale_q16(y, sc)
+        local px1: i32 = types.gfx_scale_q16(x + cw, sc)
+        local py1: i32 = types.gfx_scale_q16(y + ch, sc)
+        n.box_px.x = px0
+        n.box_px.y = py0
+        n.box_px.w = i32_max(0, px1 - px0)
+        n.box_px.h = i32_max(0, py1 - py0)
+        n.widget_flags &= (~types.WFLAG_HIDDEN)
+    end
+
+    function hide_subtree(tree: *types.Tree, root_id: i32)
+        local stk: [64]i32
+        local sp: u32 = 1
+        stk[0] = root_id
+        while sp > 0 do
+            sp -= 1
+            local id: i32 = stk[sp as u64]
+            local n: *types.Node = types.node_ptr(tree, id)
+            n.box_pt.x = 0
+            n.box_pt.y = 0
+            n.box_pt.w = 0
+            n.box_pt.h = 0
+            n.box_px.x = 0
+            n.box_px.y = 0
+            n.box_px.w = 0
+            n.box_px.h = 0
+            n.widget_flags |= types.WFLAG_HIDDEN
+            local c: i32 = n.first_child
+            while c >= 0 do
+                if sp < 64 then
+                    stk[sp as u64] = c
+                    sp += 1
+                end
+                c = types.node_const(tree, c).next_sibling
+            end
+        end
+    end
+
+    function arrange_header_bar(tree: *types.Tree, node_id: i32, ix: i32, iy: i32, iw: i32, ih: i32)
+        local n: *types.Node = types.node_ptr(tree, node_id)
+        local gap: i32 = i32_max(n.style.gap_col, 6)
+
+        // Check whether root window is frameless / resizable
+        local frameless: bool = false
+        local resizable: bool = true
+        if tree.root >= 0 then
+            local rn: *const types.Node = types.node_const(tree, tree.root)
+            frameless = (rn.widget_flags & types.WFLAG_FRAMELESS) ~= 0
+            resizable = (rn.widget_flags & types.WFLAG_RESIZABLE) ~= 0
+        end
+
+        local left_x: i32 = ix
+        local right_x: i32 = ix + iw
+
+        if (not frameless) and node_id == tree.header_id then
+            // Elementary CSD: Close button on LEFT (22x22), Maximize button on RIGHT (22x22)
+            local btn_sz: i32 = 22
+            local btn_y: i32 = iy + ((ih - btn_sz) >> 1)
+            tree.close_rect_pt.x = left_x
+            tree.close_rect_pt.y = btn_y
+            tree.close_rect_pt.w = btn_sz
+            tree.close_rect_pt.h = btn_sz
+            left_x += btn_sz + 8
+
+            if resizable then
+                tree.max_rect_pt.x = right_x - btn_sz
+                tree.max_rect_pt.y = btn_y
+                tree.max_rect_pt.w = btn_sz
+                tree.max_rect_pt.h = btn_sz
+                right_x -= btn_sz + 8
+            else
+                tree.max_rect_pt.w = 0
+                tree.max_rect_pt.h = 0
+            end
+        end
+
+        // 1. Place SLOT_START children left-to-right
+        local c: i32 = n.first_child
+        while c >= 0 do
+            local ch: *const types.Node = types.node_const(tree, c)
+            if ch.style.display ~= types.DISPLAY_NONE and ch.slot == types.SLOT_START then
+                local cw: i32 = clamp_size(resolve_len(&ch.style.width, iw, ch.pref_w), &ch.style.min_width, &ch.style.max_width, iw)
+                local ch_h: i32 = clamp_size(resolve_len(&ch.style.height, ih, ch.pref_h), &ch.style.min_height, &ch.style.max_height, ih)
+                local cy: i32 = iy + ((ih - ch_h) >> 1)
+                assign_rect(tree, c, left_x + ch.style.margin.left, cy, cw, ch_h)
+                left_x += cw + ch.style.margin.left + ch.style.margin.right + gap
+            end
+            c = ch.next_sibling
+        end
+
+        // 2. Place SLOT_END children right-to-left (iterate in reverse so source order reads left-to-right)
+        c = n.last_child
+        while c >= 0 do
+            local ch: *const types.Node = types.node_const(tree, c)
+            if ch.style.display ~= types.DISPLAY_NONE and ch.slot == types.SLOT_END then
+                local cw: i32 = clamp_size(resolve_len(&ch.style.width, iw, ch.pref_w), &ch.style.min_width, &ch.style.max_width, iw)
+                local ch_h: i32 = clamp_size(resolve_len(&ch.style.height, ih, ch.pref_h), &ch.style.min_height, &ch.style.max_height, ih)
+                local cy: i32 = iy + ((ih - ch_h) >> 1)
+                right_x -= cw + ch.style.margin.right
+                assign_rect(tree, c, right_x, cy, cw, ch_h)
+                right_x -= ch.style.margin.left + gap
+            end
+            c = ch.prev_sibling
+        end
+
+        // 3. Place SLOT_CENTER (and unslotted) children centered horizontally between left_x and right_x
+        local center_w: i32 = 0
+        local center_n: i32 = 0
+        c = n.first_child
+        while c >= 0 do
+            local ch: *const types.Node = types.node_const(tree, c)
+            if ch.style.display ~= types.DISPLAY_NONE and (ch.slot == types.SLOT_CENTER or ch.slot == types.SLOT_NONE) then
+                if center_n > 0 then center_w += gap end
+                center_w += resolve_len(&ch.style.width, iw, ch.pref_w)
+                center_n += 1
+            end
+            c = ch.next_sibling
+        end
+
+        local avail_c: i32 = i32_max(0, right_x - left_x)
+        if center_w > avail_c then center_w = avail_c end
+        local cx: i32 = ix + ((iw - center_w) >> 1)
+        if cx < left_x then cx = left_x end
+        if cx + center_w > right_x then cx = i32_max(left_x, right_x - center_w) end
+
+        c = n.first_child
+        while c >= 0 do
+            local ch: *const types.Node = types.node_const(tree, c)
+            if ch.style.display ~= types.DISPLAY_NONE and (ch.slot == types.SLOT_CENTER or ch.slot == types.SLOT_NONE) then
+                local cw: i32 = clamp_size(resolve_len(&ch.style.width, avail_c, ch.pref_w), &ch.style.min_width, &ch.style.max_width, avail_c)
+                if cx + cw > right_x then cw = i32_max(0, right_x - cx) end
+                local ch_h: i32 = clamp_size(resolve_len(&ch.style.height, ih, ch.pref_h), &ch.style.min_height, &ch.style.max_height, ih)
+                local cy: i32 = iy + ((ih - ch_h) >> 1)
+                assign_rect(tree, c, cx, cy, cw, ch_h)
+                cx += cw + gap
+            end
+            c = ch.next_sibling
+        end
+    end
+
+    function arrange_split_pane(tree: *types.Tree, node_id: i32, ix: i32, iy: i32, iw: i32, ih: i32)
+        local n: *const types.Node = types.node_const(tree, node_id)
+        local c0: i32 = n.first_child
+        if c0 < 0 then return end
+        local c1: i32 = types.node_const(tree, c0).next_sibling
+
+        local is_row: bool = (n.style.direction == types.DIR_ROW)
+        local split: i32 = n.num_val
+        if split <= 0 then split = 220 end
+
+        if is_row then
+            if c1 < 0 then
+                assign_rect(tree, c0, ix, iy, iw, ih)
+                return
+            end
+            if (n.widget_flags & types.WFLAG_CUSTOM_SPLIT) == 0 then
+                local ch0: *const types.Node = types.node_const(tree, c0)
+                if ch0.style.width.kind == types.LEN_PT then
+                    split = ch0.style.width.val
+                elseif ch0.style.width.kind == types.LEN_PCT then
+                    split = resolve_len(&ch0.style.width, iw, split)
+                end
+            end
+            if split > iw - 48 then split = i32_max(48, iw >> 1) end
+            if split < 48 and iw >= 96 then split = 48 end
+            assign_rect(tree, c0, ix, iy, split, ih)
+            assign_rect(tree, c1, ix + split + 1, iy, i32_max(0, iw - split - 1), ih)
+        else
+            if c1 < 0 then
+                assign_rect(tree, c0, ix, iy, iw, ih)
+                return
+            end
+            if split > ih - 48 then split = i32_max(48, ih >> 1) end
+            assign_rect(tree, c0, ix, iy, iw, split)
+            assign_rect(tree, c1, ix, iy + split + 1, iw, i32_max(0, ih - split - 1))
+        end
+    end
+
+    function arrange_grid(tree: *types.Tree, node_id: i32, ix: i32, iy: i32, iw: i32, ih: i32)
+        local n: *const types.Node = types.node_const(tree, node_id)
+        local st: *const types.ComputedStyle = &n.style
+        local cols: i32 = st.grid_col_count as i32
+        if cols <= 0 then cols = n.attr_cols end
+        if cols <= 0 then cols = 1 end
+        if cols > 16 then cols = 16 end
+
+        // Compute track widths
+        local track_w: [16]i32
+        local fixed_sum: i32 = 0
+        local fr_sum: i32 = 0
+        local last_fr: i32 = -1
+
+        for k in 0 ..< cols do
+            if k < (st.grid_col_count as i32) and st.grid_cols[k as u64].kind == types.TRACK_PT then
+                track_w[k as u64] = st.grid_cols[k as u64].val
+                fixed_sum += track_w[k as u64]
+            else
+                local fv: i32 = 1
+                if k < (st.grid_col_count as i32) and st.grid_cols[k as u64].val > 0 then
+                    fv = st.grid_cols[k as u64].val
+                end
+                track_w[k as u64] = -fv
+                fr_sum += fv
+                last_fr = k
+            end
+        end
+
+        local total_gaps: i32 = st.gap_col * (cols - 1)
+        local rem_w: i32 = i32_max(0, iw - fixed_sum - total_gaps)
+        local fr_used: i32 = 0
+        if fr_sum > 0 then
+            for k in 0 ..< cols do
+                if track_w[k as u64] < 0 then
+                    local fv: i32 = -track_w[k as u64]
+                    if k == last_fr then
+                        track_w[k as u64] = i32_max(0, rem_w - fr_used)
+                    else
+                        local w: i32 = types.gfx_div_s64((rem_w as i64) * (fv as i64), fr_sum as i64) as i32
+                        track_w[k as u64] = w
+                        fr_used += w
+                    end
+                end
+            end
+        end
+
+        // Place children row by row
+        local cur_y: i32 = iy
+        local c: i32 = n.first_child
+        while c >= 0 do
+            // Scan one row to compute row height
+            local row_ids: [16]i32
+            local row_cnt: i32 = 0
+            local row_h: i32 = 0
+            while c >= 0 and row_cnt < cols do
+                local ch: *const types.Node = types.node_const(tree, c)
+                if ch.style.display ~= types.DISPLAY_NONE then
+                    row_ids[row_cnt as u64] = c
+                    local ch_h: i32 = resolve_len(&ch.style.height, ih, ch.pref_h)
+                    ch_h = clamp_size(ch_h, &ch.style.min_height, &ch.style.max_height, ih)
+                    row_h = i32_max(row_h, ch_h + ch.style.margin.top + ch.style.margin.bottom)
+                    row_cnt += 1
+                end
+                c = ch.next_sibling
+            end
+            local cur_x: i32 = ix
+            for k in 0 ..< row_cnt do
+                local cid: i32 = row_ids[k as u64]
+                local ch: *const types.Node = types.node_const(tree, cid)
+                local cell_w: i32 = track_w[k as u64]
+                local cw: i32 = i32_max(0, cell_w - ch.style.margin.left - ch.style.margin.right)
+                local ch_h: i32 = resolve_len(&ch.style.height, row_h, ch.pref_h)
+                if st.align == types.ALIGN_STRETCH and ch.style.height.kind == types.LEN_AUTO then
+                    ch_h = i32_max(0, row_h - ch.style.margin.top - ch.style.margin.bottom)
+                end
+                ch_h = clamp_size(ch_h, &ch.style.min_height, &ch.style.max_height, row_h)
+                assign_rect(tree, cid, cur_x + ch.style.margin.left, cur_y + ch.style.margin.top, cw, ch_h)
+                cur_x += cell_w + st.gap_col
+            end
+            cur_y += row_h + st.gap_row
+        end
+    end
+
+    function arrange_flex(tree: *types.Tree, node_id: i32, ix: i32, iy: i32, iw: i32, ih: i32)
+        local n: *types.Node = types.node_ptr(tree, node_id)
+        local st: *const types.ComputedStyle = &n.style
+        local is_row: bool = (st.direction == types.DIR_ROW)
+        local main_avail: i32 = ih
+        local cross_avail: i32 = iw
+        local main_gap: i32 = st.gap_row
+        local cross_gap: i32 = st.gap_col
+        if is_row then
+            main_avail = iw
+            cross_avail = ih
+            main_gap = st.gap_col
+            cross_gap = st.gap_row
+        end
+
+        // Wrapping flex layout (single forward scan, zero iterative reflow)
+        if st.wrap == types.WRAP_WRAP then
+            local cursor_main: i32 = 0
+            local cursor_cross: i32 = 0
+            local line_cross: i32 = 0
+            local c: i32 = n.first_child
+            while c >= 0 do
+                local ch: *const types.Node = types.node_const(tree, c)
+                if ch.style.display ~= types.DISPLAY_NONE then
+                    local cw: i32 = clamp_size(resolve_len(&ch.style.width, iw, ch.pref_w), &ch.style.min_width, &ch.style.max_width, iw)
+                    local ch_h: i32 = clamp_size(resolve_len(&ch.style.height, ih, ch.pref_h), &ch.style.min_height, &ch.style.max_height, ih)
+                    local item_m: i32 = ch_h + ch.style.margin.top + ch.style.margin.bottom
+                    local item_c: i32 = cw + ch.style.margin.left + ch.style.margin.right
+                    if is_row then
+                        item_m = cw + ch.style.margin.left + ch.style.margin.right
+                        item_c = ch_h + ch.style.margin.top + ch.style.margin.bottom
+                    end
+                    if cursor_main > 0 and (cursor_main + item_m > main_avail) then
+                        cursor_main = 0
+                        cursor_cross += line_cross + cross_gap
+                        line_cross = 0
+                    end
+                    if is_row then
+                        assign_rect(tree, c, ix + cursor_main + ch.style.margin.left, iy + cursor_cross + ch.style.margin.top, cw, ch_h)
+                    else
+                        assign_rect(tree, c, ix + cursor_cross + ch.style.margin.left, iy + cursor_main + ch.style.margin.top, cw, ch_h)
+                    end
+                    cursor_main += item_m + main_gap
+                    line_cross = i32_max(line_cross, item_c)
+                end
+                c = ch.next_sibling
+            end
+            return
+        end
+
+        // Single-line Flex: Pass A computes base main sizes, total grow, and shrinkable total
+        local vis_count: i32 = 0
+        local base_sum: i32 = 0
+        local total_grow: i32 = 0
+        local total_shrink: i32 = 0
+        local last_grow_id: i32 = -1
+
+        local c: i32 = n.first_child
+        while c >= 0 do
+            local ch: *const types.Node = types.node_const(tree, c)
+            if ch.style.display ~= types.DISPLAY_NONE then
+                local m_sz: i32 = 0
+                local m_mar: i32 = 0
+                if is_row then
+                    m_sz = clamp_size(resolve_len(&ch.style.width, iw, ch.pref_w), &ch.style.min_width, &ch.style.max_width, iw)
+                    m_mar = ch.style.margin.left + ch.style.margin.right
+                else
+                    m_sz = clamp_size(resolve_len(&ch.style.height, ih, ch.pref_h), &ch.style.min_height, &ch.style.max_height, ih)
+                    m_mar = ch.style.margin.top + ch.style.margin.bottom
+                end
+                if vis_count > 0 then base_sum += main_gap end
+                base_sum += m_sz + m_mar
+                if ch.style.grow > 0 then
+                    total_grow += ch.style.grow as i32
+                    last_grow_id = c
+                end
+                if ch.style.shrink ~= 0 then
+                    total_shrink += 1
+                end
+                vis_count += 1
+            end
+            c = ch.next_sibling
+        end
+
+        if vis_count == 0 then
+            n.content_h = 0
+            return
+        end
+
+        local free_space: i32 = main_avail - base_sum
+        // ScrollView does not shrink children vertically — it scrolls them!
+        if (not is_row) and (st.overflow == types.OVERFLOW_SCROLL or n.tag == types.Tag.ScrollView) then
+            n.content_h = base_sum
+            if free_space < 0 then
+                free_space = 0
+            end
+            local max_scroll: i32 = i32_max(0, base_sum - ih)
+            if n.scroll_y > max_scroll then n.scroll_y = max_scroll end
+            if n.scroll_y < 0 then n.scroll_y = 0 end
+        end
+
+        // Justify spacing when no child grows and free_space > 0
+        local start_off: i32 = 0
+        local extra_gap: i32 = 0
+        if free_space > 0 and total_grow == 0 then
+            if st.justify == types.JUSTIFY_CENTER then
+                start_off = free_space >> 1
+            elseif st.justify == types.JUSTIFY_END then
+                start_off = free_space
+            elseif st.justify == types.JUSTIFY_BETWEEN and vis_count > 1 then
+                extra_gap = types.gfx_div_s64(free_space as i64, (vis_count - 1) as i64) as i32
+            elseif st.justify == types.JUSTIFY_AROUND then
+                local slot: i32 = types.gfx_div_s64(free_space as i64, vis_count as i64) as i32
+                start_off = slot >> 1
+                extra_gap = slot
+            end
+        end
+
+        // Pass B: Assign each child's final rect
+        local cur: i32 = start_off
+        if (not is_row) and (st.overflow == types.OVERFLOW_SCROLL or n.tag == types.Tag.ScrollView) then
+            cur -= n.scroll_y
+        end
+
+        local grow_distributed: i32 = 0
+        local idx: i32 = 0
+        c = n.first_child
+        while c >= 0 do
+            local ch: *const types.Node = types.node_const(tree, c)
+            if ch.style.display ~= types.DISPLAY_NONE then
+                local m_sz: i32 = 0
+                if is_row then
+                    m_sz = clamp_size(resolve_len(&ch.style.width, iw, ch.pref_w), &ch.style.min_width, &ch.style.max_width, iw)
+                else
+                    m_sz = clamp_size(resolve_len(&ch.style.height, ih, ch.pref_h), &ch.style.min_height, &ch.style.max_height, ih)
+                end
+
+                // Distribute positive free_space to growing children
+                if free_space > 0 and total_grow > 0 and ch.style.grow > 0 then
+                    local add: i32 = 0
+                    if c == last_grow_id then
+                        add = free_space - grow_distributed
+                    else
+                        add = types.gfx_div_s64((free_space as i64) * (ch.style.grow as i64), total_grow as i64) as i32
+                    end
+                    m_sz += add
+                    grow_distributed += add
+                elseif free_space < 0 and total_shrink > 0 and ch.style.shrink ~= 0 then
+                    local sub: i32 = types.gfx_div_s64(((-free_space) as i64), total_shrink as i64) as i32
+                    m_sz -= sub
+                    if m_sz < 0 then m_sz = 0 end
+                end
+
+                // Clamp main size to min/max
+                if is_row then
+                    m_sz = clamp_size(m_sz, &ch.style.min_width, &ch.style.max_width, iw)
+                else
+                    m_sz = clamp_size(m_sz, &ch.style.min_height, &ch.style.max_height, ih)
+                end
+
+                // Cross-axis sizing and alignment
+                local c_sz: i32 = 0
+                local c_mar_a: i32 = 0
+                local c_mar_b: i32 = 0
+                if is_row then
+                    c_mar_a = ch.style.margin.top
+                    c_mar_b = ch.style.margin.bottom
+                    if st.align == types.ALIGN_STRETCH and ch.style.height.kind == types.LEN_AUTO then
+                        c_sz = i32_max(0, cross_avail - c_mar_a - c_mar_b)
+                    else
+                        c_sz = resolve_len(&ch.style.height, ih, ch.pref_h)
+                    end
+                    c_sz = clamp_size(c_sz, &ch.style.min_height, &ch.style.max_height, ih)
+                else
+                    c_mar_a = ch.style.margin.left
+                    c_mar_b = ch.style.margin.right
+                    if st.align == types.ALIGN_STRETCH and ch.style.width.kind == types.LEN_AUTO then
+                        c_sz = i32_max(0, cross_avail - c_mar_a - c_mar_b)
+                    else
+                        c_sz = resolve_len(&ch.style.width, iw, ch.pref_w)
+                    end
+                    c_sz = clamp_size(c_sz, &ch.style.min_width, &ch.style.max_width, iw)
+                end
+
+                local cross_off: i32 = c_mar_a
+                if st.align == types.ALIGN_CENTER then
+                    cross_off = ((cross_avail - c_sz) >> 1)
+                elseif st.align == types.ALIGN_END then
+                    cross_off = cross_avail - c_sz - c_mar_b
+                end
+
+                if is_row then
+                    local x_pos: i32 = ix + cur + ch.style.margin.left
+                    assign_rect(tree, c, x_pos, iy + cross_off, m_sz, c_sz)
+                    cur += m_sz + ch.style.margin.left + ch.style.margin.right + main_gap + extra_gap
+                else
+                    local y_pos: i32 = iy + cur + ch.style.margin.top
+                    assign_rect(tree, c, ix + cross_off, y_pos, c_sz, m_sz)
+                    cur += m_sz + ch.style.margin.top + ch.style.margin.bottom + main_gap + extra_gap
+                end
+                idx += 1
+            end
+            c = ch.next_sibling
+        end
+    end
+
+    function arrange_children(tree: *types.Tree, node_id: i32)
+        local n: *const types.Node = types.node_const(tree, node_id)
+        if n.first_child < 0 then
+            return
+        end
+        local st: *const types.ComputedStyle = &n.style
+        local ix: i32 = n.box_pt.x + st.padding.left + st.border_w.left
+        local iy: i32 = n.box_pt.y + st.padding.top + st.border_w.top
+        local iw: i32 = i32_max(0, n.box_pt.w - st.padding.left - st.padding.right - st.border_w.left - st.border_w.right)
+        local ih: i32 = i32_max(0, n.box_pt.h - st.padding.top - st.padding.bottom - st.border_w.top - st.border_w.bottom)
+
+        if n.tag == types.Tag.HeaderBar then
+            arrange_header_bar(tree, node_id, ix, iy, iw, ih)
+        elseif n.tag == types.Tag.SplitPane then
+            arrange_split_pane(tree, node_id, ix, iy, iw, ih)
+        elseif n.tag == types.Tag.Stack then
+            local act: i32 = stack_active_child(tree, node_id)
+            local c: i32 = n.first_child
+            while c >= 0 do
+                if c == act then
+                    assign_rect(tree, c, ix, iy, iw, ih)
+                else
+                    hide_subtree(tree, c)
+                end
+                c = types.node_const(tree, c).next_sibling
+            end
+        elseif n.tag == types.Tag.Overlay then
+            local base: i32 = n.first_child
+            if base >= 0 then
+                assign_rect(tree, base, ix, iy, iw, ih)
+                local ov: i32 = types.node_const(tree, base).next_sibling
+                while ov >= 0 do
+                    local on: *const types.Node = types.node_const(tree, ov)
+                    if on.style.display ~= types.DISPLAY_NONE then
+                        local ow: i32 = clamp_size(resolve_len(&on.style.width, iw, on.pref_w), &on.style.min_width, &on.style.max_width, iw)
+                        local oh: i32 = clamp_size(resolve_len(&on.style.height, ih, on.pref_h), &on.style.min_height, &on.style.max_height, ih)
+                        // Floating overlay placement: bottom-center (toast) respecting margins
+                        local ox: i32 = ix + ((iw - ow) >> 1)
+                        local oy: i32 = iy + ih - oh - i32_max(on.style.margin.bottom, 18)
+                        if on.style.margin.top > 0 and on.style.margin.bottom == 0 then
+                            oy = iy + on.style.margin.top
+                        end
+                        assign_rect(tree, ov, ox, oy, ow, oh)
+                    else
+                        hide_subtree(tree, ov)
+                    end
+                    ov = on.next_sibling
+                end
+            end
+        elseif st.display == types.DISPLAY_GRID then
+            arrange_grid(tree, node_id, ix, iy, iw, ih)
+        else
+            arrange_flex(tree, node_id, ix, iy, iw, ih)
+        end
+    end
+
+    function run_arrange_pass(tree: *types.Tree, viewport_w: i32, viewport_h: i32)
+        if tree.root < 0 then return end
+        assign_rect(tree, tree.root, 0, 0, viewport_w, viewport_h)
+
+        local stk: [64]i32
+        local sp: u32 = 1
+        stk[0] = tree.root
+        while sp > 0 do
+            sp -= 1
+            local id: i32 = stk[sp as u64]
+            local n: *const types.Node = types.node_const(tree, id)
+            if n.style.display == types.DISPLAY_NONE or (n.widget_flags & types.WFLAG_HIDDEN) ~= 0 then
+                hide_subtree(tree, id)
+                continue
+            end
+            arrange_children(tree, id)
+            // Push visible children in reverse order
+            local c: i32 = n.last_child
+            while c >= 0 do
+                local ch: *const types.Node = types.node_const(tree, c)
+                if ch.style.display ~= types.DISPLAY_NONE and (ch.widget_flags & types.WFLAG_HIDDEN) == 0 then
+                    if sp < 64 then
+                        stk[sp as u64] = c
+                        sp += 1
+                    end
+                else
+                    hide_subtree(tree, c)
+                end
+                c = ch.prev_sibling
+            end
+        end
+    end
+
+    // Public API: Strict 2-pass layout (Pass 1: measure, Pass 2: arrange)
+    export function compute(tree: *types.Tree, viewport_w: i32, viewport_h: i32, scale_q16: u32, fonts: *font.Service)
+        if (tree as u64) == 0 or tree.root < 0 then
+            return
+        end
+        local sc: u32 = scale_q16
+        if sc == 0 then sc = math.SCALE_ONE as u32 end
+        tree.viewport_w = viewport_w
+        tree.viewport_h = viewport_h
+        tree.scale_q16 = sc
+
+        run_measure_pass(tree, fonts)
+        run_arrange_pass(tree, viewport_w, viewport_h)
+    end
+
+end
