@@ -3684,14 +3684,18 @@ region text
     end
 
     // ---- Authentic Per-App macOS Catalina Global Menu Bar & Working Dropdown Menus ----
+    // Returns active app kind for Menu Bar ownership (empty desktop & About utility panel -> Finder, NEVER OS name!)
     function _focused_app_kind(ctx: *DeskCtx): u32
         if ctx.focused_win >= 0 then
             local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
             if fw.in_use ~= 0 then
+                if (fw.app_kind == APP_EXTERNAL) and (fw.title_len >= 5) and (fw.title[0] == 65) and (fw.title[1] == 98) and (fw.title[2] == 111) then
+                    return APP_FILES
+                end
                 return fw.app_kind
             end
         end
-        return 99
+        return APP_FILES
     end
 
     function _menu_top_label(ctx: *DeskCtx, idx: i32): *const u8
@@ -3725,12 +3729,12 @@ region text
         ctx.menu_x[0] = x
         x = x + _S(ctx, 28)
         ctx.menu_x[1] = x
-        local aw: i32 = 0
+        local aw: i32 = _measure_cstr_styled(ctx, "Finder", STYLE_SANS_BOLD)
         if ctx.focused_win >= 0 then
             local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
-            aw = _measure_str_styled(ctx, &fw.title[0], fw.title_len, STYLE_SANS_BOLD)
-        else
-            aw = _measure_cstr_styled(ctx, "Groudon", STYLE_SANS_BOLD)
+            if not ((fw.app_kind == APP_EXTERNAL) and (fw.title_len >= 5) and (fw.title[0] == 65) and (fw.title[1] == 98) and (fw.title[2] == 111)) then
+                aw = _measure_str_styled(ctx, &fw.title[0], fw.title_len, STYLE_SANS_BOLD)
+            end
         end
         x = x + aw + (pad_x * 2)
         local i: i32 = 2
@@ -4662,16 +4666,20 @@ region text
         local prev_lcd: u32 = ctx.text_lcd_ok
         ctx.text_lcd_ok = 0
 
-        // Menu 1: Active App Title (IBM Plex SemiBold!)
+        // Menu 1: Active App Title (IBM Plex SemiBold — Finder owns Desktop & About utility panel!)
         local app_fg: u32 = fg
         if ctx.open_menu == 1 then
             app_fg = 0xFFFFFFFF
         end
         if ctx.focused_win >= 0 then
             local fw: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
-            _draw_str_styled(ctx, ctx.menu_x[1] + pad_x, ty, &fw.title[0], fw.title_len | (STYLE_SANS_BOLD << 16), app_fg)
+            if (fw.app_kind == APP_EXTERNAL) and (fw.title_len >= 5) and (fw.title[0] == 65) and (fw.title[1] == 98) and (fw.title[2] == 111) then
+                _draw_cstr_styled(ctx, ctx.menu_x[1] + pad_x, ty, "Finder", STYLE_SANS_BOLD, app_fg)
+            else
+                _draw_str_styled(ctx, ctx.menu_x[1] + pad_x, ty, &fw.title[0], fw.title_len | (STYLE_SANS_BOLD << 16), app_fg)
+            end
         else
-            _draw_cstr_styled(ctx, ctx.menu_x[1] + pad_x, ty, "Groudon", STYLE_SANS_BOLD, app_fg)
+            _draw_cstr_styled(ctx, ctx.menu_x[1] + pad_x, ty, "Finder", STYLE_SANS_BOLD, app_fg)
         end
 
         // Menus 2..6: Per-app Catalina menus
@@ -7400,6 +7408,14 @@ region text
                 hi_a = 0
             end
             local rad16: i32 = rad * 16
+            local ex16: i32 = 0
+            local ey16: i32 = 0
+            local dist16: i32 = 0
+            local sd: i32 = 0
+            local inv: u32 = 0
+            local rr: u32 = 0
+            local rg: u32 = 0
+            local rb: u32 = 0
             local py: i32 = cy0
             while py < cy1 do
                 local ly: i32 = py - dy
@@ -7413,10 +7429,10 @@ region text
                     local ra: u32 = 0
                     if ly < rad then
                         if lx < rad then
-                            local ex16: i32 = rad16 - ((lx * 16) + 8)
-                            local ey16: i32 = rad16 - ((ly * 16) + 8)
-                            local dist16: i32 = _isqrt32(((ex16 * ex16) + (ey16 * ey16)) as u32) as i32
-                            local sd: i32 = rad16 - dist16
+                            ex16 = rad16 - ((lx * 16) + 8)
+                            ey16 = rad16 - ((ly * 16) + 8)
+                            dist16 = _isqrt32(((ex16 * ex16) + (ey16 * ey16)) as u32) as i32
+                            sd = rad16 - dist16
                             if sd <= -8 then
                                 cov = 0
                             else
@@ -7432,10 +7448,10 @@ region text
                                 end
                             end
                         elseif lx >= dw - rad then
-                            local ex16: i32 = ((lx * 16) + 8) - ((dw - rad) * 16)
-                            local ey16: i32 = rad16 - ((ly * 16) + 8)
-                            local dist16: i32 = _isqrt32(((ex16 * ex16) + (ey16 * ey16)) as u32) as i32
-                            local sd: i32 = rad16 - dist16
+                            ex16 = ((lx * 16) + 8) - ((dw - rad) * 16)
+                            ey16 = rad16 - ((ly * 16) + 8)
+                            dist16 = _isqrt32(((ex16 * ex16) + (ey16 * ey16)) as u32) as i32
+                            sd = rad16 - dist16
                             if sd <= -8 then
                                 cov = 0
                             else
@@ -7471,27 +7487,27 @@ region text
                     if cov ~= 0 then
                         local gp: u32 = ctx.dock_va[srow + px]
                         if is_out ~= 0 then
-                            local inv_o: u32 = 255 - out_a
-                            local rr: u32 = ((((gp >> 16) & 0xFF) * inv_o) + 128) >> 8
-                            local rg: u32 = ((((gp >> 8) & 0xFF) * inv_o) + 128) >> 8
-                            local rb: u32 = (((gp & 0xFF) * inv_o) + 128) >> 8
+                            inv = 255 - out_a
+                            rr = ((((gp >> 16) & 0xFF) * inv) + 128) >> 8
+                            rg = ((((gp >> 8) & 0xFF) * inv) + 128) >> 8
+                            rb = (((gp & 0xFF) * inv) + 128) >> 8
                             gp = 0xFF000000 | (rr << 16) | (rg << 8) | rb
                         elseif ra ~= 0 then
-                            local inv: u32 = 255 - ra
-                            local rr: u32 = ((((gp >> 16) & 0xFF) * inv) + (255 * ra) + 128) >> 8
-                            local rg: u32 = ((((gp >> 8) & 0xFF) * inv) + (255 * ra) + 128) >> 8
-                            local rb: u32 = (((gp & 0xFF) * inv) + (255 * ra) + 128) >> 8
+                            inv = 255 - ra
+                            rr = ((((gp >> 16) & 0xFF) * inv) + (255 * ra) + 128) >> 8
+                            rg = ((((gp >> 8) & 0xFF) * inv) + (255 * ra) + 128) >> 8
+                            rb = (((gp & 0xFF) * inv) + (255 * ra) + 128) >> 8
                             gp = 0xFF000000 | (rr << 16) | (rg << 8) | rb
                         end
                         if cov >= 255 then
                             ctx.fb_va[drow + px] = gp
                         else
                             local bgp: u32 = ctx.fb_va[drow + px]
-                            local ic: u32 = 255 - cov
-                            local cr: u32 = ((((gp >> 16) & 0xFF) * cov) + (((bgp >> 16) & 0xFF) * ic) + 128) >> 8
-                            local cg: u32 = ((((gp >> 8) & 0xFF) * cov) + (((bgp >> 8) & 0xFF) * ic) + 128) >> 8
-                            local cb: u32 = (((gp & 0xFF) * cov) + ((bgp & 0xFF) * ic) + 128) >> 8
-                            ctx.fb_va[drow + px] = 0xFF000000 | (cr << 16) | (cg << 8) | cb
+                            inv = 255 - cov
+                            rr = ((((gp >> 16) & 0xFF) * cov) + (((bgp >> 16) & 0xFF) * inv) + 128) >> 8
+                            rg = ((((gp >> 8) & 0xFF) * cov) + (((bgp >> 8) & 0xFF) * inv) + 128) >> 8
+                            rb = (((gp & 0xFF) * cov) + ((bgp & 0xFF) * inv) + 128) >> 8
+                            ctx.fb_va[drow + px] = 0xFF000000 | (rr << 16) | (rg << 8) | rb
                         end
                     end
                     px = px + 1
@@ -9845,6 +9861,13 @@ region text
             total = DRAW_BUF_SIZE
         end
         local pos: u32 = 0
+        local rx: i32 = 0
+        local ry: i32 = 0
+        local rw: i32 = 0
+        local rh: i32 = 0
+        local col: u32 = 0
+        local u0: u32 = 0
+        local u1: u32 = 0
         while pos + 4 <= total do
             local op: u8 = buf[pos + 0]
             local rec_len: u32 = (buf[pos + 2] as u32) | ((buf[pos + 3] as u32) << 8)
@@ -9855,152 +9878,133 @@ region text
                 break
             end
             local p: u64 = (buf as u64) + (pos as u64)
+            if rec_len >= 16 then
+                rx = _S(ctx, ((p + 4) as *i16)[0] as i32)
+                ry = _S(ctx, ((p + 6) as *i16)[0] as i32)
+            end
             if op == DRAW_OP_FILL then
                 if rec_len >= 16 then
-                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
-                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
-                    local rw: i32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
-                    local rh: i32 = _S_min1(ctx, ((p + 10) as *u16)[0] as i32)
-                    local col: u32 = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
+                    rw = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
+                    rh = _S_min1(ctx, ((p + 10) as *u16)[0] as i32)
+                    col = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
                     blit.fill_rect(&ctx.surf, cx + rx, cy + ry, rw, rh, col)
                 end
             elseif op == DRAW_OP_ROUND_RECT then
                 if rec_len >= 20 then
-                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
-                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
-                    local rw: i32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
-                    local rh: i32 = _S_min1(ctx, ((p + 10) as *u16)[0] as i32)
-                    local rad: u32 = _S(ctx, ((p + 12) as *u16)[0] as i32) as u32
-                    local col: u32 = _resolve_color(ctx.theme, ((p + 16) as *u32)[0])
-                    blit.fill_round_rect_aa(&ctx.surf, cx + rx, cy + ry, _pack_wh(rw, rh), rad, col)
+                    rw = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
+                    rh = _S_min1(ctx, ((p + 10) as *u16)[0] as i32)
+                    u0 = _S(ctx, ((p + 12) as *u16)[0] as i32) as u32
+                    col = _resolve_color(ctx.theme, ((p + 16) as *u32)[0])
+                    blit.fill_round_rect_aa(&ctx.surf, cx + rx, cy + ry, _pack_wh(rw, rh), u0, col)
                 end
             elseif op == DRAW_OP_TEXT then
                 if rec_len >= 16 then
-                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
-                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
-                    local col: u32 = _resolve_color(ctx.theme, ((p + 8) as *u32)[0])
-                    local tlen: u32 = ((p + 12) as *u16)[0] as u32
-                    local bold: u32 = (buf[pos + 1] as u32) & 1
-                    local st: u32 = STYLE_SANS_UI
-                    if bold ~= 0 then
-                        st = STYLE_SANS_BOLD
+                    col = _resolve_color(ctx.theme, ((p + 8) as *u32)[0])
+                    u0 = ((p + 12) as *u16)[0] as u32
+                    u1 = STYLE_SANS_UI
+                    if ((buf[pos + 1] as u32) & 1) ~= 0 then
+                        u1 = STYLE_SANS_BOLD
                     end
-                    if 16 + tlen <= rec_len then
-                        _draw_str_styled(ctx, cx + rx, cy + ry, (p + 16) as *const u8, tlen | (st << 16), col)
+                    if 16 + u0 <= rec_len then
+                        _draw_str_styled(ctx, cx + rx, cy + ry, (p + 16) as *const u8, u0 | (u1 << 16), col)
                     end
                 end
             elseif op == DRAW_OP_LINE_H then
                 if rec_len >= 16 then
-                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
-                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
-                    local rw: i32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
-                    local col: u32 = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
+                    rw = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
+                    col = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
                     blit.fill_rect(&ctx.surf, cx + rx, cy + ry, rw, 1, col)
                 end
             elseif op == DRAW_OP_GRAD_V then
                 if rec_len >= 20 then
-                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
-                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
-                    local rw: i32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
-                    local rh: i32 = _S_min1(ctx, ((p + 10) as *u16)[0] as i32)
-                    local ctop: u32 = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
-                    local cbot: u32 = _resolve_color(ctx.theme, ((p + 16) as *u32)[0])
-                    blit.vgrad_rect(&ctx.surf, cx + rx, cy + ry, _pack_wh(rw, rh), ctop, cbot)
+                    rw = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
+                    rh = _S_min1(ctx, ((p + 10) as *u16)[0] as i32)
+                    col = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
+                    u0 = _resolve_color(ctx.theme, ((p + 16) as *u32)[0])
+                    blit.vgrad_rect(&ctx.surf, cx + rx, cy + ry, _pack_wh(rw, rh), col, u0)
                 end
             elseif op == DRAW_OP_CIRCLE then
                 if rec_len >= 16 then
-                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
-                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
-                    local rad: u32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32) as u32
-                    local col: u32 = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
-                    blit.fill_disc_aa(&ctx.surf, cx + rx, cy + ry, rad, col)
+                    u0 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32) as u32
+                    col = _resolve_color(ctx.theme, ((p + 12) as *u32)[0])
+                    blit.fill_disc_aa(&ctx.surf, cx + rx, cy + ry, u0, col)
                 end
             elseif op == DRAW_OP_ICON then
                 if rec_len >= 16 then
-                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
-                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
-                    local sz: i32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
-                    local iid: u32 = ((p + 12) as *u32)[0]
-                    _blit_role_icon(ctx, cx + rx, cy + ry, iid, sz)
+                    rw = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
+                    u0 = ((p + 12) as *u32)[0]
+                    _blit_role_icon(ctx, cx + rx, cy + ry, u0, rw)
                 end
             elseif op == DRAW_OP_TEXT_STYLED then
                 if rec_len >= 20 then
-                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
-                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
-                    local col: u32 = _resolve_color(ctx.theme, ((p + 8) as *u32)[0])
-                    local ppem_pt: i32 = ((p + 12) as *u16)[0] as i32
-                    local tlen: u32 = ((p + 14) as *u16)[0] as u32
-                    local xflags: u32 = ((p + 16) as *u32)[0]
-                    local face_i: u32 = buf[pos + 1] as u32
-                    if 20 + tlen <= rec_len then
+                    col = _resolve_color(ctx.theme, ((p + 8) as *u32)[0])
+                    rw = ((p + 12) as *u16)[0] as i32
+                    u0 = ((p + 14) as *u16)[0] as u32
+                    u1 = ((p + 16) as *u32)[0]
+                    if 20 + u0 <= rec_len then
                         if ctx.has_assets ~= 0 then
                             local sp: FsDrawParams
-                            sp.face = face_i
-                            local pq6: i32 = _S(ctx, ppem_pt * 64)
-                            if pq6 < (8 * 64) then
-                                pq6 = 8 * 64
+                            sp.face = buf[pos + 1] as u32
+                            rh = _S(ctx, rw * 64)
+                            if rh < (8 * 64) then
+                                rh = 8 * 64
                             end
-                            sp.ppem_q6 = pq6 as u32
+                            sp.ppem_q6 = rh as u32
                             sp.x_q6 = ((cx + rx) << 6) as u32
                             sp.base_y = (cy + ry) as u32
                             sp.fg_argb = 0xFF000000 | (col & 0x00FFFFFF)
-                            local fl: u32 = xflags | FS_FLAG_TOP_Y
+                            u1 = u1 | FS_FLAG_TOP_Y
                             if ctx.text_lcd_ok ~= 0 then
                                 if ctx.ui_scale <= 384 then
-                                    fl = fl | FS_FLAG_LCD_RGB
+                                    u1 = u1 | FS_FLAG_LCD_RGB
                                 end
                             end
-                            sp.flags = fl
+                            sp.flags = u1
                             sp.cell_w = 0
                             sp._pad = 0
-                            fsvc.fs_draw_utf8(&ctx.fsvc, (&ctx.surf as u64) as *FsSurface, (p + 20) as *const u8, tlen, &sp as *const FsDrawParams)
+                            fsvc.fs_draw_utf8(&ctx.fsvc, (&ctx.surf as u64) as *FsSurface, (p + 20) as *const u8, u0, &sp as *const FsDrawParams)
                         else
-                            _draw_str_styled(ctx, cx + rx, cy + ry, (p + 20) as *const u8, tlen | (STYLE_SANS_UI << 16), col)
+                            _draw_str_styled(ctx, cx + rx, cy + ry, (p + 20) as *const u8, u0 | (STYLE_SANS_UI << 16), col)
                         end
                     end
                 end
             elseif op == DRAW_OP_OS_EMBLEM then
                 if rec_len >= 16 then
-                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
-                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
-                    local diam: i32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
-                    local rad_e: i32 = diam >> 1
-                    _paint_os_emblem(ctx, cx + rx + rad_e, cy + ry + rad_e, rad_e)
+                    rw = _S_min1(ctx, ((p + 8) as *u16)[0] as i32) >> 1
+                    _paint_os_emblem(ctx, cx + rx + rw, cy + ry + rw, rw)
                 end
             elseif op == DRAW_OP_WIDGET then
                 if rec_len >= 20 then
-                    local rx: i32 = _S(ctx, ((p + 4) as *i16)[0] as i32)
-                    local ry: i32 = _S(ctx, ((p + 6) as *i16)[0] as i32)
-                    local rw: i32 = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
-                    local rh: i32 = _S_min1(ctx, ((p + 10) as *u16)[0] as i32)
-                    local wkind: u32 = ((p + 12) as *u32)[0]
-                    local extra: u32 = ((p + 16) as *u32)[0]
-                    if wkind == WIDGET_PUSH_BTN then
+                    rw = _S_min1(ctx, ((p + 8) as *u16)[0] as i32)
+                    rh = _S_min1(ctx, ((p + 10) as *u16)[0] as i32)
+                    u0 = ((p + 12) as *u32)[0]
+                    u1 = ((p + 16) as *u32)[0]
+                    if u0 == WIDGET_PUSH_BTN then
                         _ui_push_button(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), 0, 0 as *const u8)
-                    elseif wkind == WIDGET_PRIMARY_BTN then
+                    elseif u0 == WIDGET_PRIMARY_BTN then
                         _ui_push_button(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), 1, 0 as *const u8)
-                    elseif wkind == WIDGET_TOOLBAR_BTN then
+                    elseif u0 == WIDGET_TOOLBAR_BTN then
                         _ui_push_button(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), 2, 0 as *const u8)
-                    elseif wkind == WIDGET_SEG_TRACK then
-                        _ui_seg_track(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), extra)
-                    elseif wkind == WIDGET_SEG_ACTIVE then
-                        _ui_seg_pill(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), extra, 0 as *const u8)
-                    elseif wkind == WIDGET_CHECKBOX then
-                        _ui_checkbox(ctx, cx + rx, cy + ry, extra, 0 as *const u8)
-                    elseif wkind == WIDGET_RADIO then
-                        _ui_radio(ctx, cx + rx, cy + ry, extra, 0 as *const u8)
-                    elseif wkind == WIDGET_SEARCH then
+                    elseif u0 == WIDGET_SEG_TRACK then
+                        _ui_seg_track(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), u1)
+                    elseif u0 == WIDGET_SEG_ACTIVE then
+                        _ui_seg_pill(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), u1, 0 as *const u8)
+                    elseif u0 == WIDGET_CHECKBOX then
+                        _ui_checkbox(ctx, cx + rx, cy + ry, u1, 0 as *const u8)
+                    elseif u0 == WIDGET_RADIO then
+                        _ui_radio(ctx, cx + rx, cy + ry, u1, 0 as *const u8)
+                    elseif u0 == WIDGET_SEARCH then
                         _ui_search_field(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), 0 as *const u8, 0 as *const u8)
-                    elseif wkind == WIDGET_POPUP_BTN then
+                    elseif u0 == WIDGET_POPUP_BTN then
                         _ui_popup_button(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), 0 as *const u8)
-                    elseif wkind == WIDGET_SLIDER then
-                        _ui_slider(ctx, _pack_xy(cx + rx, cy + ry), rw, extra & 0x7F, (extra >> 8) & 1)
-                    elseif wkind == WIDGET_PROGRESS then
-                        _ui_progress_bar(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), extra)
-                    elseif wkind == WIDGET_DISCLOSURE then
-                        local dcol: u32 = _resolve_color(ctx.theme, THEME_COL_SECONDARY)
-                        _ui_disclosure(ctx, cx + rx, cy + ry, extra, dcol)
-                    elseif wkind == WIDGET_GROUP_BOX then
+                    elseif u0 == WIDGET_SLIDER then
+                        _ui_slider(ctx, _pack_xy(cx + rx, cy + ry), rw, u1 & 0x7F, (u1 >> 8) & 1)
+                    elseif u0 == WIDGET_PROGRESS then
+                        _ui_progress_bar(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh), u1)
+                    elseif u0 == WIDGET_DISCLOSURE then
+                        col = _resolve_color(ctx.theme, THEME_COL_SECONDARY)
+                        _ui_disclosure(ctx, cx + rx, cy + ry, u1, col)
+                    elseif u0 == WIDGET_GROUP_BOX then
                         _ui_group_box(ctx, _pack_xy(cx + rx, cy + ry), _pack_wh(rw, rh))
                     end
                 end
@@ -10461,9 +10465,6 @@ region text
         if do_bc ~= 0 then
             local st_m: i32 = ctx.surf.stride_px as i32
             local r16_b: i32 = bc_r * 16
-            local b_rr: u32 = (border_col >> 16) & 0xFF
-            local b_rg: u32 = (border_col >> 8) & 0xFF
-            local b_rb: u32 = border_col & 0xFF
             local in_a_b: u32 = 0
             if ctx.theme == THEME_DARK then
                 in_a_b = 38
@@ -10497,20 +10498,11 @@ region text
                                     ctx.fb_va[drow_m + sx_m] = bgp_m
                                 elseif sd_m < 8 then
                                     local cov_m: u32 = ((((sd_m + 8) * 255) + 8) >> 4) as u32
-                                    local ic_m: u32 = 255 - cov_m
-                                    local cr_m: u32 = ((b_rr * cov_m) + (((bgp_m >> 16) & 0xFF) * ic_m) + 128) >> 8
-                                    local cg_m: u32 = ((b_rg * cov_m) + (((bgp_m >> 8) & 0xFF) * ic_m) + 128) >> 8
-                                    local cb_m: u32 = ((b_rb * cov_m) + ((bgp_m & 0xFF) * ic_m) + 128) >> 8
-                                    ctx.fb_va[drow_m + sx_m] = 0xFF000000 | (cr_m << 16) | (cg_m << 8) | cb_m
+                                    ctx.fb_va[drow_m + sx_m] = _blend255(bgp_m, border_col, cov_m)
                                 elseif sd_m < 24 then
                                     ctx.fb_va[drow_m + sx_m] = border_col
                                 elseif (in_a_b ~= 0) and (sd_m < 40) then
-                                    local wp_m: u32 = ctx.fb_va[drow_m + sx_m]
-                                    local ii_m: u32 = 255 - in_a_b
-                                    local cr_m: u32 = ((((wp_m >> 16) & 0xFF) * ii_m) + (255 * in_a_b) + 128) >> 8
-                                    local cg_m: u32 = ((((wp_m >> 8) & 0xFF) * ii_m) + (255 * in_a_b) + 128) >> 8
-                                    local cb_m: u32 = (((wp_m & 0xFF) * ii_m) + (255 * in_a_b) + 128) >> 8
-                                    ctx.fb_va[drow_m + sx_m] = 0xFF000000 | (cr_m << 16) | (cg_m << 8) | cb_m
+                                    ctx.fb_va[drow_m + sx_m] = _blend255(ctx.fb_va[drow_m + sx_m], 0xFFFFFFFF, in_a_b)
                                 end
                             end
                             side = side + 1
@@ -11793,7 +11785,7 @@ region text
         end
 
         // 0c. Live Interactive Search Box typing (Finder / Activity Monitor)!
-        if (ctx.search_app ~= 0) and (ctrl == 0) then
+        if (ctx.search_app ~= 0) and (ctrl == 0) and (ctx.focused_win >= 0) then
             local fak: u32 = _focused_app_kind(ctx)
             if fak == ctx.search_app then
                 local fw_s: *DeskWin = _win_ptr(ctx, ctx.focused_win as u32)
