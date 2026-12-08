@@ -472,7 +472,32 @@ region text
                                     if a3 ~= 0 then
                                         if a4 ~= 0 then
                                             t0:32 = mem32[a2 + 12]
-                                            if t0:32 <=u 1 then
+                                            a0 = 0
+                                            if t0:32 == 0 then
+                                                a0 = bi.FB_FMT_XBGR8888
+                                            elseif t0:32 == 1 then
+                                                a0 = bi.FB_FMT_XRGB8888
+                                            elseif t0:32 == 2 then
+                                                // PixelBitMask: accept standard 32-bpp XRGB8888 / XBGR8888 masks
+                                                t1:32 = mem32[a2 + 20]
+                                                movi @a1, 0x0000ff00
+                                                if t1:32 == a1:32 then
+                                                    t0:32 = mem32[a2 + 16]
+                                                    a5:32 = mem32[a2 + 24]
+                                                    movi @a1, 0x00ff0000
+                                                    if t0:32 == a1:32 then
+                                                        if a5:32 == 0x000000ff then
+                                                            a0 = bi.FB_FMT_XRGB8888
+                                                        end
+                                                    elseif t0:32 == 0x000000ff then
+                                                        if a5:32 == a1:32 then
+                                                            a0 = bi.FB_FMT_XBGR8888
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                            if a0 ~= 0 then
+                                                mem64[stack + frame.dver] = a0
                                                 a5:32 = mem32[a2 + 4]
                                                 t1:32 = mem32[a2 + 8]
                                                 a1:32 = mem32[a2 + 32]
@@ -490,10 +515,7 @@ region text
                                                                 mem32[binfo + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.pitch] = a1:32
                                                                 a0 = 32
                                                                 mem16[binfo + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.bpp] = a0
-                                                                a0 = bi.FB_FMT_XRGB8888
-                                                                if t0:32 == 0 then
-                                                                    a0 = bi.FB_FMT_XBGR8888
-                                                                end
+                                                                a0 = mem64[stack + frame.dver]
                                                                 mem16[binfo + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.format] = a0
                                                                 t0 = mem64[binfo + bi.GroudonBootInfo.flags]
                                                                 t0 |= bi.BOOT_FLAG_FB
@@ -763,16 +785,23 @@ region text
 
                 a0 = UEFI_IS_ARM64
                 if a0 ~= 0 then
-                    movi @a0, SCRATCH_PT_DESC_OFF
-                    a0 += scratch
-                    a1 = mem64[stack + frame.msz]
-                    movi @a2, typ.GROUDON_EARLY_UART_VA
-                    movi @a3, EFI_PL011_PA
-                    a4 = typ.PAGE_SIZE
-                    movi @a5, bpt.PT_DEV_LEAF
-                    invoke bpt.pt_map_range
-                    if r0 ~= 0 then
-                        goto .err
+                    t0:32 = mem32[binfo + bi.GroudonBootInfo.uart_kind]
+                    a3 = mem64[binfo + bi.GroudonBootInfo.uart_addr]
+                    if t0:32 == bi.UART_KIND_PL011 then
+                        if a3 ~= 0 then
+                            movi @t0, typ.PAGE_MASK
+                            a3 &= t0
+                            movi @a0, SCRATCH_PT_DESC_OFF
+                            a0 += scratch
+                            a1 = mem64[stack + frame.msz]
+                            movi @a2, typ.GROUDON_EARLY_UART_VA
+                            a4 = typ.PAGE_SIZE
+                            movi @a5, bpt.PT_DEV_LEAF
+                            invoke bpt.pt_map_range
+                            if r0 ~= 0 then
+                                goto .err
+                            end
+                        end
                     end
                 end
 
