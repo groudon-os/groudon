@@ -1,0 +1,108 @@
+Rayquaza Native GVEC v1 Icon Pack — Hard Fork Provenance
+========================================================
+
+This directory contains Rayquaza's permanent native GVEC v1 (`gvec 1`) hard fork
+derived from upstream `elementary/icons` (https://github.com/elementary/icons).
+
+Upstream commit SHA: 15f39396167bc8eb188d9e256bc79058ff4615f9
+License: GNU General Public License v3.0 (see COPYING in this directory).
+
+Licensing Boundary:
+  `assets/rayquaza/icons/` and the packed `icons.gvp` archive are strictly an
+  external GPL-3.0 artwork data pack, loaded at runtime as a read-only VmObj
+  (Slot 5, H_APP_ICONS) and kept completely separate from MIT-licensed `.gex`
+  binaries and kernel code.
+
+Symbolic Icons (src/symbolic/*.gvec):
+  symbolic/application-x-executable-symbolic.gvec <- elementary/icons:mimes/symbolic/application-x-executable-symbolic.svg
+  symbolic/audio-volume-high-symbolic.gvec <- elementary/icons:status/symbolic/audio-volume-high-symbolic.svg
+  symbolic/audio-volume-muted-symbolic.gvec <- elementary/icons:status/symbolic/audio-volume-muted-symbolic.svg
+  symbolic/computer-symbolic.gvec <- elementary/icons:devices/symbolic/computer-symbolic.svg (adapted from devices/symbolic/computer-symbolic.svg)
+  symbolic/dialog-information-symbolic.gvec <- elementary/icons:status/symbolic/info-symbolic.svg (adapted from status/symbolic/info-symbolic.svg)
+  symbolic/display-brightness-symbolic.gvec <- elementary/icons:status/symbolic/display-brightness-symbolic.svg
+  symbolic/document-new-symbolic.gvec <- elementary/icons:actions/symbolic/document-new-symbolic.svg
+  symbolic/document-open-symbolic.gvec <- elementary/icons:actions/symbolic/document-open-symbolic.svg
+  symbolic/document-save-symbolic.gvec <- elementary/icons:actions/symbolic/document-save-symbolic.svg
+  symbolic/drive-harddisk-symbolic.gvec <- elementary/icons:devices/symbolic/drive-harddisk-symbolic.svg
+  symbolic/edit-clear-symbolic.gvec <- elementary/icons:actions/symbolic/edit-clear-symbolic.svg
+  symbolic/edit-find-symbolic.gvec <- elementary/icons:actions/symbolic/edit-find-symbolic.svg
+  symbolic/folder-documents-symbolic.gvec <- elementary/icons:places/symbolic/folder-documents-symbolic.svg
+  symbolic/folder-download-symbolic.gvec <- elementary/icons:places/symbolic/folder-download-symbolic.svg
+  symbolic/folder-new-symbolic.gvec <- elementary/icons:actions/symbolic/folder-new-symbolic.svg
+  symbolic/folder-symbolic.gvec <- elementary/icons:places/symbolic/folder-symbolic.svg
+  symbolic/go-home-symbolic.gvec <- elementary/icons:actions/symbolic/go-home-symbolic.svg
+  symbolic/go-next-symbolic.gvec <- elementary/icons:actions/symbolic/go-next-symbolic.svg
+  symbolic/go-previous-symbolic.gvec <- elementary/icons:actions/symbolic/go-previous-symbolic.svg
+  symbolic/go-up-symbolic.gvec <- elementary/icons:actions/symbolic/go-up-symbolic.svg
+  symbolic/multitasking-view-symbolic.gvec <- elementary/icons:actions/symbolic/view-paged-symbolic.svg (adapted from actions/symbolic/view-paged-symbolic.svg)
+  symbolic/network-offline-symbolic.gvec <- elementary/icons:status/symbolic/network-offline-symbolic.svg
+  symbolic/network-wired-symbolic.gvec <- elementary/icons:devices/symbolic/network-wired-symbolic.svg
+  symbolic/network-wireless-signal-excellent-symbolic.gvec <- elementary/icons:devices/symbolic/network-wireless-symbolic.svg (adapted from devices/symbolic/network-wireless-symbolic.svg)
+  symbolic/notification-disabled-symbolic.gvec <- elementary/icons:status/symbolic/notification-disabled-symbolic.svg
+  symbolic/notification-symbolic.gvec <- elementary/icons:status/symbolic/notification-symbolic.svg
+  symbolic/object-select-symbolic.gvec <- elementary/icons:emblems/symbolic/emblem-ok-symbolic.svg (adapted from emblems/symbolic/emblem-ok-symbolic.svg)
+  symbolic/preferences-system-symbolic.gvec <- elementary/icons:categories/symbolic/preferences-system-symbolic.svg
+  symbolic/process-stop-symbolic.gvec <- elementary/icons:actions/symbolic/process-stop-symbolic.svg
+  symbolic/system-lock-screen-symbolic.gvec <- elementary/icons:actions/symbolic/system-lock-screen-symbolic.svg
+  symbolic/system-log-out-symbolic.gvec <- elementary/icons:actions/symbolic/system-log-out-symbolic.svg
+  symbolic/system-restart-symbolic.gvec <- elementary/icons:actions/symbolic/system-reboot-symbolic.svg (adapted from actions/symbolic/system-reboot-symbolic.svg)
+  symbolic/system-search-symbolic.gvec <- elementary/icons:actions/symbolic/system-search-symbolic.svg (adapted from actions/symbolic/system-search-symbolic.svg)
+  symbolic/system-shutdown-symbolic.gvec <- elementary/icons:actions/symbolic/system-shutdown-symbolic.svg
+  symbolic/tab-new-symbolic.gvec <- elementary/icons:actions/symbolic/tab-new-symbolic.svg
+  symbolic/text-x-generic-symbolic.gvec <- elementary/icons:mimes/symbolic/text-x-generic-symbolic.svg
+  symbolic/user-home-symbolic.gvec <- elementary/icons:places/symbolic/user-home-symbolic.svg
+  symbolic/user-trash-symbolic.gvec <- elementary/icons:places/symbolic/user-trash-symbolic.svg
+  symbolic/view-paged-symbolic.gvec <- elementary/icons:actions/symbolic/view-paged-symbolic.svg
+  symbolic/view-refresh-symbolic.gvec <- elementary/icons:actions/symbolic/view-refresh-symbolic.svg
+  symbolic/weather-clear-night-symbolic.gvec <- elementary/icons:status/symbolic/weather-clear-night-symbolic.svg
+  symbolic/window-close-symbolic.gvec <- elementary/icons:actions/symbolic/window-close-symbolic.svg
+  symbolic/window-maximize-symbolic.gvec <- elementary/icons:actions/symbolic/view-fullscreen-symbolic.svg (adapted from actions/symbolic/view-fullscreen-symbolic.svg)
+  symbolic/window-restore-symbolic.gvec <- elementary/icons:actions/symbolic/view-restore-symbolic.svg (adapted from actions/symbolic/view-restore-symbolic.svg)
+  symbolic/dialog-error-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/dialog-warning-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/list-add-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/list-remove-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/open-menu-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/pan-down-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/pan-end-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/pan-start-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/pan-up-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/view-grid-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/view-list-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/view-more-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+  symbolic/window-minimize-symbolic.gvec <- Rayquaza Pantheon-matched 16x16 symbolic (not present in upstream elementary/icons)
+
+Full-Color Icons (src/color/*.gvec):
+  color/accessories-calculator.gvec <- elementary/icons:apps/64/accessories-calculator.svg
+  color/accessories-text-editor.gvec <- elementary/icons:apps/64/accessories-text-editor.svg
+  color/application-default-icon.gvec <- elementary/icons:apps/64/application-default-icon.svg
+  color/application-x-executable.gvec <- elementary/icons:mimes/64/application-x-executable.svg
+  color/applications-development.gvec <- elementary/icons:categories/64/applications-development.svg
+  color/applications-system.gvec <- elementary/icons:categories/64/applications-other.svg (adapted from categories/64/applications-other.svg)
+  color/computer.gvec <- elementary/icons:devices/64/computer.svg (adapted from devices/64/computer.svg)
+  color/dialog-error.gvec <- elementary/icons:status/64/dialog-error.svg
+  color/dialog-information.gvec <- elementary/icons:status/64/dialog-information.svg
+  color/dialog-warning.gvec <- elementary/icons:status/64/dialog-warning.svg
+  color/drive-harddisk.gvec <- elementary/icons:devices/64/drive-harddisk.svg
+  color/folder.gvec <- elementary/icons:places/64/folder.svg
+  color/folder-documents.gvec <- elementary/icons:places/64/folder-documents.svg
+  color/folder-download.gvec <- elementary/icons:places/64/folder-download.svg
+  color/internet-mail.gvec <- elementary/icons:actions/48/mail-send.svg (adapted from actions/48/mail-send.svg)
+  color/multimedia-photo-viewer.gvec <- elementary/icons:apps/64/multimedia-photo-viewer.svg (adapted from apps/64/multimedia-photo-viewer.svg)
+  color/multitasking-view.gvec <- elementary/icons:categories/64/preferences-desktop-workspaces.svg (adapted from categories/64/preferences-desktop-workspaces.svg)
+  color/office-calendar.gvec <- elementary/icons:mimes/64/x-office-calendar.svg (adapted from mimes/64/x-office-calendar.svg)
+  color/preferences-desktop.gvec <- elementary/icons:categories/64/preferences-desktop.svg
+  color/preferences-desktop-display.gvec <- elementary/icons:categories/64/preferences-desktop-display.svg
+  color/preferences-desktop-wallpaper.gvec <- elementary/icons:categories/64/preferences-desktop-wallpaper.svg (upstream meshgradient/embedded raster backdrop replaced with pure GVEC v1 linear+radial gradients)
+  color/preferences-system.gvec <- elementary/icons:categories/48/preferences-system.svg
+  color/preferences-system-network.gvec <- elementary/icons:categories/64/preferences-system-network.svg
+  color/preferences-system-time.gvec <- elementary/icons:categories/64/preferences-system-time.svg
+  color/system-file-manager.gvec <- elementary/icons:apps/64/system-file-manager.svg
+  color/system-software-install.gvec <- elementary/icons:apps/64/system-software-install.svg
+  color/text-x-generic.gvec <- elementary/icons:mimes/64/text-x-generic.svg
+  color/text-x-script.gvec <- elementary/icons:mimes/64/text-x-script.svg
+  color/user-home.gvec <- elementary/icons:places/64/user-home.svg
+  color/user-trash.gvec <- elementary/icons:places/64/user-trash.svg
+  color/user-trash-full.gvec <- elementary/icons:places/64/user-trash-full.svg
+  color/utilities-terminal.gvec <- elementary/icons:apps/64/utilities-terminal.svg
+  color/web-browser.gvec <- elementary/icons:categories/64/applications-internet.svg (adapted from categories/64/applications-internet.svg)

@@ -1,0 +1,33 @@
+gvec 1
+canvas 16 16
+
+fill current
+path
+    move 8 11.97
+    arc 0.498 0.498 0 0 1 7.625 11.812
+    line 5.125 8.812
+    arc 0.428 0.428 0 0 1 5.035 8.564
+    cubic 5.021 8.298 5.223 8.008 5.5 8
+    line 7 8
+    line 7 4.5
+    cubic 7 4.238 7.238 4 7.5 4
+    line 8.5 4
+    arc 0.492 0.492 0 0 1 8.594 4
+    cubic 8.824 4.044 9.004 4.267 9 4.5
+    line 9 8
+    line 10.5 8
+    cubic 10.87 8.011 11.106 8.524 10.875 8.813
+    line 8.375 11.813
+    arc 0.497 0.497 0 0 1 8 11.971
+    close
+end
+path
+    move 8 0
+    arc 8 8 0 1 0 8 16
+    arc 8 8 0 0 0 8 0
+    close
+    move 8 2
+    arc 6 6 0 1 1 8 14
+    arc 6 6 0 0 1 8 2
+    close
+end

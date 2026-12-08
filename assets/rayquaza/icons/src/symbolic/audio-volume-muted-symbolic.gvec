@@ -1,0 +1,31 @@
+gvec 1
+canvas 16 16
+
+fill current
+opacity 0.5
+path
+    move 9 3
+    cubic 8.7386 3 8.502 3.1005 8.3242 3.2637
+    line 5.1621 5.8672
+    line 10 10.7051
+    line 10 4
+    cubic 10 3.446 9.554 3 9 3
+    close
+    move 3.6094 6.0781
+    cubic 3.2502 6.2295 3 6.5845 3 7
+    line 3 9
+    cubic 3 9.554 3.446 10 4 10
+    line 5 10
+    line 8.3457 12.7539
+    cubic 8.352 12.7594 8.3569 12.7662 8.3633 12.7715
+    line 8.3867 12.7891
+    cubic 8.5559 12.9205 8.7682 13 9 13
+    cubic 9.4155 13 9.7705 12.7498 9.9219 12.3906
+    line 3.6094 6.0781
+    close
+end
+push
+rotate -45
+opacity 1
+roundrect -0.6258 1.4162 1.248 19.8 0.5
+pop

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Groudon General Desktop Font Pack Compiler (GFNT1) & Reference Verifier.
+"""Groudon / Rayquaza Font Pack Compiler (GFNT1) & Reference Verifier.
 
 Compiles static TrueType/OpenType (`glyf` + `GPOS`) fonts into a compact, dual-arch
-deterministic binary pack (`assets/desktop/core_fonts.gfnt`) designed for Groudon's
-Windows (DirectWrite/ClearType) x macOS (CoreGraphics/CoreText) hybrid font service:
+deterministic binary pack (`assets/rayquaza/fonts/fonts.gfnt`) designed for Rayquaza's
+FontService (Inter 400/500/600/700 + Roboto Mono 400):
 
   1. Exact isotropic design-space metrics (upem, ascent, descent, xHeight, capHeight)
      + vertical blue zones & horizontal stem anchors for vertical-only grid fitting.
@@ -38,14 +38,16 @@ from pathlib import Path
 GFNT_MAGIC = b"GFNT"
 GFNT_VERSION = 1
 
-# Repertoire: ASCII 0x20..0x7E + Latin-1 0xA0..0xFF + common UI/Catalina symbols
+# Repertoire: ASCII 0x20..0x7E + Latin-1 0xA0..0xFF (includes '×' U+00D7) + Pantheon/UI symbols
 def build_repertoire() -> list[int]:
     cps = [0]  # slot 0 = .notdef / tofu
     cps.extend(range(0x20, 0x7F))
     cps.extend(range(0xA0, 0x100))
     extras = [
-        0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026,
-        0x2190, 0x2191, 0x2192, 0x2193, 0x2212, 0x25B6, 0x25BC, 0x2713,
+        0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D,
+        0x2022, 0x2026, 0x2039, 0x203A,
+        0x2190, 0x2191, 0x2192, 0x2193,
+        0x2212, 0x2318, 0x25B6, 0x25BC, 0x2713,
     ]
     for cp in extras:
         if cp not in cps:
@@ -65,6 +67,10 @@ class SfntFont:
         for i in range(ntbl):
             tag, _, off, ln = struct.unpack_from(">4sIII", d, 12 + i * 16)
             self.tables[tag.decode("latin1")] = (off, ln)
+        if "glyf" not in self.tables or "loca" not in self.tables:
+            raise ValueError(f"{self.path}: not a TrueType glyf/loca SFNT font")
+        if "fvar" in self.tables:
+            raise ValueError(f"{self.path}: variable font (fvar) is not supported; provide a static TTF")
 
         head_off = self.tables["head"][0]
         self.upem = struct.unpack_from(">H", d, head_off + 18)[0]
@@ -968,6 +974,7 @@ def compile_face(
             if p1 is not None and p2 is not None and dx != 0:
                 rep_pairs[(p1, p2)] = dx
     nL, nR, classL, classR, kern_mat = build_kern_classes(num_g, rep_pairs)
+    assert nL <= 255 and nR <= 255, f"kerning classes overflow u8: nL={nL}, nR={nR}"
 
     outline_blob = bytearray()
     metrics_rows: list[bytes] = []
@@ -1225,10 +1232,11 @@ def build_pack(out_path: Path, enable_msdf: bool = True) -> None:
         print("[mkfonts WARN] no C compiler found; omitting MTSDF block (outlines still exact)", file=sys.stderr)
 
     face_specs = [
-        (Path("assets/desktop/sans.ttf"),      0, 400, 0),  # 0: Sans Regular
-        (Path("assets/desktop/sans_bold.ttf"), 0, 600, 0),  # 1: Sans SemiBold
-        (Path("assets/desktop/serif.ttf"),     1, 400, 0),  # 2: Serif Regular
-        (Path("assets/desktop/mono.ttf"),      2, 400, 2),  # 3: Mono Regular (monospace=bit1)
+        (Path("assets/rayquaza/fonts/Inter-Regular.ttf"),      0, 400, 0),  # 0: Sans Regular 400
+        (Path("assets/rayquaza/fonts/Inter-Medium.ttf"),       0, 500, 0),  # 1: Sans Medium 500
+        (Path("assets/rayquaza/fonts/Inter-SemiBold.ttf"),     0, 600, 0),  # 2: Sans SemiBold 600
+        (Path("assets/rayquaza/fonts/Inter-Bold.ttf"),         0, 700, 0),  # 3: Sans Bold 700
+        (Path("assets/rayquaza/fonts/RobotoMono-Regular.ttf"), 2, 400, 2),  # 4: Mono Regular 400 (monospace=bit1)
     ]
 
     faces_bytes: list[bytes] = []
@@ -1266,19 +1274,159 @@ def build_pack(out_path: Path, enable_msdf: bool = True) -> None:
     print(f"[GFNT1] wrote {out_path} ({nfaces} faces, {len(buf):,} B / {len(buf)/1024:.1f} KiB in {dt:.0f} ms)")
     for st in all_stats:
         print(
-            f"  | {st['file']:14s}: {st['glyphs']}g | outlines={st['outlines_kb']:5.1f}K | "
+            f"  | {st['file']:24s}: {st['glyphs']}g | outlines={st['outlines_kb']:5.1f}K | "
             f"GPOS kern={st['kern_pairs']:4d} pairs ({st['kern_classes'][0]}x{st['kern_classes'][1]}, {st['kern_kb']:4.1f}K) | "
             f"MTSDF={st['msdf_glyphs']}g ({st['msdf_kb']:5.1f}K) | total={st['total_kb']:5.1f}K | "
             f"spots={st['spots']}"
         )
+    verify_pack(out_path, expect_msdf=enable_msdf and mtsdf_lib is not None)
+
+
+def verify_pack(pack_path: Path, expect_msdf: bool | None = None) -> None:
+    """Parse back a compiled GFNT1 font pack and verify structural, cmap, outline, kern, and MTSDF integrity."""
+    data = pack_path.read_bytes()
+    if len(data) < 32:
+        raise ValueError(f"{pack_path}: file too small ({len(data)} B)")
+    magic, version, nfaces, total_bytes, dir_off, lut_off, _, _, _ = struct.unpack_from("<4sHHIIIIII", data, 0)
+    if magic != GFNT_MAGIC or version != GFNT_VERSION:
+        raise ValueError(f"{pack_path}: invalid header magic={magic!r} version={version}")
+    if total_bytes != len(data):
+        raise ValueError(f"{pack_path}: total_bytes mismatch ({total_bytes} != {len(data)})")
+    if nfaces != 5:
+        raise ValueError(f"{pack_path}: expected 5 faces, found {nfaces}")
+    if dir_off != 32:
+        raise ValueError(f"{pack_path}: unexpected dir_off {dir_off}")
+    if lut_off + 6656 > len(data):
+        raise ValueError(f"{pack_path}: truncated gamma LUT block")
+
+    # Verify sRGB <-> linear round-trip in embedded LUT
+    s2l = struct.unpack_from("<256H", data, lut_off)
+    l2s = data[lut_off + 512 : lut_off + 512 + 4096]
+    for i in range(256):
+        if l2s[s2l[i]] != i:
+            raise ValueError(f"{pack_path}: LUT round-trip mismatch at {i}")
+
+    expected_faces = [
+        (0, 400, 0),
+        (0, 500, 0),
+        (0, 600, 0),
+        (0, 700, 0),
+        (2, 400, 2),
+    ]
+    rep = build_repertoire()
+    required_ui_cps = [0x00D7, 0x2212, 0x2713, 0x2039, 0x203A, 0x2022, 0x2026, 0x2190, 0x2191, 0x2192, 0x2193, 0x2318]
+
+    for idx, (exp_fam, exp_wt, exp_flg) in enumerate(expected_faces):
+        foff, flen, fam_wt, flg = struct.unpack_from("<IIII", data, dir_off + idx * 16)
+        if foff + flen > len(data) or flen < 64:
+            raise ValueError(f"{pack_path}: face {idx} out of bounds")
+        if (fam_wt & 0xFFFF) != exp_fam or (fam_wt >> 16) != exp_wt or flg != exp_flg:
+            raise ValueError(
+                f"{pack_path}: face {idx} dir mismatch: got fam={fam_wt & 0xFFFF} wt={fam_wt >> 16} flg={flg}"
+            )
+        fb = data[foff : foff + flen]
+        (
+            fam, wt, sflg, upem,
+            ascent, descent, _lg, xh, ch, _ov,
+            num_g, _md, _mpr, nL, nR, _pad,
+            cmap_off, metrics_off, kern_off, outline_off,
+            msdf_off, msdf_len, face_len, _res,
+        ) = struct.unpack_from("<HHHHhhhhhhHHHHHHIIIIIIII", fb, 0)
+        if (fam, wt, sflg) != (exp_fam, exp_wt, exp_flg):
+            raise ValueError(f"{pack_path}: face {idx} header mismatch")
+        if face_len != flen or num_g != len(rep) or upem <= 0 or ascent <= 0 or descent >= 0 or xh <= 0 or ch <= 0:
+            raise ValueError(f"{pack_path}: face {idx} invalid font metrics")
+
+        # Parse cmap
+        cmap_map: dict[int, int] = {}
+        for cp in range(256):
+            pg = struct.unpack_from("<H", fb, cmap_off + cp * 2)[0]
+            if pg != 0 or cp == 0:
+                cmap_map[cp] = pg
+        ext_cnt = struct.unpack_from("<H", fb, cmap_off + 512)[0]
+        for ei in range(ext_cnt):
+            cp, pg, _ = struct.unpack_from("<IHH", fb, cmap_off + 516 + ei * 8)
+            cmap_map[cp] = pg
+
+        for cp in [ord("A"), ord("g"), ord("0"), 0x00D7, 0x2212, 0x2022, 0x2026]:
+            pg = cmap_map.get(cp, 0)
+            if pg == 0 or pg >= num_g:
+                raise ValueError(f"{pack_path}: face {idx} missing U+{cp:04X} in cmap")
+        if fam == 0:
+            for cp in required_ui_cps:
+                pg = cmap_map.get(cp, 0)
+                if pg == 0 or pg >= num_g:
+                    raise ValueError(f"{pack_path}: Inter face {idx} missing UI glyph U+{cp:04X}")
+
+        # Verify glyph metrics & outline records
+        outline_end = msdf_off if msdf_off > 0 else flen
+        msdf_chunks_raw: list[bytes] = []
+        if msdf_off > 0 and msdf_len > 0:
+            nch = struct.unpack_from("<I", fb, msdf_off)[0]
+            for ci in range(nch):
+                doff, clen, rlen = struct.unpack_from("<III", fb, msdf_off + 4 + ci * 12)
+                raw = zlib.decompress(fb[msdf_off + doff : msdf_off + doff + clen])
+                if len(raw) != rlen:
+                    raise ValueError(f"{pack_path}: face {idx} MTSDF chunk {ci} length mismatch")
+                msdf_chunks_raw.append(raw)
+        elif expect_msdf:
+            raise ValueError(f"{pack_path}: face {idx} missing expected MTSDF section")
+
+        nonempty_outlines = 0
+        msdf_tiles = 0
+        for pg in range(num_g):
+            (
+                adv, _lsb, xmin, ymin, xmax, ymax,
+                out_rel, mchunk, mw, mh, moff, _tx0, _ty0, _h0, _h1,
+            ) = struct.unpack_from("<HhhhhhIHBBIhhhh", fb, metrics_off + pg * 32)
+            if out_rel != 0xFFFFFFFF:
+                p = outline_off + out_rel
+                if p + 8 > outline_end:
+                    raise ValueError(f"{pack_path}: face {idx} glyph {pg} outline out of range")
+                ncont, npts, nhst, _ = struct.unpack_from("<HHHH", fb, p)
+                if ncont == 0 or npts < 2 or xmax < xmin or ymax < ymin:
+                    raise ValueError(f"{pack_path}: face {idx} glyph {pg} malformed outline header")
+                rec_sz = 8 + nhst * 4 + ncont * 2 + npts * 8 + npts
+                if p + rec_sz > outline_end:
+                    raise ValueError(f"{pack_path}: face {idx} glyph {pg} outline record truncated")
+                nonempty_outlines += 1
+            if mchunk != 0xFFFF:
+                if mchunk >= len(msdf_chunks_raw):
+                    raise ValueError(f"{pack_path}: face {idx} glyph {pg} bad MTSDF chunk {mchunk}")
+                tile_sz = mw * mh * 4
+                if tile_sz == 0 or moff + tile_sz > len(msdf_chunks_raw[mchunk]):
+                    raise ValueError(f"{pack_path}: face {idx} glyph {pg} bad MTSDF tile slice")
+                msdf_tiles += 1
+
+        if nonempty_outlines < 100:
+            raise ValueError(f"{pack_path}: face {idx} unexpectedly few outlines ({nonempty_outlines})")
+        if expect_msdf and msdf_tiles < 90:
+            raise ValueError(f"{pack_path}: face {idx} unexpectedly few MTSDF tiles ({msdf_tiles})")
+
+        # Verify kerning table bounds & sanity
+        k_len = (num_g + 3) & ~3
+        mat_off = kern_off + 2 * k_len
+        if mat_off + nL * nR * 2 > outline_off:
+            raise ValueError(f"{pack_path}: face {idx} kerning table truncated")
+        if fam == 0 and (nL <= 1 or nR <= 1):
+            raise ValueError(f"{pack_path}: Inter face {idx} missing expected kerning classes")
+        if (sflg & 2) and (nL != 1 or nR != 1):
+            raise ValueError(f"{pack_path}: Mono face {idx} should not have kerning")
+
+    print(f"[GFNT1] verified {pack_path} ({nfaces} faces, {len(rep)} glyphs/face, LUT+cmap+outlines+kern+MTSDF OK)")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Compile Groudon GFNT1 unified outline + MTSDF font pack")
-    ap.add_argument("-o", "--output", default="assets/desktop/core_fonts.gfnt")
+    ap = argparse.ArgumentParser(description="Compile Groudon / Rayquaza GFNT1 unified outline + MTSDF font pack")
+    ap.add_argument("-o", "--output", default="assets/rayquaza/fonts/fonts.gfnt")
     ap.add_argument("--no-msdf", action="store_true")
+    ap.add_argument("--verify", action="store_true", help="Verify an existing GFNT1 pack without rebuilding")
     args = ap.parse_args()
-    build_pack(Path(args.output), enable_msdf=not args.no_msdf)
+    out = Path(args.output)
+    if args.verify:
+        verify_pack(out)
+        return 0
+    build_pack(out, enable_msdf=not args.no_msdf)
     return 0
 
 

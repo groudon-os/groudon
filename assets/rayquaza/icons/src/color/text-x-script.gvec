@@ -1,0 +1,401 @@
+gvec 1
+canvas 64 64
+
+linear g0 26.0543 62.7971 26.0543 4.6734
+    stop 0 #A3A3A3
+    stop 1 #BABABA
+end
+
+fill #89ADC2
+path
+    move 15 9
+    line 15 10
+    line 18.1893 10
+    line 18.1893 9
+    close
+    move 18.6089 9
+    line 18.6089 10
+    line 21.6304 10
+    line 21.6304 9
+    close
+    move 22.05 9
+    line 22.05 10
+    line 24.6937 10
+    line 24.6937 9
+    close
+    move 25.1134 9
+    line 25.1134 10
+    line 26.2884 10
+    line 26.2884 9
+    close
+    move 26.708 9
+    line 26.708 10
+    line 29.3098 10
+    line 29.3098 9
+    close
+    move 29.7714 9
+    line 29.7714 10
+    line 36.4857 10
+    line 36.4857 9
+    close
+    move 15 12
+    line 15 13
+    line 20.0777 13
+    line 20.0777 12
+    close
+    move 20.5812 12
+    line 20.5812 13
+    line 23.0152 13
+    line 23.0152 12
+    close
+    move 23.4768 12
+    line 23.4768 13
+    line 24.6098 13
+    line 24.6098 12
+    close
+    move 25.1134 12
+    line 25.1134 13
+    line 27.2955 13
+    line 27.2955 12
+    close
+    move 27.7991 12
+    line 27.7991 13
+    line 29.9812 13
+    line 29.9812 12
+    close
+    move 30.4428 12
+    line 30.4428 13
+    line 34.0098 13
+    line 34.0098 12
+    close
+    move 34.5134 12
+    line 34.5134 13
+    line 39.1714 13
+    line 39.1714 12
+    close
+    move 15 15
+    line 15 16
+    line 20.6232 16
+    line 20.6232 15
+    close
+    move 21.0429 15
+    line 21.0429 16
+    line 27.0857 16
+    line 27.0857 15
+    close
+    move 15 18
+    line 15 19
+    line 18.1054 19
+    line 18.1054 18
+    close
+    move 18.525 18
+    line 18.525 19
+    line 21.4205 19
+    line 21.4205 18
+    close
+    move 21.8402 18
+    line 21.8402 19
+    line 24.4 19
+    line 24.4 18
+    close
+    move 26.9598 24
+    line 26.9598 25
+    line 29.5196 25
+    line 29.5196 24
+    close
+    move 29.9393 24
+    line 29.9393 25
+    line 32.4991 25
+    line 32.4991 24
+    close
+    move 32.9187 24
+    line 32.9187 25
+    line 36.6116 25
+    line 36.6116 24
+    close
+    move 37.0732 24
+    line 37.0732 25
+    line 37.8286 25
+    line 37.8286 24
+    close
+    move 27.0857 33
+    line 27.0857 34
+    line 30.233 34
+    line 30.233 33
+    close
+    move 30.6527 33
+    line 30.6527 34
+    line 33.5902 34
+    line 33.5902 33
+    close
+    move 34.0098 33
+    line 34.0098 34
+    line 36.4857 34
+    line 36.4857 33
+    close
+    move 27.0857 36
+    line 27.0857 37
+    line 29.6036 37
+    line 29.6036 36
+    close
+    move 30.0232 36
+    line 30.0232 37
+    line 36.4857 37
+    line 36.4857 36
+    close
+    move 36.9053 36
+    line 36.9053 37
+    line 41.8571 37
+    line 41.8571 36
+    close
+    move 27.0857 39
+    line 27.0857 40
+    line 30.3589 40
+    line 30.3589 39
+    close
+    move 30.8205 39
+    line 30.8205 40
+    line 36.5696 40
+    line 36.5696 39
+    close
+    move 36.9893 39
+    line 36.9893 40
+    line 40.9339 40
+    line 40.9339 39
+    close
+    move 27.0857 42
+    line 27.0857 43
+    line 29.6036 43
+    line 29.6036 42
+    close
+    move 30.0232 42
+    line 30.0232 43
+    line 32.583 43
+    line 32.583 42
+    close
+    move 33.0027 42
+    line 33.0027 43
+    line 36.6536 43
+    line 36.6536 42
+    close
+    move 37.0732 42
+    line 37.0732 43
+    line 37.8286 43
+    line 37.8286 42
+    close
+    move 38.2482 42
+    line 38.2482 43
+    line 42.9902 43
+    line 42.9902 42
+    close
+    move 27.0018 51
+    line 27.0018 52
+    line 30.275 52
+    line 30.275 51
+    close
+    move 30.6946 51
+    line 30.6946 52
+    line 33.7161 52
+    line 33.7161 51
+    close
+    move 34.1777 51
+    line 34.1777 52
+    line 36.7795 52
+    line 36.7795 51
+    close
+    move 37.1991 51
+    line 37.1991 52
+    line 41.3536 52
+    line 41.3536 51
+    close
+    move 41.8152 51
+    line 41.8152 52
+    line 48.5714 52
+    line 48.5714 51
+    close
+end
+fill #B78ED4
+path
+    move 15 21
+    line 15 22
+    line 19.1125 22
+    line 19.1125 21
+    close
+    move 15 24
+    line 15 25
+    line 19.1545 25
+    line 19.1545 24
+    close
+end
+fill #D48EB3
+path
+    move 19.5741 21
+    line 19.5741 22
+    line 27.0857 22
+    line 27.0857 21
+    close
+    move 19.6161 24
+    line 19.6161 25
+    line 26.4562 25
+    line 26.4562 24
+    close
+    move 21.2107 45
+    line 21.2107 46
+    line 27.3795 46
+    line 27.3795 45
+    close
+    move 27.8411 45
+    line 27.8411 46
+    line 30.275 46
+    line 30.275 45
+    close
+    move 30.7366 45
+    line 30.7366 46
+    line 36.5277 46
+    line 36.5277 45
+    close
+    move 36.9893 45
+    line 36.9893 46
+    line 40.9759 46
+    line 40.9759 45
+    close
+    move 41.3955 45
+    line 41.3955 46
+    line 42.9482 46
+    line 42.9482 45
+    close
+    move 43.4098 45
+    line 43.4098 46
+    line 44.333 46
+    line 44.333 45
+    close
+    move 44.7527 45
+    line 44.7527 46
+    line 47.2285 46
+    line 47.2285 45
+    close
+    move 23.225 48
+    line 23.225 49
+    line 24.3161 49
+    line 24.3161 48
+    close
+    move 24.6098 48
+    line 24.6098 49
+    line 26.792 49
+    line 26.792 48
+    close
+    move 27.1277 48
+    line 27.1277 49
+    line 29.3098 49
+    line 29.3098 48
+    close
+    move 29.9812 48
+    line 29.9812 49
+    line 33.4643 49
+    line 33.4643 48
+    close
+    move 33.8839 48
+    line 33.8839 49
+    line 38.4161 49
+    line 38.4161 48
+    close
+    move 39.0455 48
+    line 39.0455 49
+    line 42.1089 49
+    line 42.1089 48
+    close
+    move 42.4866 48
+    line 42.4866 49
+    line 43.2 49
+    line 43.2 48
+    close
+end
+fill #DE6161
+path
+    move 15 51
+    line 19.0779 51
+    line 19.0779 52
+    line 15 52
+    close
+end
+fill @g0
+path
+    move 18.6929 27
+    line 18.6929 28
+    line 21.7143 28
+    line 21.7143 27
+    close
+    move 15 30
+    line 15 31
+    line 16.3429 31
+    line 16.3429 30
+    close
+    move 19.2384 33
+    line 19.2384 34
+    line 21.7143 34
+    line 21.7143 33
+    close
+    move 19.4062 36
+    line 19.4062 37
+    line 23.0571 37
+    line 23.0571 36
+    close
+    move 18.9446 39
+    line 18.9446 40
+    line 21.7143 40
+    line 21.7143 39
+    close
+    move 18.4411 42
+    line 18.4411 43
+    line 21.2946 43
+    line 21.2946 42
+    close
+    move 15 45
+    line 15 46
+    line 20.7491 46
+    line 20.7491 45
+    close
+    move 15 48
+    line 15 49
+    line 19.9518 49
+    line 19.9518 48
+    close
+    move 20.3295 48
+    line 20.3295 49
+    line 22.7214 49
+    line 22.7214 48
+    close
+    move 19.4902 51
+    line 19.4902 52
+    line 23.9804 52
+    line 23.9804 51
+    close
+end
+fill #94D48E
+path
+    move 15 27
+    line 15 28
+    line 18.1473 28
+    line 18.1473 27
+    close
+    move 15 33
+    line 15 34
+    line 18.6929 34
+    line 18.6929 33
+    close
+    move 15 36
+    line 15 37
+    line 18.9446 37
+    line 18.9446 36
+    close
+    move 15 39
+    line 15 40
+    line 18.3991 40
+    line 18.3991 39
+    close
+    move 15 42
+    line 15 43
+    line 17.9795 43
+    line 17.9795 42
+    close
+end

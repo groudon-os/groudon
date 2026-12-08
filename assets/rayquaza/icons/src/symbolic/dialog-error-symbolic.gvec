@@ -1,0 +1,16 @@
+gvec 1
+canvas 16 16
+
+fill current
+winding evenodd
+path
+    move 8 1
+    arc 7 7 0 1 0 8 15
+    arc 7 7 0 1 0 8 1
+    close
+    move 4 7
+    line 12 7
+    line 12 9
+    line 4 9
+    close
+end

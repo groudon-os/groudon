@@ -1,0 +1,5 @@
+gvec 1
+canvas 16 16
+
+fill current
+polygon 6 3.5 6 12.5 11 8
