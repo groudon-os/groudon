@@ -7895,7 +7895,7 @@ end
 
                 a0 = typ.OBJ_VMOBJ
                 a1 := vidx
-                a2 = typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT | typ.RIGHT_DUP
+                a2 = typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT | typ.RIGHT_DUP | typ.RIGHT_TRANSFER
                 invoke core.core_handle_alloc_cur
                 if r1 ~= err.OK then
                     res := r1

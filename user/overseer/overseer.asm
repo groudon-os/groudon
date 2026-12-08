@@ -94,8 +94,10 @@ str_netd_gex:   byte "network.gex", 0
 str_init_lua:   byte "startup.lua", 0
 str_clock_gex:  byte "clock.gex", 0
 str_kahlua_gex: byte "lua.gex", 0
+str_ray_gex:    byte "rayquaza.gex", 0
 msg_k_agent:    byte "[overseer] AI helper ready (no file or screen access)\n", 0
 msg_k_netd:     byte "[overseer] network ready\n", 0
+msg_k_ray:      byte "[overseer] desktop session ready\n", 0
 msg_k_gfs_ok:   byte "[overseer] disk ready\n", 0
 msg_k_gfs_eph:  byte "[overseer] no disk found; files will not be saved\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0
@@ -203,6 +205,11 @@ region bss, write, nobits, align=16
     k_rng_buf:      reserve u8[64]
     k_disp_dev_h:   reserve u64
     k_in_dev_h:     reserve u64
+    k_ray_img_h:    reserve u64
+    k_ray_job_h:    reserve u64
+    k_ray_proc_h:   reserve u64
+    k_ray_ctl_h:    reserve u64
+    k_ray_sh_con:   reserve u64
 end
 
 region text, exec, align=16
@@ -5681,6 +5688,13 @@ _start:
                 addr @a0, k_netd_job_h
                 addr @a1, k_netd_proc_h
                 invoke overseer_kill_job
+                addr @a0, k_ray_job_h
+                addr @a1, k_ray_proc_h
+                invoke overseer_kill_job
+                addr @a0, k_ray_ctl_h
+                invoke overseer_close_h
+                addr @a0, k_ray_sh_con
+                invoke overseer_close_h
                 addr @a0, k_agent_sh
                 invoke overseer_close_h
                 addr @a0, k_net_a_cli
@@ -6182,6 +6196,16 @@ _start:
                 mem64[t0] = t1
                 addr @t0, k_in_dev_h
                 mem64[t0] = t1
+                addr @t0, k_ray_img_h
+                mem64[t0] = t1
+                addr @t0, k_ray_job_h
+                mem64[t0] = t1
+                addr @t0, k_ray_proc_h
+                mem64[t0] = t1
+                addr @t0, k_ray_ctl_h
+                mem64[t0] = t1
+                addr @t0, k_ray_sh_con
+                mem64[t0] = t1
 
                 // Pre-carve & cache sealed agent.gex, netd.gex, and NX data VMO init.lua from Slot 5 RO initrd!
                 addr @a0, str_agent_gex
@@ -6208,6 +6232,11 @@ _start:
                 addr @a0, str_kahlua_gex
                 invoke overseer_load_initrd_gex
                 addr @t0, k_kahlua_img_h
+                mem64[t0] = r0
+
+                addr @a0, str_ray_gex
+                invoke overseer_load_initrd_gex
+                addr @t0, k_ray_img_h
                 mem64[t0] = r0
 
                 // Open DEV_KIND_BLK ONCE with flags = 0 (non-exclusive; NEVER auto-format!)
@@ -6639,6 +6668,229 @@ _start:
                 end
             .agent_done:
 
+                // 0b. If DEV_KIND_DISPLAY & rayquaza.gex are present, delegate the desktop session to rayquaza.gex!
+                //     Anti-systemd invariant: overseer hands out scoped handles only; rayquaza owns the entire GUI session.
+                addr @t0, k_ray_img_h
+                t1 = mem64[t0]
+                if t1 ~= 0 then
+                    addr @t0, k_disp_dev_h
+                    t1 = mem64[t0]
+                    if t1 ~= 0 then
+                        a0 = sc.SYS_STREAM_CREATE
+                        movi @a1, H_ROOT_JOB
+                        movi @a2, 65536
+                        a3 = 0
+                        addr @a4, m5_ends
+                        invoke usys.u_syscall5
+                        if r1 ~= err.OK then
+                            goto .ray_done
+                        end
+                        addr @t0, m5_ends
+                        r_b = mem64[t0 + 0]                 // ray_shell_end -> Slot 7 of rayquaza (for Terminal.app)
+                        r_c = mem64[t0 + 8]                 // shell_console_end -> Slot 4 of shell.gex
+
+                        a0 = sc.SYS_CHAN_CREATE
+                        movi @a1, H_ROOT_JOB
+                        a2 = 16
+                        a3 = 0
+                        addr @a4, k_h_tx
+                        invoke usys.u_syscall5
+                        if r1 ~= err.OK then
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_b
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_c
+                            invoke usys.u_syscall5
+                            goto .ray_done
+                        end
+                        addr @t0, k_h_tx
+                        t1 = mem64[t0 + 0]
+                        addr @a0, k_ray_ctl_h
+                        mem64[a0] = t1
+                        r_e = mem64[t0 + 8]                 // ray_overseer_ctl -> Slot 8 of rayquaza
+
+                        a0 = sc.SYS_JOB_CREATE
+                        movi @a1, H_ROOT_JOB
+                        a2 = 0
+                        invoke usys.u_syscall5
+                        if r1 ~= err.OK then
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_b
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_c
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_e
+                            invoke usys.u_syscall5
+                            addr @a0, k_ray_ctl_h
+                            invoke overseer_close_h
+                            goto .ray_done
+                        end
+                        addr @t0, k_ray_job_h
+                        mem64[t0] = r0
+
+                        movi @a0, 67108864                  // 64..512 MiB RAM-scaled cap for entire Rayquaza session Job tree
+                        a1 = 1
+                        movi @a2, 536870912
+                        invoke overseer_scale_quota
+                        addr @t0, quota_buf
+                        mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
+                        t1 = 100
+                        mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
+                        t1 = 128
+                        mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
+                        t1 = 0
+                        mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
+                        mem64[t0 + st.JobQuotaDesc.flags] = t1
+                        a0 = sc.SYS_JOB_SET_QUOTA
+                        addr @t0, k_ray_job_h
+                        a1 = mem64[t0]
+                        addr @a2, quota_buf
+                        invoke usys.u_syscall5
+
+                        // Grants for rayquaza.gex:
+                        //   Slot 3 = DISPLAY (DUP), Slot 5 = INITRD RO (DUP), Slot 7 = r_b SHELL_IO (MOVE),
+                        //   Slot 8 = r_e OVERSEER_CTL (MOVE), Slot 9 = H_CONSOLE SERIAL (DUP),
+                        //   optional Slot 4 = INPUT (DUP), optional Slot 6 = GFS_ROOT (DUP)
+                        addr @t0, grants_buf
+                        addr @a0, k_disp_dev_h
+                        t1 = mem64[a0]
+                        mem64[t0 + st.HandleGrant.src_handle] = t1
+                        t1 = 3
+                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                        movi @t1, typ.RIGHT_ALL
+                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                        t1 = 0
+                        mem32[t0 + st.HandleGrant.flags] = t1:32
+                        mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                        t0 += st.HandleGrant.SIZE
+                        movi @t1, H_INITRD
+                        mem64[t0 + st.HandleGrant.src_handle] = t1
+                        t1 = 5
+                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                        movi @t1, typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT | typ.RIGHT_DUP | typ.RIGHT_TRANSFER
+                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                        t1 = 0
+                        mem32[t0 + st.HandleGrant.flags] = t1:32
+                        mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                        t0 += st.HandleGrant.SIZE
+                        mem64[t0 + st.HandleGrant.src_handle] = r_b
+                        t1 = 7
+                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                        movi @t1, typ.RIGHT_ALL
+                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                        t1 = st.GRANT_MOVE
+                        mem32[t0 + st.HandleGrant.flags] = t1:32
+                        t1 = 0
+                        mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                        t0 += st.HandleGrant.SIZE
+                        mem64[t0 + st.HandleGrant.src_handle] = r_e
+                        t1 = 8
+                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                        movi @t1, typ.RIGHT_ALL
+                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                        t1 = st.GRANT_MOVE
+                        mem32[t0 + st.HandleGrant.flags] = t1:32
+                        t1 = 0
+                        mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                        t0 += st.HandleGrant.SIZE
+                        movi @t1, H_CONSOLE
+                        mem64[t0 + st.HandleGrant.src_handle] = t1
+                        t1 = 9
+                        mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                        movi @t1, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_WAIT | typ.RIGHT_DUP | typ.RIGHT_INSPECT | typ.RIGHT_TRANSFER
+                        mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                        t1 = 0
+                        mem32[t0 + st.HandleGrant.flags] = t1:32
+                        mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                        r_d = 5
+                        addr @a0, k_in_dev_h
+                        t1 = mem64[a0]
+                        if t1 ~= 0 then
+                            t0 += st.HandleGrant.SIZE
+                            mem64[t0 + st.HandleGrant.src_handle] = t1
+                            t1 = 4
+                            mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                            movi @t1, typ.RIGHT_ALL
+                            mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                            t1 = 0
+                            mem32[t0 + st.HandleGrant.flags] = t1:32
+                            mem32[t0 + st.HandleGrant.pad] = t1:32
+                            r_d += 1
+                        end
+
+                        addr @a0, k_gfs_root_h
+                        t1 = mem64[a0]
+                        if t1 ~= 0 then
+                            t0 += st.HandleGrant.SIZE
+                            mem64[t0 + st.HandleGrant.src_handle] = t1
+                            t1 = 6
+                            mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                            movi @t1, typ.RIGHT_ALL
+                            mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                            t1 = 0
+                            mem32[t0 + st.HandleGrant.flags] = t1:32
+                            mem32[t0 + st.HandleGrant.pad] = t1:32
+                            r_d += 1
+                        end
+
+                        addr @t0, desc_buf
+                        addr @t1, grants_buf
+                        mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                        mem32[t0 + st.ProcSpawnDesc.grants_len] = r_d:32
+                        t1 = 0
+                        mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                        mem64[t0 + st.ProcSpawnDesc.entry_arg] = t1
+                        movi @t1, 32768
+                        mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+                        t1 = 0
+                        mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
+                        mem64[t0 + st.ProcSpawnDesc.exception_port] = t1
+                        mem64[t0 + st.ProcSpawnDesc.name_ptr] = t1
+                        mem32[t0 + st.ProcSpawnDesc.name_len] = t1:32
+                        mem32[t0 + st.ProcSpawnDesc.pad] = t1:32
+
+                        a0 = sc.SYS_PROC_SPAWN
+                        addr @t0, k_ray_job_h
+                        a1 = mem64[t0]
+                        addr @t0, k_ray_img_h
+                        a2 = mem64[t0]
+                        addr @a3, desc_buf
+                        invoke usys.u_syscall5
+                        if r1 == err.OK then
+                            addr @t0, k_ray_proc_h
+                            mem64[t0] = r0
+                            addr @t0, k_ray_sh_con
+                            mem64[t0] = r_c
+                            addr @a0, msg_k_ray
+                            invoke log_cstr
+                        else
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_b
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_c
+                            invoke usys.u_syscall5
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_e
+                            invoke usys.u_syscall5
+                            addr @a0, k_ray_ctl_h
+                            invoke overseer_close_h
+                            addr @a0, k_ray_job_h
+                            addr @a1, k_ray_proc_h
+                            invoke overseer_kill_job
+                        end
+                    end
+                end
+            .ray_done:
+
                 // 1. Bounded child Job for shell.gex (48 MiB memory quota for 4 panes + Kahlua VM!)
                 a0 = sc.SYS_JOB_CREATE
                 movi @a1, H_ROOT_JOB
@@ -6706,15 +6958,31 @@ _start:
                 mem32[t0 + st.HandleGrant.pad] = t1:32
 
                 t0 += st.HandleGrant.SIZE
-                movi @t1, H_CONSOLE
-                mem64[t0 + st.HandleGrant.src_handle] = t1
-                t1 = 4
-                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                movi @t1, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_WAIT | typ.RIGHT_DUP | typ.RIGHT_INSPECT
-                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                t1 = 0                                  // dup so overseer retains H_CONSOLE!
-                mem32[t0 + st.HandleGrant.flags] = t1:32
-                mem32[t0 + st.HandleGrant.pad] = t1:32
+                addr @a0, k_ray_sh_con
+                t1 = mem64[a0]
+                if t1 ~= 0 then
+                    mem64[t0 + st.HandleGrant.src_handle] = t1
+                    t1 = 4
+                    mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                    movi @t1, typ.RIGHT_ALL
+                    mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                    t1 = st.GRANT_MOVE
+                    mem32[t0 + st.HandleGrant.flags] = t1:32
+                    t1 = 0
+                    mem32[t0 + st.HandleGrant.pad] = t1:32
+                    addr @a0, k_ray_sh_con
+                    mem64[a0] = t1
+                else
+                    movi @t1, H_CONSOLE
+                    mem64[t0 + st.HandleGrant.src_handle] = t1
+                    t1 = 4
+                    mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                    movi @t1, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_WAIT | typ.RIGHT_DUP | typ.RIGHT_INSPECT
+                    mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                    t1 = 0                                  // dup so overseer retains H_CONSOLE!
+                    mem32[t0 + st.HandleGrant.flags] = t1:32
+                    mem32[t0 + st.HandleGrant.pad] = t1:32
+                end
 
                 r_d = 2
                 addr @a0, k_agent_sh
@@ -6837,6 +7105,18 @@ _start:
                 a5 = 0
                 invoke usys.u_syscall5
 
+                // Bind optional k_ray_ctl_h (key=3) so rayquaza.gex can request clean power off!
+                addr @t0, k_ray_ctl_h
+                a2 = mem64[t0]
+                if a2 ~= 0 then
+                    a0 = sc.SYS_PORT_BIND
+                    a1 := pt_h
+                    a3 = ipc.SIG_READABLE
+                    a4 = 3
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+
                 // --- Single-Port Supervision Event Loop ---
             .sup_loop:
                 a0 = sc.SYS_PORT_WAIT
@@ -6850,6 +7130,40 @@ _start:
                 end
                 addr @t0, m5_ev_buf
                 r_d = mem64[t0 + ipc.PortEvent.user_key]
+
+                if r_d == 3 then
+                    addr @t0, k_chan_desc
+                    addr @t1, k_msg_buf
+                    mem64[t0 + ipc.ChanMsgDesc.bytes_ptr] = t1
+                    t1 = 248
+                    mem32[t0 + ipc.ChanMsgDesc.bytes_len] = t1:32
+                    t1 = 0
+                    mem64[t0 + ipc.ChanMsgDesc.handles_ptr] = t1
+                    mem32[t0 + ipc.ChanMsgDesc.handles_len] = t1:32
+                    mem32[t0 + ipc.ChanMsgDesc.flags] = t1:32
+                    mem32[t0 + ipc.ChanMsgDesc.pad] = t1:32
+                    a0 = sc.SYS_CHAN_RECV
+                    addr @t0, k_ray_ctl_h
+                    a1 = mem64[t0]
+                    addr @a2, k_chan_desc
+                    invoke usys.u_syscall5
+                    if r1 == err.OK then
+                        r_e := r0
+                        movi @t1, 0xffffffff
+                        r_e &= t1
+                        addr @a0, k_msg_buf
+                        a1 := r_e
+                        addr @a2, str_verb_poff
+                        invoke overseer_streq
+                        if r0 ~= 0 then
+                            invoke overseer_kill_all_jobs
+                            addr @a0, msg_k_poff
+                            invoke log_cstr
+                            goto .sup_exit
+                        end
+                    end
+                    goto .sup_loop
+                end
 
                 if r_d == 2 then
                     // Drain exact control verbs on overseer_ctl!

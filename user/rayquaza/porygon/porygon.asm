@@ -1136,11 +1136,10 @@ region text, exec, align=16
                     if a2 ~= 0 then
                         a0 := sidx
                         invoke inp.set_focus
-                    else
-                        a0 := slotp
-                        invoke pstate.send_configure
-                        invoke pstate.broadcast_window_list
                     end
+                    a0 := slotp
+                    invoke pstate.send_configure
+                    invoke pstate.broadcast_window_list
 
                 // ---- MSG_ATTACH_BUFFERS ----
                 elseif kind == proto.MSG_ATTACH_BUFFERS then

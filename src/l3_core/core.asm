@@ -2936,7 +2936,7 @@ end
                             a1 = 5
                             a2 = typ.OBJ_VMOBJ
                             a3 := vidx
-                            movi @a4, typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT
+                            movi @a4, typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT | typ.RIGHT_DUP | typ.RIGHT_TRANSFER
                             invoke core_handle_alloc_at_locked
                         end
                     end
