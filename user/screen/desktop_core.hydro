@@ -3098,12 +3098,12 @@ region text
         end
 
         // Pre-build frosted glass blurred strips for Menu Bar & Dock (zero per-frame blur!)
-        local bar_r: i32 = _S(ctx, 6)
-        if bar_r < 4 then
-            bar_r = 4
+        local bar_r: i32 = _S(ctx, 10)
+        if bar_r < 6 then
+            bar_r = 6
         end
-        if bar_r > 12 then
-            bar_r = 12
+        if bar_r > 18 then
+            bar_r = 18
         end
         local dock_r: i32 = _S(ctx, 11)
         if dock_r < 6 then
@@ -3113,10 +3113,10 @@ region text
             dock_r = 16
         end
         if ctx.theme == THEME_DARK then
-            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (186 << 24) | 0x161820, ctx.bar_va)
+            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (140 << 24) | 0x121620, ctx.bar_va)
             _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (122 << 24) | 0x151B28, ctx.dock_va)
         else
-            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (202 << 24) | 0xF5F6F8, ctx.bar_va)
+            _blur_vibrancy_strip(ctx, 0, ctx.menubar_h, bar_r, (148 << 24) | 0xF2F6FA, ctx.bar_va)
             _blur_vibrancy_strip(ctx, ctx.scr_h - ctx.dock_h, ctx.dock_h, dock_r, (74 << 24) | 0xEBF2FA, ctx.dock_va)
         end
         ctx.vec_chunk_cid = 0xFFFFFFFF
@@ -4169,9 +4169,9 @@ region text
 
     function _compute_menu_panel_geom(ctx: *DeskCtx, menu_id: i32)
         local n: i32 = _menu_row_count(ctx, menu_id)
-        local row_h: i32 = _S(ctx, 22)
-        local sep_h: i32 = _S(ctx, 9)
-        local ph: i32 = _S(ctx, 10)
+        local row_h: i32 = _S(ctx, 19)
+        local sep_h: i32 = _S(ctx, 12)
+        local ph: i32 = _S(ctx, 8)
         local r: i32 = 0
         while r < n do
             if _menu_row_is_sep(ctx, menu_id, r) ~= 0 then
@@ -4244,10 +4244,10 @@ region text
         if px >= ctx.menu_panel_x + ctx.menu_panel_w then
             return -1
         end
-        local y: i32 = ctx.menubar_h + _S(ctx, 5)
+        local y: i32 = ctx.menubar_h + _S(ctx, 4)
         local n: i32 = _menu_row_count(ctx, ctx.open_menu)
-        local row_h: i32 = _S(ctx, 22)
-        local sep_h: i32 = _S(ctx, 9)
+        local row_h: i32 = _S(ctx, 19)
+        local sep_h: i32 = _S(ctx, 12)
         local r: i32 = 0
         while r < n do
             if _menu_row_is_sep(ctx, ctx.open_menu, r) ~= 0 then
@@ -4530,35 +4530,27 @@ region text
                 end
                 py = py + 1
             end
-            // Delicate Catalina bottom hairline + 4px soft cast shadow over desktop/windows!
+            // Authentic 512pixels Catalina: crisp 1px bottom hairline only (ZERO cast shadow below bar!)
             if ctx.theme == THEME_DARK then
-                blit.blend_straight_rect(&ctx.surf, 0, mb - 1, sw, 1, 0x62000000)
-                blit.blend_straight_rect(&ctx.surf, 0, mb, sw, 1, 0x2A000000)
-                blit.blend_straight_rect(&ctx.surf, 0, mb + 1, sw, 1, 0x16000000)
-                blit.blend_straight_rect(&ctx.surf, 0, mb + 2, sw, 1, 0x0A000000)
-                blit.blend_straight_rect(&ctx.surf, 0, mb + 3, sw, 1, 0x03000000)
+                blit.blend_straight_rect(&ctx.surf, 0, mb - 1, sw, 1, 0x58000000)
             else
-                blit.blend_straight_rect(&ctx.surf, 0, mb - 1, sw, 1, 0x24000000)
-                blit.blend_straight_rect(&ctx.surf, 0, mb, sw, 1, 0x1A000000)
-                blit.blend_straight_rect(&ctx.surf, 0, mb + 1, sw, 1, 0x0E000000)
-                blit.blend_straight_rect(&ctx.surf, 0, mb + 2, sw, 1, 0x07000000)
-                blit.blend_straight_rect(&ctx.surf, 0, mb + 3, sw, 1, 0x02000000)
+                blit.blend_straight_rect(&ctx.surf, 0, mb - 1, sw, 1, 0x2E000000)
             end
         else
             if ctx.theme == THEME_DARK then
                 blit.blend_straight_rect(&ctx.surf, 0, 0, sw, mb - 1, 0xE61E1F24)
-                blit.blend_straight_rect(&ctx.surf, 0, mb - 1, sw, 1, 0x62000000)
+                blit.blend_straight_rect(&ctx.surf, 0, mb - 1, sw, 1, 0x58000000)
             else
                 blit.blend_straight_rect(&ctx.surf, 0, 0, sw, mb - 1, 0xE8F6F6F7)
-                blit.blend_straight_rect(&ctx.surf, 0, mb - 1, sw, 1, 0x24000000)
+                blit.blend_straight_rect(&ctx.surf, 0, mb - 1, sw, 1, 0x2E000000)
             end
         end
 
         local fg: u32 = 0xFF14161A
         local sub_fg: u32 = 0xFF1D1F24
         if ctx.theme == THEME_DARK then
-            fg = 0xFFF7F8FA
-            sub_fg = 0xFFECEEF4
+            fg = 0xFFFFFFFF
+            sub_fg = 0xFFFFFFFF
         end
 
         local text_h: i32 = ctx.style_gh[STYLE_SANS_UI] as i32
@@ -4573,21 +4565,21 @@ region text
             if ctx.open_menu < 7 then
                 local hx: i32 = ctx.menu_x[ctx.open_menu as u32]
                 local hw: i32 = ctx.menu_x[(ctx.open_menu + 1) as u32] - hx
-                local hl_bar: u32 = 0xEA000000 | (_accent_sel(ctx) & 0x00FFFFFF)
+                local hl_bar: u32 = 0xF2000000 | (_accent_sel(ctx) & 0x00FFFFFF)
                 blit.blend_straight_rect(&ctx.surf, hx, 0, hw, mb - 1, hl_bar)
             end
         end
 
-        // Menu 0: 4x4 Subpixel-Antialiased Monochrome Catalina Crest Silhouette (authentic ~14x17 px at 1080p!)
+        // Menu 0: 4x4 Subpixel-Antialiased Monochrome Catalina Crest Silhouette (authentic ~16pt centered!)
         local em_cx: i32 = ctx.menu_x[0] + ((ctx.menu_x[1] - ctx.menu_x[0]) >> 1)
-        local em_cy: i32 = (mb >> 1) + 1
+        local em_cy: i32 = mb >> 1
         local em_col: u32 = fg
         if ctx.open_menu == 0 then
             em_col = 0xFFFFFFFF
         end
-        local em_rad: i32 = _S(ctx, 9)
-        if em_rad < 8 then
-            em_rad = 8
+        local em_rad: i32 = _S(ctx, 8)
+        if em_rad < 7 then
+            em_rad = 7
         end
         local em_den: i32 = em_rad * 4
         local ey_p: i32 = -em_rad
@@ -4686,8 +4678,8 @@ region text
         local n_y: i32 = (mb - ((n_gap_y * 2) + 2)) >> 1
         local dot_w: i32 = _S_min1(ctx, 2)
         local gap_d: i32 = _S(ctx, 4)
-        local bar_w: i32 = _S(ctx, 11)
-        local bar_w3: i32 = _S(ctx, 8)
+        local bar_w: i32 = _S(ctx, 12)
+        local bar_w3: i32 = _S(ctx, 9)
         local nr: i32 = 0
         while nr < 3 do
             local ryy: i32 = n_y + (nr * n_gap_y)
@@ -4714,9 +4706,9 @@ region text
         // 2. Spotlight magnifying glass icon (exact 1/16-px SDF AA thin ring + rounded-cap 45-deg handle!)
         local sp_cx: i32 = n_x - _S(ctx, 18)
         local sp_cy: i32 = (mb >> 1) - 1
-        local sp_rm16: i32 = _S(ctx, 64)
-        if sp_rm16 < 54 then
-            sp_rm16 = 54
+        local sp_rm16: i32 = _S(ctx, 70)
+        if sp_rm16 < 56 then
+            sp_rm16 = 56
         end
         local sp_ht16: i32 = _S(ctx, 10)
         if sp_ht16 < 9 then
@@ -4911,12 +4903,12 @@ region text
             end
 
             // True SDF-AA concentric Catalina Wi-Fi arcs (smooth 86-deg upward fan + crisp dot!)
-            local wf_cx: i32 = bx - _S(ctx, 15)
+            local wf_cx: i32 = bx - _S(ctx, 20)
             local wf_cy: i32 = (mb >> 1) + _S(ctx, 4)
-            local r_dot16: i32 = _S(ctx, 21)
-            local r1_16: i32 = _S(ctx, 60)
-            local r2_16: i32 = _S(ctx, 102)
-            local r3_16: i32 = _S(ctx, 144)
+            local r_dot16: i32 = _S(ctx, 22)
+            local r1_16: i32 = _S(ctx, 66)
+            local r2_16: i32 = _S(ctx, 112)
+            local r3_16: i32 = _S(ctx, 158)
             local wf_ht16: i32 = _S(ctx, 10)
             if wf_ht16 < 9 then
                 wf_ht16 = 9
@@ -5038,12 +5030,12 @@ region text
         end
 
         // 2. 2-iteration separable box blur (near-Gaussian frosted glass!)
-        local br_p: i32 = _S(ctx, 6)
-        if br_p < 4 then
-            br_p = 4
+        local br_p: i32 = _S(ctx, 9)
+        if br_p < 6 then
+            br_p = 6
         end
-        if br_p > 10 then
-            br_p = 10
+        if br_p > 14 then
+            br_p = 14
         end
         _box_blur_h(buf_a as *const u32, 0, buf_b, pw, ph, br_p)
         _box_blur_v_raw(buf_b as *const u32, buf_a, pw, ph, br_p)
@@ -5057,11 +5049,11 @@ region text
         local tg: u32 = (tint_argb >> 8) & 0xFF
         local tb: u32 = tint_argb & 0xFF
         local rad16: i32 = rad * 16
-        local outer_a: u32 = 44
-        local inner_a: u32 = 64
+        local outer_a: u32 = 38
+        local inner_a: u32 = 28
         if ctx.theme == THEME_DARK then
-            outer_a = 128
-            inner_a = 52
+            outer_a = 176
+            inner_a = 56
         end
 
         local cy0: i32 = py
@@ -5235,21 +5227,21 @@ region text
         if (px + pw + (m_sp as i32) <= ctx.surf.clip_x0) or (px - (m_sp as i32) >= ctx.surf.clip_x1) or (py + ph + (m_sp as i32) <= ctx.surf.clip_y0) or (py - 4 >= ctx.surf.clip_y1) then
             return
         end
-        local m_ma: u32 = 42
+        local m_ma: u32 = 36
         if ctx.theme == THEME_DARK then
-            m_ma = 72
+            m_ma = 64
         end
         _paint_soft_shadow(ctx, _pack_xy(px, py), _pack_wh(pw, ph), (m_sp << 16) | mr, (m_ma << 24) | (m_sp << 12) | m_ix)
 
-        local tint: u32 = (164 << 24) | 0xF3F6FA
+        local tint: u32 = (138 << 24) | 0xEEF4FA
         local fg: u32 = 0xFF14161A
         local sh_fg: u32 = 0xFF68707C
         local sep_col: u32 = 0x22000000
-        local hl_col: u32 = 0xEA000000 | (_accent_sel(ctx) & 0x00FFFFFF)
+        local hl_col: u32 = 0xF2000000 | (_accent_sel(ctx) & 0x00FFFFFF)
         if ctx.theme == THEME_DARK then
-            tint = (176 << 24) | 0x1D222D
-            fg = 0xFFF4F6FA
-            sh_fg = 0xFFA2A9B8
+            tint = (156 << 24) | 0x1A202B
+            fg = 0xFFFFFFFF
+            sh_fg = 0xFFA8B0BC
             sep_col = 0x26FFFFFF
         end
 
@@ -5261,13 +5253,13 @@ region text
         ctx.text_lcd_ok = 0
 
         local n: i32 = _menu_row_count(ctx, ctx.open_menu)
-        local row_h: i32 = _S(ctx, 22)
-        local sep_h: i32 = _S(ctx, 9)
+        local row_h: i32 = _S(ctx, 19)
+        local sep_h: i32 = _S(ctx, 12)
         local text_h: i32 = ctx.style_gh[STYLE_SANS_UI] as i32
         if ctx.has_assets == 0 then
             text_h = 16
         end
-        local ry: i32 = py + _S(ctx, 5)
+        local ry: i32 = py + _S(ctx, 4)
         local r: i32 = 0
         while r < n do
             if _menu_row_is_sep(ctx, ctx.open_menu, r) ~= 0 then
@@ -5279,7 +5271,7 @@ region text
                 if ctx.menu_hover_row == r then
                     blit.blend_straight_rect(&ctx.surf, px + 1, ry, pw - 2, row_h, hl_col)
                     rfg = 0xFFFFFFFF
-                    sfg = 0xFFE6F0FF
+                    sfg = 0xFFEBEBEB
                 end
                 local ty: i32 = ry + ((row_h - text_h) >> 1)
                 // Crisp FontService UTF-8 checkmark (U+2713) in left state gutter!
@@ -5292,12 +5284,12 @@ region text
                     _draw_str_styled(ctx, px + _S(ctx, 6), ty, &ck_utf8[0] as *const u8, 3 | (STYLE_SANS_UI << 16), rfg)
                 end
                 local lbl: *const u8 = _menu_row_label(ctx, ctx.open_menu, r)
-                _draw_cstr_styled(ctx, px + _S(ctx, 20), ty, lbl, STYLE_SANS_UI, rfg)
+                _draw_cstr_styled(ctx, px + _S(ctx, 22), ty, lbl, STYLE_SANS_UI, rfg)
 
                 local sc: *const u8 = _menu_row_shortcut(ctx, ctx.open_menu, r)
                 if sc[0] ~= 0 then
-                    local scw: i32 = _measure_cstr_styled(ctx, sc, STYLE_SANS_SMALL)
-                    _draw_cstr_styled(ctx, px + pw - scw - _S(ctx, 12), ty + _S(ctx, 1), sc, STYLE_SANS_SMALL, sfg)
+                    local scw: i32 = _measure_cstr_styled(ctx, sc, STYLE_SANS_UI)
+                    _draw_cstr_styled(ctx, px + pw - scw - _S(ctx, 16), ty, sc, STYLE_SANS_UI, sfg)
                 end
                 ry = ry + row_h
             end
@@ -13219,8 +13211,8 @@ region text
                 _paint_dock(ctx)
             end
 
-            // Top Menu Bar + 4px soft cast shadow (only if damage intersects top menubar_h + 4!)
-            if ry0 < ctx.menubar_h + 4 then
+            // Top Menu Bar (1px Catalina bottom hairline — only if damage intersects top menubar_h!)
+            if ry0 < ctx.menubar_h then
                 blit.blit_set_clip(&ctx.surf, rx0, ry0, rx1, ry1)
                 _paint_menubar(ctx)
             end
