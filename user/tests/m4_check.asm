@@ -422,8 +422,11 @@ _start:
                 lock inc qword [@shm + SHARED_READY]
             elseif_arch aarch64
                 add x9, @shm, SHARED_READY
-                mov x10, 1
-                ldaddal x10, xzr, [x9]
+            .a64_rdy_a:
+                ldaxr x10, [x9]
+                add x10, x10, 1
+                stlxr w11, x10, [x9]
+                cbnz w11, .a64_rdy_a
             end
         .spin_a:
             t0 = mem64[shm + SHARED_STOP]
@@ -441,8 +444,11 @@ _start:
                 lock add qword [@shm + SHARED_WORK_A], 64
             elseif_arch aarch64
                 add x9, @shm, SHARED_WORK_A
-                mov x10, 64
-                ldaddal x10, xzr, [x9]
+            .a64_wrk_a:
+                ldaxr x10, [x9]
+                add x10, x10, 64
+                stlxr w11, x10, [x9]
+                cbnz w11, .a64_wrk_a
             end
             goto .spin_a
         end
@@ -487,8 +493,11 @@ _start:
                 lock inc qword [@shm + SHARED_READY]
             elseif_arch aarch64
                 add x9, @shm, SHARED_READY
-                mov x10, 1
-                ldaddal x10, xzr, [x9]
+            .a64_rdy_b:
+                ldaxr x10, [x9]
+                add x10, x10, 1
+                stlxr w11, x10, [x9]
+                cbnz w11, .a64_rdy_b
             end
         .spin_b_main:
             t0 = mem64[shm + SHARED_STOP]
@@ -505,8 +514,11 @@ _start:
                 lock add qword [@shm + SHARED_WORK_B], 64
             elseif_arch aarch64
                 add x9, @shm, SHARED_WORK_B
-                mov x10, 64
-                ldaddal x10, xzr, [x9]
+            .a64_wrk_bm:
+                ldaxr x10, [x9]
+                add x10, x10, 64
+                stlxr w11, x10, [x9]
+                cbnz w11, .a64_wrk_bm
             end
             goto .spin_b_main
         end
@@ -536,8 +548,11 @@ worker_b_thread:
             lock add qword [@shm + SHARED_WORK_B], 64
         elseif_arch aarch64
             add x9, @shm, SHARED_WORK_B
-            mov x10, 64
-            ldaddal x10, xzr, [x9]
+        .a64_wrk_bs:
+            ldaxr x10, [x9]
+            add x10, x10, 64
+            stlxr w11, x10, [x9]
+            cbnz w11, .a64_wrk_bs
         end
         goto .spin_b_sib
     end
