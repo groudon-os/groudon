@@ -37,7 +37,7 @@ assert NetRespHdr.SIZE == 24
 struct NetStatusPayload, layout=c
     mac:        u8[6]                       // +0x00  NIC 6-byte MAC address
     link_up:    u8                          // +0x06  1=up, 0=down
-    active_tcp: u8                          // +0x07  active TCP socket count (0..4)
+    active_tcp: u8                          // +0x07  active TCP socket count (0..TCP_MAX_SOCKS)
     local_ip:   u32                         // +0x08  local IPv4 (network byte order, e.g. 10.0.2.15)
     gw_ip:      u32                         // +0x0C  gateway IPv4 (network byte order, e.g. 10.0.2.2)
 end

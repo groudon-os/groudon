@@ -5,7 +5,7 @@
 //   Slot 3 = DEV_KIND_NET (NetQueue), Slot 4 = App ByteStream (roles 1/2) OR H_NETD_CTL ChannelEnd (role 0)
 // Entry arg (arg0):
 //   0 = Production Client Service (QEMU SLIRP IP 10.0.2.15, GW 10.0.2.2, DNS 10.0.2.3):
-//       RFC 1071 IPv4/TCP/UDP + ARP + 4-socket Client TCP + UDP DNS-A & SNTP over proto_netd.asm!
+//       RFC 1071 IPv4/TCP/UDP + ARP + 32-socket Client TCP + 8-slot UDP DNS-A & SNTP over network_messages.asm!
 //   1 = Guest A Server (IP 10.0.2.1): ARP responder + UDP/TCP echo + forwards payloads to Slot 4 ByteStream (M6)
 //   2 = Guest B Client (IP 10.0.2.2): ARP resolves 10.0.2.1, Round-Trip #1 (UDP) & Round-Trip #2 (TCP) (M6)
 
@@ -48,7 +48,26 @@ RTO_NS          = 250000000                 // 250 ms RTO
 TICK_NS         = 50000000                  // 50 ms tick timer
 RETX_BUF_STRIDE = 1536                      // >= TCP_MSS (1400)
 STREAM_CAP      = 65536                     // 64 KiB ByteStream ring capacity
-TCP_RCV_WND     = 32768                     // 32 KiB advertised TCP receive window
+UDP_MAX_SLOTS   = 8                         // concurrent in-flight UDP (DNS/SNTP) requests
+UDP_PAY_STRIDE  = 512                       // per-slot UDP request payload buffer
+
+struct UdpSlot, layout=c
+    deadline_ns: u64                        // +0x00  RTO deadline (0 = no timer)
+    req_id:      u32                        // +0x08  caller req_id
+    dst_ip:      u32                        // +0x0C  destination IPv4 (NBO)
+    nh_ip:       u32                        // +0x10  next-hop IPv4 (NBO)
+    pay_len:     u32                        // +0x14  UDP payload byte length
+    retx:        u32                        // +0x18  retransmit count
+    sport:       u16                        // +0x1C  ephemeral local UDP port (key)
+    dport:       u16                        // +0x1E  remote UDP port
+    txid:        u16                        // +0x20  DNS transaction ID
+    op:          u8                         // +0x22  0=idle, 1=DNS_A, 2=SNTP
+    cli:         u8                         // +0x23  0=CTL0, 1=CTL1
+    arp_wait:    u8                         // +0x24  1=waiting on ARP resolution
+    pad0:        u8                         // +0x25
+    pad1:        u16                        // +0x26
+end
+assert UdpSlot.SIZE == 40
 
 region rodata, alloc, align=8
     msg_pkt1: byte "GROUDON-NETD-1!", 0
@@ -62,7 +81,7 @@ region bss, write, nobits, align=16
     ev_buf:      reserve u8[ipc.PortEvent.SIZE]
     port_h:      reserve u64
     dma_h:       reserve u64
-    pkt_va:      reserve u64                // [0..4096) = RX page, [4096..8192) = TX page
+    pkt_va:      reserve u64                // 32 KiB packet pool: 7 RX pages (slot 0 @0, slots 1..6 @(slot+1)*4096) + TX page @4096
     rx_copy_buf: reserve u8[2048]           // copy-out RX frame so DMA RX buffer can be reposted BEFORE any TX!
 
     // Role 0 TCP/UDP/ARP/Control state
@@ -80,20 +99,9 @@ region bss, write, nobits, align=16
     tcp_parsed:  reserve u8[tcp.TcpParsed.SIZE]
     udp_bargs:   reserve u8[tcp.UdpBuildArgs.SIZE]
     udp_parsed:  reserve u8[tcp.UdpParsed.SIZE]
-    udp_pay_buf: reserve u8[512]
+    udp_slots:   reserve u8[UdpSlot.SIZE * UDP_MAX_SLOTS]
+    udp_pay_bufs: reserve u8[UDP_PAY_STRIDE * UDP_MAX_SLOTS]
     tmp_mac:     reserve u8[8]
-    udp_op:      reserve u32                // 0=idle, 1=DNS_A, 2=SNTP
-    udp_cli:     reserve u32                // 0=CTL0, 1=CTL1
-    udp_req_id:  reserve u32                // caller req_id for pending UDP op
-    udp_dst_ip:  reserve u32
-    udp_nh_ip:   reserve u32
-    udp_sport:   reserve u16
-    udp_dport:   reserve u16
-    udp_txid:    reserve u16
-    udp_pad:     reserve u16
-    udp_pay_len: reserve u32
-    udp_retx:    reserve u32
-    udp_deadline: reserve u64
     ip_id_ctr:   reserve u32
     ephem_port:  reserve u32
     isn_ctr:     reserve u32
@@ -101,7 +109,6 @@ region bss, write, nobits, align=16
 end
 
 region text, exec, align=16
-    // helper: post_rx() — posts async 1600 B IO_OP_NET_RX into pkt_va[0..1600) with user_key = 100
     // helper: post_rx_slot(arg0=slot 0..6) — submits 1 IO_OP_NET_RX for slot 0 (@0) or 1..6 (@(slot+1)*4096)
     align 4
     post_rx_slot:
@@ -299,32 +306,54 @@ region text, exec, align=16
     // Role 0 Production Network Service Helpers
     // =========================================================================
 
-    // sock_ptr(arg0=idx) -> ret0=&tcp_socks[idx]  (TcpSock.SIZE == 96 = 64 + 32)
+    // sock_ptr(arg0=idx) -> ret0=&tcp_socks[idx]
     align 4
     sock_ptr:
         do
             let idx @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
             t0 := idx
-            t0 <<= 6
-            t1 := idx
-            t1 <<= 5
-            t0 += t1
+            movi @t1, tcp.TcpSock.SIZE
+            t0 *= t1
             addr @r0, tcp_socks
             r0 += t0
             ret
         end
 
-    // retx_ptr(arg0=idx) -> ret0=&retx_bufs[idx]  (RETX_BUF_STRIDE == 1536 = 1024 + 512)
+    // retx_ptr(arg0=idx) -> ret0=&retx_bufs[idx]
     align 4
     retx_ptr:
         do
             let idx @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
             t0 := idx
-            t0 <<= 10
-            t1 := idx
-            t1 <<= 9
-            t0 += t1
+            movi @t1, RETX_BUF_STRIDE
+            t0 *= t1
             addr @r0, retx_bufs
+            r0 += t0
+            ret
+        end
+
+    // udp_slot_ptr(arg0=idx) -> ret0=&udp_slots[idx]
+    align 4
+    udp_slot_ptr:
+        do
+            let idx @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            t0 := idx
+            movi @t1, UdpSlot.SIZE
+            t0 *= t1
+            addr @r0, udp_slots
+            r0 += t0
+            ret
+        end
+
+    // udp_pay_ptr(arg0=idx) -> ret0=&udp_pay_bufs[idx]
+    align 4
+    udp_pay_ptr:
+        do
+            let idx @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            t0 := idx
+            movi @t1, UDP_PAY_STRIDE
+            t0 *= t1
+            addr @r0, udp_pay_bufs
             r0 += t0
             ret
         end
@@ -507,7 +536,7 @@ region text, exec, align=16
                     a0 := idx
                     invoke sock_ptr
                     t0:32 = mem32[r0 + tcp.TcpSock.state]
-                    if t0:32 ~= tcp.TCP_CLOSED then
+                    if t0:32 ~= tcp.TcpState__Closed then
                         act_cnt += 1
                     end
                     idx += 1
@@ -654,7 +683,7 @@ region text, exec, align=16
                     t1 = 0
                     mem64[sk + tcp.TcpSock.stream_h] = t1
                 end
-                t1 = tcp.TCP_CLOSED
+                t1 = tcp.TcpState__Closed
                 mem32[sk + tcp.TcpSock.state] = t1:32
                 t1 = 0
                 mem64[sk + tcp.TcpSock.deadline_ns] = t1
@@ -687,7 +716,7 @@ region text, exec, align=16
                     invoke sock_ptr
                     sk := r0
                     t0:32 = mem32[sk + tcp.TcpSock.state]
-                    if t0:32 ~= tcp.TCP_CLOSED then
+                    if t0:32 ~= tcp.TcpState__Closed then
                         t1 = mem8[sk + tcp.TcpSock.owner_cli]
                         if t1 == cli then
                             a0 := sk
@@ -697,18 +726,22 @@ region text, exec, align=16
                     idx += 1
                 end
 
-                addr @t0, udp_op
-                t1:32 = mem32[t0]
-                if t1:32 ~= 0 then
-                    addr @t0, udp_cli
-                    t1:32 = mem32[t0]
-                    if t1:32 == cli:32 then
-                        t1 = 0
-                        addr @t0, udp_op
-                        mem32[t0] = t1:32
-                        addr @t0, udp_deadline
-                        mem64[t0] = t1
+                idx = 0
+                while idx <u UDP_MAX_SLOTS do
+                    a0 := idx
+                    invoke udp_slot_ptr
+                    sk := r0
+                    t0 = mem8[sk + UdpSlot.op]
+                    if t0 ~= 0 then
+                        t1 = mem8[sk + UdpSlot.cli]
+                        if t1 == cli then
+                            t1 = 0
+                            mem8[sk + UdpSlot.op] = t1
+                            mem8[sk + UdpSlot.arp_wait] = t1
+                            mem64[sk + UdpSlot.deadline_ns] = t1
+                        end
                     end
+                    idx += 1
                 end
 
                 a0 := cli
@@ -733,8 +766,8 @@ region text, exec, align=16
                 invoke sock_ptr
                 sk := r0
                 t0:32 = mem32[sk + tcp.TcpSock.state]
-                if t0:32 ~= tcp.TCP_ESTABLISHED then
-                    if t0:32 ~= tcp.TCP_CLOSE_WAIT then
+                if t0:32 ~= tcp.TcpState__Established then
+                    if t0:32 ~= tcp.TcpState__CloseWait then
                         goto .pump_done
                     end
                 end
@@ -799,7 +832,7 @@ region text, exec, align=16
                     t1 = t0
                     t1 += 1
                     mem32[sk + tcp.TcpSock.snd_nxt] = t1:32
-                    t1 = tcp.TCP_FIN_WAIT
+                    t1 = tcp.TcpState__FinWait
                     mem32[sk + tcp.TcpSock.state] = t1:32
 
                     a0 = sc.SYS_CLOCK_MONOTONIC
@@ -829,12 +862,17 @@ region text, exec, align=16
             ret
         end
 
-    // udp_send_now() — sends pending UDP packet using tmp_mac (already resolved!)
+    // udp_send_now(arg0=slot_idx) — sends pending UDP packet using tmp_mac (already resolved!)
     align 4
     udp_send_now:
         do
+            let idx @ abi.s0, us @ abi.s1
             let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, align 16
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                idx = a0
+                invoke udp_slot_ptr
+                us := r0
+
                 invoke next_ip_id
                 addr @t0, udp_bargs
                 mem16[t0 + tcp.UdpBuildArgs.ip_id] = r0
@@ -842,21 +880,20 @@ region text, exec, align=16
                 mem64[t0 + tcp.UdpBuildArgs.my_mac] = t1
                 addr @t1, tmp_mac
                 mem64[t0 + tcp.UdpBuildArgs.dst_mac] = t1
-                addr @t1, udp_pay_buf
-                mem64[t0 + tcp.UdpBuildArgs.payload] = t1
+
+                a0 := idx
+                invoke udp_pay_ptr
+                addr @t0, udp_bargs
+                mem64[t0 + tcp.UdpBuildArgs.payload] = r0
                 movi @t1, tcp.GUEST_IP_NBO
                 mem32[t0 + tcp.UdpBuildArgs.my_ip] = t1:32
-                addr @t1, udp_dst_ip
-                t1:32 = mem32[t1]
+                t1:32 = mem32[us + UdpSlot.dst_ip]
                 mem32[t0 + tcp.UdpBuildArgs.dst_ip] = t1:32
-                addr @t1, udp_pay_len
-                t1:32 = mem32[t1]
+                t1:32 = mem32[us + UdpSlot.pay_len]
                 mem32[t0 + tcp.UdpBuildArgs.plen] = t1:32
-                addr @t1, udp_sport
-                t1 = mem16[t1]
+                t1 = mem16[us + UdpSlot.sport]
                 mem16[t0 + tcp.UdpBuildArgs.sport] = t1
-                addr @t1, udp_dport
-                t1 = mem16[t1]
+                t1 = mem16[us + UdpSlot.dport]
                 mem16[t0 + tcp.UdpBuildArgs.dport] = t1
 
                 addr @t1, pkt_va
@@ -871,29 +908,37 @@ region text, exec, align=16
             ret
         end
 
-    // udp_try_send() — sends UDP packet if next-hop MAC is cached, else sends ARP Request
+    // udp_try_send(arg0=slot_idx) — sends UDP packet if next-hop MAC is cached, else sends ARP Request
     align 4
     udp_try_send:
         do
+            let idx @ abi.s0, us @ abi.s1
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, align 16
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                idx = a0
+                invoke udp_slot_ptr
+                us := r0
+
                 addr @a0, arp_tbl
-                addr @t0, udp_nh_ip
-                a1:32 = mem32[t0]
+                a1:32 = mem32[us + UdpSlot.nh_ip]
                 addr @a2, tmp_mac
                 invoke tcp.arp_lookup
                 if r0 ~= 0 then
+                    t1 = 0
+                    mem8[us + UdpSlot.arp_wait] = t1
+                    a0 := idx
                     invoke udp_send_now
                 else
+                    t1 = 1
+                    mem8[us + UdpSlot.arp_wait] = t1
                     addr @t1, pkt_va
                     a0 = mem64[t1]
                     movi @t1, 4096
                     a0 += t1
                     addr @a1, my_mac
                     movi @a2, tcp.GUEST_IP_NBO
-                    addr @t0, udp_nh_ip
-                    a3:32 = mem32[t0]
+                    a3:32 = mem32[us + UdpSlot.nh_ip]
                     invoke tcp.arp_build_request
                     a0 := r0
                     invoke send_tx
@@ -902,7 +947,7 @@ region text, exec, align=16
             ret
         end
 
-    // on_arp_updated() — wakes any TCP_ARP_WAIT sockets & pending UDP op whose MAC is now cached
+    // on_arp_updated() — wakes any TCP_ARP_WAIT sockets & ARP-waiting UDP slots whose MAC is now cached
     align 4
     on_arp_updated:
         do
@@ -916,7 +961,7 @@ region text, exec, align=16
                     invoke sock_ptr
                     sk := r0
                     t0:32 = mem32[sk + tcp.TcpSock.state]
-                    if t0:32 == tcp.TCP_ARP_WAIT then
+                    if t0:32 == tcp.TcpState__ArpWait then
                         addr @a0, arp_tbl
                         a1:32 = mem32[sk + tcp.TcpSock.next_hop]
                         a2 = sk
@@ -925,7 +970,7 @@ region text, exec, align=16
                         if r0 ~= 0 then
                             t1 = 1
                             mem8[sk + tcp.TcpSock.mac_valid] = t1
-                            t1 = tcp.TCP_SYN_SENT
+                            t1 = tcp.TcpState__SynSent
                             mem32[sk + tcp.TcpSock.state] = t1:32
                             t1 = 0
                             mem32[sk + tcp.TcpSock.retx_count] = t1:32
@@ -948,23 +993,34 @@ region text, exec, align=16
                     idx += 1
                 end
 
-                addr @t0, udp_op
-                t1:32 = mem32[t0]
-                if t1:32 ~= 0 then
-                    addr @a0, arp_tbl
-                    addr @t0, udp_nh_ip
-                    a1:32 = mem32[t0]
-                    addr @a2, tmp_mac
-                    invoke tcp.arp_lookup
-                    if r0 ~= 0 then
-                        invoke udp_send_now
+                idx = 0
+                while idx <u UDP_MAX_SLOTS do
+                    a0 := idx
+                    invoke udp_slot_ptr
+                    sk := r0
+                    t0 = mem8[sk + UdpSlot.op]
+                    if t0 ~= 0 then
+                        t0 = mem8[sk + UdpSlot.arp_wait]
+                        if t0 ~= 0 then
+                            addr @a0, arp_tbl
+                            a1:32 = mem32[sk + UdpSlot.nh_ip]
+                            addr @a2, tmp_mac
+                            invoke tcp.arp_lookup
+                            if r0 ~= 0 then
+                                t1 = 0
+                                mem8[sk + UdpSlot.arp_wait] = t1
+                                a0 := idx
+                                invoke udp_send_now
+                            end
+                        end
                     end
+                    idx += 1
                 end
             end
             ret
         end
 
-    // handle_ctl_msg(arg0=cli, arg1=msg_bytes) — dispatches one validated proto_netd v2 request in ctl_rx_buf
+    // handle_ctl_msg(arg0=cli, arg1=msg_bytes) — dispatches one validated network_messages.asm v2 request in ctl_rx_buf
     align 4
     handle_ctl_msg:
         do
@@ -1031,7 +1087,7 @@ region text, exec, align=16
                         invoke sock_ptr
                         mem64[stack + frame.sk_s] = r0
                         t0:32 = mem32[r0 + tcp.TcpSock.state]
-                        if t0:32 == tcp.TCP_CLOSED then
+                        if t0:32 == tcp.TcpState__Closed then
                             break
                         end
                         idx += 1
@@ -1100,7 +1156,7 @@ region text, exec, align=16
                     mem32[idx + tcp.TcpSock.retx_seq] = t1:32
                     t1 += 1
                     mem32[idx + tcp.TcpSock.snd_nxt] = t1:32
-                    movi @t1, TCP_RCV_WND
+                    movi @t1, tcp.TCP_RCV_WND
                     mem32[idx + tcp.TcpSock.rcv_wnd] = t1:32
                     t1 = tcp.TCP_SYN
                     mem32[idx + tcp.TcpSock.retx_flags] = t1:32
@@ -1122,7 +1178,7 @@ region text, exec, align=16
                     if r0 ~= 0 then
                         t1 = 1
                         mem8[idx + tcp.TcpSock.mac_valid] = t1
-                        t1 = tcp.TCP_SYN_SENT
+                        t1 = tcp.TcpState__SynSent
                         mem32[idx + tcp.TcpSock.state] = t1:32
                         a0 := idx
                         a1:32 = mem32[idx + tcp.TcpSock.retx_seq]
@@ -1131,7 +1187,7 @@ region text, exec, align=16
                         a4 = 0
                         invoke sock_send_seg
                     else
-                        t1 = tcp.TCP_ARP_WAIT
+                        t1 = tcp.TcpState__ArpWait
                         mem32[idx + tcp.TcpSock.state] = t1:32
                         addr @t0, pkt_va
                         a0 = mem64[t0]
@@ -1149,18 +1205,6 @@ region text, exec, align=16
 
                 // -- OP 2: NETD_OP_DNS_A(hostname payload) --
                 if req_op == pnet.NETD_OP_DNS_A then
-                    addr @t0, udp_op
-                    t1:32 = mem32[t0]
-                    if t1:32 ~= 0 then
-                        a0 := cli
-                        a1 := req_op
-                        a2 := req_id
-                        a3 = err.ERR_BUSY
-                        a4 = 0
-                        a5 = 0
-                        invoke ctl_send_resp
-                        goto .msg_done
-                    end
                     if mlen <=u pnet.NetReqHdr.SIZE then
                         a0 := cli
                         a1 := req_op
@@ -1171,12 +1215,36 @@ region text, exec, align=16
                         invoke ctl_send_resp
                         goto .msg_done
                     end
+                    idx = 0
+                    while idx <u UDP_MAX_SLOTS do
+                        a0 := idx
+                        invoke udp_slot_ptr
+                        mem64[stack + frame.sk_s] = r0
+                        t0 = mem8[r0 + UdpSlot.op]
+                        if t0 == 0 then
+                            break
+                        end
+                        idx += 1
+                    end
+                    if idx >=u UDP_MAX_SLOTS then
+                        a0 := cli
+                        a1 := req_op
+                        a2 := req_id
+                        a3 = err.ERR_BUSY
+                        a4 = 0
+                        a5 = 0
+                        invoke ctl_send_resp
+                        goto .msg_done
+                    end
                     invoke next_ip_id
-                    a2 := r0
-                    addr @t0, udp_txid
-                    mem16[t0] = a2
-                    addr @a0, udp_pay_buf
-                    movi @a1, 512
+                    t0 = mem64[stack + frame.sk_s]
+                    mem16[t0 + UdpSlot.txid] = r0
+                    a0 := idx
+                    invoke udp_pay_ptr
+                    a0 := r0
+                    movi @a1, UDP_PAY_STRIDE
+                    t0 = mem64[stack + frame.sk_s]
+                    a2 = mem16[t0 + UdpSlot.txid]
                     addr @a3, ctl_rx_buf
                     a3 += pnet.NetReqHdr.SIZE
                     a4 = mlen
@@ -1192,48 +1260,53 @@ region text, exec, align=16
                         invoke ctl_send_resp
                         goto .msg_done
                     end
-                    addr @t0, udp_pay_len
-                    mem32[t0] = r0:32
+                    t0 = mem64[stack + frame.sk_s]
+                    mem32[t0 + UdpSlot.pay_len] = r0:32
                     invoke next_ephem_port
-                    addr @t0, udp_sport
-                    mem16[t0] = r0
-                    addr @t0, udp_dport
+                    t0 = mem64[stack + frame.sk_s]
+                    mem16[t0 + UdpSlot.sport] = r0
                     t1 = 53
-                    mem16[t0] = t1
+                    mem16[t0 + UdpSlot.dport] = t1
                     movi @t1, tcp.DNS_IP_NBO
-                    addr @t0, udp_dst_ip
-                    mem32[t0] = t1:32
+                    mem32[t0 + UdpSlot.dst_ip] = t1:32
                     a0 := t1
                     invoke tcp.next_hop_ip
-                    addr @t0, udp_nh_ip
-                    mem32[t0] = r0:32
-                    addr @t0, udp_retx
+                    t0 = mem64[stack + frame.sk_s]
+                    mem32[t0 + UdpSlot.nh_ip] = r0:32
                     t1 = 0
-                    mem32[t0] = t1:32
-                    addr @t0, udp_cli
-                    mem32[t0] = cli:32
-                    addr @t0, udp_req_id
-                    mem32[t0] = req_id:32
-                    addr @t0, udp_op
+                    mem32[t0 + UdpSlot.retx] = t1:32
+                    mem8[t0 + UdpSlot.arp_wait] = t1
+                    mem8[t0 + UdpSlot.cli] = cli
+                    mem32[t0 + UdpSlot.req_id] = req_id:32
                     t1 = 1
-                    mem32[t0] = t1:32
+                    mem8[t0 + UdpSlot.op] = t1
 
                     a0 = sc.SYS_CLOCK_MONOTONIC
                     invoke usys.u_syscall5
                     movi @t0, RTO_NS
                     r0 += t0
-                    addr @t0, udp_deadline
-                    mem64[t0] = r0
+                    t0 = mem64[stack + frame.sk_s]
+                    mem64[t0 + UdpSlot.deadline_ns] = r0
                     invoke arm_tick_if_needed
+                    a0 := idx
                     invoke udp_try_send
                     goto .msg_done
                 end
 
                 // -- OP 3: NETD_OP_SNTP_TIME --
                 if req_op == pnet.NETD_OP_SNTP_TIME then
-                    addr @t0, udp_op
-                    t1:32 = mem32[t0]
-                    if t1:32 ~= 0 then
+                    idx = 0
+                    while idx <u UDP_MAX_SLOTS do
+                        a0 := idx
+                        invoke udp_slot_ptr
+                        mem64[stack + frame.sk_s] = r0
+                        t0 = mem8[r0 + UdpSlot.op]
+                        if t0 == 0 then
+                            break
+                        end
+                        idx += 1
+                    end
+                    if idx >=u UDP_MAX_SLOTS then
                         a0 := cli
                         a1 := req_op
                         a2 := req_id
@@ -1243,48 +1316,46 @@ region text, exec, align=16
                         invoke ctl_send_resp
                         goto .msg_done
                     end
-                    addr @a0, udp_pay_buf
+                    a0 := idx
+                    invoke udp_pay_ptr
+                    a0 := r0
                     invoke tcp.sntp_build_request
-                    addr @t0, udp_pay_len
-                    mem32[t0] = r0:32
+                    t0 = mem64[stack + frame.sk_s]
+                    mem32[t0 + UdpSlot.pay_len] = r0:32
                     invoke next_ephem_port
-                    addr @t0, udp_sport
-                    mem16[t0] = r0
+                    t0 = mem64[stack + frame.sk_s]
+                    mem16[t0 + UdpSlot.sport] = r0
 
-                    addr @t0, ctl_rx_buf
-                    t1 = mem16[t0 + pnet.NetReqHdr.port]
+                    addr @a1, ctl_rx_buf
+                    t1 = mem16[a1 + pnet.NetReqHdr.port]
                     if t1 == 0 then
                         t1 = 123
                     end
-                    addr @a0, udp_dport
-                    mem16[a0] = t1
-                    a0:32 = mem32[t0 + pnet.NetReqHdr.ipv4_be]
+                    mem16[t0 + UdpSlot.dport] = t1
+                    a0:32 = mem32[a1 + pnet.NetReqHdr.ipv4_be]
                     if a0:32 == 0 then
                         movi @a0, tcp.GATEWAY_IP_NBO
                     end
-                    addr @t0, udp_dst_ip
-                    mem32[t0] = a0:32
+                    mem32[t0 + UdpSlot.dst_ip] = a0:32
                     invoke tcp.next_hop_ip
-                    addr @t0, udp_nh_ip
-                    mem32[t0] = r0:32
-                    addr @t0, udp_retx
+                    t0 = mem64[stack + frame.sk_s]
+                    mem32[t0 + UdpSlot.nh_ip] = r0:32
                     t1 = 0
-                    mem32[t0] = t1:32
-                    addr @t0, udp_cli
-                    mem32[t0] = cli:32
-                    addr @t0, udp_req_id
-                    mem32[t0] = req_id:32
-                    addr @t0, udp_op
+                    mem32[t0 + UdpSlot.retx] = t1:32
+                    mem8[t0 + UdpSlot.arp_wait] = t1
+                    mem8[t0 + UdpSlot.cli] = cli
+                    mem32[t0 + UdpSlot.req_id] = req_id:32
                     t1 = 2
-                    mem32[t0] = t1:32
+                    mem8[t0 + UdpSlot.op] = t1
 
                     a0 = sc.SYS_CLOCK_MONOTONIC
                     invoke usys.u_syscall5
                     movi @t0, RTO_NS
                     r0 += t0
-                    addr @t0, udp_deadline
-                    mem64[t0] = r0
+                    t0 = mem64[stack + frame.sk_s]
+                    mem64[t0 + UdpSlot.deadline_ns] = r0
                     invoke arm_tick_if_needed
+                    a0 := idx
                     invoke udp_try_send
                     goto .msg_done
                 end
@@ -1301,10 +1372,10 @@ region text, exec, align=16
                         a0 := idx
                         invoke sock_ptr
                         t0:32 = mem32[r0 + tcp.TcpSock.state]
-                        if t0:32 == tcp.TCP_SYN_SENT then
+                        if t0:32 == tcp.TcpState__SynSent then
                             goto .chk_cancel_sk
                         end
-                        if t0:32 == tcp.TCP_ARP_WAIT then
+                        if t0:32 == tcp.TcpState__ArpWait then
                         .chk_cancel_sk:
                             t1 = mem8[r0 + tcp.TcpSock.owner_cli]
                             if t1 == cli then
@@ -1327,32 +1398,34 @@ region text, exec, align=16
                         idx += 1
                     end
 
-                    // 2) Check pending UDP op owned by (cli, target_id)
-                    addr @t0, udp_op
-                    t1:32 = mem32[t0]
-                    if t1:32 ~= 0 then
-                        addr @t0, udp_cli
-                        t1:32 = mem32[t0]
-                        if t1:32 == cli:32 then
-                            addr @t0, udp_req_id
-                            t0:32 = mem32[t0]
-                            t1 = mem64[stack + frame.tgt_id]
-                            if t0:32 == t1:32 then
-                                t1 = 0
-                                addr @t0, udp_op
-                                mem32[t0] = t1:32
-                                addr @t0, udp_deadline
-                                mem64[t0] = t1
-                                a0 := cli
-                                a1 := req_op
-                                a2 := req_id
-                                a3 = err.OK
-                                a4 = 0
-                                a5 = 0
-                                invoke ctl_send_resp
-                                goto .msg_done
+                    // 2) Check pending UDP ops owned by (cli, target_id)
+                    idx = 0
+                    while idx <u UDP_MAX_SLOTS do
+                        a0 := idx
+                        invoke udp_slot_ptr
+                        t0 = mem8[r0 + UdpSlot.op]
+                        if t0 ~= 0 then
+                            t1 = mem8[r0 + UdpSlot.cli]
+                            if t1 == cli then
+                                t0:32 = mem32[r0 + UdpSlot.req_id]
+                                t1 = mem64[stack + frame.tgt_id]
+                                if t0:32 == t1:32 then
+                                    t1 = 0
+                                    mem8[r0 + UdpSlot.op] = t1
+                                    mem8[r0 + UdpSlot.arp_wait] = t1
+                                    mem64[r0 + UdpSlot.deadline_ns] = t1
+                                    a0 := cli
+                                    a1 := req_op
+                                    a2 := req_id
+                                    a3 = err.OK
+                                    a4 = 0
+                                    a5 = 0
+                                    invoke ctl_send_resp
+                                    goto .msg_done
+                                end
                             end
                         end
+                        idx += 1
                     end
 
                     a0 := cli
@@ -1597,7 +1670,7 @@ region text, exec, align=16
                                 // IPv4 frame! Check protocol at rx[23]
                                 if acts >=u 34 then
                                     t0 = mem8[rx + 23]
-                                    if t0 == tcp.IP_PROTO_TCP then
+                                    if t0 == tcp.IpProto__Tcp then
                                         a0 := rx
                                         a1 := acts
                                         movi @a2, tcp.GUEST_IP_NBO
@@ -1611,7 +1684,7 @@ region text, exec, align=16
                                                 invoke sock_ptr
                                                 sk := r0
                                                 t0:32 = mem32[sk + tcp.TcpSock.state]
-                                                if t0:32 ~= tcp.TCP_CLOSED then
+                                                if t0:32 ~= tcp.TcpState__Closed then
                                                     addr @t0, tcp_parsed
                                                     t1 = mem16[t0 + tcp.TcpParsed.dport]
                                                     a0 = mem16[sk + tcp.TcpSock.local_port]
@@ -1787,71 +1860,71 @@ region text, exec, align=16
                                                 idx += 1
                                             end
                                         end
-                                    elseif t0 == tcp.IP_PROTO_UDP then
+                                    elseif t0 == tcp.IpProto__Udp then
                                         a0 := rx
                                         a1 := acts
                                         movi @a2, tcp.GUEST_IP_NBO
                                         addr @a3, udp_parsed
                                         invoke tcp.udp_parse_frame
                                         if r0 ~= 0 then
-                                            addr @t0, udp_op
-                                            t1:32 = mem32[t0]
-                                            if t1:32 ~= 0 then
-                                                addr @t0, udp_parsed
-                                                a0 = mem16[t0 + tcp.UdpParsed.dport]
-                                                addr @a1, udp_sport
-                                                a1 = mem16[a1]
-                                                if a0 == a1 then
-                                                    if t1:32 == 1 then
-                                                        // DNS A-record response!
-                                                        a0:32 = mem32[t0 + tcp.UdpParsed.pay_off]
-                                                        a0 += rx
-                                                        a1:32 = mem32[t0 + tcp.UdpParsed.pay_len]
-                                                        addr @a2, udp_txid
-                                                        a2 = mem16[a2]
-                                                        invoke tcp.dns_parse_response_a
-                                                        if r0 ~= 0 then
-                                                            mem64[stack + frame.tmp_v] = r0
-                                                            t1 = 0
-                                                            addr @t0, udp_op
-                                                            mem32[t0] = t1:32
-                                                            addr @t0, udp_deadline
-                                                            mem64[t0] = t1
-                                                            addr @t0, udp_cli
-                                                            a0:32 = mem32[t0]
-                                                            a1 = pnet.NETD_OP_DNS_A
-                                                            addr @t0, udp_req_id
-                                                            a2:32 = mem32[t0]
-                                                            a3 = err.OK
-                                                            a4 = mem64[stack + frame.tmp_v]
-                                                            a5 = 0
-                                                            invoke ctl_send_resp
-                                                        end
-                                                    elseif t1:32 == 2 then
-                                                        // SNTP v4 response!
-                                                        a0:32 = mem32[t0 + tcp.UdpParsed.pay_off]
-                                                        a0 += rx
-                                                        a1:32 = mem32[t0 + tcp.UdpParsed.pay_len]
-                                                        invoke tcp.sntp_parse_response
-                                                        if r0 ~= 0 then
-                                                            mem64[stack + frame.tmp_v] = r0
-                                                            t1 = 0
-                                                            addr @t0, udp_op
-                                                            mem32[t0] = t1:32
-                                                            addr @t0, udp_deadline
-                                                            mem64[t0] = t1
-                                                            addr @t0, udp_cli
-                                                            a0:32 = mem32[t0]
-                                                            a1 = pnet.NETD_OP_SNTP_TIME
-                                                            addr @t0, udp_req_id
-                                                            a2:32 = mem32[t0]
-                                                            a3 = err.OK
-                                                            a4 = mem64[stack + frame.tmp_v]
-                                                            a5 = 0
-                                                            invoke ctl_send_resp
+                                            idx = 0
+                                            while idx <u UDP_MAX_SLOTS do
+                                                a0 := idx
+                                                invoke udp_slot_ptr
+                                                sk := r0
+                                                t1 = mem8[sk + UdpSlot.op]
+                                                if t1 ~= 0 then
+                                                    addr @t0, udp_parsed
+                                                    a0 = mem16[t0 + tcp.UdpParsed.dport]
+                                                    a1 = mem16[sk + UdpSlot.sport]
+                                                    if a0 == a1 then
+                                                        if t1 == 1 then
+                                                            // DNS A-record response!
+                                                            a0:32 = mem32[t0 + tcp.UdpParsed.pay_off]
+                                                            a0 += rx
+                                                            a1:32 = mem32[t0 + tcp.UdpParsed.pay_len]
+                                                            a2 = mem16[sk + UdpSlot.txid]
+                                                            invoke tcp.dns_parse_response_a
+                                                            if r0 ~= 0 then
+                                                                mem64[stack + frame.tmp_v] = r0
+                                                                t1 = 0
+                                                                mem8[sk + UdpSlot.op] = t1
+                                                                mem8[sk + UdpSlot.arp_wait] = t1
+                                                                mem64[sk + UdpSlot.deadline_ns] = t1
+                                                                a0 = mem8[sk + UdpSlot.cli]
+                                                                a1 = pnet.NETD_OP_DNS_A
+                                                                a2:32 = mem32[sk + UdpSlot.req_id]
+                                                                a3 = err.OK
+                                                                a4 = mem64[stack + frame.tmp_v]
+                                                                a5 = 0
+                                                                invoke ctl_send_resp
+                                                                break
+                                                            end
+                                                        elseif t1 == 2 then
+                                                            // SNTP v4 response!
+                                                            a0:32 = mem32[t0 + tcp.UdpParsed.pay_off]
+                                                            a0 += rx
+                                                            a1:32 = mem32[t0 + tcp.UdpParsed.pay_len]
+                                                            invoke tcp.sntp_parse_response
+                                                            if r0 ~= 0 then
+                                                                mem64[stack + frame.tmp_v] = r0
+                                                                t1 = 0
+                                                                mem8[sk + UdpSlot.op] = t1
+                                                                mem8[sk + UdpSlot.arp_wait] = t1
+                                                                mem64[sk + UdpSlot.deadline_ns] = t1
+                                                                a0 = mem8[sk + UdpSlot.cli]
+                                                                a1 = pnet.NETD_OP_SNTP_TIME
+                                                                a2:32 = mem32[sk + UdpSlot.req_id]
+                                                                a3 = err.OK
+                                                                a4 = mem64[stack + frame.tmp_v]
+                                                                a5 = 0
+                                                                invoke ctl_send_resp
+                                                                break
+                                                            end
                                                         end
                                                     end
                                                 end
+                                                idx += 1
                                             end
                                         end
                                     end
@@ -1881,7 +1954,7 @@ region text, exec, align=16
                     goto .r0_loop
                 end
 
-                // ---- Event 3: Socket ByteStream readable / writable / peer closed (KEY_SOCK_BASE..+3) ----
+                // ---- Event 3: Socket ByteStream readable / writable / peer closed (KEY_SOCK_BASE..KEY_SOCK_BASE+TCP_MAX_SOCKS-1) ----
                 movi @t0, KEY_SOCK_BASE
                 if t1 >=u t0 then
                     idx = t1
@@ -1893,7 +1966,7 @@ region text, exec, align=16
                         invoke sock_ptr
                         sk := r0
                         t0:32 = mem32[sk + tcp.TcpSock.state]
-                        if t0:32 ~= tcp.TCP_CLOSED then
+                        if t0:32 ~= tcp.TcpState__Closed then
                             // 1) Window update when stalled ByteStream becomes writable!
                             t0 = acts
                             t0 &= ipc.SIG_WRITABLE
@@ -1902,7 +1975,7 @@ region text, exec, align=16
                                 if t0 ~= 0 then
                                     t1 = 0
                                     mem8[sk + tcp.TcpSock.rx_stalled] = t1
-                                    movi @t1, TCP_RCV_WND
+                                    movi @t1, tcp.TCP_RCV_WND
                                     mem32[sk + tcp.TcpSock.rcv_wnd] = t1:32
                                     a0 := sk
                                     a1:32 = mem32[sk + tcp.TcpSock.snd_nxt]
@@ -1936,14 +2009,14 @@ region text, exec, align=16
                     invoke usys.u_syscall5
                     acts := r0                                  // now_ns
 
-                    // Check all 4 TCP sockets for RTO expiry
+                    // Check all TCP_MAX_SOCKS TCP sockets for RTO expiry
                     idx = 0
                     while idx <u tcp.TCP_MAX_SOCKS do
                         a0 := idx
                         invoke sock_ptr
                         sk := r0
                         t0:32 = mem32[sk + tcp.TcpSock.state]
-                        if t0:32 ~= tcp.TCP_CLOSED then
+                        if t0:32 ~= tcp.TcpState__Closed then
                             t1 = mem64[sk + tcp.TcpSock.deadline_ns]
                             if t1 ~= 0 then
                                 if acts >=u t1 then
@@ -1952,7 +2025,7 @@ region text, exec, align=16
                                     mem32[sk + tcp.TcpSock.retx_count] = t0:32
                                     if t0:32 >u tcp.TCP_RETX_MAX then
                                         // Max retries exceeded -> timeout!
-                                        t1 = tcp.TCP_CLOSED
+                                        t1 = tcp.TcpState__Closed
                                         mem32[sk + tcp.TcpSock.state] = t1:32
                                         t1 = 0
                                         mem64[sk + tcp.TcpSock.deadline_ns] = t1
@@ -2006,7 +2079,7 @@ region text, exec, align=16
                                         t1 += t0
                                         mem64[sk + tcp.TcpSock.deadline_ns] = t1
                                         t0:32 = mem32[sk + tcp.TcpSock.state]
-                                        if t0:32 == tcp.TCP_ARP_WAIT then
+                                        if t0:32 == tcp.TcpState__ArpWait then
                                             a0 := tx
                                             addr @a1, my_mac
                                             movi @a2, tcp.GUEST_IP_NBO
@@ -2031,64 +2104,65 @@ region text, exec, align=16
                         idx += 1
                     end
 
-                    // Check pending UDP (DNS/SNTP) op for RTO expiry
-                    addr @t0, udp_op
-                    t1:32 = mem32[t0]
-                    if t1:32 ~= 0 then
-                        mem64[stack + frame.tmp_v] = t1
-                        addr @t0, udp_deadline
-                        t1 = mem64[t0]
+                    // Check all pending UDP (DNS/SNTP) slots for RTO expiry
+                    idx = 0
+                    while idx <u UDP_MAX_SLOTS do
+                        a0 := idx
+                        invoke udp_slot_ptr
+                        sk := r0
+                        t1 = mem8[sk + UdpSlot.op]
                         if t1 ~= 0 then
-                            if acts >=u t1 then
-                                addr @t0, udp_retx
-                                t1:32 = mem32[t0]
-                                t1 += 1
-                                mem32[t0] = t1:32
-                                if t1:32 >u tcp.TCP_RETX_MAX then
-                                    t1 = 0
-                                    addr @t0, udp_op
-                                    mem32[t0] = t1:32
-                                    addr @t0, udp_deadline
-                                    mem64[t0] = t1
-                                    t0 = mem64[stack + frame.tmp_v]
-                                    if t0 == 1 then
-                                        a1 = pnet.NETD_OP_DNS_A
+                            mem64[stack + frame.tmp_v] = t1
+                            t1 = mem64[sk + UdpSlot.deadline_ns]
+                            if t1 ~= 0 then
+                                if acts >=u t1 then
+                                    t1:32 = mem32[sk + UdpSlot.retx]
+                                    t1 += 1
+                                    mem32[sk + UdpSlot.retx] = t1:32
+                                    if t1:32 >u tcp.TCP_RETX_MAX then
+                                        t1 = 0
+                                        mem8[sk + UdpSlot.op] = t1
+                                        mem8[sk + UdpSlot.arp_wait] = t1
+                                        mem64[sk + UdpSlot.deadline_ns] = t1
+                                        t0 = mem64[stack + frame.tmp_v]
+                                        if t0 == 1 then
+                                            a1 = pnet.NETD_OP_DNS_A
+                                        else
+                                            a1 = pnet.NETD_OP_SNTP_TIME
+                                        end
+                                        a0 = mem8[sk + UdpSlot.cli]
+                                        a2:32 = mem32[sk + UdpSlot.req_id]
+                                        a3 = err.ERR_TIMED_OUT
+                                        a4 = 0
+                                        a5 = 0
+                                        invoke ctl_send_resp
                                     else
-                                        a1 = pnet.NETD_OP_SNTP_TIME
+                                        // Exponential RTO backoff: 250ms * 2^min(retx-1, 4) -> 250ms..4s
+                                        a0 := t1
+                                        a0 -= 1
+                                        if a0 >u 4 then
+                                            a0 = 4
+                                        end
+                                        movi @t0, RTO_NS
+                                        if_arch x86
+                                            mov ecx, @a0:32
+                                            shl @t0, cl
+                                        elseif_arch aarch64
+                                            lsl @t0, @t0, @a0
+                                        end
+                                        t1 = acts
+                                        t1 += t0
+                                        mem64[sk + UdpSlot.deadline_ns] = t1
+                                        a0 := idx
+                                        invoke udp_try_send
                                     end
-                                    addr @t0, udp_cli
-                                    a0:32 = mem32[t0]
-                                    addr @t0, udp_req_id
-                                    a2:32 = mem32[t0]
-                                    a3 = err.ERR_TIMED_OUT
-                                    a4 = 0
-                                    a5 = 0
-                                    invoke ctl_send_resp
-                                else
-                                    // Exponential RTO backoff: 250ms * 2^min(udp_retx-1, 4) -> 250ms..4s
-                                    a0 := t1
-                                    a0 -= 1
-                                    if a0 >u 4 then
-                                        a0 = 4
-                                    end
-                                    movi @t0, RTO_NS
-                                    if_arch x86
-                                        mov ecx, @a0:32
-                                        shl @t0, cl
-                                    elseif_arch aarch64
-                                        lsl @t0, @t0, @a0
-                                    end
-                                    t1 = acts
-                                    t1 += t0
-                                    addr @t0, udp_deadline
-                                    mem64[t0] = t1
-                                    invoke udp_try_send
                                 end
                             end
                         end
+                        idx += 1
                     end
 
-                    // Re-arm tick timer if any socket or UDP op still has an active deadline!
+                    // Re-arm tick timer if any socket or UDP slot still has an active deadline!
                     idx = 0
                     while idx <u tcp.TCP_MAX_SOCKS do
                         a0 := idx
@@ -2100,10 +2174,16 @@ region text, exec, align=16
                         end
                         idx += 1
                     end
-                    addr @t0, udp_deadline
-                    t1 = mem64[t0]
-                    if t1 ~= 0 then
-                        invoke arm_tick_if_needed
+                    idx = 0
+                    while idx <u UDP_MAX_SLOTS do
+                        a0 := idx
+                        invoke udp_slot_ptr
+                        t0 = mem64[r0 + UdpSlot.deadline_ns]
+                        if t0 ~= 0 then
+                            invoke arm_tick_if_needed
+                            break
+                        end
+                        idx += 1
                     end
                 end
 

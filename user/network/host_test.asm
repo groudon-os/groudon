@@ -1,7 +1,7 @@
 // user/network/host_test.asm — Native Linux x86_64 Host Unit Test for user/network/tcp_core.asm
-// Build: /home/skylearj/projects/kyogre/kyogre build --target sysv_x64 --emit obj -o /tmp/opencode/netd_test.o user/network/host_test.asm
-//        ld -o /tmp/opencode/netd_test /tmp/opencode/netd_test.o
-// Run:   /tmp/opencode/netd_test
+// Build: /home/sky/Projects/kyogre/kyogre build --target sysv_x64 --emit obj -o build/network_host_test.o user/network/host_test.asm
+//        ld -o build/network_host_test build/network_host_test.o
+// Run:   ./build/network_host_test
 
 import "user/lib/console_messages.asm" as pcon
 import "user/lib/network_messages.asm" as pnet
@@ -43,8 +43,8 @@ region rodata, alloc, align=8
         byte 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04
         byte 93, 184, 216, 34
 
-    msg_pass: byte "[NETD HOST TEST] ALL 14 CHECKS PASSED (RFC1071, ARP, TCP, BACKPRESSURE, PROTO_V2, UDP, DNS, SNTP)\n"
-    MSG_PASS_LEN = 98
+    msg_pass: byte "[NETD HOST TEST] ALL 15 CHECKS PASSED (RFC1071, ARP, ARP_LRU, TCP, BACKPRESSURE, PROTO_V2, UDP, DNS, SNTP)\n"
+    MSG_PASS_LEN = 107
     msg_fail: byte "[NETD HOST TEST] FAIL at step: "
     MSG_FAIL_LEN = 31
 end
@@ -53,6 +53,7 @@ region bss, alloc, write, nobits, align=16
     ipv4_copy:  reserve u8[32]
     arp_tbl:    reserve u8[tcp.ArpEntry.SIZE * tcp.ARP_CAP]
     mac_out:    reserve u8[8]
+    mac_tmp:    reserve u8[8]
     tx_buf:     reserve u8[2048]
     rx_buf:     reserve u8[2048]
     tcp_args:   reserve u8[tcp.TcpBuildArgs.SIZE]
@@ -257,7 +258,7 @@ _start:
 .t7:
     // ---- Test 7: TCP 3-way handshake SYN_SENT -> ESTABLISHED ----
     lea rdi, [rip + tcp_sock]
-    mov dword [rdi + tcp.TcpSock.state], tcp.TCP_SYN_SENT
+    mov dword [rdi + tcp.TcpSock.state], tcp.TcpState__SynSent
     mov dword [rdi + tcp.TcpSock.snd_una], 1000
     mov dword [rdi + tcp.TcpSock.snd_nxt], 1001
     mov dword [rdi + tcp.TcpSock.rcv_nxt], 0
@@ -296,7 +297,7 @@ _start:
     cmp eax, tcp.ACT_SEND_ACK | tcp.ACT_CONNECTED
     jne .t7_fail
     lea rdi, [rip + tcp_sock]
-    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_ESTABLISHED
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TcpState__Established
     jne .t7_fail
     cmp dword [rdi + tcp.TcpSock.rcv_nxt], 5001
     je .t8
@@ -386,7 +387,7 @@ _start:
     jne .t9_fail
     // Before commit_rx, state is still ESTABLISHED and rcv_nxt is still 5016
     lea rdi, [rip + tcp_sock]
-    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_ESTABLISHED
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TcpState__Established
     jne .t9_fail
     cmp dword [rdi + tcp.TcpSock.rcv_nxt], 5016
     jne .t9_fail
@@ -398,7 +399,7 @@ _start:
     cmp eax, tcp.ACT_PEER_FIN
     jne .t9_fail
     lea rdi, [rip + tcp_sock]
-    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_CLOSE_WAIT
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TcpState__CloseWait
     jne .t9_fail
     cmp dword [rdi + tcp.TcpSock.rcv_nxt], 5017
     jne .t9_fail
@@ -412,19 +413,19 @@ _start:
     cmp eax, tcp.ACT_SOCK_CLOSED
     jne .t9_fail
     lea rdi, [rip + tcp_sock]
-    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_CLOSED
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TcpState__Closed
     jne .t9_fail
 
     // RST before FIN -> ACT_PEER_RST | ACT_SOCK_CLOSED
     lea rdi, [rip + tcp_sock]
-    mov dword [rdi + tcp.TcpSock.state], tcp.TCP_ESTABLISHED
+    mov dword [rdi + tcp.TcpSock.state], tcp.TcpState__Established
     mov dword [rdi + tcp.TcpSock.peer_fin], 0
     lea rsi, [rip + tcp_parsed]
     call tcp.tcp_sock_on_rx
     cmp eax, tcp.ACT_PEER_RST | tcp.ACT_SOCK_CLOSED
     jne .t9_fail
     lea rdi, [rip + tcp_sock]
-    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_CLOSED
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TcpState__Closed
     je .t10
 .t9_fail:
     mov edi, '9'
@@ -513,7 +514,7 @@ _start:
     jmp fail_step
 
 .t13:
-    // ---- Test 13: proto_netd v2 & proto_con struct layouts / field round-trip ----
+    // ---- Test 13: network_messages.asm v2 & console_messages.asm struct layouts / field round-trip ----
     mov eax, pnet.NetReqHdr.SIZE
     cmp eax, 24
     jne .t13_fail
@@ -577,11 +578,11 @@ _start:
     mov esi, tcp.TcpSock.SIZE
     call tcp.zero_bytes
     lea rdi, [rip + tcp_sock]
-    mov dword [rdi + tcp.TcpSock.state], tcp.TCP_ESTABLISHED
+    mov dword [rdi + tcp.TcpSock.state], tcp.TcpState__Established
     mov dword [rdi + tcp.TcpSock.snd_una], 2000
     mov dword [rdi + tcp.TcpSock.snd_nxt], 2000
     mov dword [rdi + tcp.TcpSock.rcv_nxt], 7000
-    mov dword [rdi + tcp.TcpSock.rcv_wnd], 32768
+    mov dword [rdi + tcp.TcpSock.rcv_wnd], tcp.TCP_RCV_WND
 
     // Feed 15-byte in-order segment WITH piggybacked FIN (PSH|FIN|ACK)
     lea rdi, [rip + tcp_parsed]
@@ -617,7 +618,7 @@ _start:
     jne .t14_fail
     cmp dword [rdi + tcp.TcpSock.peer_fin], 0
     jne .t14_fail
-    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_ESTABLISHED
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TcpState__Established
     jne .t14_fail
 
     // Case 14b: Partial write (written = 6 of 15, got_fin = 1) -> rcv_nxt advances ONLY by 6 (7006), FIN STILL deferred!
@@ -636,7 +637,7 @@ _start:
     jne .t14_fail
     cmp dword [rdi + tcp.TcpSock.peer_fin], 0
     jne .t14_fail
-    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_ESTABLISHED
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TcpState__Established
     jne .t14_fail
 
     // Case 14c: Sender retransmits remaining 9 bytes + FIN starting at seq=7006; ByteStream accepts all 9 bytes!
@@ -661,14 +662,139 @@ _start:
     jne .t14_fail
     cmp byte [rdi + tcp.TcpSock.rx_stalled], 0
     jne .t14_fail
-    cmp dword [rdi + tcp.TcpSock.rcv_wnd], 32768
+    cmp dword [rdi + tcp.TcpSock.rcv_wnd], tcp.TCP_RCV_WND
     jne .t14_fail
     cmp dword [rdi + tcp.TcpSock.peer_fin], 1
     jne .t14_fail
-    cmp dword [rdi + tcp.TcpSock.state], tcp.TCP_CLOSE_WAIT
-    je .all_ok
+    cmp dword [rdi + tcp.TcpSock.state], tcp.TcpState__CloseWait
+    je .t15
 .t14_fail:
     mov edi, 'E'
+    jmp fail_step
+
+.t15:
+    // ---- Test 15: ARP table overflow does NOT clobber slot 0 (gateway) & evicts oldest (LRU) ----
+    lea rdi, [rip + arp_tbl]
+    mov esi, tcp.ArpEntry.SIZE * tcp.ARP_CAP
+    call tcp.zero_bytes
+
+    // Insert default gateway into slot 0
+    lea rdi, [rip + arp_tbl]
+    mov esi, tcp.GATEWAY_IP_NBO
+    lea rdx, [rip + mac_gw]
+    call tcp.arp_insert
+
+    // Fill remaining ARP_CAP - 1 slots (1..31) with 10.0.2.(16+i)
+    mov r12d, 1
+.t15_fill:
+    cmp r12d, tcp.ARP_CAP
+    jae .t15_filled
+    lea rax, [rip + mac_tmp]
+    mov byte [rax + 0], 0x02
+    mov byte [rax + 1], 0x00
+    mov byte [rax + 2], 0x00
+    mov byte [rax + 3], 0x00
+    mov byte [rax + 4], 0x01
+    mov byte [rax + 5], r12b
+    mov esi, r12d
+    add esi, 16
+    shl esi, 24
+    or esi, 0x0002000a              // 10.0.2.(16+i) in NBO
+    lea rdi, [rip + arp_tbl]
+    lea rdx, [rip + mac_tmp]
+    call tcp.arp_insert
+    inc r12d
+    jmp .t15_fill
+
+.t15_filled:
+    // Touch gateway via arp_lookup (refreshes LRU recency for slot 0!)
+    lea rdi, [rip + arp_tbl]
+    mov esi, tcp.GATEWAY_IP_NBO
+    lea rdx, [rip + mac_out]
+    call tcp.arp_lookup
+    cmp eax, 1
+    jne .t15_fail
+
+    // Overflow #1: insert 10.0.2.100 -> must NOT clobber gateway, must evict oldest unused (10.0.2.17)
+    lea rax, [rip + mac_tmp]
+    mov byte [rax + 4], 0xaa
+    mov byte [rax + 5], 0x64
+    lea rdi, [rip + arp_tbl]
+    mov esi, 0x6402000a             // 10.0.2.100
+    lea rdx, [rip + mac_tmp]
+    call tcp.arp_insert
+
+    // Gateway MUST still be cached with mac_gw[5] == 0x02
+    lea rdi, [rip + arp_tbl]
+    mov esi, tcp.GATEWAY_IP_NBO
+    lea rdx, [rip + mac_out]
+    call tcp.arp_lookup
+    cmp eax, 1
+    jne .t15_fail
+    lea rdi, [rip + mac_out]
+    cmp byte [rdi + 5], 0x02
+    jne .t15_fail
+
+    // Overflow #1 IP (10.0.2.100) MUST be cached with mac_tmp[5] == 0x64
+    lea rdi, [rip + arp_tbl]
+    mov esi, 0x6402000a
+    lea rdx, [rip + mac_out]
+    call tcp.arp_lookup
+    cmp eax, 1
+    jne .t15_fail
+    lea rdi, [rip + mac_out]
+    cmp byte [rdi + 5], 0x64
+    jne .t15_fail
+
+    // Oldest unused IP (10.0.2.17, slot 1) MUST have been evicted
+    lea rdi, [rip + arp_tbl]
+    mov esi, 0x1102000a             // 10.0.2.17
+    lea rdx, [rip + mac_out]
+    call tcp.arp_lookup
+    test eax, eax
+    jnz .t15_fail
+
+    // Overflow #2: insert 10.0.2.101 -> must keep gateway AND 10.0.2.100, and evict 10.0.2.18
+    lea rax, [rip + mac_tmp]
+    mov byte [rax + 4], 0xaa
+    mov byte [rax + 5], 0x65
+    lea rdi, [rip + arp_tbl]
+    mov esi, 0x6502000a             // 10.0.2.101
+    lea rdx, [rip + mac_tmp]
+    call tcp.arp_insert
+
+    lea rdi, [rip + arp_tbl]
+    mov esi, tcp.GATEWAY_IP_NBO
+    lea rdx, [rip + mac_out]
+    call tcp.arp_lookup
+    cmp eax, 1
+    jne .t15_fail
+
+    lea rdi, [rip + arp_tbl]
+    mov esi, 0x6402000a
+    lea rdx, [rip + mac_out]
+    call tcp.arp_lookup
+    cmp eax, 1
+    jne .t15_fail
+
+    lea rdi, [rip + arp_tbl]
+    mov esi, 0x6502000a
+    lea rdx, [rip + mac_out]
+    call tcp.arp_lookup
+    cmp eax, 1
+    jne .t15_fail
+    lea rdi, [rip + mac_out]
+    cmp byte [rdi + 5], 0x65
+    jne .t15_fail
+
+    lea rdi, [rip + arp_tbl]
+    mov esi, 0x1202000a             // 10.0.2.18
+    lea rdx, [rip + mac_out]
+    call tcp.arp_lookup
+    test eax, eax
+    jz .all_ok
+.t15_fail:
+    mov edi, 'F'
     jmp fail_step
 
 .all_ok:
