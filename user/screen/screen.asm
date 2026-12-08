@@ -38,6 +38,9 @@ import "user/screen/gvec.asm" as gvec
 import "user/screen/desk_types.asm" as dt
 import "user/screen/desk_theme.asm" as dth
 import "user/screen/desk_widgets.asm" as dw
+import "user/screen/desk_assets.asm" as da
+import "user/screen/desk_chrome.asm" as dc
+import "user/screen/desk_apps.asm" as dap
 import "user/screen/desktop_core.asm" as desk
 
 if_arch x86
@@ -134,6 +137,9 @@ region rodata, alloc, align=8
     emit gv_lut.rodata
     emit gvec.rodata
     emit dw.rodata
+    emit da.rodata
+    emit dc.rodata
+    emit dap.rodata
     emit desk.rodata
 end
 
@@ -3093,5 +3099,8 @@ region text, exec, align=16
     emit dt.text
     emit dth.text
     emit dw.text
+    emit da.text
+    emit dc.text
+    emit dap.text
     emit desk.text
 end
