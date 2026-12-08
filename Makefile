@@ -222,14 +222,17 @@ user/screen/aqua_gfx.asm: user/screen/aqua_gfx.hydro tools/hydro_export.py
 	$(HYDRO) compile -t portable $< -o $@
 	$(PYTHON) tools/hydro_export.py $< $@
 
-user/screen/desktop_core.asm: user/screen/desktop_core.hydro user/screen/font_service.asm user/screen/aqua_gfx.asm
+user/screen/gvec.asm: user/screen/gvec.hydro user/screen/gvec_lut.asm
 	$(HYDRO) compile -t portable $< -o $@
 
-$(SCREEN_X64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+user/screen/desktop_core.asm: user/screen/desktop_core.hydro user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm
+	$(HYDRO) compile -t portable $< -o $@
+
+$(SCREEN_X64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64
 	$(KYOGRE) build --emit gex --target sysv_x64 --prune -o $@ $<
 
-$(SCREEN_ARM64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(SCREEN_ARM64): user/screen/screen.asm user/screen/desktop_core.asm user/screen/font_service.asm user/screen/aqua_gfx.asm user/screen/gvec.asm user/screen/gvec_lut.asm user/screen/font8x16.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 
@@ -507,6 +510,9 @@ test-screen: check direct uefi initrd
 
 test-input: check direct uefi initrd
 	$(PYTHON) tools/ci/test_input_e2e.py
+
+test-gvec:
+	$(PYTHON) tools/test_gvec.py
 
 test-desktop: check direct initrd $(DISK_IMG_X64)
 	$(PYTHON) tools/ci/test_desktop_e2e.py

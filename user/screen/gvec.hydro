@@ -113,7 +113,7 @@ const OP_DEF_GRAD:     u8 = 0x30
 const OP_DEF_RASTER:   u8 = 0x31
 const OP_DEF_BEGIN:    u8 = 0x32
 
-struct GvecRenderReq
+export struct GvecRenderReq
     src:          *const u8
     src_len:      u64
     dst:          *u32
@@ -2561,6 +2561,42 @@ region text
         return pos
     end
 
+    // Composite isolated sub-surface `src_px` (optionally modulated by `mask_px` alpha and `alpha16`) onto gc.cur_surf
+    function _composite_subsurf(gc: *GvecCtx, src_px: *u16, mask_px: *u16, alpha16: u32)
+        local pblend: u32 = gc.st_stack[gc.st_top].blend
+        local has_c: u32 = 0
+        local cm: *u16 = 0 as *u16
+        if gc.clip_top > 0 then
+            has_c = 1
+            cm = gc.clip_masks[gc.clip_top - 1]
+        end
+        local has_m: u32 = 0
+        if (mask_px as u64) ~= 0 then
+            has_m = 1
+        end
+        local tot: u32 = (gc.cur_surf.w * gc.cur_surf.h) as u32
+        local i: u32 = 0
+        while i < tot do
+            local o: u32 = i << 2
+            local sa: u32 = src_px[o + 3] as u32
+            if sa > 0 then
+                local m16: u32 = alpha16
+                if has_m ~= 0 then
+                    m16 = _mul65535(m16, mask_px[o + 3] as u32)
+                end
+                if has_c ~= 0 then
+                    m16 = _mul65535(m16, cm[i] as u32)
+                end
+                if m16 > 0 then
+                    local srg: u64 = ((_mul65535(src_px[o] as u32, m16) as u64) << 16) | (_mul65535(src_px[o + 1] as u32, m16) as u64)
+                    local sba: u64 = ((_mul65535(src_px[o + 2] as u32, m16) as u64) << 16) | (_mul65535(sa, m16) as u64)
+                    _surf_blend_px(&gc.cur_surf, i, srg, sba, pblend)
+                end
+            end
+            i = i + 1
+        end
+    end
+
     // Execute GV2B command stream until stop_op or end_pos; returns new pos
     function _exec_gv2b_stream(gc: *GvecCtx, p: *const u8, pos_in: u64, end_pos: u64, stop_op: u32): u64
         if gc.depth >= GVEC_MAX_DEPTH then
@@ -2568,6 +2604,9 @@ region text
             return end_pos
         end
         local pos: u64 = pos_in
+        local tm: GvecMat
+        local v0: i64 = 0; local v1: i64 = 0; local v2: i64 = 0; local v3: i64 = 0
+        local u0: u32 = 0; local u1: u32 = 0; local u2: u32 = 0
         while (pos < end_pos) and (gc.err_code == GVEC_ERR_OK) do
             local op: u8 = p[pos]
             pos = pos + 1
@@ -2584,73 +2623,73 @@ region text
                     gc.err_code = GVEC_ERR_RESOURCE
                     return end_pos
                 end
-                local gi: u32 = gc.n_grads
-                gc.grads[gi].kind = p[pos] as u32
-                gc.grads[gi].space = p[pos + 1] as u32
-                gc.grads[gi].p0 = _le64s(p, pos + 2)
-                gc.grads[gi].p1 = _le64s(p, pos + 10)
-                gc.grads[gi].p2 = _le64s(p, pos + 18)
-                gc.grads[gi].p3 = _le64s(p, pos + 26)
-                local ns: u32 = _le16u(p, pos + 34)
+                u0 = gc.n_grads
+                gc.grads[u0].kind = p[pos] as u32
+                gc.grads[u0].space = p[pos + 1] as u32
+                gc.grads[u0].p0 = _le64s(p, pos + 2)
+                gc.grads[u0].p1 = _le64s(p, pos + 10)
+                gc.grads[u0].p2 = _le64s(p, pos + 18)
+                gc.grads[u0].p3 = _le64s(p, pos + 26)
+                u1 = _le16u(p, pos + 34)
                 pos = pos + 36
-                if (pos + ((ns as u64) * 12) > end_pos) or (gc.n_stops + ns > GVEC_MAX_STOPS) then
+                if (pos + ((u1 as u64) * 12) > end_pos) or (gc.n_stops + u1 > GVEC_MAX_STOPS) then
                     gc.err_code = GVEC_ERR_RESOURCE
                     return end_pos
                 end
-                gc.grads[gi].stop_start = gc.n_stops
-                gc.grads[gi].stop_cnt = ns
-                local k: u32 = 0
-                while k < ns do
+                gc.grads[u0].stop_start = gc.n_stops
+                gc.grads[u0].stop_cnt = u1
+                u2 = 0
+                while u2 < u1 do
                     gc.stops[gc.n_stops].off = _le64s(p, pos)
                     gc.stops[gc.n_stops].rgba = _le32u(p, pos + 8)
                     gc.n_stops = gc.n_stops + 1
                     pos = pos + 12
-                    k = k + 1
+                    u2 = u2 + 1
                 end
-                gc.n_grads = gi + 1
+                gc.n_grads = u0 + 1
             elseif op == OP_DEF_RASTER then
                 if (pos + 5 > end_pos) or (gc.n_rasters >= GVEC_MAX_RASTERS) then
                     gc.err_code = GVEC_ERR_RESOURCE
                     return end_pos
                 end
-                local rmode: u32 = p[pos] as u32
-                local rval: u32 = _le32u(p, pos + 1)
+                u1 = p[pos] as u32
+                u2 = _le32u(p, pos + 1)
                 pos = pos + 5
-                local ri: u32 = gc.n_rasters
-                gc.rasters[ri].mode = rmode
-                gc.rasters[ri].decoded = 0
-                gc.rasters[ri].lin_ptr = 0 as *u16
-                if rmode == 0 then
-                    if pos + (rval as u64) > end_pos then
+                u0 = gc.n_rasters
+                gc.rasters[u0].mode = u1
+                gc.rasters[u0].decoded = 0
+                gc.rasters[u0].lin_ptr = 0 as *u16
+                if u1 == 0 then
+                    if pos + (u2 as u64) > end_pos then
                         gc.err_code = GVEC_ERR_SYNTAX
                         return end_pos
                     end
-                    gc.rasters[ri].data_ptr = ((p as u64) + pos) as *const u8
-                    gc.rasters[ri].data_len = rval
-                    gc.rasters[ri].blob_id = 0
-                    pos = pos + (rval as u64)
+                    gc.rasters[u0].data_ptr = ((p as u64) + pos) as *const u8
+                    gc.rasters[u0].data_len = u2
+                    gc.rasters[u0].blob_id = 0
+                    pos = pos + (u2 as u64)
                 else
-                    gc.rasters[ri].data_ptr = 0 as *const u8
-                    gc.rasters[ri].data_len = 0
-                    gc.rasters[ri].blob_id = rval
+                    gc.rasters[u0].data_ptr = 0 as *const u8
+                    gc.rasters[u0].data_len = 0
+                    gc.rasters[u0].blob_id = u2
                 end
-                gc.n_rasters = ri + 1
+                gc.n_rasters = u0 + 1
             elseif op == OP_DEF_BEGIN then
                 if (pos + 4 > end_pos) or (gc.n_defines >= GVEC_MAX_DEFINES) then
                     gc.err_code = GVEC_ERR_RESOURCE
                     return end_pos
                 end
-                local blen: u32 = _le32u(p, pos)
+                u1 = _le32u(p, pos)
                 pos = pos + 4
-                if pos + (blen as u64) > end_pos then
+                if pos + (u1 as u64) > end_pos then
                     gc.err_code = GVEC_ERR_SYNTAX
                     return end_pos
                 end
-                local di: u32 = gc.n_defines
-                gc.defines[di].ptr = ((p as u64) + pos) as *const u8
-                gc.defines[di].len = blen
-                gc.n_defines = di + 1
-                pos = pos + (blen as u64)
+                u0 = gc.n_defines
+                gc.defines[u0].ptr = ((p as u64) + pos) as *const u8
+                gc.defines[u0].len = u1
+                gc.n_defines = u0 + 1
+                pos = pos + (u1 as u64)
             elseif op == OP_FILL_NONE then
                 st.fill_kind = GVEC_PAINT_NONE
             elseif op == OP_FILL_COLOR then
@@ -2672,17 +2711,17 @@ region text
             elseif op == OP_MITER then
                 st.miter = _le64s(p, pos); pos = pos + 8
             elseif op == OP_DASH then
-                local cnt: u32 = p[pos] as u32; pos = pos + 1
-                st.dash_cnt = cnt
-                if cnt > 0 then
+                u0 = p[pos] as u32; pos = pos + 1
+                st.dash_cnt = u0
+                if u0 > 0 then
                     st.dash_off = _le64s(p, pos); pos = pos + 8
-                    local k: u32 = 0
-                    while k < cnt do
-                        if k < GVEC_MAX_DASH then
-                            st.dash_lens[k] = _le64s(p, pos)
+                    u1 = 0
+                    while u1 < u0 do
+                        if u1 < GVEC_MAX_DASH then
+                            st.dash_lens[u1] = _le64s(p, pos)
                         end
                         pos = pos + 8
-                        k = k + 1
+                        u1 = u1 + 1
                     end
                 end
             elseif op == OP_WINDING then
@@ -2690,21 +2729,20 @@ region text
             elseif op == OP_OPACITY then
                 st.opacity = _le64s(p, pos); pos = pos + 8
             elseif op == OP_TRANSLATE then
-                local tm: GvecMat; _mat_id(&tm)
+                _mat_id(&tm)
                 tm.e = _le64s(p, pos); tm.f = _le64s(p, pos + 8); pos = pos + 16
                 _mat_mul(&st.ctm, &st.ctm, &tm)
             elseif op == OP_ROTATE then
-                local deg: i64 = _le64s(p, pos); pos = pos + 8
-                local tm: GvecMat; _mat_id(&tm)
-                local cs: i64 = _qcos(gc, deg); local sn: i64 = _qsin(gc, deg)
-                tm.a = cs; tm.b = sn; tm.c = -sn; tm.d = cs
+                v0 = _le64s(p, pos); pos = pos + 8
+                _mat_id(&tm)
+                v1 = _qcos(gc, v0); v2 = _qsin(gc, v0)
+                tm.a = v1; tm.b = v2; tm.c = -v2; tm.d = v1
                 _mat_mul(&st.ctm, &st.ctm, &tm)
             elseif op == OP_SCALE then
-                local tm: GvecMat; _mat_id(&tm)
+                _mat_id(&tm)
                 tm.a = _le64s(p, pos); tm.d = _le64s(p, pos + 8); pos = pos + 16
                 _mat_mul(&st.ctm, &st.ctm, &tm)
             elseif op == OP_MATRIX then
-                local tm: GvecMat
                 tm.a = _le64s(p, pos); tm.b = _le64s(p, pos + 8)
                 tm.c = _le64s(p, pos + 16); tm.d = _le64s(p, pos + 24)
                 tm.e = _le64s(p, pos + 32); tm.f = _le64s(p, pos + 40)
@@ -2719,18 +2757,18 @@ region text
                 pos = pos + 32
                 _paint_current_shape(gc)
             elseif op == OP_ROUNDRECT then
-                local r: i64 = _le64s(p, pos + 32)
-                _shape_rrect(gc, _le64s(p, pos), _le64s(p, pos + 8), _le64s(p, pos + 16), _le64s(p, pos + 24), (r as u64) << 1)
+                v0 = _le64s(p, pos + 32)
+                _shape_rrect(gc, _le64s(p, pos), _le64s(p, pos + 8), _le64s(p, pos + 16), _le64s(p, pos + 24), (v0 as u64) << 1)
                 pos = pos + 40
                 _paint_current_shape(gc)
             elseif op == OP_SQUIRCLE then
-                local r: i64 = _le64s(p, pos + 32)
-                _shape_rrect(gc, _le64s(p, pos), _le64s(p, pos + 8), _le64s(p, pos + 16), _le64s(p, pos + 24), ((r as u64) << 1) | 1)
+                v0 = _le64s(p, pos + 32)
+                _shape_rrect(gc, _le64s(p, pos), _le64s(p, pos + 8), _le64s(p, pos + 16), _le64s(p, pos + 24), ((v0 as u64) << 1) | 1)
                 pos = pos + 40
                 _paint_current_shape(gc)
             elseif op == OP_CIRCLE then
-                local r: i64 = _le64s(p, pos + 16)
-                _shape_ellipse(gc, _le64s(p, pos), _le64s(p, pos + 8), r, r)
+                v0 = _le64s(p, pos + 16)
+                _shape_ellipse(gc, _le64s(p, pos), _le64s(p, pos + 8), v0, v0)
                 pos = pos + 24
                 _paint_current_shape(gc)
             elseif op == OP_ELLIPSE then
@@ -2738,17 +2776,17 @@ region text
                 pos = pos + 32
                 _paint_current_shape(gc)
             elseif op == OP_POLYGON then
-                local npts: u32 = _le32u(p, pos); pos = pos + 4
+                u0 = _le32u(p, pos); pos = pos + 4
                 _poly_reset(gc)
-                local k: u32 = 0
-                while k < npts do
-                    local px: i64 = _le64s(p, pos); local py: i64 = _le64s(p, pos + 8); pos = pos + 16
-                    if k == 0 then
-                        _poly_begin(gc, px, py)
+                u1 = 0
+                while u1 < u0 do
+                    v0 = _le64s(p, pos); v1 = _le64s(p, pos + 8); pos = pos + 16
+                    if u1 == 0 then
+                        _poly_begin(gc, v0, v1)
                     else
-                        _poly_push(gc, px, py)
+                        _poly_push(gc, v0, v1)
                     end
-                    k = k + 1
+                    u1 = u1 + 1
                 end
                 _poly_close(gc)
                 _paint_current_shape(gc)
@@ -2758,19 +2796,19 @@ region text
                     _paint_current_shape(gc)
                 end
             elseif op == OP_CLIP then
-                local rule: u32 = p[pos] as u32; pos = pos + 1
+                u0 = p[pos] as u32; pos = pos + 1
                 pos = _gv2b_read_path(gc, p, pos, end_pos)
                 if gc.err_code == GVEC_ERR_OK then
-                    _push_clip_current(gc, rule)
+                    _push_clip_current(gc, u0)
                 end
             elseif op == OP_UNCLIP then
                 if gc.clip_top > 0 then
                     gc.clip_top = gc.clip_top - 1
                 end
             elseif op == OP_SHADOW then
-                local en: u32 = p[pos] as u32; pos = pos + 1
-                st.sh_en = en
-                if en ~= 0 then
+                u0 = p[pos] as u32; pos = pos + 1
+                st.sh_en = u0
+                if u0 ~= 0 then
                     st.sh_dx = _le64s(p, pos); st.sh_dy = _le64s(p, pos + 8)
                     st.sh_r = _le64s(p, pos + 16); st.sh_rgba = _le32u(p, pos + 24)
                     pos = pos + 28
@@ -2780,31 +2818,28 @@ region text
             elseif op == OP_BLEND then
                 st.blend = p[pos] as u32; pos = pos + 1
             elseif op == OP_IMAGE then
-                local ridx: u32 = _le16u(p, pos); pos = pos + 2
-                local ix: i64 = _le64s(p, pos); local iy: i64 = _le64s(p, pos + 8)
-                local iw: i64 = _le64s(p, pos + 16); local ih: i64 = _le64s(p, pos + 24)
+                u0 = _le16u(p, pos); pos = pos + 2
+                v0 = _le64s(p, pos); v1 = _le64s(p, pos + 8)
+                v2 = _le64s(p, pos + 16); v3 = _le64s(p, pos + 24)
                 pos = pos + 32
-                _draw_image(gc, ridx, ix, iy, iw, ih)
+                _draw_image(gc, u0, v0, v1, v2, v3)
             elseif op == OP_DRAW_DEF then
-                local didx: u32 = _le16u(p, pos); pos = pos + 2
-                if didx < gc.n_defines then
+                u0 = _le16u(p, pos); pos = pos + 2
+                if u0 < gc.n_defines then
                     if _state_push(gc) ~= 0 then
                         gc.depth = gc.depth + 1
-                        _exec_gv2b_stream(gc, gc.defines[didx].ptr, 0, gc.defines[didx].len as u64, 0x100)
+                        _exec_gv2b_stream(gc, gc.defines[u0].ptr, 0, gc.defines[u0].len as u64, 0x100)
                         gc.depth = gc.depth - 1
                         _state_pop(gc)
                     end
                 end
             elseif op == OP_LAYER_BEGIN then
-                // Isolated surface with parent CTM/style, independent clip, alpha once
                 local la_q16: i64 = _le64s(p, pos + 32)
                 pos = pos + 40
                 local parent_px: *u16 = gc.cur_surf.px
-                local sw: i32 = gc.cur_surf.w
-                local sh: i32 = gc.cur_surf.h
                 local save_clip: u32 = gc.clip_top
                 local save_arena: u64 = gc.arena_pos
-                local nbytes: u64 = ((sw * sh) as u64) * 8
+                local nbytes: u64 = ((gc.cur_surf.w * gc.cur_surf.h) as u64) * 8
                 local lva: u64 = _arena_alloc(gc, nbytes)
                 if lva == 0 then
                     return end_pos
@@ -2819,43 +2854,17 @@ region text
                     gc.depth = gc.depth - 1
                     _state_pop(gc)
                 end
-                local lpx: *u16 = lva as *u16
                 gc.cur_surf.px = parent_px
                 gc.clip_top = save_clip
-                local la16: u32 = _udiv64(((la_q16 as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
-                local pblend: u32 = gc.st_stack[gc.st_top].blend
-                local has_c: u32 = 0
-                local cm: *u16 = 0 as *u16
-                if gc.clip_top > 0 then
-                    has_c = 1; cm = gc.clip_masks[gc.clip_top - 1]
-                end
-                local tot: u32 = (sw * sh) as u32
-                local i: u32 = 0
-                while i < tot do
-                    local o: u32 = i << 2
-                    local sa: u32 = lpx[o + 3] as u32
-                    if sa > 0 then
-                        local m16: u32 = la16
-                        if has_c ~= 0 then
-                            m16 = _mul65535(m16, cm[i] as u32)
-                        end
-                        if m16 > 0 then
-                            local srg: u64 = ((_mul65535(lpx[o] as u32, m16) as u64) << 16) | (_mul65535(lpx[o + 1] as u32, m16) as u64)
-                            local sba: u64 = ((_mul65535(lpx[o + 2] as u32, m16) as u64) << 16) | (_mul65535(sa, m16) as u64)
-                            _surf_blend_px(&gc.cur_surf, i, srg, sba, pblend)
-                        end
-                    end
-                    i = i + 1
-                end
+                u0 = _udiv64(((la_q16 as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
+                _composite_subsurf(gc, lva as *u16, 0 as *u16, u0)
                 gc.arena_pos = save_arena
             elseif op == OP_MASK_BEGIN then
                 pos = pos + 32
                 local parent_px: *u16 = gc.cur_surf.px
-                local sw: i32 = gc.cur_surf.w
-                local sh: i32 = gc.cur_surf.h
                 local save_clip: u32 = gc.clip_top
                 local save_arena: u64 = gc.arena_pos
-                local nbytes: u64 = ((sw * sh) as u64) * 8
+                local nbytes: u64 = ((gc.cur_surf.w * gc.cur_surf.h) as u64) * 8
                 local mva: u64 = _arena_alloc(gc, nbytes)
                 local cva: u64 = _arena_alloc(gc, nbytes)
                 if (mva == 0) or (cva == 0) then
@@ -2863,7 +2872,6 @@ region text
                 end
                 _zero_mem64(mva, nbytes)
                 _zero_mem64(cva, nbytes)
-                // Phase 1: mask
                 gc.cur_surf.px = mva as *u16
                 gc.clip_top = 0
                 if _state_push(gc) ~= 0 then
@@ -2873,7 +2881,6 @@ region text
                     gc.depth = gc.depth - 1
                     _state_pop(gc)
                 end
-                // Phase 2: content
                 gc.cur_surf.px = cva as *u16
                 gc.clip_top = 0
                 if _state_push(gc) ~= 0 then
@@ -2885,33 +2892,7 @@ region text
                 end
                 gc.cur_surf.px = parent_px
                 gc.clip_top = save_clip
-                local mpx: *u16 = mva as *u16
-                local cpx: *u16 = cva as *u16
-                local pblend: u32 = gc.st_stack[gc.st_top].blend
-                local has_c: u32 = 0
-                local cm: *u16 = 0 as *u16
-                if gc.clip_top > 0 then
-                    has_c = 1; cm = gc.clip_masks[gc.clip_top - 1]
-                end
-                local tot: u32 = (sw * sh) as u32
-                local i: u32 = 0
-                while i < tot do
-                    local o: u32 = i << 2
-                    local ma: u32 = mpx[o + 3] as u32
-                    local ca: u32 = cpx[o + 3] as u32
-                    if (ma > 0) and (ca > 0) then
-                        local m16: u32 = ma
-                        if has_c ~= 0 then
-                            m16 = _mul65535(m16, cm[i] as u32)
-                        end
-                        if m16 > 0 then
-                            local srg: u64 = ((_mul65535(cpx[o] as u32, m16) as u64) << 16) | (_mul65535(cpx[o + 1] as u32, m16) as u64)
-                            local sba: u64 = ((_mul65535(cpx[o + 2] as u32, m16) as u64) << 16) | (_mul65535(ca, m16) as u64)
-                            _surf_blend_px(&gc.cur_surf, i, srg, sba, pblend)
-                        end
-                    end
-                    i = i + 1
-                end
+                _composite_subsurf(gc, cva as *u16, mva as *u16, 65535)
                 gc.arena_pos = save_arena
             else
                 gc.err_code = GVEC_ERR_SYNTAX
@@ -3794,11 +3775,9 @@ region text
                         gc.err_code = GVEC_ERR_RANGE; return 0
                     end
                     local parent_px: *u16 = gc.cur_surf.px
-                    local sw: i32 = gc.cur_surf.w
-                    local sh: i32 = gc.cur_surf.h
                     local save_clip: u32 = gc.clip_top
                     local save_arena: u64 = gc.arena_pos
-                    local nbytes: u64 = ((sw * sh) as u64) * 8
+                    local nbytes: u64 = ((gc.cur_surf.w * gc.cur_surf.h) as u64) * 8
                     local lva: u64 = _arena_alloc(gc, nbytes)
                     if lva == 0 then
                         return 0
@@ -3813,44 +3792,19 @@ region text
                         gc.depth = gc.depth - 1
                         _state_pop(gc)
                     end
-                    local lpx: *u16 = lva as *u16
                     gc.cur_surf.px = parent_px
                     gc.clip_top = save_clip
                     local la16: u32 = _udiv64(((la_q16 as u64) * 65535) + (GVEC_Q16_HALF as u64), GVEC_Q16_ONE as u64) as u32
-                    local pblend: u32 = gc.st_stack[gc.st_top].blend
-                    local has_c: u32 = 0; local cm: *u16 = 0 as *u16
-                    if gc.clip_top > 0 then
-                        has_c = 1; cm = gc.clip_masks[gc.clip_top - 1]
-                    end
-                    local tot: u32 = (sw * sh) as u32
-                    local i: u32 = 0
-                    while i < tot do
-                        local o: u32 = i << 2
-                        local sa: u32 = lpx[o + 3] as u32
-                        if sa > 0 then
-                            local m16: u32 = la16
-                            if has_c ~= 0 then
-                                m16 = _mul65535(m16, cm[i] as u32)
-                            end
-                            if m16 > 0 then
-                                local srg: u64 = ((_mul65535(lpx[o] as u32, m16) as u64) << 16) | (_mul65535(lpx[o + 1] as u32, m16) as u64)
-                                local sba: u64 = ((_mul65535(lpx[o + 2] as u32, m16) as u64) << 16) | (_mul65535(sa, m16) as u64)
-                                _surf_blend_px(&gc.cur_surf, i, srg, sba, pblend)
-                            end
-                        end
-                        i = i + 1
-                    end
+                    _composite_subsurf(gc, lva as *u16, 0 as *u16, la16)
                     gc.arena_pos = save_arena
                 elseif _tok_eq(src, &toks[0], "mask", 4) ~= 0 then
                     if nt ~= 5 then
                         gc.err_code = GVEC_ERR_SYNTAX; return 0
                     end
                     local parent_px: *u16 = gc.cur_surf.px
-                    local sw: i32 = gc.cur_surf.w
-                    local sh: i32 = gc.cur_surf.h
                     local save_clip: u32 = gc.clip_top
                     local save_arena: u64 = gc.arena_pos
-                    local nbytes: u64 = ((sw * sh) as u64) * 8
+                    local nbytes: u64 = ((gc.cur_surf.w * gc.cur_surf.h) as u64) * 8
                     local mva: u64 = _arena_alloc(gc, nbytes)
                     local cva: u64 = _arena_alloc(gc, nbytes)
                     if (mva == 0) or (cva == 0) then
@@ -3876,32 +3830,7 @@ region text
                     end
                     gc.cur_surf.px = parent_px
                     gc.clip_top = save_clip
-                    local mpx: *u16 = mva as *u16
-                    local cpx: *u16 = cva as *u16
-                    local pblend: u32 = gc.st_stack[gc.st_top].blend
-                    local has_c: u32 = 0; local cm: *u16 = 0 as *u16
-                    if gc.clip_top > 0 then
-                        has_c = 1; cm = gc.clip_masks[gc.clip_top - 1]
-                    end
-                    local tot: u32 = (sw * sh) as u32
-                    local i: u32 = 0
-                    while i < tot do
-                        local o: u32 = i << 2
-                        local ma: u32 = mpx[o + 3] as u32
-                        local ca: u32 = cpx[o + 3] as u32
-                        if (ma > 0) and (ca > 0) then
-                            local m16: u32 = ma
-                            if has_c ~= 0 then
-                                m16 = _mul65535(m16, cm[i] as u32)
-                            end
-                            if m16 > 0 then
-                                local srg: u64 = ((_mul65535(cpx[o] as u32, m16) as u64) << 16) | (_mul65535(cpx[o + 1] as u32, m16) as u64)
-                                local sba: u64 = ((_mul65535(cpx[o + 2] as u32, m16) as u64) << 16) | (_mul65535(ca, m16) as u64)
-                                _surf_blend_px(&gc.cur_surf, i, srg, sba, pblend)
-                            end
-                        end
-                        i = i + 1
-                    end
+                    _composite_subsurf(gc, cva as *u16, mva as *u16, 65535)
                     gc.arena_pos = save_arena
                 else
                     gc.err_code = GVEC_ERR_SYNTAX
@@ -3917,7 +3846,7 @@ region text
     // Public Entry Point: gvec_render(req: *GvecRenderReq): u32
     // =========================================================================
 
-    function gvec_render(req: *GvecRenderReq): u32
+    export function gvec_render(req: *GvecRenderReq): u32
         req.err_code = GVEC_ERR_OK
         req.err_line = 0
         if ((req.src as u64) == 0) or (req.src_len < 4) or ((req.dst as u64) == 0) or ((req.scratch as u64) == 0) then

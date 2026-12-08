@@ -15,6 +15,7 @@ import "std/gfx/blit.asm" as blit
 import "std/gfx/png.asm" as png
 import "user/screen/font_service.asm" as fsvc
 import "user/screen/aqua_gfx.asm" as agfx
+import "user/screen/gvec.asm" as gvec
 
 const MAX_WINS: u32 = 32
 const MAX_DMG: u32 = 16
@@ -158,46 +159,19 @@ const THEME_COL_SEG_ACT_TEXT: u32 = 10
 const THEME_COL_SEG_INA_TEXT: u32 = 11
 const THEME_COL_TERTIARY: u32 = 12
 
-// Exact mirror of std/gfx/blit.asm BlitSurface (40 bytes)
-struct BlitSurface
-    pixels:    *u32
-    width:     u32
-    height:    u32
-    stride_px: u32
-    _pad:      u32
-    clip_x0:   i32
-    clip_y0:   i32
-    clip_x1:   i32
-    clip_y1:   i32
-end
-const assert(sizeof(BlitSurface) == 40)
+type BlitSurface    = blit.BlitSurface
+type BlitMaskView   = blit.BlitMaskView
+type PngInfo        = png.PngInfo
+type PngScratch     = png.PngScratch
+type FsSurface      = fsvc.FsSurface
+type FsLineMetrics  = fsvc.FsLineMetrics
+type FsDrawParams   = fsvc.FsDrawParams
+type FsStats        = fsvc.FsStats
+type FontServiceCtx = fsvc.FontServiceCtx
+type AgfxSurface    = agfx.AgfxSurface
+type AgfxBezelStyle = agfx.AgfxBezelStyle
 
-// Exact mirror of std/gfx/blit.asm BlitMaskView (16 bytes)
-struct BlitMaskView
-    ptr:    u64
-    stride: u32
-    w:      u16
-    h:      u16
-end
-const assert(sizeof(BlitMaskView) == 16)
-
-// Exact mirror of std/gfx/png.asm PngInfo (12 bytes) & PngScratch (16 bytes)
-struct PngInfo
-    width:      u32
-    height:     u32
-    bit_depth:  u8
-    color_type: u8
-    _pad:       u16
-end
-const assert(sizeof(PngInfo) == 12)
-
-struct PngScratch
-    buf: u64
-    cap: u64
-end
-const assert(sizeof(PngScratch) == 16)
-
-// Exact mirror of user/screen/font_service.hydro structs & flags
+// FontService draw flags
 const FS_FLAG_LCD_RGB:    u32 = 1 << 0
 const FS_FLAG_NO_HINT:    u32 = 1 << 1
 const FS_FLAG_NO_DARKEN:  u32 = 1 << 2
@@ -206,98 +180,8 @@ const FS_FLAG_FORCE_MSDF: u32 = 1 << 4
 const FS_FLAG_TOP_Y:      u32 = 1 << 5
 const FS_FLAG_MONO_GRID:  u32 = 1 << 6
 
-struct FsSurface
-    pixels:    *u32
-    width:     u32
-    height:    u32
-    stride_px: u32
-    _pad:      u32
-    clip_x0:   i32
-    clip_y0:   i32
-    clip_x1:   i32
-    clip_y1:   i32
-end
-const assert(sizeof(FsSurface) == 40)
-
-struct FsLineMetrics
-    ascent_px:  i32
-    descent_px: i32
-    line_h_px:  i32
-    x_height:   i32
-    cap_height: i32
-    mono_adv:   i32
-end
-const assert(sizeof(FsLineMetrics) == 24)
-
-struct FsDrawParams
-    face:    u32
-    ppem_q6: u32
-    x_q6:    i32
-    base_y:  i32
-    fg_argb: u32
-    flags:   u32
-    cell_w:  i32
-    _pad:    u32
-end
-const assert(sizeof(FsDrawParams) == 32)
-
-struct FsStats
-    hits:          u32
-    misses:        u32
-    outline_rasts: u32
-    msdf_rasts:    u32
-    resets:        u32
-    arena_used:    u32
-end
-const assert(sizeof(FsStats) == 24)
-
-struct FontServiceCtx
-    pack_va:       *const u8
-    pack_len:      u64
-    cache_va:      *u8
-    cache_cap:     u64
-    s2l_ptr:       *const u16
-    l2s_ptr:       *const u8
-    cc_ptr:        *const u8
-    valid:         u32
-    num_faces:     u32
-    arena_pos:     u32
-    arena_cap:     u32
-    msdf_cur_face: u32
-    msdf_cur_cid:  u32
-    msdf_cur_len:  u32
-    hits:          u32
-    misses:        u32
-    outline_rasts: u32
-    msdf_rasts:    u32
-    resets:        u32
-    _pad0:         u32
-end
-const assert(sizeof(FontServiceCtx) == 112)
-
 // Window descriptor (160 bytes)
 struct BezelStyle
-    fill_top: u32
-    fill_bot: u32
-    bdr_top:  u32
-    bdr_bot:  u32
-    spec_col: u32
-    shad_col: u32
-end
-
-struct AgfxSurface
-    pixels:    *u32
-    width:     u32
-    height:    u32
-    stride_px: u32
-    _pad:      u32
-    clip_x0:   i32
-    clip_y0:   i32
-    clip_x1:   i32
-    clip_y1:   i32
-end
-
-struct AgfxBezelStyle
     fill_top: u32
     fill_bot: u32
     bdr_top:  u32
@@ -533,6 +417,7 @@ struct DeskCtx
     prefs_pane:      u32
     prefs_hist:      u32
     notes_side_open: u32
+    gvp_ver:         u32
 end
 
 region text
@@ -1359,12 +1244,17 @@ region text
         if _le32u(va, 0) ~= 0x31505647 then
             return 0
         end
+        local ver: u32 = _le16u(va, 4)
+        if (ver ~= 1) and (ver ~= 2) then
+            return 0
+        end
         local tot: u32 = _le32u(va, 56)
         if (tot as u64) > len then
             return 0
         end
         ctx.gvp_va = va
         ctx.gvp_len = len
+        ctx.gvp_ver = ver
         ctx.gvp_num_ids = _le32u(va, 8)
         ctx.gvp_num_glyphs = _le32u(va, 12)
         ctx.gvp_num_chunks = _le32u(va, 16)
@@ -1397,806 +1287,7 @@ region text
         return ((ctx.gvp_va as u64) + (ctx.gvp_nstr_off as u64) + (noff as u64)) as *const u8
     end
 
-    function _vec_blend_dst(dst: *u32, idx: u32, sr: u32, sg: u32, sb: u32, sa: u32)
-        if sa == 0 then
-            return
-        end
-        local a: u32 = sa
-        if a > 255 then
-            a = 255
-        end
-        local pr: u32 = (((sr * a) + 128) + (((sr * a) + 128) >> 8)) >> 8
-        local pg: u32 = (((sg * a) + 128) + (((sg * a) + 128) >> 8)) >> 8
-        local pb: u32 = (((sb * a) + 128) + (((sb * a) + 128) >> 8)) >> 8
-        local dp: u32 = dst[idx]
-        local inv: u32 = 255 - a
-        local oa: u32 = a + (((((dp >> 24) & 0xFF) * inv) + 128) >> 8)
-        local or_: u32 = pr + (((((dp >> 16) & 0xFF) * inv) + 128) >> 8)
-        local og: u32 = pg + (((((dp >> 8) & 0xFF) * inv) + 128) >> 8)
-        local ob: u32 = pb + ((((dp & 0xFF) * inv) + 128) >> 8)
-        if oa > 255 then
-            oa = 255
-        end
-        if or_ > 255 then
-            or_ = 255
-        end
-        if og > 255 then
-            og = 255
-        end
-        if ob > 255 then
-            ob = 255
-        end
-        dst[idx] = (oa << 24) | (or_ << 16) | (og << 8) | ob
-    end
-
-    function _vec_blur_a16(ctx: *DeskCtx, cov: *u16, sz: i32, rad: i32)
-        if rad <= 0 then
-            return
-        end
-        local tmp: *u16 = ((ctx.png_tmp_va as u64) + 135168) as *u16
-        local diam: u32 = ((rad * 2) + 1) as u32
-        local inv_d: u32 = _udiv32(65536 + (diam >> 1), diam)
-        local y: i32 = 0
-        while y < sz do
-            local ro: i32 = y * sz
-            local s: u32 = (cov[ro] as u32) * ((rad + 1) as u32)
-            local k: i32 = 1
-            while k <= rad do
-                local kx: i32 = k
-                if kx >= sz then
-                    kx = sz - 1
-                end
-                s = s + (cov[ro + kx] as u32)
-                k = k + 1
-            end
-            local x: i32 = 0
-            while x < sz do
-                local v: u32 = (s * inv_d) >> 16
-                if v > 255 then
-                    v = 255
-                end
-                tmp[ro + x] = v as u16
-                local lx: i32 = x - rad
-                if lx < 0 then
-                    lx = 0
-                end
-                local rx: i32 = x + rad + 1
-                if rx >= sz then
-                    rx = sz - 1
-                end
-                s = (s + (cov[ro + rx] as u32)) - (cov[ro + lx] as u32)
-                x = x + 1
-            end
-            y = y + 1
-        end
-        local x: i32 = 0
-        while x < sz do
-            local s: u32 = (tmp[x] as u32) * ((rad + 1) as u32)
-            local k: i32 = 1
-            while k <= rad do
-                local ky: i32 = k
-                if ky >= sz then
-                    ky = sz - 1
-                end
-                s = s + (tmp[(ky * sz) + x] as u32)
-                k = k + 1
-            end
-            local yy: i32 = 0
-            while yy < sz do
-                local v: u32 = (s * inv_d) >> 16
-                if v > 255 then
-                    v = 255
-                end
-                cov[(yy * sz) + x] = v as u16
-                local ty: i32 = yy - rad
-                if ty < 0 then
-                    ty = 0
-                end
-                local by: i32 = yy + rad + 1
-                if by >= sz then
-                    by = sz - 1
-                end
-                s = (s + (tmp[(by * sz) + x] as u32)) - (tmp[(ty * sz) + x] as u32)
-                yy = yy + 1
-            end
-            x = x + 1
-        end
-    end
-
-    // Parses contours from GVEC stream at `pos` into edge arrays, runs 4x analytic AA scanline fill into cov_buf!
-    // Returns new stream offset `pos` (clamped to gv_len). Packs (min_py<<16)|max_py into out_yr[0].
-    function _vec_fill_contours(ctx: *DeskCtx, gv: *const u8, pos_len: u64, sz_rule: u32, out_yr: *u32): u32
-        local pos: u32 = (pos_len >> 32) as u32
-        local gv_len: u32 = (pos_len & 0xFFFFFFFF) as u32
-        local sz: i32 = (sz_rule & 0xFFFF) as i32
-        local rule: u32 = (sz_rule >> 16) & 1
-
-        local base: u64 = ctx.png_tmp_va as u64
-        local ey0: *i32 = (base + 40960) as *i32
-        local ey1: *i32 = (base + 53248) as *i32
-        local ex0: *i32 = (base + 65536) as *i32
-        local ex1: *i32 = (base + 77824) as *i32
-        local edir: *i32 = (base + 90112) as *i32
-        local cov: *u16 = (base + 102400) as *u16
-        local xing_x: *i32 = (base + 184320) as *i32
-        local xing_d: *i32 = (base + 185344) as *i32
-
-        local ecnt: u32 = 0
-        local min_sy: i32 = sz * 4
-        local max_sy: i32 = 0
-        if pos + 2 > gv_len then
-            out_yr[0] = 0x00010000
-            return gv_len
-        end
-        local nc: u32 = _le16u(gv, pos)
-        pos = pos + 2
-        local ci: u32 = 0
-        while ci < nc do
-            if pos + 2 > gv_len then
-                pos = gv_len
-                break
-            end
-            local np: u32 = _le16u(gv, pos)
-            pos = pos + 2
-            if pos + (np * 4) > gv_len then
-                pos = gv_len
-                break
-            end
-            if np >= 3 then
-                local f_x: i32 = (_le16s(gv, pos) * sz) >> 4
-                local f_y: i32 = (_le16s(gv, pos + 2) * sz) >> 10
-                local px: i32 = f_x
-                local py: i32 = f_y
-                local pi: u32 = 1
-                while pi <= np do
-                    local nx: i32 = f_x
-                    local ny: i32 = f_y
-                    if pi < np then
-                        local po: u32 = pos + (pi * 4)
-                        nx = (_le16s(gv, po) * sz) >> 4
-                        ny = (_le16s(gv, po + 2) * sz) >> 10
-                    end
-                    if py ~= ny then
-                        if ecnt < VEC_MAX_EDGES then
-                            if py < ny then
-                                ey0[ecnt] = py
-                                ey1[ecnt] = ny
-                                ex0[ecnt] = px
-                                ex1[ecnt] = nx
-                                edir[ecnt] = 1
-                                if py < min_sy then
-                                    min_sy = py
-                                end
-                                if ny > max_sy then
-                                    max_sy = ny
-                                end
-                            else
-                                ey0[ecnt] = ny
-                                ey1[ecnt] = py
-                                ex0[ecnt] = nx
-                                ex1[ecnt] = px
-                                edir[ecnt] = -1
-                                if ny < min_sy then
-                                    min_sy = ny
-                                end
-                                if py > max_sy then
-                                    max_sy = py
-                                end
-                            end
-                            ecnt = ecnt + 1
-                        end
-                    end
-                    px = nx
-                    py = ny
-                    pi = pi + 1
-                end
-            end
-            pos = pos + (np * 4)
-            ci = ci + 1
-        end
-
-        // Clear coverage buffer
-        local tot_px: u32 = (sz * sz) as u32
-        local k: u32 = 0
-        while k < tot_px do
-            cov[k] = 0
-            k = k + 1
-        end
-        if ecnt == 0 then
-            out_yr[0] = 0x00010000
-            return pos
-        end
-
-        local min_py: i32 = min_sy >> 2
-        local max_py: i32 = (max_sy + 3) >> 2
-        if min_py < 0 then
-            min_py = 0
-        end
-        if max_py >= sz then
-            max_py = sz - 1
-        end
-        if max_py < min_py then
-            out_yr[0] = 0x00010000
-            return pos
-        end
-
-        local max_x8: i32 = sz << 8
-        local py: i32 = min_py
-        while py <= max_py do
-            local row_off: i32 = py * sz
-            local sub: i32 = 0
-            while sub < 4 do
-                local sy: i32 = (py << 2) + sub
-                local xcnt: u32 = 0
-                local ei: u32 = 0
-                while ei < ecnt do
-                    local y0: i32 = ey0[ei]
-                    if sy >= y0 then
-                        local y1: i32 = ey1[ei]
-                        if sy < y1 then
-                            if xcnt < VEC_MAX_XINGS then
-                                local x0: i32 = ex0[ei]
-                                local dx: i32 = ex1[ei] - x0
-                                local xi: i32 = x0 + _sdiv32(dx * (sy - y0), y1 - y0)
-                                xing_x[xcnt] = xi
-                                xing_d[xcnt] = edir[ei]
-                                xcnt = xcnt + 1
-                            end
-                        end
-                    end
-                    ei = ei + 1
-                end
-
-                // Insertion sort crossings by X
-                if xcnt > 1 then
-                    local si: u32 = 1
-                    while si < xcnt do
-                        local kx: i32 = xing_x[si]
-                        local kd: i32 = xing_d[si]
-                        local sj: i32 = (si as i32) - 1
-                        while sj >= 0 do
-                            if xing_x[sj as u32] <= kx then
-                                break
-                            end
-                            xing_x[(sj + 1) as u32] = xing_x[sj as u32]
-                            xing_d[(sj + 1) as u32] = xing_d[sj as u32]
-                            sj = sj - 1
-                        end
-                        xing_x[(sj + 1) as u32] = kx
-                        xing_d[(sj + 1) as u32] = kd
-                        si = si + 1
-                    end
-                end
-
-                // Walk sorted crossings & accumulate analytic coverage
-                local wind: i32 = 0
-                local inside: u32 = 0
-                local xa: i32 = 0
-                local xi_i: u32 = 0
-                while xi_i < xcnt do
-                    wind = wind + xing_d[xi_i]
-                    local now_in: u32 = 0
-                    if rule ~= 0 then
-                        if (wind & 1) ~= 0 then
-                            now_in = 1
-                        end
-                    else
-                        if wind ~= 0 then
-                            now_in = 1
-                        end
-                    end
-                    if inside == 0 then
-                        if now_in ~= 0 then
-                            xa = xing_x[xi_i]
-                            inside = 1
-                        end
-                    else
-                        if now_in == 0 then
-                            local xb: i32 = xing_x[xi_i]
-                            inside = 0
-                            local c0: i32 = xa
-                            local c1: i32 = xb
-                            if c0 < 0 then
-                                c0 = 0
-                            end
-                            if c1 > max_x8 then
-                                c1 = max_x8
-                            end
-                            if c1 > c0 then
-                                local px0: i32 = c0 >> 8
-                                local px1: i32 = (c1 - 1) >> 8
-                                if px0 == px1 then
-                                    cov[row_off + px0] = cov[row_off + px0] + (((c1 - c0) >> 2) as u16)
-                                else
-                                    cov[row_off + px0] = cov[row_off + px0] + (((256 - (c0 & 255)) >> 2) as u16)
-                                    local fx: i32 = px0 + 1
-                                    while fx < px1 do
-                                        cov[row_off + fx] = cov[row_off + fx] + 64
-                                        fx = fx + 1
-                                    end
-                                    cov[row_off + px1] = cov[row_off + px1] + (((((c1 - 1) & 255) + 1) >> 2) as u16)
-                                end
-                            end
-                        end
-                    end
-                    xi_i = xi_i + 1
-                end
-                sub = sub + 1
-            end
-            py = py + 1
-        end
-
-        out_yr[0] = ((min_py as u32) << 16) | (max_py as u32)
-        return pos
-    end
-
-    function _vec_build_ramp(ctx: *DeskCtx, gv: *const u8, st_off: u32, n_stops: u32)
-        local ramp: *u32 = ((ctx.png_tmp_va as u64) + 186368) as *u32
-        if n_stops == 0 then
-            return
-        end
-        local sp: [8]u32
-        local sr: [8]u32
-        local sg: [8]u32
-        local sb: [8]u32
-        local sa: [8]u32
-        local ns: u32 = n_stops
-        if ns > 8 then
-            ns = 8
-        end
-        local k: u32 = 0
-        while k < ns do
-            local o: u32 = st_off + (k * 6)
-            sp[k] = _le16u(gv, o)
-            sr[k] = gv[o + 2] as u32
-            sg[k] = gv[o + 3] as u32
-            sb[k] = gv[o + 4] as u32
-            sa[k] = gv[o + 5] as u32
-            k = k + 1
-        end
-        local i: u32 = 0
-        while i < 256 do
-            local t: u32 = i * 257
-            local rv: u32 = sr[0]
-            local gv2: u32 = sg[0]
-            local bv: u32 = sb[0]
-            local av: u32 = sa[0]
-            if t >= sp[ns - 1] then
-                rv = sr[ns - 1]
-                gv2 = sg[ns - 1]
-                bv = sb[ns - 1]
-                av = sa[ns - 1]
-            elseif t > sp[0] then
-                local j: u32 = 0
-                while j + 1 < ns do
-                    if t <= sp[j + 1] then
-                        local span: u32 = sp[j + 1] - sp[j]
-                        if span == 0 then
-                            span = 1
-                        end
-                        local f: u32 = _udiv32((t - sp[j]) << 8, span)
-                        local inv: u32 = 256 - f
-                        rv = ((sr[j] * inv) + (sr[j + 1] * f)) >> 8
-                        gv2 = ((sg[j] * inv) + (sg[j + 1] * f)) >> 8
-                        bv = ((sb[j] * inv) + (sb[j + 1] * f)) >> 8
-                        av = ((sa[j] * inv) + (sa[j + 1] * f)) >> 8
-                        break
-                    end
-                    j = j + 1
-                end
-            end
-            ramp[i] = (av << 24) | (rv << 16) | (gv2 << 8) | bv
-            i = i + 1
-        end
-    end
-
-    function _vec_blit_png_blob(ctx: *DeskCtx, blob_id: u32, rect_pack: u64, dst: *u32, sz_op: u32)
-        if blob_id >= ctx.gvp_num_blobs then
-            return
-        end
-        local boff: u32 = _le32u(ctx.gvp_va, ctx.gvp_bdir_off + (blob_id * 8))
-        local blen: u32 = _le32u(ctx.gvp_va, ctx.gvp_bdir_off + (blob_id * 8) + 4)
-        if (boff as u64) + (blen as u64) > ctx.gvp_len then
-            return
-        end
-        local info: PngInfo
-        local sc: PngScratch
-        local raw_rgba: *u8 = ((ctx.png_tmp_va as u64) + 262144) as *u8
-        sc.buf = (ctx.png_tmp_va as u64) + 524288
-        sc.cap = 1048576
-        local pptr: *const u8 = ((ctx.gvp_va as u64) + (boff as u64)) as *const u8
-        local ok: bool = png.png_decode(pptr, blen as usize, raw_rgba, 262144 as usize, &info, &sc as *const PngScratch)
-        if not ok then
-            return
-        end
-        if info.width == 0 then
-            return
-        end
-        if info.height == 0 then
-            return
-        end
-        local sz: i32 = (sz_op & 0xFFFF) as i32
-        local eff_op: u32 = (sz_op >> 16) & 0xFF
-        local rx0_n: i32 = (((rect_pack >> 48) & 0xFFFF) as u16 as i16) as i32
-        local ry0_n: i32 = (((rect_pack >> 32) & 0xFFFF) as u16 as i16) as i32
-        local rx1_n: i32 = (((rect_pack >> 16) & 0xFFFF) as u16 as i16) as i32
-        local ry1_n: i32 = ((rect_pack & 0xFFFF) as u16 as i16) as i32
-        local x0: i32 = (rx0_n * sz) >> 12
-        local y0: i32 = (ry0_n * sz) >> 12
-        local x1: i32 = ((rx1_n * sz) + 4095) >> 12
-        local y1: i32 = ((ry1_n * sz) + 4095) >> 12
-        local rw: i32 = x1 - x0
-        local rh: i32 = y1 - y0
-        if rw <= 0 then
-            return
-        end
-        if rh <= 0 then
-            return
-        end
-        local py: i32 = y0
-        while py < y1 do
-            if py >= 0 then
-                if py < sz then
-                    local sy: u32 = _udiv32(((py - y0) as u32) * info.height, rh as u32)
-                    if sy >= info.height then
-                        sy = info.height - 1
-                    end
-                    local srow: u32 = sy * info.width
-                    local drow: i32 = py * sz
-                    local px: i32 = x0
-                    while px < x1 do
-                        if px >= 0 then
-                            if px < sz then
-                                local sx: u32 = _udiv32(((px - x0) as u32) * info.width, rw as u32)
-                                if sx >= info.width then
-                                    sx = info.width - 1
-                                end
-                                local bi: u32 = (srow + sx) << 2
-                                local sa: u32 = ((raw_rgba[bi + 3] as u32) * eff_op) >> 8
-                                if sa > 0 then
-                                    _vec_blend_dst(dst, (drow + px) as u32, raw_rgba[bi] as u32, raw_rgba[bi + 1] as u32, raw_rgba[bi + 2] as u32, sa)
-                                end
-                            end
-                        end
-                        px = px + 1
-                    end
-                end
-            end
-            py = py + 1
-        end
-    end
-
-    // Master Native Integer GVEC v1 Rasterizer -> premultiplied 0xAARRGGBB into `dst[sz*sz]`
-    function _rasterize_gvec(ctx: *DeskCtx, gv: *const u8, gv_len: u32, dst: *u32, sz: i32)
-        local tot: u32 = (sz * sz) as u32
-        local k: u32 = 0
-        while k < tot do
-            dst[k] = 0
-            k = k + 1
-        end
-        if gv_len < 8 then
-            return
-        end
-        if _le32u(gv, 0) ~= 0x43455647 then
-            return
-        end
-        local op_cnt: u32 = _le16u(gv, 6)
-        local pos: u32 = 8
-        local has_clip: u32 = 0
-        local base: u64 = ctx.png_tmp_va as u64
-        local cov: *u16 = (base + 102400) as *u16
-        local clip: *u8 = (base + 167936) as *u8
-        local ramp: *u32 = (base + 186368) as *u32
-        local yr: u32 = 0
-        local rule: u32 = 0
-        local eff_op: u32 = 0
-        local ns: u32 = 0
-        local y0: i32 = 0
-        local y1: i32 = 0
-        local py: i32 = 0
-        local px: i32 = 0
-        local ro: i32 = 0
-        local c: u32 = 0
-        local sa: u32 = 0
-        local col: u32 = 0
-        local nstep: i32 = _udiv32(4096, sz as u32) as i32
-        local ny: i32 = 0
-        local nx: i32 = 0
-        local rad: i32 = 0
-        local ex: i32 = 0
-        local ey: i32 = 0
-
-        local oi: u32 = 0
-        while oi < op_cnt do
-            if pos >= gv_len then
-                break
-            end
-            local tag: u8 = gv[pos]
-            if tag == VEC_OP_SOLID_PATH then
-                if pos + 8 > gv_len then
-                    break
-                end
-                rule = gv[pos + 1] as u32
-                eff_op = gv[pos + 2] as u32
-                local blur_u8: u32 = gv[pos + 3] as u32
-                local cr: u32 = gv[pos + 4] as u32
-                local cg: u32 = gv[pos + 5] as u32
-                local cb: u32 = gv[pos + 6] as u32
-                local ca: u32 = gv[pos + 7] as u32
-                pos = pos + 8
-                pos = _vec_fill_contours(ctx, gv, ((pos as u64) << 32) | (gv_len as u64), (sz as u32) | (rule << 16), &yr)
-                y0 = (yr >> 16) as i32
-                y1 = (yr & 0xFFFF) as i32
-                if blur_u8 > 0 then
-                    rad = ((blur_u8 * (sz as u32)) >> 8) as i32
-                    if rad < 1 then
-                        rad = 1
-                    end
-                    if rad > 10 then
-                        rad = 10
-                    end
-                    _vec_blur_a16(ctx, cov, sz, rad)
-                    _vec_blur_a16(ctx, cov, sz, rad)
-                    y0 = 0
-                    y1 = sz - 1
-                end
-                local eff_a: u32 = ((eff_op * ca) + 128) >> 8
-                py = y0
-                while py <= y1 do
-                    ro = py * sz
-                    px = 0
-                    while px < sz do
-                        c = cov[ro + px] as u32
-                        if c > 0 then
-                            if c > 255 then
-                                c = 255
-                            end
-                            if has_clip ~= 0 then
-                                c = (c * (clip[ro + px] as u32)) >> 8
-                            end
-                            sa = (c * eff_a) >> 8
-                            if sa > 0 then
-                                _vec_blend_dst(dst, (ro + px) as u32, cr, cg, cb, sa)
-                            end
-                        end
-                        px = px + 1
-                    end
-                    py = py + 1
-                end
-            elseif tag == VEC_OP_LIN_GRAD_PATH then
-                if pos + 12 > gv_len then
-                    break
-                end
-                rule = gv[pos + 1] as u32
-                eff_op = gv[pos + 2] as u32
-                ns = gv[pos + 3] as u32
-                local gx0: i32 = _le16s(gv, pos + 4)
-                local gy0: i32 = _le16s(gv, pos + 6)
-                local gx1: i32 = _le16s(gv, pos + 8)
-                local gy1: i32 = _le16s(gv, pos + 10)
-                pos = pos + 12
-                if pos + (ns * 6) > gv_len then
-                    break
-                end
-                _vec_build_ramp(ctx, gv, pos, ns)
-                pos = pos + (ns * 6)
-                pos = _vec_fill_contours(ctx, gv, ((pos as u64) << 32) | (gv_len as u64), (sz as u32) | (rule << 16), &yr)
-                y0 = (yr >> 16) as i32
-                y1 = (yr & 0xFFFF) as i32
-                local dx: i32 = gx1 - gx0
-                local dy: i32 = gy1 - gy0
-                local den: i32 = (dx * dx) + (dy * dy)
-                if den < 1 then
-                    den = 1
-                end
-                py = y0
-                while py <= y1 do
-                    ro = py * sz
-                    ny = (py * nstep) + (nstep >> 1)
-                    local dy_term: i32 = (ny - gy0) * dy
-                    px = 0
-                    while px < sz do
-                        c = cov[ro + px] as u32
-                        if c > 0 then
-                            if c > 255 then
-                                c = 255
-                            end
-                            if has_clip ~= 0 then
-                                c = (c * (clip[ro + px] as u32)) >> 8
-                            end
-                            nx = (px * nstep) + (nstep >> 1)
-                            local t: i32 = _sdiv32((((nx - gx0) * dx) + dy_term) * 255, den)
-                            if t < 0 then
-                                t = 0
-                            end
-                            if t > 255 then
-                                t = 255
-                            end
-                            col = ramp[t as u32]
-                            sa = (((c * ((col >> 24) & 0xFF)) >> 8) * eff_op) >> 8
-                            if sa > 0 then
-                                _vec_blend_dst(dst, (ro + px) as u32, (col >> 16) & 0xFF, (col >> 8) & 0xFF, col & 0xFF, sa)
-                            end
-                        end
-                        px = px + 1
-                    end
-                    py = py + 1
-                end
-            elseif tag == VEC_OP_RAD_GRAD_PATH then
-                if pos + 12 > gv_len then
-                    break
-                end
-                rule = gv[pos + 1] as u32
-                eff_op = gv[pos + 2] as u32
-                ns = gv[pos + 3] as u32
-                local cx: i32 = _le16s(gv, pos + 4)
-                local cy: i32 = _le16s(gv, pos + 6)
-                local rx: i32 = _le16s(gv, pos + 8)
-                local ry: i32 = _le16s(gv, pos + 10)
-                if rx < 1 then
-                    rx = 1
-                end
-                if ry < 1 then
-                    ry = 1
-                end
-                pos = pos + 12
-                if pos + (ns * 6) > gv_len then
-                    break
-                end
-                _vec_build_ramp(ctx, gv, pos, ns)
-                pos = pos + (ns * 6)
-                pos = _vec_fill_contours(ctx, gv, ((pos as u64) << 32) | (gv_len as u64), (sz as u32) | (rule << 16), &yr)
-                y0 = (yr >> 16) as i32
-                y1 = (yr & 0xFFFF) as i32
-                py = y0
-                while py <= y1 do
-                    ro = py * sz
-                    ny = (py * nstep) + (nstep >> 1)
-                    local vy: i32 = _sdiv32((ny - cy) * 255, ry)
-                    local vy2: u32 = (vy * vy) as u32
-                    px = 0
-                    while px < sz do
-                        c = cov[ro + px] as u32
-                        if c > 0 then
-                            if c > 255 then
-                                c = 255
-                            end
-                            if has_clip ~= 0 then
-                                c = (c * (clip[ro + px] as u32)) >> 8
-                            end
-                            nx = (px * nstep) + (nstep >> 1)
-                            local vx: i32 = _sdiv32((nx - cx) * 255, rx)
-                            local tr_g: u32 = _isqrt32(((vx * vx) as u32) + vy2)
-                            if tr_g > 255 then
-                                tr_g = 255
-                            end
-                            col = ramp[tr_g]
-                            sa = (((c * ((col >> 24) & 0xFF)) >> 8) * eff_op) >> 8
-                            if sa > 0 then
-                                _vec_blend_dst(dst, (ro + px) as u32, (col >> 16) & 0xFF, (col >> 8) & 0xFF, col & 0xFF, sa)
-                            end
-                        end
-                        px = px + 1
-                    end
-                    py = py + 1
-                end
-            elseif tag == VEC_OP_PNG_BLOB then
-                if pos + 12 > gv_len then
-                    break
-                end
-                eff_op = gv[pos + 1] as u32
-                local bid: u32 = _le16u(gv, pos + 2)
-                local rp: u64 = ((_le16u(gv, pos + 4) as u64) << 48) | ((_le16u(gv, pos + 6) as u64) << 32) | ((_le16u(gv, pos + 8) as u64) << 16) | (_le16u(gv, pos + 10) as u64)
-                pos = pos + 12
-                _vec_blit_png_blob(ctx, bid, rp, dst, (sz as u32) | (eff_op << 16))
-            elseif tag == VEC_OP_PUSH_CLIP then
-                if pos + 2 > gv_len then
-                    break
-                end
-                rule = gv[pos + 1] as u32
-                pos = pos + 2
-                pos = _vec_fill_contours(ctx, gv, ((pos as u64) << 32) | (gv_len as u64), (sz as u32) | (rule << 16), &yr)
-                local j: u32 = 0
-                while j < tot do
-                    c = cov[j] as u32
-                    if c > 255 then
-                        c = 255
-                    end
-                    clip[j] = c as u8
-                    j = j + 1
-                end
-                has_clip = 1
-            elseif tag == VEC_OP_POP_CLIP then
-                pos = pos + 4
-                has_clip = 0
-            elseif tag == VEC_OP_SHADOW_SQUIRCLE then
-                if pos + 4 > gv_len then
-                    break
-                end
-                eff_op = gv[pos + 1] as u32
-                pos = pos + 4
-                rad = _udiv32(sz as u32, 14) as i32
-                if rad < 2 then
-                    rad = 2
-                end
-                local m0: i32 = (sz * 3) >> 5
-                local m1: i32 = sz - m0
-                local dy_o: i32 = _udiv32(sz as u32, 28) as i32
-                if dy_o < 1 then
-                    dy_o = 1
-                end
-                local cr_s: i32 = (sz * 7) >> 5
-                if cr_s < 2 then
-                    cr_s = 2
-                end
-                local cr2: i32 = cr_s * cr_s
-                py = 0
-                while py < sz do
-                    ro = py * sz
-                    local ly: i32 = py - dy_o
-                    px = 0
-                    while px < sz do
-                        local v: u16 = 0
-                        if (ly >= m0) and (ly < m1) and (px >= m0) and (px < m1) then
-                            local ins: u32 = 1
-                            if px < m0 + cr_s then
-                                if ly < m0 + cr_s then
-                                    ex = (m0 + cr_s) - px
-                                    ey = (m0 + cr_s) - ly
-                                    if (ex * ex) + (ey * ey) > cr2 then
-                                        ins = 0
-                                    end
-                                elseif ly >= m1 - cr_s then
-                                    ex = (m0 + cr_s) - px
-                                    ey = ly - (m1 - cr_s - 1)
-                                    if (ex * ex) + (ey * ey) > cr2 then
-                                        ins = 0
-                                    end
-                                end
-                            elseif px >= m1 - cr_s then
-                                if ly < m0 + cr_s then
-                                    ex = px - (m1 - cr_s - 1)
-                                    ey = (m0 + cr_s) - ly
-                                    if (ex * ex) + (ey * ey) > cr2 then
-                                        ins = 0
-                                    end
-                                elseif ly >= m1 - cr_s then
-                                    ex = px - (m1 - cr_s - 1)
-                                    ey = ly - (m1 - cr_s - 1)
-                                    if (ex * ex) + (ey * ey) > cr2 then
-                                        ins = 0
-                                    end
-                                end
-                            end
-                            if ins ~= 0 then
-                                v = 92
-                            end
-                        end
-                        cov[ro + px] = v
-                        px = px + 1
-                    end
-                    py = py + 1
-                end
-                _vec_blur_a16(ctx, cov, sz, rad)
-                _vec_blur_a16(ctx, cov, sz, rad)
-                local j: u32 = 0
-                while j < tot do
-                    sa = ((cov[j] as u32) * eff_op) >> 8
-                    if sa > 0 then
-                        _vec_blend_dst(dst, j, 0, 0, 0, sa)
-                    end
-                    j = j + 1
-                end
-            elseif tag == VEC_OP_SHADOW_CIRCLE then
-                pos = pos + 4
-            else
-                break
-            end
-            oi = oi + 1
-        end
-    end
-
-    // Fetch/inflate GVEC for `(icon_theme, icon_id)` and rasterize into 64-slot LRU cache at exact `sz`!
+    // Fetch/inflate GVEC v2 (or legacy v1) for `(icon_theme, icon_id)` and rasterize into 64-slot LRU cache (up to 128x128)!
     function _get_rendered_icon(ctx: *DeskCtx, icon_id: u32, sz: i32): *const u32
         if ctx.has_icons == 0 then
             return 0 as *const u32
@@ -2208,8 +1299,8 @@ region text
         if dim < 8 then
             dim = 8
         end
-        if dim > 64 then
-            dim = 64
+        if dim > 128 then
+            dim = 128
         end
         local iid: u32 = icon_id
         if iid >= ctx.gvp_num_ids then
@@ -2217,7 +1308,7 @@ region text
         end
         local key: u32 = ((ctx.icon_theme & 1) << 24) | ((dim as u32) << 16) | (iid & 0xFFFF)
 
-        // 1. O(1) scan of 64-slot LRU cache
+        // 1. O(1) scan of 64-slot LRU cache (64 KiB / 128x128x4 per slot!)
         local i: u32 = 0
         local victim: u32 = 0
         local min_age: u32 = 0xFFFFFFFF
@@ -2225,7 +1316,7 @@ region text
             if ctx.ic_key[i] == key then
                 ctx.ic_tick = ctx.ic_tick + 1
                 ctx.ic_age[i] = ctx.ic_tick
-                return ((ctx.icon_cache_va as u64) + ((i as u64) * 16384)) as *const u32
+                return ((ctx.icon_cache_va as u64) + ((i as u64) * 65536)) as *const u32
             end
             if ctx.ic_age[i] < min_age then
                 min_age = ctx.ic_age[i]
@@ -2252,11 +1343,23 @@ region text
             end
         end
 
-        // 3. Ensure 32 KiB zlib chunk containing `gidx` is inflated in chunk_buf
-        local gloc: u32 = ctx.gvp_gloc_off + (gidx * 8)
-        local cid: u32 = _le16u(ctx.gvp_va, gloc)
-        local goff: u32 = _le16u(ctx.gvp_va, gloc + 2)
-        local glen: u32 = _le16u(ctx.gvp_va, gloc + 4)
+        // 3. Ensure zlib chunk containing `gidx` is inflated in chunk_buf (256 KiB for v2, 32 KiB for v1)
+        local cid: u32 = 0
+        local goff: u32 = 0
+        local glen: u32 = 0
+        local chunk_cap: u32 = 32768
+        if ctx.gvp_ver >= 2 then
+            local gloc2: u32 = ctx.gvp_gloc_off + (gidx * 12)
+            cid = _le32u(ctx.gvp_va, gloc2)
+            goff = _le32u(ctx.gvp_va, gloc2 + 4)
+            glen = _le32u(ctx.gvp_va, gloc2 + 8)
+            chunk_cap = 262144
+        else
+            local gloc1: u32 = ctx.gvp_gloc_off + (gidx * 8)
+            cid = _le16u(ctx.gvp_va, gloc1)
+            goff = _le16u(ctx.gvp_va, gloc1 + 2)
+            glen = _le16u(ctx.gvp_va, gloc1 + 4)
+        end
         local chunk_buf: *u8 = ((ctx.png_tmp_va as u64) + 8192) as *u8
         if cid ~= ctx.vec_chunk_cid then
             if cid >= ctx.gvp_num_chunks then
@@ -2269,21 +1372,48 @@ region text
                 return 0 as *const u32
             end
             local src_c: *const u8 = ((ctx.gvp_va as u64) + (doff as u64)) as *const u8
-            local out_n, ok_z = deflate.zlib_decompress(src_c, clen as usize, chunk_buf, 32768 as usize, ctx.png_tmp_va)
+            local out_n, ok_z = deflate.zlib_decompress(src_c, clen as usize, chunk_buf, chunk_cap as usize, ctx.png_tmp_va)
             if not ok_z then
                 return 0 as *const u32
             end
             ctx.vec_chunk_cid = cid
             ctx.vec_chunk_len = out_n as u32
         end
-        if goff + glen > ctx.vec_chunk_len then
+        if (goff + glen) > ctx.vec_chunk_len then
             return 0 as *const u32
         end
 
-        // 4. Rasterize GVEC vector natively at exact target pixel size into LRU victim slot!
-        local dst: *u32 = ((ctx.icon_cache_va as u64) + ((victim as u64) * 16384)) as *u32
+        // 4. Rasterize GVEC v2 (GV2B binary or UTF-8 .gvec text) natively at exact target pixel size into LRU victim slot!
+        local dst: *u32 = ((ctx.icon_cache_va as u64) + ((victim as u64) * 65536)) as *u32
         local gv_ptr: *const u8 = ((chunk_buf as u64) + (goff as u64)) as *const u8
-        _rasterize_gvec(ctx, gv_ptr, glen, dst, dim)
+        local req: gvec.GvecRenderReq
+        req.src = gv_ptr
+        req.src_len = glen as u64
+        req.dst = dst
+        req.scratch = ((ctx.png_tmp_va as u64) + 278528) as *u8
+        if ctx.png_tmp_cap > 278528 then
+            req.scratch_cap = ctx.png_tmp_cap - 278528
+        else
+            req.scratch_cap = 0
+        end
+        req.pack_va = ctx.gvp_va
+        req.pack_len = ctx.gvp_len
+        req.blob_dir_off = ctx.gvp_bdir_off
+        req.num_blobs = ctx.gvp_num_blobs
+        req.width = dim as u32
+        req.height = dim as u32
+        req.flags = 0
+        req.err_code = 0
+        req.err_line = 0
+        local ok_v2: u32 = gvec.gvec_render(&req)
+        if ok_v2 == 0 then
+            local z: u32 = 0
+            local npx: u32 = (dim * dim) as u32
+            while z < npx do
+                dst[z] = 0
+                z = z + 1
+            end
+        end
         ctx.ic_key[victim] = key
         ctx.ic_tick = ctx.ic_tick + 1
         ctx.ic_age[victim] = ctx.ic_tick
@@ -2355,10 +1485,10 @@ region text
         if dim < 8 then
             dim = 8
         end
-        if dim > 64 then
-            ox = dx + ((size_px - 64) >> 1)
-            oy = dy + ((size_px - 64) >> 1)
-            dim = 64
+        if dim > 128 then
+            ox = dx + ((size_px - 128) >> 1)
+            oy = dy + ((size_px - 128) >> 1)
+            dim = 128
         end
         local src: *const u32 = _get_rendered_icon(ctx, icon_id, dim)
         if (src as u64) ~= 0 then
@@ -2920,6 +2050,7 @@ region text
     end
 
     function _blur_vibrancy_strip(ctx: *DeskCtx, src_y0: i32, h: i32, rad: i32, tint_argb: u32, dst: *u32)
+        ctx.vec_chunk_cid = 0xFFFFFFFF
         local src_wall: *const u32 = ctx.wall_va
         local tmp: *u32 = ctx.png_tmp_va as *u32
         local w: i32 = ctx.scr_w
@@ -3038,6 +2169,7 @@ region text
 
         local info: PngInfo
         local sc: PngScratch
+        ctx.vec_chunk_cid = 0xFFFFFFFF
         local raw_rgba: *u8 = ctx.png_rgba_va
         local rgba_cap: u64 = ctx.png_rgba_cap
         sc.buf = ctx.png_tmp_va as u64
@@ -5065,6 +4197,7 @@ region text
             return
         end
 
+        ctx.vec_chunk_cid = 0xFFFFFFFF
         local buf_a: *u32 = ctx.png_tmp_va as *u32
         local buf_b: *u32 = ((ctx.png_tmp_va as u64) + half_cap) as *u32
         local stride: i32 = ctx.surf.stride_px as i32
@@ -6720,6 +5853,7 @@ region text
             blit.fill_rect(&ctx.surf, x, y, w, h, fb_bg)
             return
         end
+        ctx.vec_chunk_cid = 0xFFFFFFFF
         local buf_a: *u32 = ctx.png_tmp_va as *u32
         local buf_b: *u32 = ((ctx.png_tmp_va as u64) + half_cap) as *u32
         local sw: i32 = ctx.scr_w

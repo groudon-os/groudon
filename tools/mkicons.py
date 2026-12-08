@@ -25,6 +25,10 @@ import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gvec as gvec2
+import svg_to_gvec
+
 # ---- GVEC v1 Opcodes ----
 OP_SOLID_PATH      = 1   # rule:u8, eff_op:u8, blur_u8:u8, r,g,b,a:u8[4], contours...
 OP_LIN_GRAD_PATH   = 2   # rule:u8, eff_op:u8, n_stops:u8, x0,y0,x1,y1:i16[4], stops..., contours...
@@ -787,8 +791,8 @@ def collect_theme_svgs(root):
     return {k: v[1] for k, v in best.items()}
 
 
-def build_gvp_pack(ws_root, mj_root, out_path, core_only=False, shard_dir=None, shard_max=1900000):
-    """Build a unified GVP1 pack mapping canonical u32 Icon IDs -> deduplicated WhiteSur + McMojave GVECs!"""
+def build_gvp_pack(ws_root, mj_root, out_path, core_only=False, shard_dir=None, shard_max=1900000, text_pack=False):
+    """Build a unified GVP1 v2 pack mapping canonical u32 Icon IDs -> deduplicated WhiteSur + McMojave GVEC v2 glyphs!"""
     ws_svgs = collect_theme_svgs(ws_root)
     mj_svgs = collect_theme_svgs(mj_root)
 
@@ -819,7 +823,7 @@ def build_gvp_pack(ws_root, mj_root, out_path, core_only=False, shard_dir=None, 
             id_ws_path.append(ws_svgs.get(k))
             id_mj_path.append(mj_svgs.get(k))
 
-    # 2. Content-deduplicate SVGs across BOTH themes into ONE unified glyph pool!
+    # 2. Content-deduplicate SVGs across BOTH themes into ONE unified GVEC v2 glyph pool!
     glyph_by_hash = {}
     glyph_gvecs = []
     png_pool = {}
@@ -832,8 +836,14 @@ def build_gvp_pack(ws_root, mj_root, out_path, core_only=False, shard_dir=None, 
             return 0xFFFF
         h = hashlib.sha256(open(fp, "rb").read()).hexdigest()
         if h not in glyph_by_hash:
-            gv = compile_svg_to_gvec(fp, png_pool)
-            if gv is None:
+            try:
+                if text_pack:
+                    doc = svg_to_gvec.import_svg_to_gvec_doc(fp)
+                    gv = svg_to_gvec.serialize_gvec_text(doc).encode("utf-8")
+                else:
+                    doc = svg_to_gvec.import_svg_to_gvec_doc(fp, png_pool=png_pool, use_pack_blobs=True)
+                    gv = gvec2.encode_gv2b(doc)
+            except Exception:
                 return 0xFFFF
             glyph_by_hash[h] = len(glyph_gvecs)
             glyph_gvecs.append(gv)
@@ -848,22 +858,32 @@ def build_gvp_pack(ws_root, mj_root, out_path, core_only=False, shard_dir=None, 
 
     num_glyphs = len(glyph_gvecs)
 
-    # 3. Pack glyphs into independently zlib-compressed 32 KiB chunks!
+    # 3. Pack glyphs into independently zlib-compressed 256 KiB chunks (u32 offsets, zero truncation!)
+    CHUNK_MAX = 262144
     chunks_comp = []
     chunks_raw_len = []
-    glyph_locs = []  # (chunk_id:u16, off_in_chunk:u16, len:u16)
+    glyph_locs = []  # (chunk_id:u32, off_in_chunk:u32, len:u32)
     cur = bytearray()
     cur_cid = 0
     for gv in glyph_gvecs:
-        if len(cur) + len(gv) > 32768 and cur:
+        if len(gv) > CHUNK_MAX:
+            # Oversized glyph gets its own dedicated chunk
+            if cur:
+                chunks_raw_len.append(len(cur))
+                chunks_comp.append(zlib.compress(bytes(cur), 9))
+                cur = bytearray()
+                cur_cid += 1
+            chunks_raw_len.append(len(gv))
+            chunks_comp.append(zlib.compress(gv, 9))
+            glyph_locs.append((cur_cid, 0, len(gv)))
+            cur_cid += 1
+            continue
+        if len(cur) + len(gv) > CHUNK_MAX and cur:
             chunks_raw_len.append(len(cur))
             chunks_comp.append(zlib.compress(bytes(cur), 9))
             cur = bytearray()
             cur_cid += 1
         off = len(cur)
-        # Cap individual oversized vector at 32 KiB
-        if len(gv) > 32760:
-            gv = struct.pack("<4sHH", GVEC_MAGIC, 0, 0)
         cur.extend(gv)
         glyph_locs.append((cur_cid, off, len(gv)))
     if cur:
@@ -884,12 +904,12 @@ def build_gvp_pack(ws_root, mj_root, out_path, core_only=False, shard_dir=None, 
         name_offs.append(len(names_raw))
         names_raw.extend(short_nm.encode("ascii", errors="replace") + b"\x00")
 
-    # GVP1 Binary Layout (64 B header + tables + chunk/blob payloads):
-    #   +0x00 magic 'GVP1', ver u16=1, flags u16=0
+    # GVP1 v2 Binary Layout (64 B header + tables + chunk/blob payloads):
+    #   +0x00 magic 'GVP1', ver u16=2, flags u16=0
     #   +0x08 num_ids u32, num_glyphs u32, num_chunks u32, num_blobs u32
     #   +0x18 ws_map_off u32 (u16[num_ids])
     #   +0x1C mj_map_off u32 (u16[num_ids])
-    #   +0x20 glyph_loc_off u32 ({chunk:u16, off:u16, len:u16, pad:u16}[num_glyphs])
+    #   +0x20 glyph_loc_off u32 ({chunk:u32, off:u32, len:u32}[num_glyphs])  <-- 12 B in v2!
     #   +0x24 chunk_dir_off u32 ({data_off:u32, comp_len:u32, raw_len:u32}[num_chunks])
     #   +0x28 blob_dir_off  u32 ({data_off:u32, byte_len:u32}[num_blobs])
     #   +0x2C name_off_tbl  u32 (u32[num_ids])
@@ -906,7 +926,7 @@ def build_gvp_pack(ws_root, mj_root, out_path, core_only=False, shard_dir=None, 
     mj_map_off = pos
     pos = align4(pos + num_ids * 2)
     glyph_loc_off = pos
-    pos = align4(pos + num_glyphs * 8)
+    pos = align4(pos + num_glyphs * 12)
     chunk_dir_off = pos
     pos = align4(pos + num_chunks * 12)
     blob_dir_off = pos
@@ -937,7 +957,7 @@ def build_gvp_pack(ws_root, mj_root, out_path, core_only=False, shard_dir=None, 
     struct.pack_into(
         "<4sHHIIIIIIIIIIII",
         buf, 0,
-        GVP_MAGIC, 1, 0,
+        GVP_MAGIC, 2, 0,
         num_ids, num_glyphs, num_chunks, num_blobs,
         ws_map_off, mj_map_off, glyph_loc_off, chunk_dir_off, blob_dir_off,
         name_off_tbl, names_str_off, names_str_len,
@@ -949,7 +969,7 @@ def build_gvp_pack(ws_root, mj_root, out_path, core_only=False, shard_dir=None, 
     for i, g in enumerate(mj_map):
         struct.pack_into("<H", buf, mj_map_off + i * 2, g)
     for i, (cid, off, ln) in enumerate(glyph_locs):
-        struct.pack_into("<HHHH", buf, glyph_loc_off + i * 8, cid, off, ln, 0)
+        struct.pack_into("<III", buf, glyph_loc_off + i * 12, cid, off, ln)
     for i, (doff, clen, rlen) in enumerate(chunk_dir):
         struct.pack_into("<III", buf, chunk_dir_off + i * 12, doff, clen, rlen)
     for i, (doff, blen) in enumerate(blob_dir):
@@ -962,7 +982,8 @@ def build_gvp_pack(ws_root, mj_root, out_path, core_only=False, shard_dir=None, 
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_bytes(buf)
-    print(f"[GVP1] wrote {out_path}: {num_ids} IDs, {num_glyphs} unique vectors, {num_chunks} chunks, {num_blobs} blobs, {len(buf)} B ({len(buf)/1024:.1f} KiB)")
+    kind_s = "GVEC2-text" if text_pack else "GV2B"
+    print(f"[GVP1 v2/{kind_s}] wrote {out_path}: {num_ids} IDs, {num_glyphs} unique vectors, {num_chunks} chunks, {num_blobs} blobs, {len(buf)} B ({len(buf)/1024:.1f} KiB)")
 
     if shard_dir:
         sdir = Path(shard_dir)
@@ -1275,14 +1296,21 @@ def rasterize_gvec_int(gvec_bytes, size_px):
 
 def render_preview_sheet(gvp_bytes, out_png, size_px=64):
     """Render 12 WhiteSur icons (row 0) + 12 McMojave icons (row 1) via exact integer GVEC rasterizer!"""
-    magic, ver, flags, num_ids, num_glyphs, num_chunks, num_blobs, ws_off, mj_off, gloc_off, cdir_off, *_ = struct.unpack_from("<4sHHIIIIIIIIII", gvp_bytes, 0)
+    magic, ver, flags, num_ids, num_glyphs, num_chunks, num_blobs, ws_off, mj_off, gloc_off, cdir_off, bdir_off, *_ = struct.unpack_from("<4sHHIIIIIIIIII", gvp_bytes, 0)
     assert magic == GVP_MAGIC
     chunk_cache = {}
+    pack_blobs = []
+    for bi in range(num_blobs):
+        boff, blen = struct.unpack_from("<II", gvp_bytes, bdir_off + bi * 8)
+        pack_blobs.append(gvp_bytes[boff:boff + blen])
 
     def get_gvec(gidx):
         if gidx >= num_glyphs:
             return b""
-        cid, off, ln, _ = struct.unpack_from("<HHHH", gvp_bytes, gloc_off + gidx * 8)
+        if ver >= 2:
+            cid, off, ln = struct.unpack_from("<III", gvp_bytes, gloc_off + gidx * 12)
+        else:
+            cid, off, ln, _ = struct.unpack_from("<HHHH", gvp_bytes, gloc_off + gidx * 8)
         if cid not in chunk_cache:
             doff, clen, rlen = struct.unpack_from("<III", gvp_bytes, cdir_off + cid * 12)
             chunk_cache[cid] = zlib.decompress(gvp_bytes[doff:doff + clen])
@@ -1304,7 +1332,13 @@ def render_preview_sheet(gvp_bytes, out_png, size_px=64):
     for row, tbl_off in enumerate([ws_off, mj_off]):
         for col, iid in enumerate(show_ids):
             gidx = struct.unpack_from("<H", gvp_bytes, tbl_off + iid * 2)[0]
-            pxs = rasterize_gvec_int(get_gvec(gidx), size_px)
+            gv = get_gvec(gidx)
+            if gv.startswith(b"GV2B"):
+                pxs = gvec2.render_gv2b(gv, size_px, size_px, pack_blobs=pack_blobs).to_srgb_premul_u32()
+            elif gv.startswith(b"GVEC"):
+                pxs = rasterize_gvec_int(gv, size_px)
+            else:
+                pxs = gvec2.render_gvec_text(gv, size_px, size_px).to_srgb_premul_u32()
             ox = pad + col * cell
             oy = pad + row * cell
             for y in range(size_px):
@@ -1344,12 +1378,13 @@ def main():
     ap.add_argument("--full-out", default="build/icons/full_icons.gvp")
     ap.add_argument("--shard-dir", default="build/icons/shards")
     ap.add_argument("--preview", default="")
+    ap.add_argument("--text-pack", action="store_true", help="Store UTF-8 GVEC 2 text glyphs directly instead of GV2B binary")
     args = ap.parse_args()
 
     t0 = time.monotonic()
-    core = build_gvp_pack(args.whitesur, args.mcmojave, args.core_out, core_only=True)
+    core = build_gvp_pack(args.whitesur, args.mcmojave, args.core_out, core_only=True, text_pack=args.text_pack)
     if args.full_out:
-        build_gvp_pack(args.whitesur, args.mcmojave, args.full_out, core_only=False, shard_dir=args.shard_dir)
+        build_gvp_pack(args.whitesur, args.mcmojave, args.full_out, core_only=False, shard_dir=args.shard_dir, text_pack=args.text_pack)
     if args.preview:
         render_preview_sheet(core, args.preview, size_px=48)
     print(f"[DONE] built GVEC packs in {time.monotonic() - t0:.2f}s")

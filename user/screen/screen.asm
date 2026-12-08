@@ -32,6 +32,8 @@ import "user/lib/window_messages.asm" as wmsg
 import "user/screen/font8x16.asm" as font
 import "user/screen/font_service.asm" as fsvc
 import "user/screen/aqua_gfx.asm" as agfx
+import "user/screen/gvec_lut.asm" as gv_lut
+import "user/screen/gvec.asm" as gvec
 import "user/screen/desktop_core.asm" as desk
 
 if_arch x86
@@ -125,6 +127,8 @@ region rodata, alloc, align=8
     emit deflate.rodata
     emit png.rodata
     emit font.rodata
+    emit gv_lut.rodata
+    emit gvec.rodata
     emit desk.rodata
 end
 
@@ -1405,7 +1409,7 @@ region text, exec, align=16
                     end
                 end
 
-                // Dynamically size gfx_cache_va: atlas (512K) + icon LRU (1M) + bar (scr_w*48*4) + dock (scr_w*128*4)
+                // Dynamically size gfx_cache_va: atlas (512K) + icon LRU (4M = 64x128x128x4) + bar (scr_w*48*4) + dock (scr_w*128*4)
                 addr @t0, scr_w
                 t0 = mem64[t0]
                 a2 = t0
@@ -1414,7 +1418,7 @@ region text, exec, align=16
                 a2 += 4095
                 a2 >>= 12
                 a2 <<= 12
-                movi @t1, 1572864                           // atlas 512K + icon LRU 1M
+                movi @t1, 4718592                           // atlas 512K + icon LRU 4M
                 addr @a3, bar_cache_off
                 mem64[a3] = t1
                 t1 += a2
@@ -2867,5 +2871,7 @@ region text, exec, align=16
     emit fsvc.text
     emit agfx.text
     emit blit.text
+    emit gv_lut.text
+    emit gvec.text
     emit desk.text
 end
