@@ -64,8 +64,16 @@ region text
         local cy: i32 = w.y + ctx.title_h
         local cw: i32 = w.w - 2
         local ch: i32 = w.h - ctx.title_h - 1
-        local bg: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_WINDOW_BG)
-        blit.fill_rect(_surf(ctx), cx, cy, cw, ch, bg)
+        if (w.flags & wmsg.WIN_F_CLIENT_DECORATED) ~= 0 then
+            cx = w.x
+            cy = w.y
+            cw = w.w
+            ch = w.h
+        end
+        if (w.flags & wmsg.WIN_F_ALPHA_PREMUL) == 0 then
+            local bg: u32 = dth.resolve_color(ctx.theme, wmsg.THEME_COL_WINDOW_BG)
+            blit.fill_rect(_surf(ctx), cx, cy, cw, ch, bg)
+        end
 
         local buf: *u8 = ctx:draw_buf_ptr(win_idx)
         local total: u32 = w.draw_len
@@ -375,7 +383,7 @@ region text
                 end
             end
         end
-        if fully_inside == 0 then
+        if (fully_inside == 0) and ((w.flags & wmsg.WIN_F_NO_SHADOW) == 0) then
             if is_focus ~= 0 then
                 local w_sp: u32 = dth.S(ctx, 17) as u32
                 local w_ix: u32 = dth.S(ctx, 4) as u32
@@ -395,6 +403,35 @@ region text
                 end
                 dw.paint_soft_shadow(ctx, smath.pack_xy(w.x, w.y), smath.pack_wh(w.w, w.h), (u_sp << 16) | wr, (u_ma << 24) | (u_it << 12) | u_ix)
             end
+        end
+
+        // 1b. Client-Side Decorated (CSD) window: client owns entire (w.x, w.y, w.w, w.h) frame (no SSD borders/titlebar/TLs!)
+        if (w.flags & wmsg.WIN_F_CLIENT_DECORATED) ~= 0 then
+            local cbx0: i32 = w.x
+            local cby0: i32 = w.y
+            local cbx1: i32 = w.x + w.w
+            local cby1: i32 = w.y + w.h
+            if cbx0 < rx0 then
+                cbx0 = rx0
+            end
+            if cby0 < ry0 then
+                cby0 = ry0
+            end
+            if cbx1 > rx1 then
+                cbx1 = rx1
+            end
+            if cby1 > ry1 then
+                cby1 = ry1
+            end
+            if (cbx1 > cbx0) and (cby1 > cby0) then
+                blit.blit_set_clip(_surf(ctx), cbx0, cby0, cbx1, cby1)
+                if w.pix_va ~= 0 then
+                    _blit_client_pixels(ctx, w)
+                else
+                    _eval_draw_list(ctx, w, win_idx)
+                end
+            end
+            return
         end
 
         // 2. Zero-Overdraw 1:1 Catalina Chrome (512 Pixels Calibrated + Seamless Unified Titlebar+Toolbar!)
@@ -963,9 +1000,35 @@ region text
     end
 
     export function desk_close_window(ctx: *DeskCtx, win_idx: u32)
+        if win_idx >= dt.MAX_WINS then
+            return
+        end
         local w: *DeskWin = ctx:win_ptr(win_idx)
         if w.in_use == 0 then
             return
+        end
+        if ctx.drag_win == (win_idx as i32) then
+            ctx.drag_mode = dt.DRAG_NONE
+            ctx.drag_win = -1
+            ctx.drag_edges = 0
+        end
+        if ctx.ptr_hover_win == (win_idx as i32) then
+            ctx.ptr_hover_win = -1
+        end
+        if ctx.ptr_capture_win == (win_idx as i32) then
+            ctx.ptr_capture_win = -1
+        end
+        if ctx.ptr_press_win == (win_idx as i32) then
+            ctx.ptr_press_win = -1
+            ctx.ptr_press_held = 0
+        end
+        if ctx.press_tl_win == (win_idx as i32) then
+            ctx.press_tl_win = -1
+            ctx.press_tl_btn = -1
+            ctx.press_tl_inside = 0
+        end
+        if ctx.hover_tl_win == (win_idx as i32) then
+            ctx.hover_tl_win = -1
         end
         da.damage_win(ctx, w)
         if (w.flags & wmsg.WIN_F_BUILTIN_TERM) ~= 0 then
@@ -1056,6 +1119,9 @@ region text
                     min_w = work_w
                 end
                 local min_h: i32 = ctx.title_h + 40
+                if (w.flags & wmsg.WIN_F_CLIENT_DECORATED) ~= 0 then
+                    min_h = 80
+                end
                 if min_h > work_h then
                     min_h = work_h
                 end
@@ -1207,6 +1273,27 @@ region text
         ctx.scale_gen = 1
         ctx.scale_broadcast_req = 0
         ctx.wall_decoded = 0
+        ctx.drag_edges = 0
+        ctx.drag_orig_x = 0
+        ctx.drag_orig_y = 0
+        ctx.drag_orig_w = 0
+        ctx.drag_orig_h = 0
+        ctx.drag_start_x = 0
+        ctx.drag_start_y = 0
+        ctx.ptr_hover_win = -1
+        ctx.ptr_capture_win = -1
+        ctx.ptr_press_win = -1
+        ctx.ptr_press_serial = 0
+        ctx.ptr_press_held = 0
+        ctx.ptr_ev_kind = 0
+        ctx.ptr_ev_win = -1
+        ctx.ptr_ev_x_q8 = 0
+        ctx.ptr_ev_y_q8 = 0
+        ctx.ptr_ev_btn = 0
+        ctx.ptr_ev_serial = 0
+        ctx.ptr_leave_win = -1
+        ctx.ptr_leave_x_q8 = 0
+        ctx.ptr_leave_y_q8 = 0
 
         blit.blit_surface_init(_surf(ctx), ctx.fb_va, sw as u32, sh as u32, sw as u32)
         ctx.text_lcd_ok = 1
@@ -1313,8 +1400,124 @@ region text
         return -1
     end
 
+    function _is_csd_win(w: *DeskWin): u32
+        if w.in_use == 0 then
+            return 0
+        end
+        if w.app_kind ~= dt.APP_EXTERNAL then
+            return 0
+        end
+        if (w.flags & wmsg.WIN_F_CLIENT_DECORATED) == 0 then
+            return 0
+        end
+        return 1
+    end
+
+    function _clear_ptr_events(ctx: *DeskCtx)
+        ctx.ptr_ev_kind = 0
+        ctx.ptr_ev_win = -1
+        ctx.ptr_ev_x_q8 = 0
+        ctx.ptr_ev_y_q8 = 0
+        ctx.ptr_ev_btn = 0
+        ctx.ptr_ev_serial = 0
+        ctx.ptr_leave_win = -1
+        ctx.ptr_leave_x_q8 = 0
+        ctx.ptr_leave_y_q8 = 0
+    end
+
+    function _emit_ptr_ev(ctx: *DeskCtx, win_idx: i32, kind: u32, xy: u64, btn: u32, serial: u32)
+        if (win_idx < 0) or ((win_idx as u32) >= dt.MAX_WINS) then
+            return
+        end
+        local px: i32 = (xy >> 32) as u32 as i32
+        local py: i32 = (xy & 0xFFFFFFFF) as u32 as i32
+        local w: *DeskWin = ctx:win_ptr(win_idx as u32)
+        local sq: u32 = ctx.scale_q16
+        if sq == 0 then
+            sq = smath.SCALE_1X
+        end
+        ctx.ptr_ev_win = win_idx
+        ctx.ptr_ev_kind = kind
+        ctx.ptr_ev_x_q8 = smath.px_to_pt_q8(px - w.x, sq)
+        ctx.ptr_ev_y_q8 = smath.px_to_pt_q8(py - w.y, sq)
+        ctx.ptr_ev_btn = btn
+        ctx.ptr_ev_serial = serial
+    end
+
+    function _emit_ptr_leave(ctx: *DeskCtx, win_idx: i32, px: i32, py: i32)
+        if (win_idx < 0) or ((win_idx as u32) >= dt.MAX_WINS) then
+            return
+        end
+        local w: *DeskWin = ctx:win_ptr(win_idx as u32)
+        local sq: u32 = ctx.scale_q16
+        if sq == 0 then
+            sq = smath.SCALE_1X
+        end
+        ctx.ptr_leave_win = win_idx
+        ctx.ptr_leave_x_q8 = smath.px_to_pt_q8(px - w.x, sq)
+        ctx.ptr_leave_y_q8 = smath.px_to_pt_q8(py - w.y, sq)
+    end
+
+    function _hit_csd_outer_resize(ctx: *DeskCtx, px: i32, py: i32): u32
+        local margin: i32 = dth.S_min1(ctx, 6)
+        local corner: i32 = dth.S_min1(ctx, 10)
+        local i: i32 = (ctx.z_count as i32) - 1
+        while i >= 0 do
+            local wi: u32 = ctx.z_order[i as u32]
+            local w: *DeskWin = ctx:win_ptr(wi)
+            if (w.in_use ~= 0) and ((w.flags & wmsg.WIN_F_VISIBLE) ~= 0) and ((w.flags & wmsg.WIN_F_MINIMIZED) == 0) then
+                if ((w.flags & wmsg.WIN_F_CLIENT_DECORATED) ~= 0) and ((w.flags & wmsg.WIN_F_RESIZABLE) ~= 0) then
+                    if (px >= w.x - margin) and (px < w.x + w.w + margin) and (py >= w.y - margin) and (py < w.y + w.h + margin) then
+                        local edges: u32 = 0
+                        if px < w.x then
+                            edges = edges | wmsg.WIN_EDGE_LEFT
+                        elseif px >= w.x + w.w then
+                            edges = edges | wmsg.WIN_EDGE_RIGHT
+                        end
+                        if py < w.y then
+                            edges = edges | wmsg.WIN_EDGE_TOP
+                        elseif py >= w.y + w.h then
+                            edges = edges | wmsg.WIN_EDGE_BOTTOM
+                        end
+                        if edges ~= 0 then
+                            if ((edges & (wmsg.WIN_EDGE_LEFT | wmsg.WIN_EDGE_RIGHT)) ~= 0) and ((edges & (wmsg.WIN_EDGE_TOP | wmsg.WIN_EDGE_BOTTOM)) == 0) then
+                                if py < w.y + corner then
+                                    edges = edges | wmsg.WIN_EDGE_TOP
+                                elseif py >= w.y + w.h - corner then
+                                    edges = edges | wmsg.WIN_EDGE_BOTTOM
+                                end
+                            elseif ((edges & (wmsg.WIN_EDGE_TOP | wmsg.WIN_EDGE_BOTTOM)) ~= 0) and ((edges & (wmsg.WIN_EDGE_LEFT | wmsg.WIN_EDGE_RIGHT)) == 0) then
+                                if px < w.x + corner then
+                                    edges = edges | wmsg.WIN_EDGE_LEFT
+                                elseif px >= w.x + w.w - corner then
+                                    edges = edges | wmsg.WIN_EDGE_RIGHT
+                                end
+                            end
+                            desk_raise_focus(ctx, wi)
+                            ctx.drag_mode = dt.DRAG_RESIZE
+                            ctx.drag_win = wi as i32
+                            ctx.drag_edges = edges
+                            ctx.drag_orig_x = w.x
+                            ctx.drag_orig_y = w.y
+                            ctx.drag_orig_w = w.w
+                            ctx.drag_orig_h = w.h
+                            ctx.drag_start_x = px
+                            ctx.drag_start_y = py
+                            return 1
+                        end
+                    end
+                end
+            end
+            i = i - 1
+        end
+        return 0
+    end
+
     // Returns 1 if scene/cursor needs present
     export function desk_on_pointer_move(ctx: *DeskCtx, nx: i32, ny: i32): u32
+        ctx.last_ev_win = -1
+        ctx.last_ev_kind = 0
+        _clear_ptr_events(ctx)
         local px: i32 = nx
         local py: i32 = ny
         if px < 0 then
@@ -1347,13 +1550,17 @@ region text
                 local w: *DeskWin = ctx:win_ptr(ctx.drag_win as u32)
                 if w.in_use ~= 0 then
                     da.damage_win(ctx, w)
-                    local wx: i32 = px - ctx.drag_off_x
-                    local wy: i32 = py - ctx.drag_off_y
+                    local wx: i32 = ctx.drag_orig_x + (px - ctx.drag_start_x)
+                    local wy: i32 = ctx.drag_orig_y + (py - ctx.drag_start_y)
                     if wy < ctx.menubar_h then
                         wy = ctx.menubar_h
                     end
-                    if wy > ctx.scr_h - ctx.dock_h - ctx.title_h then
-                        wy = ctx.scr_h - ctx.dock_h - ctx.title_h
+                    local min_vis_y: i32 = ctx.title_h
+                    if (w.flags & wmsg.WIN_F_CLIENT_DECORATED) ~= 0 then
+                        min_vis_y = dth.S_min1(ctx, 24)
+                    end
+                    if wy > ctx.scr_h - ctx.dock_h - min_vis_y then
+                        wy = ctx.scr_h - ctx.dock_h - min_vis_y
                     end
                     if wx < 40 - w.w then
                         wx = 40 - w.w
@@ -1372,26 +1579,83 @@ region text
             if ctx.drag_win >= 0 then
                 local w: *DeskWin = ctx:win_ptr(ctx.drag_win as u32)
                 if w.in_use ~= 0 then
-                    da.damage_win(ctx, w)
-                    local nw: i32 = ctx.drag_start_w + (px - ctx.drag_off_x)
-                    local nh: i32 = ctx.drag_start_h + (py - ctx.drag_off_y)
-                    if nw < w.min_w then
-                        nw = w.min_w
+                    local old_x: i32 = w.x
+                    local old_y: i32 = w.y
+                    local old_w: i32 = w.w
+                    local old_h: i32 = w.h
+                    local dx: i32 = px - ctx.drag_start_x
+                    local dy: i32 = py - ctx.drag_start_y
+                    local nx_r: i32 = ctx.drag_orig_x
+                    local ny_r: i32 = ctx.drag_orig_y
+                    local nw: i32 = ctx.drag_orig_w
+                    local nh: i32 = ctx.drag_orig_h
+                    local right_anchor: i32 = ctx.drag_orig_x + ctx.drag_orig_w
+                    local bot_anchor: i32 = ctx.drag_orig_y + ctx.drag_orig_h
+                    local edges: u32 = ctx.drag_edges
+                    if edges == 0 then
+                        edges = wmsg.WIN_EDGE_RIGHT | wmsg.WIN_EDGE_BOTTOM
                     end
-                    if nh < w.min_h then
-                        nh = w.min_h
+                    if (edges & wmsg.WIN_EDGE_RIGHT) ~= 0 then
+                        nw = ctx.drag_orig_w + dx
+                        if nw < w.min_w then
+                            nw = w.min_w
+                        end
+                        if nx_r + nw > ctx.scr_w then
+                            nw = ctx.scr_w - nx_r
+                        end
+                    elseif (edges & wmsg.WIN_EDGE_LEFT) ~= 0 then
+                        nw = ctx.drag_orig_w - dx
+                        if nw < w.min_w then
+                            nw = w.min_w
+                        end
+                        nx_r = right_anchor - nw
+                        if nx_r < 0 then
+                            nx_r = 0
+                            nw = right_anchor
+                            if nw < w.min_w then
+                                nw = w.min_w
+                                nx_r = right_anchor - nw
+                            end
+                        end
                     end
-                    if w.x + nw > ctx.scr_w then
-                        nw = ctx.scr_w - w.x
+                    if (edges & wmsg.WIN_EDGE_BOTTOM) ~= 0 then
+                        nh = ctx.drag_orig_h + dy
+                        if nh < w.min_h then
+                            nh = w.min_h
+                        end
+                        if ny_r + nh > ctx.scr_h - ctx.dock_h then
+                            nh = (ctx.scr_h - ctx.dock_h) - ny_r
+                        end
+                    elseif (edges & wmsg.WIN_EDGE_TOP) ~= 0 then
+                        nh = ctx.drag_orig_h - dy
+                        if nh < w.min_h then
+                            nh = w.min_h
+                        end
+                        ny_r = bot_anchor - nh
+                        if ny_r < ctx.menubar_h then
+                            ny_r = ctx.menubar_h
+                            nh = bot_anchor - ny_r
+                            if nh < w.min_h then
+                                nh = w.min_h
+                                ny_r = bot_anchor - nh
+                            end
+                        end
                     end
-                    if w.y + nh > ctx.scr_h - ctx.dock_h then
-                        nh = (ctx.scr_h - ctx.dock_h) - w.y
+                    if (nx_r ~= old_x) or (ny_r ~= old_y) or (nw ~= old_w) or (nh ~= old_h) then
+                        da.damage_win(ctx, w)
+                        w.x = nx_r
+                        w.y = ny_r
+                        w.w = nw
+                        w.h = nh
+                        w.flags = w.flags & (~wmsg.WIN_F_ZOOMED)
+                        _sync_win_logical(ctx, w)
+                        da.damage_win(ctx, w)
+                        if (nw ~= old_w) or (nh ~= old_h) then
+                            w.config_serial = w.config_serial + 1
+                            ctx.last_ev_win = ctx.drag_win
+                            ctx.last_ev_kind = 102
+                        end
                     end
-                    w.w = nw
-                    w.h = nh
-                    w.flags = w.flags & (~wmsg.WIN_F_ZOOMED)
-                    _sync_win_logical(ctx, w)
-                    da.damage_win(ctx, w)
                 end
             end
         elseif ctx.drag_mode == dt.DRAG_SLIDER then
@@ -1436,16 +1700,50 @@ region text
                 dc.popup_damage(ctx)
             end
         else
-            // Live hover detection for traffic-light ×/−/+ glyphs & Dock icon hover lift!
+            // CSD pointer capture / hover enter-move-leave delivery!
+            if ctx.ptr_capture_win >= 0 then
+                local cap_w: *DeskWin = ctx:win_ptr(ctx.ptr_capture_win as u32)
+                if _is_csd_win(cap_w) ~= 0 then
+                    _emit_ptr_ev(ctx, ctx.ptr_capture_win, wmsg.PTR_EV_MOVE, smath.pack_xy(px, py), ctx.ptr_btn, 0)
+                else
+                    ctx.ptr_capture_win = -1
+                end
+            end
+
+            // Live hover detection for traffic-light ×/−/+ glyphs, CSD windows & Dock icon hover lift!
             local new_tl: i32 = -1
             local hi: i32 = _hit_window(ctx, px, py)
+            if ctx.ptr_capture_win < 0 then
+                local new_csd_hover: i32 = -1
+                if (hi >= 0) and (ctx.open_menu < 0) and (ctx.ctx_open == 0) and (ctx.spot_open == 0) and (ctx.alert_open == 0) and (py >= ctx.menubar_h) and (py < ctx.scr_h - ctx.dock_h) then
+                    if _is_csd_win(ctx:win_ptr(hi as u32)) ~= 0 then
+                        new_csd_hover = hi
+                    end
+                end
+                if new_csd_hover ~= ctx.ptr_hover_win then
+                    if ctx.ptr_hover_win >= 0 then
+                        if _is_csd_win(ctx:win_ptr(ctx.ptr_hover_win as u32)) ~= 0 then
+                            _emit_ptr_leave(ctx, ctx.ptr_hover_win, px, py)
+                        end
+                    end
+                    ctx.ptr_hover_win = new_csd_hover
+                    if new_csd_hover >= 0 then
+                        _emit_ptr_ev(ctx, new_csd_hover, wmsg.PTR_EV_ENTER, smath.pack_xy(px, py), ctx.ptr_btn, 0)
+                    end
+                elseif new_csd_hover >= 0 then
+                    _emit_ptr_ev(ctx, new_csd_hover, wmsg.PTR_EV_MOVE, smath.pack_xy(px, py), ctx.ptr_btn, 0)
+                end
+            end
+
             if hi >= 0 then
                 local hw: *DeskWin = ctx:win_ptr(hi as u32)
-                if py < hw.y + ctx.title_h then
-                    local tl_end: i32 = hw.x + ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 4
-                    if px >= hw.x + 4 then
-                        if px <= tl_end then
-                            new_tl = hi
+                if (hw.flags & wmsg.WIN_F_CLIENT_DECORATED) == 0 then
+                    if py < hw.y + ctx.title_h then
+                        local tl_end: i32 = hw.x + ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 4
+                        if px >= hw.x + 4 then
+                            if px <= tl_end then
+                                new_tl = hi
+                            end
                         end
                     end
                 end
@@ -1559,6 +1857,9 @@ region text
         if w.in_use == 0 then
             return
         end
+        if (w.flags & wmsg.WIN_F_RESIZABLE) == 0 then
+            return
+        end
         da.damage_win(ctx, w)
         if (w.flags & wmsg.WIN_F_ZOOMED) ~= 0 then
             w.x = w.saved_x
@@ -1580,6 +1881,10 @@ region text
         _sync_win_logical(ctx, w)
         w.config_serial = w.config_serial + 1
         da.damage_win(ctx, w)
+        if w.app_kind == dt.APP_EXTERNAL then
+            ctx.last_ev_win = ctx.focused_win
+            ctx.last_ev_kind = 102
+        end
     end
 
     function _close_focused_win(ctx: *DeskCtx)
@@ -1609,7 +1914,7 @@ region text
         elseif row == 4 then
             _open_or_focus_builtin(ctx, dt.APP_FILES, smath.pack_xy(dth.S(ctx, 72), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 560), dth.S(ctx, 360)), "Finder")
         elseif row == 5 then
-            _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 474)), "System Preferences")
+            _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
         end
     end
 
@@ -1655,7 +1960,7 @@ region text
                 ctx.sup_action_req = 1
                 ctx:log_cstr("[screen] menu: about\n")
             elseif row == 2 then
-                _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 474)), "System Preferences")
+                _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
             elseif row == 3 then
                 _open_or_focus_builtin(ctx, dt.APP_ICONS, smath.pack_xy(dth.S(ctx, 120), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 380)), "Icon Gallery")
             elseif row == 4 then
@@ -1670,7 +1975,7 @@ region text
             if row == 0 then
                 ctx.sup_action_req = 1
             elseif row == 2 then
-                _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 474)), "System Preferences")
+                _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
             elseif row == 4 then
                 _exec_window_menu_row(ctx, 0)
             elseif row == 5 then
@@ -1910,7 +2215,7 @@ region text
         elseif item_id == 1 then
             _open_or_focus_builtin(ctx, dt.APP_FILES, smath.pack_xy(dth.S(ctx, 72), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 560), dth.S(ctx, 360)), "Finder")
         elseif item_id == 2 then
-            _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 474)), "System Preferences")
+            _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
         elseif item_id == 3 then
             _open_or_focus_builtin(ctx, dt.APP_INFO, smath.pack_xy(dth.S(ctx, 420), ctx.menubar_h + dth.S(ctx, 44)), smath.pack_xy(dth.S(ctx, 500), dth.S(ctx, 316)), "Activity Monitor")
         elseif item_id == 4 then
@@ -1940,7 +2245,7 @@ region text
         elseif row == 3 then
             desk_toggle_theme(ctx)
         elseif row == 4 then
-            _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 474)), "System Preferences")
+            _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
         elseif row == 5 then
             _open_or_focus_builtin(ctx, dt.APP_ICONS, smath.pack_xy(dth.S(ctx, 120), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 380)), "Icon Gallery")
         elseif row == 7 then
@@ -1972,6 +2277,38 @@ region text
                 ctx.sup_action_req = 2
                 ctx:log_cstr("[screen] menu: shutdown\n")
                 return 1
+            end
+            return 1
+        end
+
+        // 0a. Escape cancels active interactive DRAG_MOVE / DRAG_RESIZE and restores original geometry!
+        if (hid == 41) and ((ctx.drag_mode == dt.DRAG_MOVE) or (ctx.drag_mode == dt.DRAG_RESIZE)) then
+            local was_resize: u32 = 0
+            if ctx.drag_mode == dt.DRAG_RESIZE then
+                was_resize = 1
+            end
+            local dwi: i32 = ctx.drag_win
+            ctx.drag_mode = dt.DRAG_NONE
+            ctx.drag_win = -1
+            ctx.drag_edges = 0
+            if (dwi >= 0) and ((dwi as u32) < dt.MAX_WINS) then
+                local dw_c: *DeskWin = ctx:win_ptr(dwi as u32)
+                if dw_c.in_use ~= 0 then
+                    local old_w_c: i32 = dw_c.w
+                    local old_h_c: i32 = dw_c.h
+                    da.damage_win(ctx, dw_c)
+                    dw_c.x = ctx.drag_orig_x
+                    dw_c.y = ctx.drag_orig_y
+                    dw_c.w = ctx.drag_orig_w
+                    dw_c.h = ctx.drag_orig_h
+                    _sync_win_logical(ctx, dw_c)
+                    da.damage_win(ctx, dw_c)
+                    if (was_resize ~= 0) and ((dw_c.w ~= old_w_c) or (dw_c.h ~= old_h_c)) then
+                        dw_c.config_serial = dw_c.config_serial + 1
+                        ctx.last_ev_win = dwi
+                        ctx.last_ev_kind = 102
+                    end
+                end
             end
             return 1
         end
@@ -2277,7 +2614,7 @@ region text
         if ctrl ~= 0 then
             if hid == 54 then
                 // Ctrl+, -> System Preferences
-                _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 474)), "System Preferences")
+                _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
                 return 1
             elseif hid == 26 then
                 // Ctrl+W -> Close focused window
@@ -2312,12 +2649,21 @@ region text
         ctx:log_reset()
         ctx.last_ev_win = -1
         ctx.last_ev_kind = 0
+        _clear_ptr_events(ctx)
         local px: i32 = ctx.ptr_x
         local py: i32 = ctx.ptr_y
 
-        // Right-click (btn == 2) on empty desktop wallpaper -> Authentic Catalina Context Menu!
+        // Right-click (btn == 2): release captured CSD window, press inside CSD window, or Desktop Context Menu!
         if btn == 2 then
             if down == 0 then
+                if ctx.ptr_capture_win >= 0 then
+                    local cap_r: i32 = ctx.ptr_capture_win
+                    ctx.ptr_capture_win = -1
+                    if _is_csd_win(ctx:win_ptr(cap_r as u32)) ~= 0 then
+                        _emit_ptr_ev(ctx, cap_r, wmsg.PTR_EV_UP, smath.pack_xy(px, py), 2, 0)
+                    end
+                    return 1
+                end
                 return 0
             end
             dc.menu_close_open(ctx)
@@ -2329,29 +2675,43 @@ region text
             end
             if py >= ctx.menubar_h then
                 if py < ctx.scr_h - ctx.dock_h then
-                    if _hit_window(ctx, px, py) < 0 then
-                        dc.ctx_close(ctx)
-                        local pw_c: i32 = dth.S(ctx, 214)
-                        local ph_c: i32 = dc.ctx_panel_h(ctx)
-                        local cx_m: i32 = px
-                        local cy_m: i32 = py
-                        if cx_m + pw_c > ctx.scr_w - dth.S(ctx, 8) then
-                            cx_m = ctx.scr_w - pw_c - dth.S(ctx, 8)
+                    local rhi: i32 = _hit_window(ctx, px, py)
+                    if rhi >= 0 then
+                        local rw: *DeskWin = ctx:win_ptr(rhi as u32)
+                        if _is_csd_win(rw) ~= 0 then
+                            desk_raise_focus(ctx, rhi as u32)
+                            ctx.ptr_press_serial = ctx.ptr_press_serial + 1
+                            if ctx.ptr_press_serial == 0 then
+                                ctx.ptr_press_serial = 1
+                            end
+                            ctx.ptr_press_win = rhi
+                            ctx.ptr_capture_win = rhi
+                            _emit_ptr_ev(ctx, rhi, wmsg.PTR_EV_DOWN, smath.pack_xy(px, py), 2, ctx.ptr_press_serial)
+                            return 1
                         end
-                        if cy_m + ph_c > ctx.scr_h - ctx.dock_h - dth.S(ctx, 8) then
-                            cy_m = ctx.scr_h - ctx.dock_h - ph_c - dth.S(ctx, 8)
-                        end
-                        if cy_m < ctx.menubar_h + dth.S(ctx, 4) then
-                            cy_m = ctx.menubar_h + dth.S(ctx, 4)
-                        end
-                        ctx.ctx_x = cx_m
-                        ctx.ctx_y = cy_m
-                        ctx.ctx_hover = -1
-                        ctx.ctx_open = 1
-                        dc.ctx_damage(ctx)
-                        ctx:log_cstr("[screen] desktop context menu\n")
-                        return 1
+                        return 0
                     end
+                    dc.ctx_close(ctx)
+                    local pw_c: i32 = dth.S(ctx, 214)
+                    local ph_c: i32 = dc.ctx_panel_h(ctx)
+                    local cx_m: i32 = px
+                    local cy_m: i32 = py
+                    if cx_m + pw_c > ctx.scr_w - dth.S(ctx, 8) then
+                        cx_m = ctx.scr_w - pw_c - dth.S(ctx, 8)
+                    end
+                    if cy_m + ph_c > ctx.scr_h - ctx.dock_h - dth.S(ctx, 8) then
+                        cy_m = ctx.scr_h - ctx.dock_h - ph_c - dth.S(ctx, 8)
+                    end
+                    if cy_m < ctx.menubar_h + dth.S(ctx, 4) then
+                        cy_m = ctx.menubar_h + dth.S(ctx, 4)
+                    end
+                    ctx.ctx_x = cx_m
+                    ctx.ctx_y = cy_m
+                    ctx.ctx_hover = -1
+                    ctx.ctx_open = 1
+                    dc.ctx_damage(ctx)
+                    ctx:log_cstr("[screen] desktop context menu\n")
+                    return 1
                 end
             end
             return 0
@@ -2363,6 +2723,15 @@ region text
         ctx.ptr_btn = down
 
         if down == 0 then
+            ctx.ptr_press_held = 0
+            if ctx.ptr_capture_win >= 0 then
+                local cap_l: i32 = ctx.ptr_capture_win
+                ctx.ptr_capture_win = -1
+                if _is_csd_win(ctx:win_ptr(cap_l as u32)) ~= 0 then
+                    _emit_ptr_ev(ctx, cap_l, wmsg.PTR_EV_UP, smath.pack_xy(px, py), 1, 0)
+                end
+                return 1
+            end
             if ctx.press_tl_win >= 0 then
                 local pwin: i32 = ctx.press_tl_win
                 local pbtn: i32 = ctx.press_tl_btn
@@ -2458,6 +2827,7 @@ region text
             end
             ctx.drag_mode = dt.DRAG_NONE
             ctx.drag_win = -1
+            ctx.drag_edges = 0
             return 1
         end
 
@@ -2629,7 +2999,7 @@ region text
                                     _open_or_focus_builtin(ctx, dt.APP_ICONS, smath.pack_xy(dth.S(ctx, 120), ctx.menubar_h + dth.S(ctx, 36)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 380)), "Icon Gallery")
                                     return 1
                                 elseif di == 6 then
-                                    _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 474)), "System Preferences")
+                                    _open_or_focus_builtin(ctx, dt.APP_PREFS, smath.pack_xy(dth.S(ctx, 140), ctx.menubar_h + dth.S(ctx, 32)), smath.pack_xy(dth.S(ctx, 540), dth.S(ctx, 502)), "System Preferences")
                                     return 1
                                 end
                                 return 0
@@ -2641,9 +3011,12 @@ region text
             end
         end
 
-        // 3. Window hit-test (top-most first)
+        // 3. Window hit-test (top-most first) + invisible 6pt outer resize margin for resizable CSD windows!
         local hi: i32 = _hit_window(ctx, px, py)
         if hi < 0 then
+            if _hit_csd_outer_resize(ctx, px, py) ~= 0 then
+                return 1
+            end
             // Check top-right Desktop Volume icon ("Groudon HD"): first click selects, second opens Finder!
             if ctx.scr_w >= 800 then
                 local vx0: i32 = ctx.scr_w - dth.S(ctx, 98)
@@ -2684,6 +3057,27 @@ region text
             ctx:log_cstr("[screen] focus: ")
             ctx:log_bytes(&w.title[0], w.title_len)
             ctx:log_byte(10)
+        end
+
+        // Competent CSD window: deliver full PTR_EV_DOWN + press_serial + pointer capture directly to client!
+        if _is_csd_win(w) ~= 0 then
+            if ctx.ptr_hover_win ~= hi then
+                if ctx.ptr_hover_win >= 0 then
+                    if _is_csd_win(ctx:win_ptr(ctx.ptr_hover_win as u32)) ~= 0 then
+                        _emit_ptr_leave(ctx, ctx.ptr_hover_win, px, py)
+                    end
+                end
+                ctx.ptr_hover_win = hi
+            end
+            ctx.ptr_press_serial = ctx.ptr_press_serial + 1
+            if ctx.ptr_press_serial == 0 then
+                ctx.ptr_press_serial = 1
+            end
+            ctx.ptr_press_win = hi
+            ctx.ptr_press_held = 1
+            ctx.ptr_capture_win = hi
+            _emit_ptr_ev(ctx, hi, wmsg.PTR_EV_DOWN, smath.pack_xy(px, py), 1, ctx.ptr_press_serial)
+            return 1
         end
 
         // Titlebar interaction (scaled traffic lights + drag)
@@ -2752,6 +3146,13 @@ region text
             ctx.tb_last_sec = ctx.uptime_sec
             ctx.drag_mode = dt.DRAG_MOVE
             ctx.drag_win = hi
+            ctx.drag_edges = 0
+            ctx.drag_orig_x = w.x
+            ctx.drag_orig_y = w.y
+            ctx.drag_orig_w = w.w
+            ctx.drag_orig_h = w.h
+            ctx.drag_start_x = px
+            ctx.drag_start_y = py
             ctx.drag_off_x = px - w.x
             ctx.drag_off_y = py - w.y
             return 1
@@ -3177,9 +3578,9 @@ region text
                 s = s + 1
             end
 
-            // Bottom Catalina Aqua Accent Swatches (0..7) + Glass Frost Slider + Vibrant Sidebars Checkbox!
+            // Bottom Catalina Aqua Accent Swatches (0..7) + Glass Frost Slider + Vibrant Sidebars + Display Scale Presets!
             local ay0: i32 = gy0 + (4 * (row_h + dth.S(ctx, 6))) + dth.S(ctx, 2)
-            local ah_box: i32 = dth.S(ctx, 56)
+            local ah_box: i32 = dth.S(ctx, 84)
             if (py >= ay0) and (py < ay0 + ah_box) then
                 // Row 1: 8 Catalina Accent Color Swatches (Blue..Graphite, 16pt diameter, 24pt step)
                 local sw_x0: i32 = cx + dth.S(ctx, 84)
@@ -3235,6 +3636,24 @@ region text
                     ctx.popup_w = pop_bw
                     ctx.popup_hover = ctx.sidebar_style as i32
                     dc.popup_damage(ctx)
+                    return 1
+                end
+                // Row 3: Display Scale Segmented Control [ Auto | 100% | 150% | 200% ]
+                local sc_x: i32 = cx + dth.S(ctx, 132)
+                local sc_y: i32 = ay0 + dth.S(ctx, 56)
+                local sc_w: i32 = cw - dth.S(ctx, 154)
+                local sc_h: i32 = dth.S(ctx, 22)
+                if (sc_w > 0) and (py >= sc_y) and (py < sc_y + sc_h) and (px >= sc_x) and (px < sc_x + sc_w) then
+                    local seg_i: u32 = smath.udiv32(((px - sc_x) * 4) as u32, sc_w as u32)
+                    if seg_i == 0 then
+                        desk_set_scale(ctx, 0)
+                    elseif seg_i == 1 then
+                        desk_set_scale(ctx, 65536)
+                    elseif seg_i == 2 then
+                        desk_set_scale(ctx, 98304)
+                    else
+                        desk_set_scale(ctx, 131072)
+                    end
                     return 1
                 end
             end
@@ -3325,6 +3744,13 @@ region text
                 if py >= w.y + w.h - grip then
                     ctx.drag_mode = dt.DRAG_RESIZE
                     ctx.drag_win = hi
+                    ctx.drag_edges = wmsg.WIN_EDGE_RIGHT | wmsg.WIN_EDGE_BOTTOM
+                    ctx.drag_orig_x = w.x
+                    ctx.drag_orig_y = w.y
+                    ctx.drag_orig_w = w.w
+                    ctx.drag_orig_h = w.h
+                    ctx.drag_start_x = px
+                    ctx.drag_start_y = py
                     ctx.drag_off_x = px
                     ctx.drag_off_y = py
                     ctx.drag_start_w = w.w
@@ -3433,23 +3859,28 @@ region text
             local ry1: i32 = ry0 + rh
             px_sum = px_sum + ((rw as u64) * (rh as u64))
 
-            // Top-down opaque occlusion culling: exclude bottom win_rad rows so AA rounded bottom corners
-            // NEVER capture stale foreground on partial repaints (GPT-6.2 Astra P0 fix)!
+            // Top-down opaque occlusion culling: exclude translucent premul windows & rounded corners so AA edges
+            // NEVER capture stale foreground on partial repaints!
             local start_zi: i32 = -1
             local oz: i32 = (ctx.z_count as i32) - 1
             while oz >= 0 do
                 local ow: *DeskWin = ctx:win_ptr(ctx.z_order[oz as u32])
                 if ow.in_use ~= 0 then
-                    if (ow.flags & wmsg.WIN_F_VISIBLE) ~= 0 then
-                        if (ow.flags & wmsg.WIN_F_MINIMIZED) == 0 then
-                            if rx0 >= ow.x + 1 then
-                                if ry0 >= ow.y + ctx.title_h then
-                                    if rx1 <= ow.x + ow.w - 1 then
-                                        if ry1 <= ow.y + ow.h - (ctx.win_rad as i32) - 1 then
-                                            start_zi = oz
-                                            break
-                                        end
-                                    end
+                    if ((ow.flags & wmsg.WIN_F_VISIBLE) ~= 0) and ((ow.flags & wmsg.WIN_F_MINIMIZED) == 0) then
+                        if ((ow.flags & wmsg.WIN_F_ALPHA_PREMUL) == 0) and (ow.pix_fmt ~= wmsg.PIX_FMT_ARGB8888_PREMUL) then
+                            if (ow.flags & wmsg.WIN_F_CLIENT_DECORATED) ~= 0 then
+                                local cy_pad: i32 = 0
+                                if (ow.flags & wmsg.WIN_F_CORNER_CLIP) ~= 0 then
+                                    cy_pad = ctx.win_rad as i32
+                                end
+                                if (rx0 >= ow.x) and (ry0 >= ow.y + cy_pad) and (rx1 <= ow.x + ow.w) and (ry1 <= ow.y + ow.h - cy_pad) then
+                                    start_zi = oz
+                                    break
+                                end
+                            else
+                                if (rx0 >= ow.x + 1) and (ry0 >= ow.y + ctx.title_h) and (rx1 <= ow.x + ow.w - 1) and (ry1 <= ow.y + ow.h - (ctx.win_rad as i32) - 1) then
+                                    start_zi = oz
+                                    break
                                 end
                             end
                         end
@@ -3566,7 +3997,9 @@ region text
         end
         w.draw_len = n
         w.pix_va = 0
-        if (w.flags & wmsg.WIN_F_UNIFIED_TITLE) ~= 0 then
+        if (w.flags & wmsg.WIN_F_CLIENT_DECORATED) ~= 0 then
+            da.add_damage(ctx, w.x, w.y, w.w, w.h)
+        elseif (w.flags & wmsg.WIN_F_UNIFIED_TITLE) ~= 0 then
             da.add_damage(ctx, w.x + 1, w.y + 1, w.w - 2, w.h - 2)
         else
             da.add_damage(ctx, w.x + 1, w.y + ctx.title_h, w.w - 2, w.h - ctx.title_h - 1)
@@ -3626,6 +4059,98 @@ region text
         w.acked_serial = serial
     end
 
+    export function desk_set_pixel_slot(ctx: *DeskCtx, win_idx: u32, slot: u32)
+        if win_idx >= dt.MAX_WINS then
+            return
+        end
+        local w: *DeskWin = ctx:win_ptr(win_idx)
+        if w.in_use == 0 then
+            return
+        end
+        w.pix_active_slot = slot
+    end
+
+    export function desk_damage_client_rect(ctx: *DeskCtx, win_idx: u32, sxy: u64, swh: u64)
+        if win_idx >= dt.MAX_WINS then
+            return
+        end
+        local w: *DeskWin = ctx:win_ptr(win_idx)
+        if w.in_use == 0 then
+            return
+        end
+        if ((w.flags & wmsg.WIN_F_VISIBLE) == 0) or ((w.flags & wmsg.WIN_F_MINIMIZED) ~= 0) then
+            return
+        end
+        local cx: i32 = w.x + 1
+        local cy: i32 = w.y + ctx.title_h
+        local cw: i32 = w.w - 2
+        local ch: i32 = w.h - ctx.title_h - 1
+        if (w.flags & wmsg.WIN_F_CLIENT_DECORATED) ~= 0 then
+            cx = w.x
+            cy = w.y
+            cw = w.w
+            ch = w.h
+        elseif (w.flags & wmsg.WIN_F_UNIFIED_TITLE) ~= 0 then
+            cy = w.y + 1
+            ch = w.h - 2
+        end
+        if (cw <= 0) or (ch <= 0) or (w.pix_w == 0) or (w.pix_h == 0) then
+            return
+        end
+        local sx0: u64 = (sxy >> 32) & 0xFFFFFFFF
+        local sy0: u64 = sxy & 0xFFFFFFFF
+        local sw0: u64 = (swh >> 32) & 0xFFFFFFFF
+        local sh0: u64 = swh & 0xFFFFFFFF
+        if (sw0 == 0) or (sh0 == 0) then
+            return
+        end
+        local pw64: u64 = w.pix_w as u64
+        local ph64: u64 = w.pix_h as u64
+        if (sx0 >= pw64) or (sy0 >= ph64) then
+            return
+        end
+        local sx1: u64 = sx0 + sw0
+        local sy1: u64 = sy0 + sh0
+        if sx1 > pw64 then
+            sx1 = pw64
+        end
+        if sy1 > ph64 then
+            sy1 = ph64
+        end
+        local dx0: i32 = 0
+        local dy0: i32 = 0
+        local dx1: i32 = 0
+        local dy1: i32 = 0
+        if (w.pix_w == (cw as u32)) and (w.pix_h == (ch as u32)) then
+            dx0 = cx + (sx0 as i32)
+            dx1 = cx + (sx1 as i32)
+            dy0 = cy + (sy0 as i32)
+            dy1 = cy + (sy1 as i32)
+        else
+            local cw64: u64 = cw as u64
+            local ch64: u64 = ch as u64
+            dx0 = cx + (smath.udiv64(sx0 * cw64, pw64) as i32) - 1
+            dx1 = cx + (smath.udiv64((sx1 * cw64) + (pw64 - 1), pw64) as i32) + 1
+            dy0 = cy + (smath.udiv64(sy0 * ch64, ph64) as i32) - 1
+            dy1 = cy + (smath.udiv64((sy1 * ch64) + (ph64 - 1), ph64) as i32) + 1
+        end
+        if dx0 < cx then
+            dx0 = cx
+        end
+        if dy0 < cy then
+            dy0 = cy
+        end
+        if dx1 > cx + cw then
+            dx1 = cx + cw
+        end
+        if dy1 > cy + ch then
+            dy1 = cy + ch
+        end
+        if (dx1 > dx0) and (dy1 > dy0) then
+            da.add_damage(ctx, dx0, dy0, dx1 - dx0, dy1 - dy0)
+        end
+    end
+
     export function desk_show_pixel_slot(ctx: *DeskCtx, win_idx: u32, slot: u32)
         if win_idx >= dt.MAX_WINS then
             return
@@ -3642,6 +4167,148 @@ region text
         else
             da.add_damage(ctx, w.x + 1, w.y + ctx.title_h, w.w - 2, w.h - ctx.title_h - 1)
         end
+    end
+
+    // ---- Milestone 3: Serial-Validated Interactive CSD Move / Resize / State Commands ----
+    export function desk_client_start_move(ctx: *DeskCtx, win_idx: u32, press_serial: u32): u32
+        _clear_ptr_events(ctx)
+        if win_idx >= dt.MAX_WINS then
+            return 0
+        end
+        local w: *DeskWin = ctx:win_ptr(win_idx)
+        if (w.in_use == 0) or ((w.flags & wmsg.WIN_F_VISIBLE) == 0) or ((w.flags & wmsg.WIN_F_MINIMIZED) ~= 0) then
+            return 0
+        end
+        if (ctx.ptr_press_win ~= (win_idx as i32)) or (ctx.ptr_press_held == 0) or (press_serial == 0) or (press_serial ~= ctx.ptr_press_serial) then
+            return 0
+        end
+        desk_raise_focus(ctx, win_idx)
+        ctx.drag_mode = dt.DRAG_MOVE
+        ctx.drag_win = win_idx as i32
+        ctx.drag_edges = 0
+        ctx.drag_orig_x = w.x
+        ctx.drag_orig_y = w.y
+        ctx.drag_orig_w = w.w
+        ctx.drag_orig_h = w.h
+        ctx.drag_start_x = ctx.ptr_x
+        ctx.drag_start_y = ctx.ptr_y
+        ctx.ptr_capture_win = -1
+        ctx.ptr_press_win = -1
+        _emit_ptr_ev(ctx, win_idx as i32, wmsg.PTR_EV_CANCEL, smath.pack_xy(ctx.ptr_x, ctx.ptr_y), 0, 0)
+        return 1
+    end
+
+    export function desk_client_start_resize(ctx: *DeskCtx, win_idx: u32, press_serial: u32, edges: u32): u32
+        _clear_ptr_events(ctx)
+        if win_idx >= dt.MAX_WINS then
+            return 0
+        end
+        local w: *DeskWin = ctx:win_ptr(win_idx)
+        if (w.in_use == 0) or ((w.flags & wmsg.WIN_F_VISIBLE) == 0) or ((w.flags & wmsg.WIN_F_MINIMIZED) ~= 0) then
+            return 0
+        end
+        if (w.flags & wmsg.WIN_F_RESIZABLE) == 0 then
+            return 0
+        end
+        if (ctx.ptr_press_win ~= (win_idx as i32)) or (ctx.ptr_press_held == 0) or (press_serial == 0) or (press_serial ~= ctx.ptr_press_serial) then
+            return 0
+        end
+        if (edges == 0) or ((edges & 0xF) ~= edges) then
+            return 0
+        end
+        if ((edges & 3) == 3) or ((edges & 12) == 12) then
+            return 0
+        end
+        desk_raise_focus(ctx, win_idx)
+        ctx.drag_mode = dt.DRAG_RESIZE
+        ctx.drag_win = win_idx as i32
+        ctx.drag_edges = edges
+        ctx.drag_orig_x = w.x
+        ctx.drag_orig_y = w.y
+        ctx.drag_orig_w = w.w
+        ctx.drag_orig_h = w.h
+        ctx.drag_start_x = ctx.ptr_x
+        ctx.drag_start_y = ctx.ptr_y
+        ctx.ptr_capture_win = -1
+        ctx.ptr_press_win = -1
+        _emit_ptr_ev(ctx, win_idx as i32, wmsg.PTR_EV_CANCEL, smath.pack_xy(ctx.ptr_x, ctx.ptr_y), 0, 0)
+        return 1
+    end
+
+    export function desk_client_set_state(ctx: *DeskCtx, win_idx: u32, state_req: u32): u32
+        ctx.last_ev_win = -1
+        ctx.last_ev_kind = 0
+        if win_idx >= dt.MAX_WINS then
+            return 0
+        end
+        local w: *DeskWin = ctx:win_ptr(win_idx)
+        if w.in_use == 0 then
+            return 0
+        end
+        if state_req == wmsg.WIN_STATE_MINIMIZE then
+            if (w.flags & wmsg.WIN_F_MINIMIZED) ~= 0 then
+                return 0
+            end
+            if ctx.drag_win == (win_idx as i32) then
+                ctx.drag_mode = dt.DRAG_NONE
+                ctx.drag_win = -1
+                ctx.drag_edges = 0
+            end
+            if ctx.ptr_capture_win == (win_idx as i32) then
+                ctx.ptr_capture_win = -1
+            end
+            if ctx.ptr_press_win == (win_idx as i32) then
+                ctx.ptr_press_win = -1
+                ctx.ptr_press_held = 0
+            end
+            da.damage_win(ctx, w)
+            w.flags = w.flags | wmsg.WIN_F_MINIMIZED
+            _focus_top_visible(ctx)
+            return 1
+        elseif state_req == wmsg.WIN_STATE_ZOOM then
+            if ((w.flags & wmsg.WIN_F_RESIZABLE) == 0) or ((w.flags & wmsg.WIN_F_ZOOMED) ~= 0) then
+                return 0
+            end
+            da.damage_win(ctx, w)
+            w.flags = w.flags & (~wmsg.WIN_F_MINIMIZED)
+            w.saved_x = w.x
+            w.saved_y = w.y
+            w.saved_w = w.w
+            w.saved_h = w.h
+            w.x = dth.S(ctx, 8)
+            w.y = ctx.menubar_h + dth.S(ctx, 4)
+            w.w = ctx.scr_w - dth.S(ctx, 16)
+            w.h = ctx.scr_h - ctx.menubar_h - ctx.dock_h - dth.S(ctx, 12)
+            w.flags = w.flags | wmsg.WIN_F_ZOOMED
+            _sync_win_logical(ctx, w)
+            w.config_serial = w.config_serial + 1
+            da.damage_win(ctx, w)
+            ctx.last_ev_win = win_idx as i32
+            ctx.last_ev_kind = 102
+            return 1
+        elseif state_req == wmsg.WIN_STATE_RESTORE then
+            local changed: u32 = 0
+            if (w.flags & wmsg.WIN_F_MINIMIZED) ~= 0 then
+                desk_raise_focus(ctx, win_idx)
+                changed = 1
+            end
+            if (w.flags & wmsg.WIN_F_ZOOMED) ~= 0 then
+                da.damage_win(ctx, w)
+                w.x = w.saved_x
+                w.y = w.saved_y
+                w.w = w.saved_w
+                w.h = w.saved_h
+                w.flags = w.flags & (~wmsg.WIN_F_ZOOMED)
+                _sync_win_logical(ctx, w)
+                w.config_serial = w.config_serial + 1
+                da.damage_win(ctx, w)
+                ctx.last_ev_win = win_idx as i32
+                ctx.last_ev_kind = 102
+                changed = 1
+            end
+            return changed
+        end
+        return 0
     end
 
 end

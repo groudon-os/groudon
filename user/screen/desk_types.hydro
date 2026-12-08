@@ -20,7 +20,7 @@ export const STYLE_MONO: u32 = 4
 
 export const ICON_CACHE_SLOTS: u32 = 64
 
-export const WIN_F_HAS_TOOLBAR: u32 = 128
+export const WIN_F_HAS_TOOLBAR: u32 = 0x8000
 
 export const UI_ST_HOVER: u32 = 0x100
 export const UI_ST_PRESSED: u32 = 0x200
@@ -321,6 +321,28 @@ export struct DeskCtx
     wall_decoded:        u32
     ic_off:              [64]u32
     ic_dim:              [64]u32
+    // Milestone 3: Competent CSD, anchored multi-edge resize & live pointer/capture state
+    drag_edges:          u32
+    drag_orig_x:         i32
+    drag_orig_y:         i32
+    drag_orig_w:         i32
+    drag_orig_h:         i32
+    drag_start_x:        i32
+    drag_start_y:        i32
+    ptr_hover_win:       i32
+    ptr_capture_win:     i32
+    ptr_press_win:       i32
+    ptr_press_serial:    u32
+    ptr_press_held:      u32
+    ptr_ev_kind:         u32
+    ptr_ev_win:          i32
+    ptr_ev_x_q8:         i32
+    ptr_ev_y_q8:         i32
+    ptr_ev_btn:          u32
+    ptr_ev_serial:       u32
+    ptr_leave_win:       i32
+    ptr_leave_x_q8:      i32
+    ptr_leave_y_q8:      i32
 end
 
 region text

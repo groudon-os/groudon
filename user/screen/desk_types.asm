@@ -15,7 +15,7 @@ STYLE_SANS_SMALL = 2
 STYLE_SERIF = 3
 STYLE_MONO = 4
 ICON_CACHE_SLOTS = 64
-WIN_F_HAS_TOOLBAR = 128
+WIN_F_HAS_TOOLBAR = 32768
 UI_ST_HOVER = 256
 UI_ST_PRESSED = 512
 UI_ST_INACTIVE = 1024
@@ -330,8 +330,29 @@ struct DeskCtx, layout=c
     wall_decoded: u32
     ic_off: u32[64] // hydro: [64]u32
     ic_dim: u32[64] // hydro: [64]u32
+    drag_edges: u32
+    drag_orig_x: u32 // hydro: i32
+    drag_orig_y: u32 // hydro: i32
+    drag_orig_w: u32 // hydro: i32
+    drag_orig_h: u32 // hydro: i32
+    drag_start_x: u32 // hydro: i32
+    drag_start_y: u32 // hydro: i32
+    ptr_hover_win: u32 // hydro: i32
+    ptr_capture_win: u32 // hydro: i32
+    ptr_press_win: u32 // hydro: i32
+    ptr_press_serial: u32
+    ptr_press_held: u32
+    ptr_ev_kind: u32
+    ptr_ev_win: u32 // hydro: i32
+    ptr_ev_x_q8: u32 // hydro: i32
+    ptr_ev_y_q8: u32 // hydro: i32
+    ptr_ev_btn: u32
+    ptr_ev_serial: u32
+    ptr_leave_win: u32 // hydro: i32
+    ptr_leave_x_q8: u32 // hydro: i32
+    ptr_leave_y_q8: u32 // hydro: i32
 end
-assert DeskCtx.SIZE == 2976
+assert DeskCtx.SIZE == 3064
 assert DeskCtx.surf == 0
 assert DeskCtx.fb_va == 40
 assert DeskCtx.font_va == 48
@@ -536,6 +557,27 @@ assert DeskCtx.icon_arena_pos == 2456
 assert DeskCtx.wall_decoded == 2460
 assert DeskCtx.ic_off == 2464
 assert DeskCtx.ic_dim == 2720
+assert DeskCtx.drag_edges == 2976
+assert DeskCtx.drag_orig_x == 2980
+assert DeskCtx.drag_orig_y == 2984
+assert DeskCtx.drag_orig_w == 2988
+assert DeskCtx.drag_orig_h == 2992
+assert DeskCtx.drag_start_x == 2996
+assert DeskCtx.drag_start_y == 3000
+assert DeskCtx.ptr_hover_win == 3004
+assert DeskCtx.ptr_capture_win == 3008
+assert DeskCtx.ptr_press_win == 3012
+assert DeskCtx.ptr_press_serial == 3016
+assert DeskCtx.ptr_press_held == 3020
+assert DeskCtx.ptr_ev_kind == 3024
+assert DeskCtx.ptr_ev_win == 3028
+assert DeskCtx.ptr_ev_x_q8 == 3032
+assert DeskCtx.ptr_ev_y_q8 == 3036
+assert DeskCtx.ptr_ev_btn == 3040
+assert DeskCtx.ptr_ev_serial == 3044
+assert DeskCtx.ptr_leave_win == 3048
+assert DeskCtx.ptr_leave_x_q8 == 3052
+assert DeskCtx.ptr_leave_y_q8 == 3056
 
 // hydro: function DeskCtx.win_ptr(self: *DeskCtx, idx: u32): *DeskWin
 contract DeskCtx__win_ptr

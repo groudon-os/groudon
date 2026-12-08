@@ -1539,9 +1539,9 @@ region text
             s = s + 1
         end
 
-        // 4. Bottom Catalina Aqua Accent Color (8 Colors + Graphite TLs!) & Controls Group Box!
+        // 4. Bottom Catalina Aqua Accent Color (8 Colors + Graphite TLs!), Display Scale & Controls Group Box!
         local ay0: i32 = gy0 + (4 * (row_h + dth.S(ctx, 6))) + dth.S(ctx, 2)
-        local ah_box: i32 = dth.S(ctx, 56)
+        local ah_box: i32 = dth.S(ctx, 84)
         if ay0 + ah_box <= cy + ch - dth.S(ctx, 6) then
             dw.group_box(ctx, smath.pack_xy(cx + pad_x, ay0), smath.pack_wh(cw - (pad_x * 2), ah_box))
             dth.draw_cstr_styled(ctx, cx + dth.S(ctx, 22), ay0 + dth.S(ctx, 10), "Accent:", dt.STYLE_SANS_UI, fg)
@@ -1573,6 +1573,51 @@ region text
             end
             dth.draw_cstr_styled(ctx, cx + cw - dth.S(ctx, 216), ay0 + dth.S(ctx, 33), "Sidebar:", dt.STYLE_SANS_SMALL, sec)
             dw.popup_button(ctx, smath.pack_xy(cx + cw - dth.S(ctx, 158), ay0 + dth.S(ctx, 30)), smath.pack_wh(dth.S(ctx, 134), dth.S(ctx, 20)), ina_p, pop_lbl)
+
+            // Row 3: Live Display Scale Segmented Control [ Auto | 100% | 150% | 200% ]
+            dth.draw_cstr_styled(ctx, cx + dth.S(ctx, 22), ay0 + dth.S(ctx, 60), "Display Scale:", dt.STYLE_SANS_UI, fg)
+            local sc_x: i32 = cx + dth.S(ctx, 132)
+            local sc_y: i32 = ay0 + dth.S(ctx, 56)
+            local sc_w: i32 = cw - dth.S(ctx, 154)
+            local sc_h: i32 = dth.S(ctx, 22)
+            if sc_w >= dth.S(ctx, 120) then
+                dw.seg_track(ctx, smath.pack_xy(sc_x, sc_y), smath.pack_wh(sc_w, sc_h), 4 | 0x100)
+                local active_seg: u32 = 99
+                if ctx.user_scale_q16 == 0 then
+                    active_seg = 0
+                elseif ctx.user_scale_q16 == 65536 then
+                    active_seg = 1
+                elseif ctx.user_scale_q16 == 98304 then
+                    active_seg = 2
+                elseif ctx.user_scale_q16 == 131072 then
+                    active_seg = 3
+                end
+                local gh_sc: i32 = ctx.style_gh[dt.STYLE_SANS_SMALL] as i32
+                if ctx.has_assets == 0 then
+                    gh_sc = 16
+                end
+                local si: u32 = 0
+                while si < 4 do
+                    local sx0: i32 = sc_x + smath.sdiv32(sc_w * (si as i32), 4)
+                    local sx1: i32 = sc_x + smath.sdiv32(sc_w * ((si + 1) as i32), 4)
+                    local sw_seg: i32 = sx1 - sx0
+                    local sc_lbl: *const u8 = "Auto"
+                    if si == 1 then
+                        sc_lbl = "100%"
+                    elseif si == 2 then
+                        sc_lbl = "150%"
+                    elseif si == 3 then
+                        sc_lbl = "200%"
+                    end
+                    if si == active_seg then
+                        dw.seg_pill(ctx, smath.pack_xy(sx0, sc_y), smath.pack_wh(sw_seg, sc_h), 1 | ina_p, sc_lbl)
+                    else
+                        local tw_sc: i32 = dth.measure_cstr_styled(ctx, sc_lbl, dt.STYLE_SANS_SMALL)
+                        dth.draw_cstr_styled(ctx, sx0 + ((sw_seg - tw_sc) >> 1), sc_y + ((sc_h - gh_sc) >> 1), sc_lbl, dt.STYLE_SANS_SMALL, fg)
+                    end
+                    si = si + 1
+                end
+            end
         end
     end
 
