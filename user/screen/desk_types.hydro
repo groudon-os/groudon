@@ -296,6 +296,10 @@ export struct DeskCtx
     prefs_hist:      u32
     notes_side_open: u32
     gvp_ver:         u32
+    // Live traffic-light press-and-hold state (macOS Catalina press-darken, trigger-on-release)
+    press_tl_win:    i32
+    press_tl_btn:    i32
+    press_tl_inside: u32
 end
 
 region text

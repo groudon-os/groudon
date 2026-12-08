@@ -2230,5 +2230,324 @@ region text
         end
     end
 
+    // ---- Authentic 1:1 macOS 10.15 Catalina Traffic Lights (16x SDF 0.5pt Hairline Rim + AA Glyphs) ----
+
+    // Single-pass 16x subpixel SDF traffic-light disc with exact 0.5pt hairline border stroke.
+    export function draw_traffic_light(ctx: *DeskCtx, cx: i32, cy: i32, fill_col: u32, ring_col: u32)
+        local r16: i32 = ctx.tl_rad * 16
+        if r16 < 64 then
+            r16 = 64
+        end
+        local bdr16: i32 = dth.S(ctx, 8)
+        if bdr16 < 7 then
+            bdr16 = 7
+        end
+        local r_in16: i32 = r16 - bdr16
+        local pad: i32 = ctx.tl_rad + 1
+        local x0: i32 = cx - pad
+        local y0: i32 = cy - pad
+        local x1: i32 = cx + pad + 1
+        local y1: i32 = cy + pad + 1
+        if x0 < ctx.surf.clip_x0 then
+            x0 = ctx.surf.clip_x0
+        end
+        if y0 < ctx.surf.clip_y0 then
+            y0 = ctx.surf.clip_y0
+        end
+        if x1 > ctx.surf.clip_x1 then
+            x1 = ctx.surf.clip_x1
+        end
+        if y1 > ctx.surf.clip_y1 then
+            y1 = ctx.surf.clip_y1
+        end
+        if (x0 >= x1) or (y0 >= y1) then
+            return
+        end
+        local stride: i32 = ctx.surf.stride_px as i32
+        local py: i32 = y0
+        while py < y1 do
+            local dy16: i32 = (py - cy) * 16
+            local drow: i32 = py * stride
+            local px: i32 = x0
+            while px < x1 do
+                local dx16: i32 = (px - cx) * 16
+                local dist16: i32 = smath.isqrt32(((dx16 * dx16) + (dy16 * dy16)) as u32) as i32
+                local sd_o: i32 = r16 - dist16
+                if sd_o > -8 then
+                    local cov_o: u32 = 255
+                    if sd_o < 8 then
+                        cov_o = ((((sd_o + 8) * 255) + 8) >> 4) as u32
+                    end
+                    local col: u32 = fill_col
+                    local sd_b: i32 = dist16 - r_in16
+                    if sd_b >= 8 then
+                        col = ring_col
+                    elseif sd_b > -8 then
+                        local tb: u32 = ((((sd_b + 8) * 255) + 8) >> 4) as u32
+                        col = _blend255(fill_col, ring_col, tb)
+                    end
+                    if cov_o >= 255 then
+                        ctx.fb_va[drow + px] = col
+                    else
+                        ctx.fb_va[drow + px] = _blend255(ctx.fb_va[drow + px], col, cov_o)
+                    end
+                end
+                px = px + 1
+            end
+            py = py + 1
+        end
+    end
+
+    // Crisp 16x subpixel AA Catalina traffic-light hover glyphs:
+    //   btn=0: Close (x, 5.5pt span, 1.25pt stroke)
+    //   btn=1: Minimize (-, 7.6pt span, 1.1pt stroke)
+    //   btn=2: Fullscreen/Zoom (opposing ↗↙ right-triangles with 16x AA diagonal slit)
+    export function draw_tl_glyph(ctx: *DeskCtx, cx: i32, cy: i32, btn: u32, sym_col: u32)
+        local r16: i32 = ctx.tl_rad * 16
+        local cx16: i32 = (cx * 16) + 8
+        local cy16: i32 = (cy * 16) + 8
+        local hw16: i32 = smath.sdiv32(r16 * 9, 96)
+        if hw16 < 8 then
+            hw16 = 8
+        end
+        if btn == 0 then
+            local d16: i32 = smath.sdiv32(r16 * 40, 100)
+            if d16 < 28 then
+                d16 = 28
+            end
+            _ui_aa_seg16(ctx, smath.pack_xy(cx16 - d16, cy16 - d16), smath.pack_xy(cx16 + d16, cy16 + d16), hw16, sym_col)
+            _ui_aa_seg16(ctx, smath.pack_xy(cx16 - d16, cy16 + d16), smath.pack_xy(cx16 + d16, cy16 - d16), hw16, sym_col)
+        elseif btn == 1 then
+            local m16: i32 = smath.sdiv32(r16 * 60, 100)
+            if m16 < 40 then
+                m16 = 40
+            end
+            _ui_aa_seg16(ctx, smath.pack_xy(cx16 - m16, cy16), smath.pack_xy(cx16 + m16, cy16), hw16, sym_col)
+        elseif btn == 2 then
+            // Authentic Catalina Fullscreen/Zoom glyph: two 16x AA filled right-triangles
+            // pointing TOP-RIGHT and BOTTOM-LEFT with generous green margin & clean diagonal channel!
+            local h16: i32 = smath.sdiv32(r16 * 43, 100)
+            if h16 < 34 then
+                h16 = 34
+            end
+            local gap16: i32 = smath.sdiv32(r16 * 15, 100)
+            if gap16 < 12 then
+                gap16 = 12
+            end
+            local pad: i32 = (h16 >> 4) + 2
+            local x0: i32 = cx - pad
+            local y0: i32 = cy - pad
+            local x1: i32 = cx + pad + 1
+            local y1: i32 = cy + pad + 1
+            if x0 < ctx.surf.clip_x0 then
+                x0 = ctx.surf.clip_x0
+            end
+            if y0 < ctx.surf.clip_y0 then
+                y0 = ctx.surf.clip_y0
+            end
+            if x1 > ctx.surf.clip_x1 then
+                x1 = ctx.surf.clip_x1
+            end
+            if y1 > ctx.surf.clip_y1 then
+                y1 = ctx.surf.clip_y1
+            end
+            if (x0 >= x1) or (y0 >= y1) then
+                return
+            end
+            local stride: i32 = ctx.surf.stride_px as i32
+            local py: i32 = y0
+            while py < y1 do
+                local dy16: i32 = (py - cy) * 16
+                local drow: i32 = py * stride
+                local px: i32 = x0
+                while px < x1 do
+                    local dx16: i32 = (px - cx) * 16
+                    // Euclidean distance along 45-deg diagonal (1/sqrt(2) ~= 181/256)
+                    local diag_tr: i32 = ((dx16 - dy16) * 181) >> 8
+                    // Top-right right-triangle: x <= +h, y >= -h, diag_tr >= +gap
+                    local sd_tr: i32 = h16 - dx16
+                    if (h16 + dy16) < sd_tr then
+                        sd_tr = h16 + dy16
+                    end
+                    if (diag_tr - gap16) < sd_tr then
+                        sd_tr = diag_tr - gap16
+                    end
+                    // Bottom-left right-triangle: x >= -h, y <= +h, -diag_tr >= +gap
+                    local sd_bl: i32 = h16 + dx16
+                    if (h16 - dy16) < sd_bl then
+                        sd_bl = h16 - dy16
+                    end
+                    if ((-diag_tr) - gap16) < sd_bl then
+                        sd_bl = (-diag_tr) - gap16
+                    end
+                    local sd: i32 = sd_tr
+                    if sd_bl > sd then
+                        sd = sd_bl
+                    end
+                    if sd > -8 then
+                        local cov: u32 = 255
+                        if sd < 8 then
+                            cov = ((((sd + 8) * 255) + 8) >> 4) as u32
+                        end
+                        ctx.fb_va[drow + px] = _blend255(ctx.fb_va[drow + px], sym_col, cov)
+                    end
+                    px = px + 1
+                end
+                py = py + 1
+            end
+        end
+    end
+
+    // Paint all 3 macOS 10.15 Catalina traffic-light buttons in exact Light/Dark/Graphite,
+    // Active/Unfocused/Disabled/Hovered/Pressed states!
+    export function paint_traffic_lights(ctx: *DeskCtx, w: *DeskWin, win_idx: u32, is_focus: u32)
+        local ty: i32 = w.y + (ctx.title_h >> 1)
+        local x0: i32 = w.x + ctx.tl_x0
+        local x1: i32 = x0 + ctx.tl_step
+        local x2: i32 = x1 + ctx.tl_step
+
+        local is_pressing_win: u32 = 0
+        if (ctx.press_tl_win == (win_idx as i32)) and (ctx.press_tl_inside ~= 0) then
+            is_pressing_win = 1
+        end
+        local show_glyphs: u32 = 0
+        if (ctx.hover_tl_win == (win_idx as i32)) or (ctx.press_tl_win == (win_idx as i32)) then
+            show_glyphs = 1
+        end
+        local show_color: u32 = 0
+        if (is_focus ~= 0) or (show_glyphs ~= 0) then
+            show_color = 1
+        end
+
+        // Exact 512 Pixels / Apple Retina 2x Catalina Light palette
+        local unf_ring: u32 = 0xFFC7C7C7
+        local unf_fill: u32 = 0xFFDDDDDD
+        local dis_ring: u32 = 0xFFB0B0B0
+        local dis_fill: u32 = 0xFFCFCFCF
+        local red_ring: u32 = 0xFFD25448
+        local red_fill: u32 = 0xFFED6A5E
+        local red_pring: u32 = 0xFFA23A35
+        local red_pfill: u32 = 0xFFBF4943
+        local yel_ring: u32 = 0xFFD8A344
+        local yel_fill: u32 = 0xFFF6BE4F
+        local yel_pring: u32 = 0xFFA1791C
+        local yel_pfill: u32 = 0xFFBF9122
+        local grn_ring: u32 = 0xFF56A943
+        local grn_fill: u32 = 0xFF62C454
+        local grn_pring: u32 = 0xFF1F7B1E
+        local grn_pfill: u32 = 0xFF289626
+        local red_sym: u32 = 0xFF4D0000
+        local yel_sym: u32 = 0xFF995700
+        local grn_sym: u32 = 0xFF006500
+
+        if ctx.theme == wmsg.THEME_DARK then
+            unf_ring = 0xFF55585A
+            unf_fill = 0xFF585B5D
+            dis_ring = 0xFF616162
+            dis_fill = 0xFF636463
+            red_ring = 0xFFDF6257
+            red_fill = 0xFFED6559
+            red_pring = 0xFFAD423A
+            red_pfill = 0xFFC14B42
+            yel_ring = 0xFFD4B54B
+            yel_fill = 0xFFE1C04C
+            yel_pring = 0xFFA3862B
+            yel_pfill = 0xFFB89832
+            grn_ring = 0xFF6DB446
+            grn_fill = 0xFF72BE47
+            grn_pring = 0xFF448327
+            grn_pfill = 0xFF4E962E
+            red_sym = 0xFF4D0000
+            yel_sym = 0xFF7A5100
+            grn_sym = 0xFF005200
+        end
+
+        if ctx.accent_id == 7 then
+            // Authentic 512 Pixels Catalina Graphite Accent traffic lights
+            if ctx.theme == wmsg.THEME_DARK then
+                red_ring = 0xFF9B9B9B
+                red_fill = 0xFFA3A3A3
+                red_pring = 0xFF767676
+                red_pfill = 0xFF808080
+                yel_ring = 0xFF9B9B9B
+                yel_fill = 0xFFA3A3A3
+                yel_pring = 0xFF767676
+                yel_pfill = 0xFF808080
+                grn_ring = 0xFF9B9B9B
+                grn_fill = 0xFFA3A3A3
+                grn_pring = 0xFF767676
+                grn_pfill = 0xFF808080
+            else
+                red_ring = 0xFF727276
+                red_fill = 0xFF8D8D92
+                red_pring = 0xFF555559
+                red_pfill = 0xFF6B6B70
+                yel_ring = 0xFF727276
+                yel_fill = 0xFF8D8D92
+                yel_pring = 0xFF555559
+                yel_pfill = 0xFF6B6B70
+                grn_ring = 0xFF727276
+                grn_fill = 0xFF8D8D92
+                grn_pring = 0xFF555559
+                grn_pfill = 0xFF6B6B70
+            end
+            red_sym = 0xFF3A3A3A
+            yel_sym = 0xFF3A3A3A
+            grn_sym = 0xFF3A3A3A
+        end
+
+        // Catalina per-button enablement: Red (Close) & Yellow (Minimize) are active even on
+        // non-resizable windows (About This Mac, System Preferences); only Green (Zoom) disables!
+        local en_grn: u32 = 0
+        if (w.flags & wmsg.WIN_F_RESIZABLE) ~= 0 then
+            en_grn = 1
+        end
+
+        // Button 0: Red Close
+        if show_color ~= 0 then
+            if (is_pressing_win ~= 0) and (ctx.press_tl_btn == 0) then
+                draw_traffic_light(ctx, x0, ty, red_pfill, red_pring)
+            else
+                draw_traffic_light(ctx, x0, ty, red_fill, red_ring)
+            end
+            if show_glyphs ~= 0 then
+                draw_tl_glyph(ctx, x0, ty, 0, red_sym)
+            end
+        else
+            draw_traffic_light(ctx, x0, ty, unf_fill, unf_ring)
+        end
+
+        // Button 1: Yellow Minimize (enabled on all standard & utility windows!)
+        if show_color ~= 0 then
+            if (is_pressing_win ~= 0) and (ctx.press_tl_btn == 1) then
+                draw_traffic_light(ctx, x1, ty, yel_pfill, yel_pring)
+            else
+                draw_traffic_light(ctx, x1, ty, yel_fill, yel_ring)
+            end
+            if show_glyphs ~= 0 then
+                draw_tl_glyph(ctx, x1, ty, 1, yel_sym)
+            end
+        else
+            draw_traffic_light(ctx, x1, ty, unf_fill, unf_ring)
+        end
+
+        // Button 2: Green Zoom/Fullscreen (disabled gray when non-resizable!)
+        if show_color ~= 0 then
+            if en_grn ~= 0 then
+                if (is_pressing_win ~= 0) and (ctx.press_tl_btn == 2) then
+                    draw_traffic_light(ctx, x2, ty, grn_pfill, grn_pring)
+                else
+                    draw_traffic_light(ctx, x2, ty, grn_fill, grn_ring)
+                end
+                if show_glyphs ~= 0 then
+                    draw_tl_glyph(ctx, x2, ty, 2, grn_sym)
+                end
+            else
+                draw_traffic_light(ctx, x2, ty, dis_fill, dis_ring)
+            end
+        else
+            draw_traffic_light(ctx, x2, ty, unf_fill, unf_ring)
+        end
+    end
 
 end

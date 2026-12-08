@@ -299,8 +299,11 @@ struct DeskCtx, layout=c
     prefs_hist: u32
     notes_side_open: u32
     gvp_ver: u32
+    press_tl_win: u32 // hydro: i32
+    press_tl_btn: u32 // hydro: i32
+    press_tl_inside: u32
 end
-assert DeskCtx.SIZE == 2416
+assert DeskCtx.SIZE == 2424
 assert DeskCtx.surf == 0
 assert DeskCtx.fb_va == 40
 assert DeskCtx.font_va == 48
@@ -490,6 +493,9 @@ assert DeskCtx.prefs_pane == 2396
 assert DeskCtx.prefs_hist == 2400
 assert DeskCtx.notes_side_open == 2404
 assert DeskCtx.gvp_ver == 2408
+assert DeskCtx.press_tl_win == 2412
+assert DeskCtx.press_tl_btn == 2416
+assert DeskCtx.press_tl_inside == 2420
 
 // hydro: function DeskCtx.win_ptr(self: *DeskCtx, idx: u32): *DeskWin
 contract DeskCtx__win_ptr

@@ -544,120 +544,9 @@ region text
                 end
             end
 
-            // Authentic 1:1 macOS Catalina Traffic Lights (512 Pixels RGB + crisp 1px AA vector glyphs!)
-            local ty: i32 = w.y + (th >> 1)
-            local r_out: u32 = ctx.tl_rad as u32
-            local r_in: u32 = (ctx.tl_rad - 1) as u32
-            local x0: i32 = w.x + ctx.tl_x0
-            local x1: i32 = x0 + ctx.tl_step
-            local x2: i32 = x1 + ctx.tl_step
-            local show_glyphs: u32 = 0
-            if ctx.hover_tl_win == (win_idx as i32) then
-                show_glyphs = 1
-            end
-            local dis_ring: u32 = 0xFFB0B0B0
-            local dis_fill: u32 = 0xFFCFCFCF
-            local red_ring: u32 = 0xFFD25448
-            local red_fill: u32 = 0xFFED6A5E
-            local yel_ring: u32 = 0xFFD8A445
-            local yel_fill: u32 = 0xFFF6BE4F
-            local grn_ring: u32 = 0xFF56A942
-            local grn_fill: u32 = 0xFF61C555
-            local red_sym: u32 = 0xFF4D0000
-            local yel_sym: u32 = 0xFF995700
-            local grn_sym: u32 = 0xFF006500
-            if ctx.theme == wmsg.THEME_DARK then
-                dis_ring = 0xFF5D5E5F
-                dis_fill = 0xFF626364
-                red_ring = 0xFFDF6257
-                red_fill = 0xFFED6559
-                yel_ring = 0xFFD4B54B
-                yel_fill = 0xFFE1C04C
-                grn_ring = 0xFF6DB446
-                grn_fill = 0xFF72BE47
-                yel_sym = 0xFF7A5100
-                grn_sym = 0xFF005200
-            end
-            if ctx.accent_id == 7 then
-                // Authentic 512-Pixels Catalina Graphite Accent Traffic Lights!
-                if ctx.theme == wmsg.THEME_DARK then
-                    red_ring = 0xFF9D9D9C
-                    red_fill = 0xFFA3A4A3
-                    yel_ring = 0xFF9D9D9C
-                    yel_fill = 0xFFA3A4A3
-                    grn_ring = 0xFF9D9D9C
-                    grn_fill = 0xFFA3A4A3
-                else
-                    red_ring = 0xFF727276
-                    red_fill = 0xFF8D8D92
-                    yel_ring = 0xFF727276
-                    yel_fill = 0xFF8D8D92
-                    grn_ring = 0xFF727276
-                    grn_fill = 0xFF8D8D92
-                end
-                red_sym = 0xFF3A3A3A
-                yel_sym = 0xFF3A3A3A
-                grn_sym = 0xFF3A3A3A
-            end
-            if (is_focus ~= 0) or (show_glyphs ~= 0) then
-                blit.fill_disc_aa(_surf(ctx), x0, ty, r_out, red_ring)
-                blit.fill_disc_aa(_surf(ctx), x0, ty, r_in, red_fill)
-                if (w.flags & wmsg.WIN_F_RESIZABLE) ~= 0 then
-                    blit.fill_disc_aa(_surf(ctx), x1, ty, r_out, yel_ring)
-                    blit.fill_disc_aa(_surf(ctx), x1, ty, r_in, yel_fill)
-                    blit.fill_disc_aa(_surf(ctx), x2, ty, r_out, grn_ring)
-                    blit.fill_disc_aa(_surf(ctx), x2, ty, r_in, grn_fill)
-                else
-                    blit.fill_disc_aa(_surf(ctx), x1, ty, r_out, dis_ring)
-                    blit.fill_disc_aa(_surf(ctx), x1, ty, r_in, dis_fill)
-                    blit.fill_disc_aa(_surf(ctx), x2, ty, r_out, dis_ring)
-                    blit.fill_disc_aa(_surf(ctx), x2, ty, r_in, dis_fill)
-                end
-            else
-                blit.fill_disc_aa(_surf(ctx), x0, ty, r_out, dis_ring)
-                blit.fill_disc_aa(_surf(ctx), x0, ty, r_in, dis_fill)
-                blit.fill_disc_aa(_surf(ctx), x1, ty, r_out, dis_ring)
-                blit.fill_disc_aa(_surf(ctx), x1, ty, r_in, dis_fill)
-                blit.fill_disc_aa(_surf(ctx), x2, ty, r_out, dis_ring)
-                blit.fill_disc_aa(_surf(ctx), x2, ty, r_in, dis_fill)
-            end
-
-            if show_glyphs ~= 0 then
-                // Crisp 1px AA Catalina hover glyphs (6pt span, ZERO red halo bleed in Graphite!)
-                local d16: i32 = smath.sdiv32(ctx.tl_rad * 16 * 46, 100)
-                if d16 < 32 then
-                    d16 = 32
-                end
-                local cx0_16: i32 = (x0 * 16) + 8
-                local cy_16: i32 = (ty * 16) + 8
-                agfx.agfx_aa_seg16(_surf(ctx), smath.pack_xy(cx0_16 - d16, cy_16 - d16), smath.pack_xy(cx0_16 + d16, cy_16 + d16), 8, red_sym)
-                agfx.agfx_aa_seg16(_surf(ctx), smath.pack_xy(cx0_16 - d16, cy_16 + d16), smath.pack_xy(cx0_16 + d16, cy_16 - d16), 8, red_sym)
-                if (w.flags & wmsg.WIN_F_RESIZABLE) ~= 0 then
-                    local cx1_16: i32 = (x1 * 16) + 8
-                    local m16: i32 = smath.sdiv32(ctx.tl_rad * 16 * 54, 100)
-                    agfx.agfx_aa_seg16(_surf(ctx), smath.pack_xy(cx1_16 - m16, cy_16), smath.pack_xy(cx1_16 + m16, cy_16), 8, yel_sym)
-
-                    // Authentic Catalina Zoom/Fullscreen Glyph: two dainty filled right-triangles pointing
-                    // top-left & bottom-right with a crisp 1px diagonal gap between them!
-                    local hlen: i32 = smath.sdiv32(ctx.tl_rad * 42, 100)
-                    if hlen < 2 then
-                        hlen = 2
-                    end
-                    local gy: i32 = -hlen
-                    while gy <= hlen do
-                        local gx: i32 = -hlen
-                        while gx <= hlen do
-                            if (gx + gy) <= -2 then
-                                blit.fill_rect(_surf(ctx), x2 + gx, ty + gy, 1, 1, grn_sym)
-                            elseif (gx + gy) >= 2 then
-                                blit.fill_rect(_surf(ctx), x2 + gx, ty + gy, 1, 1, grn_sym)
-                            end
-                            gx = gx + 1
-                        end
-                        gy = gy + 1
-                    end
-                end
-            end
+            // Authentic 1:1 macOS 10.15 Catalina Traffic Lights (16x SDF 0.5pt hairline rim + AA glyphs + press state!)
+            local x2: i32 = w.x + ctx.tl_x0 + (ctx.tl_step * 2)
+            dw.paint_traffic_lights(ctx, w, win_idx, is_focus)
 
             if is_unified == 0 then
                 // Authentic Catalina Window Title: 13pt REGULAR weight (NEVER Bold!)
@@ -1135,6 +1024,9 @@ region text
         ctx.last_ev_win = -1
         ctx.last_ev_kind = 0
         ctx.hover_tl_win = -1
+        ctx.press_tl_win = -1
+        ctx.press_tl_btn = -1
+        ctx.press_tl_inside = 0
         ctx.hover_dock_idx = -1
         ctx.open_menu = -1
         ctx.menu_hover_row = -1
@@ -1376,6 +1268,23 @@ region text
             if (pct as u32) ~= ctx.glass_frost then
                 ctx.glass_frost = pct as u32
                 da.add_damage(ctx, 0, 0, ctx.scr_w, ctx.scr_h)
+            end
+        elseif ctx.press_tl_win >= 0 then
+            // Track press-and-hold on a traffic-light button: dragging off cancels pressed darkening!
+            local pw_tl: *DeskWin = ctx:win_ptr(ctx.press_tl_win as u32)
+            local now_in: u32 = 0
+            if (pw_tl.in_use ~= 0) and (py >= pw_tl.y) and (py < pw_tl.y + ctx.title_h) then
+                local hit_r: i32 = ctx.tl_rad + 3
+                local bcx: i32 = pw_tl.x + ctx.tl_x0 + (ctx.press_tl_btn * ctx.tl_step)
+                if (px >= bcx - hit_r) and (px <= bcx + hit_r) then
+                    now_in = 1
+                end
+            end
+            if now_in ~= ctx.press_tl_inside then
+                ctx.press_tl_inside = now_in
+                if pw_tl.in_use ~= 0 then
+                    da.add_damage(ctx, pw_tl.x, pw_tl.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
+                end
             end
         elseif ctx.popup_open ~= 0 then
             local ph_p: i32 = dth.S(ctx, 10) + (3 * dth.S(ctx, 22))
@@ -2278,6 +2187,71 @@ region text
         ctx.ptr_btn = down
 
         if down == 0 then
+            if ctx.press_tl_win >= 0 then
+                local pwin: i32 = ctx.press_tl_win
+                local pbtn: i32 = ctx.press_tl_btn
+                local p_in: u32 = ctx.press_tl_inside
+                ctx.press_tl_win = -1
+                ctx.press_tl_btn = -1
+                ctx.press_tl_inside = 0
+                local tw: *DeskWin = ctx:win_ptr(pwin as u32)
+                if tw.in_use ~= 0 then
+                    da.add_damage(ctx, tw.x, tw.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
+                    if p_in ~= 0 then
+                        if pbtn == 0 then
+                            // Red Close
+                            if tw.app_kind == dt.APP_EXTERNAL then
+                                ctx.last_ev_win = pwin
+                                ctx.last_ev_kind = 105
+                            end
+                            ctx:log_reset()
+                            ctx:log_cstr("[screen] closed ")
+                            ctx:log_bytes(&tw.title[0], tw.title_len)
+                            ctx:log_byte(10)
+                            desk_close_window(ctx, pwin as u32)
+                        elseif pbtn == 1 then
+                            // Yellow Minimize
+                            da.damage_win(ctx, tw)
+                            tw.flags = tw.flags | wmsg.WIN_F_MINIMIZED
+                            _focus_top_visible(ctx)
+                            ctx:log_reset()
+                            ctx:log_cstr("[screen] minimized ")
+                            ctx:log_bytes(&tw.title[0], tw.title_len)
+                            ctx:log_byte(10)
+                        elseif pbtn == 2 then
+                            // Green Zoom/Restore (only if resizable!)
+                            if (tw.flags & wmsg.WIN_F_RESIZABLE) ~= 0 then
+                                da.damage_win(ctx, tw)
+                                if (tw.flags & wmsg.WIN_F_ZOOMED) ~= 0 then
+                                    tw.x = tw.saved_x
+                                    tw.y = tw.saved_y
+                                    tw.w = tw.saved_w
+                                    tw.h = tw.saved_h
+                                    tw.flags = tw.flags & (~wmsg.WIN_F_ZOOMED)
+                                else
+                                    tw.saved_x = tw.x
+                                    tw.saved_y = tw.y
+                                    tw.saved_w = tw.w
+                                    tw.saved_h = tw.h
+                                    tw.x = dth.S(ctx, 8)
+                                    tw.y = ctx.menubar_h + dth.S(ctx, 4)
+                                    tw.w = ctx.scr_w - dth.S(ctx, 16)
+                                    tw.h = ctx.scr_h - ctx.menubar_h - ctx.dock_h - dth.S(ctx, 12)
+                                    tw.flags = tw.flags | wmsg.WIN_F_ZOOMED
+                                end
+                                da.damage_win(ctx, tw)
+                                ctx.last_ev_win = pwin
+                                ctx.last_ev_kind = 102
+                                ctx:log_reset()
+                                ctx:log_cstr("[screen] zoomed ")
+                                ctx:log_bytes(&tw.title[0], tw.title_len)
+                                ctx:log_byte(10)
+                            end
+                        end
+                    end
+                end
+                return 1
+            end
             if ctx.drag_mode == dt.DRAG_MOVE then
                 if ctx.drag_win >= 0 then
                     local w: *DeskWin = ctx:win_ptr(ctx.drag_win as u32)
@@ -2540,62 +2514,35 @@ region text
             local c0: i32 = ctx.tl_x0
             local c1: i32 = c0 + ctx.tl_step
             local c2: i32 = c1 + ctx.tl_step
-            // Red close/hide button
+            // Red close/hide button — press-darken immediately, execute on release!
             if lx >= c0 - hit_r then
                 if lx <= c0 + hit_r then
-                    if w.app_kind == dt.APP_EXTERNAL then
-                        ctx.last_ev_win = hi
-                        ctx.last_ev_kind = 105
-                    end
-                    ctx:log_reset()
-                    ctx:log_cstr("[screen] closed ")
-                    ctx:log_bytes(&w.title[0], w.title_len)
-                    ctx:log_byte(10)
-                    desk_close_window(ctx, hi as u32)
+                    ctx.press_tl_win = hi
+                    ctx.press_tl_btn = 0
+                    ctx.press_tl_inside = 1
+                    da.add_damage(ctx, w.x, w.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
                     return 1
                 end
             end
-            // Yellow minimize button
+            // Yellow minimize button — enabled on all standard & utility windows!
             if lx >= c1 - hit_r then
                 if lx <= c1 + hit_r then
-                    da.damage_win(ctx, w)
-                    w.flags = w.flags | wmsg.WIN_F_MINIMIZED
-                    _focus_top_visible(ctx)
-                    ctx:log_reset()
-                    ctx:log_cstr("[screen] minimized ")
-                    ctx:log_bytes(&w.title[0], w.title_len)
-                    ctx:log_byte(10)
+                    ctx.press_tl_win = hi
+                    ctx.press_tl_btn = 1
+                    ctx.press_tl_inside = 1
+                    da.add_damage(ctx, w.x, w.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
                     return 1
                 end
             end
-            // Green zoom/restore button
+            // Green zoom/restore button — only active when WIN_F_RESIZABLE is set!
             if lx >= c2 - hit_r then
                 if lx <= c2 + hit_r then
-                    da.damage_win(ctx, w)
-                    if (w.flags & wmsg.WIN_F_ZOOMED) ~= 0 then
-                        w.x = w.saved_x
-                        w.y = w.saved_y
-                        w.w = w.saved_w
-                        w.h = w.saved_h
-                        w.flags = w.flags & (~wmsg.WIN_F_ZOOMED)
-                    else
-                        w.saved_x = w.x
-                        w.saved_y = w.y
-                        w.saved_w = w.w
-                        w.saved_h = w.h
-                        w.x = dth.S(ctx, 8)
-                        w.y = ctx.menubar_h + dth.S(ctx, 4)
-                        w.w = ctx.scr_w - dth.S(ctx, 16)
-                        w.h = ctx.scr_h - ctx.menubar_h - ctx.dock_h - dth.S(ctx, 12)
-                        w.flags = w.flags | wmsg.WIN_F_ZOOMED
+                    if (w.flags & wmsg.WIN_F_RESIZABLE) ~= 0 then
+                        ctx.press_tl_win = hi
+                        ctx.press_tl_btn = 2
+                        ctx.press_tl_inside = 1
+                        da.add_damage(ctx, w.x, w.y, ctx.tl_x0 + (ctx.tl_step * 2) + ctx.tl_rad + 10, ctx.title_h)
                     end
-                    da.damage_win(ctx, w)
-                    ctx.last_ev_win = hi
-                    ctx.last_ev_kind = 102
-                    ctx:log_reset()
-                    ctx:log_cstr("[screen] zoomed ")
-                    ctx:log_bytes(&w.title[0], w.title_len)
-                    ctx:log_byte(10)
                     return 1
                 end
             end
