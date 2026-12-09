@@ -10,8 +10,9 @@
 //   Slot 3: HANDLE_WINDOW (private ChannelEnd to porygon.gex)
 //   Slot 4: HANDLE_FONTS  (RO VmObj: fonts.gfnt — raw "GFNT" at +0 or u64-len prefixed at +8)
 //   Slot 5: HANDLE_ICONS  (RO VmObj: icons.gvp / core_icons.gvp — raw "GVP2" at +0 or u64-len prefixed at +8)
-//   Slot 6: HANDLE_BUNDLE (RO VmObj: .app GRD1 bundle — app.toml, view.uiml, optional style.css, main.lua, icon.gvec)
-//   Slot 7: HANDLE_EXTRA  (optional: ChannelEnd for system_settings OR Dir for storage_folder)
+//   Slot 6: HANDLE_BUNDLE  (RO VmObj: .app GRD1 bundle — app.toml, view.uiml, optional style.css, main.lua, icon.gvec)
+//   Slot 7: HANDLE_EXTRA   (optional: ChannelEnd for system_settings)
+//   Slot 8: HANDLE_STORAGE (optional: ChannelEnd for Storage Protocol v1 via storage.gex)
 
 import "l0/types.asm" as typ
 import "l0/mm_types.asm" as mm
@@ -31,6 +32,7 @@ import "std/gfx/blit.asm" as blit
 import "user/lib/system_calls.asm" as usys
 import "user/lib/grd1.asm" as grd1
 import "user/lib/storage.asm" as storage
+import "user/gfs/protocol/storage_protocol.asm" as sproto
 import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
 import "user/lib/gfx/surface.asm" as surf
@@ -82,9 +84,9 @@ struct RuntimeState, layout=c
     icons_data_len:  u64                // +0xA8
     bundle_data_ptr: u64                // +0xB0  mapped RO .app GRD1 bundle
     bundle_data_len: u64                // +0xB8
-    fs_port_h:       u64                // +0xC0  dedicated Port for synchronous GFS CoW tx commits
-    settings_h:      u64                // +0xC8  optional system_settings ChannelEnd (Slot 7/8)
-    storage_h:       u64                // +0xD0  optional storage_folder Dir (Slot 7/8)
+    fs_port_h:       u64                // +0xC0  optional Port slot passed to storage.*
+    settings_h:      u64                // +0xC8  optional system_settings ChannelEnd (Slot 7)
+    storage_h:       u64                // +0xD0  optional Storage Protocol v1 ChannelEnd (Slot 8)
     media_vmo_h:     u64                // +0xD8  on-demand decoded media RW VmObj
     media_va:        u64                // +0xE0  mapped VA of media_vmo_h
     extra_kind:      u32                // +0xE8
@@ -96,11 +98,19 @@ assert RuntimeState.SIZE == 0xF0
 // Machine-Checked Dual-Arch Contracts (100% Local Routine Coverage)
 // ============================================================================
 
+contract resolve_parent_object
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 7168
+    stack_net 0
+end
+
 contract os_list_dir
-    inputs    abi.arg0, abi.arg1
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
-    stack_max 128
+    stack_max 7168
     stack_net 0
 end
 
@@ -108,7 +118,7 @@ contract os_fs_mkdir
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
-    stack_max 384
+    stack_max 7680
     stack_net 0
 end
 
@@ -116,7 +126,7 @@ contract os_fs_delete
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
-    stack_max 384
+    stack_max 7680
     stack_net 0
 end
 
@@ -124,7 +134,7 @@ contract os_fs_rename
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
-    stack_max 384
+    stack_max 7680
     stack_net 0
 end
 
@@ -132,7 +142,7 @@ contract os_fs_copy
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
-    stack_max 512
+    stack_max 8192
     stack_net 0
 end
 
@@ -140,7 +150,7 @@ contract os_load_media
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
-    stack_max 1024
+    stack_max 7168
     stack_net 0
 end
 
@@ -148,7 +158,7 @@ contract os_set_wallpaper
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
-    stack_max 512
+    stack_max 7168
     stack_net 0
 end
 
@@ -172,7 +182,7 @@ contract reload_chooser_dir
     inputs    none
     outputs   none
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
-    stack_max 512
+    stack_max 7680
     stack_net 0
 end
 
@@ -180,7 +190,7 @@ contract host_dispatch
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
-    stack_max 2560
+    stack_max 9216
     stack_net 0
 end
 
@@ -220,7 +230,7 @@ contract handle_porygon_event
     inputs    abi.arg0, abi.arg1
     outputs   none
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
-    stack_max 4096
+    stack_max 9216
     stack_net 0
 end
 
@@ -315,12 +325,9 @@ region bss, write, nobits, align=16
     kahlua_vm:    reserve u8[klua.KAHLUA_VM_SIZE]
     kahlua_out:   reserve u8[KAHLUA_OUT_CAP]
     cb_buf:       reserve u8[CALLBACK_BUF_CAP]
-    dir_path_buf:  reserve u8[256]
-    dir_path_buf2: reserve u8[256]
-    dir_entries:   reserve u8[rcore.MAX_DIR_ENTRIES * devt.DirEntry.SIZE]
-    dir_sizes:     reserve u64[rcore.MAX_DIR_ENTRIES]
-    file_stat_b:   reserve u8[devt.FileStat.SIZE]
-    fs_tx_op:      reserve u8[devt.FsTxOp.SIZE]
+    dir_path_buf:  reserve u8[1024]
+    dir_path_buf2: reserve u8[1024]
+    dir_list_buf:  reserve u8[3840]
 end
 
 // ============================================================================
@@ -329,228 +336,307 @@ end
 
 region text, exec, align=16
 
-    // os_list_dir(path_ptr, path_len) -> ret0 = entry count written into dir_entries[] & dir_sizes[]
+    // resolve_parent_object(path_ptr, path_len, out_leaf_ptr, out_leaf_len)
+    //   -> (ret0 = parent_object_id, ret1 = status)
+    // Strips slashes, splits parent directory and leaf name, and resolves parent object_id via storage.open_path.
     align 4
-    os_list_dir:
+    resolve_parent_object:
         do
-            let pptr @ abi.s0, plen @ abi.s1, dir_h @ abi.s2, own_dir @ abi.s3, cnt @ abi.s4, idx @ abi.s5
+            let out_lp @ abi.s0, out_ll @ abi.s1, clean_p @ abi.s2, clean_n @ abi.s3
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(fh: u64, ent_p: u64), align 16
-                own_dir = 0
-                cnt = 0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(info: u8[sproto.ObjectInfo.SIZE]), align 16
+                out_lp := a2
+                out_ll := a3
 
-                // Require granted storage_folder Dir handle (Slot 7 or Slot 8)
                 addr @t0, rstate
                 t1 = mem64[t0 + RuntimeState.storage_h]
                 if t1 == 0 then
                     r0 = 0
+                    r1 = err.ERR_BAD_HANDLE
                     goto .done
                 end
 
                 invoke storage.strip_slashes
-                pptr := r0
-                plen := r1
+                clean_p := r0
+                clean_n := r1
+                if clean_n == 0 then
+                    r0 = 0
+                    r1 = err.ERR_INVAL
+                    goto .done
+                end
 
-                if plen == 0 then
-                    addr @t0, rstate
-                    dir_h = mem64[t0 + RuntimeState.storage_h]
-                else
-                    a0 = sc.SYS_DIR_OPEN
-                    addr @t0, rstate
-                    a1 = mem64[t0 + RuntimeState.storage_h]
-                    a2 := pptr
-                    a3 := plen
-                    movi @a4, typ.RIGHT_READ | typ.RIGHT_ENUMERATE | typ.RIGHT_INSPECT
-                    a5 = 0
-                    invoke usys.u_syscall5
-                    if r1 ~= err.OK then
+                a0 := clean_p
+                a1 := clean_n
+                invoke storage.split_parent_leaf
+                if r0 == 0 then
+                    if r1 == 0 then
+                        mem64[out_lp] = clean_p
+                        mem64[out_ll] = clean_n
                         r0 = 0
+                        r1 = err.OK
                         goto .done
                     end
-                    dir_h := r0
-                    own_dir = 1
                 end
 
-                a0 = sc.SYS_DIR_LIST
-                a1 := dir_h
-                addr @a2, dir_entries
-                movi @a3, rcore.MAX_DIR_ENTRIES * devt.DirEntry.SIZE
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    cnt = 0
-                    goto .cleanup
+                if r1 >=u clean_n then
+                    r0 = 0
+                    r1 = err.ERR_INVAL
+                    goto .done
                 end
-                cnt := r0
-                if cnt >u rcore.MAX_DIR_ENTRIES then
-                    cnt = rcore.MAX_DIR_ENTRIES
-                end
+                t0 := clean_p
+                t0 += r1
+                mem64[out_lp] = t0
+                t0 := clean_n
+                t0 -= r1
+                mem64[out_ll] = t0
 
-                // Stat each regular file to populate dir_sizes[idx]
-                idx = 0
-                while idx <u cnt do
-                    t0 := idx
-                    t0 <<= 3
-                    addr @t1, dir_sizes
-                    a0 = 0
-                    mem64[t1 + t0] = a0
-
-                    t0 := idx
-                    t0 <<= 6                    // * 64 (devt.DirEntry.SIZE)
-                    addr @t1, dir_entries
-                    t0 += t1
-                    mem64[stack + frame.ent_p] = t0
-
-                    t1 = mem16[t0 + devt.DirEntry.kind]
-                    if t1 ~= devt.GFS_INO_DIR then
-                        a0 = sc.SYS_FILE_OPEN
-                        a1 := dir_h
-                        a2 := t0
-                        a2 += devt.DirEntry.name
-                        a3 = mem8[t0 + devt.DirEntry.name_len]
-                        movi @a4, typ.RIGHT_READ | typ.RIGHT_INSPECT
-                        a5 = 0
-                        invoke usys.u_syscall5
-                        if r1 == err.OK then
-                            mem64[stack + frame.fh] = r0
-                            a1 := r0
-                            a0 = sc.SYS_FILE_STAT
-                            addr @a2, file_stat_b
-                            a3 = 0
-                            a4 = 0
-                            a5 = 0
-                            invoke usys.u_syscall5
-                            if r1 == err.OK then
-                                addr @t0, file_stat_b
-                                a0 = mem64[t0 + devt.FileStat.size_bytes]
-                                t0 := idx
-                                t0 <<= 3
-                                addr @t1, dir_sizes
-                                mem64[t1 + t0] = a0
-                            end
-                            a0 = sc.SYS_HANDLE_CLOSE
-                            a1 = mem64[stack + frame.fh]
-                            a2 = 0
-                            a3 = 0
-                            a4 = 0
-                            a5 = 0
-                            invoke usys.u_syscall5
-                        end
-                    end
-                    idx += 1
+                a4 := r0
+                addr @t0, rstate
+                a0 = mem64[t0 + RuntimeState.storage_h]
+                a1 := t0
+                a1 += RuntimeState.fs_port_h
+                a2 = 0
+                a3 := clean_p
+                addr_stack @a5, frame.info
+                invoke storage.open_path
+                if r0 ~= err.OK then
+                    r1 := r0
+                    r0 = 0
+                    goto .done
                 end
 
-            .cleanup:
-                if own_dir ~= 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := dir_h
-                    a2 = 0
-                    a3 = 0
-                    a4 = 0
-                    a5 = 0
-                    invoke usys.u_syscall5
+                addr_stack @t0, frame.info
+                t1 = mem16[t0 + sproto.ObjectInfo.kind]
+                if t1 ~= sproto.OBJECT_KIND_DIRECTORY then
+                    r0 = 0
+                    r1 = err.ERR_INVAL
+                    goto .done
                 end
-                r0 := cnt
+                r0 = mem64[t0 + sproto.ObjectInfo.object_id]
+                r1 = err.OK
             .done:
             end
             ret
         end
 
-    // ---- Scoped GFS CoW Operations (via shared user/lib/storage.asm) ----
-
-    // os_fs_mkdir(path_ptr, path_len) -> ret0 = 1 ok, 0 fail
+    // os_list_dir(path_ptr, path_len, vm_ptr, arr_or_filter) -> ret0 = entry count
+    // Storage Protocol v1 directory walker (zero name-length cap, zero entry-count cap!).
+    //   vm_ptr ~= 0: streams entries into Kahlua array `arr_or_filter` via rcore.dir_list_append
+    //                with exact size_bytes & modified_nanoseconds from storage.get_object_info.
+    //   vm_ptr == 0: streams entries into OverlayFileChooser via rcore.chooser_list_append
+    //                (arr_or_filter: 1 = directories only, 2 = non-directories only).
     align 4
-    os_fs_mkdir:
+    os_list_dir:
         do
-            let dir_h @ abi.s0, own_dir @ abi.s1, tx_id @ abi.s2, ok @ abi.s3
+            let vm_p @ abi.s0, arr_f @ abi.s1, dir_id @ abi.s2, cnt @ abi.s3, page_len @ abi.s4, off @ abi.s5
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(leaf_p: u64, leaf_l: u64), align 16
-                own_dir = 0
-                tx_id = 0
-                ok = 0
 
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(pptr: u64, plen: u64, ent_p: u64, rec_sz: u64, nlen: u64, is_dir: u64, cursor: u8[sproto.DirectoryCursor.SIZE], info: u8[sproto.ObjectInfo.SIZE], item: u8[rcore.StorageListItem.SIZE]), align 16
+                mem64[stack + frame.pptr] = a0
+                mem64[stack + frame.plen] = a1
+                vm_p := a2
+                arr_f := a3
+                cnt = 0
+
+                // Require granted Storage Protocol v1 ChannelEnd (Slot 8)
                 addr @t0, rstate
                 t1 = mem64[t0 + RuntimeState.storage_h]
                 if t1 == 0 then
                     goto .done
                 end
 
-                a2 := a1
-                a1 := a0
                 a0 := t1
-                movi @a3, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_FLUSH
-                addr_stack @a4, frame.leaf_p
-                addr_stack @a5, frame.leaf_l
-                invoke storage.resolve_parent_dir
-                if r0 == 0 then
+                a1 := t0
+                a1 += RuntimeState.fs_port_h
+                a2 = 0
+                a3 = mem64[stack + frame.pptr]
+                a4 = mem64[stack + frame.plen]
+                addr_stack @a5, frame.info
+                invoke storage.open_path
+                if r0 ~= err.OK then
                     goto .done
                 end
-                dir_h := r0
-                own_dir := r1
 
-                a0 = sc.SYS_FS_TX_BEGIN
-                a1 := dir_h
-                a2 = 0
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .cleanup
+                addr_stack @t0, frame.info
+                t1 = mem16[t0 + sproto.ObjectInfo.kind]
+                if t1 ~= sproto.OBJECT_KIND_DIRECTORY then
+                    goto .done
                 end
-                tx_id := r0
+                dir_id = mem64[t0 + sproto.ObjectInfo.object_id]
 
-                addr @a0, fs_tx_op
-                a1 = devt.FsTxOp.SIZE
-                invoke mem.zero
-                addr @t0, fs_tx_op
-                t1 = devt.FS_TX_OP_CREATE_DIR
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                t1 = mem64[stack + frame.leaf_p]
-                mem64[t0 + devt.FsTxOp.path_ptr] = t1
-                t1 = mem64[stack + frame.leaf_l]
-                mem32[t0 + devt.FsTxOp.path_len] = t1:32
+                // Initialize DirectoryCursor to (0, 0)
+                addr_stack @t0, frame.cursor
+                t1 = 0
+                mem64[t0 + sproto.DirectoryCursor.primary] = t1
+                mem64[t0 + sproto.DirectoryCursor.secondary] = t1
 
-                a0 = sc.SYS_FS_TX_STAGE
-                a1 := dir_h
-                a2 := tx_id
-                addr @a3, fs_tx_op
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
+            .page_loop:
+                addr @t0, rstate
+                a0 = mem64[t0 + RuntimeState.storage_h]
+                a1 := t0
+                a1 += RuntimeState.fs_port_h
+                a2 := dir_id
+                addr_stack @a3, frame.cursor
+                addr @a4, dir_list_buf
+                movi @a5, 3824
+                invoke storage.list_directory
                 if r1 ~= err.OK then
-                    a0 = sc.SYS_FS_TX_ABORT
-                    a1 := dir_h
-                    a2 := tx_id
-                    a3 = 0
-                    a4 = 0
-                    a5 = 0
-                    invoke usys.u_syscall5
-                    goto .cleanup
+                    goto .done
+                end
+                page_len := r0
+                if page_len == 0 then
+                    goto .done
                 end
 
-                addr @a0, rstate
-                a0 += RuntimeState.fs_port_h
-                a1 := dir_h
-                a2 := tx_id
-                invoke storage.tx_commit_wait
-                if r0 == err.OK then
+                off = 0
+            .entry_loop:
+                t0 := off
+                t0 += sproto.DirectoryListEntry.SIZE
+                if t0 >u page_len then
+                    goto .next_page
+                end
+
+                addr @t0, dir_list_buf
+                t0 += off
+                mem64[stack + frame.ent_p] = t0
+
+                t1:32 = mem32[t0 + sproto.DirectoryListEntry.inline_name_bytes]
+                mem64[stack + frame.nlen] = t1
+                // Record size = 32 + align_up_8(inline_name_bytes)
+                t1 += 7
+                movi @a0, ~7
+                t1 &= a0
+                t1 += sproto.DirectoryListEntry.SIZE
+                mem64[stack + frame.rec_sz] = t1
+
+                a0 := off
+                a0 += t1
+                if a0 >u page_len then
+                    goto .next_page
+                end
+
+                t0 = mem64[stack + frame.ent_p]
+                t1 = mem16[t0 + sproto.DirectoryListEntry.kind]
+                if t1 == sproto.OBJECT_KIND_DIRECTORY then
+                    a0 = 1
+                else
+                    a0 = 0
+                end
+                mem64[stack + frame.is_dir] = a0
+
+                if vm_p ~= 0 then
+                    // Query exact size_bytes & modified_nanoseconds via storage.get_object_info
+                    a2 = mem64[t0 + sproto.DirectoryListEntry.object_id]
+                    addr @t1, rstate
+                    a0 = mem64[t1 + RuntimeState.storage_h]
+                    a1 := t1
+                    a1 += RuntimeState.fs_port_h
+                    addr_stack @a3, frame.info
+                    invoke storage.get_object_info
+
+                    addr_stack @t0, frame.item
+                    t1 = mem64[stack + frame.ent_p]
+                    t1 += sproto.DirectoryListEntry.SIZE
+                    mem64[t0 + rcore.StorageListItem.name_ptr] = t1
+                    t1 = mem64[stack + frame.nlen]
+                    mem64[t0 + rcore.StorageListItem.name_len] = t1
+                    if r0 == err.OK then
+                        addr_stack @a0, frame.info
+                        t1 = mem64[a0 + sproto.ObjectInfo.size_bytes]
+                        mem64[t0 + rcore.StorageListItem.size_bytes] = t1
+                        t1 = mem64[a0 + sproto.ObjectInfo.modified_nanoseconds]
+                        mem64[t0 + rcore.StorageListItem.modified_nanoseconds] = t1
+                    else
+                        t1 = 0
+                        mem64[t0 + rcore.StorageListItem.size_bytes] = t1
+                        mem64[t0 + rcore.StorageListItem.modified_nanoseconds] = t1
+                    end
+                    t1 = mem64[stack + frame.is_dir]
+                    mem32[t0 + rcore.StorageListItem.is_dir] = t1:32
+                    t1 = 0
+                    mem32[t0 + rcore.StorageListItem._pad0] = t1:32
+
+                    cnt += 1
+                    a0 := vm_p
+                    a1 := arr_f
+                    a2 := t0
+                    a3 := cnt
+                    invoke rcore.dir_list_append
+                else
+                    // OverlayFileChooser mode: arr_f == 1 -> dirs only, arr_f == 2 -> files only
+                    t1 = mem64[stack + frame.is_dir]
+                    a0 = 0
+                    if arr_f == 1 then
+                        if t1 ~= 0 then
+                            a0 = 1
+                        end
+                    elseif arr_f == 2 then
+                        if t1 == 0 then
+                            a0 = 1
+                        end
+                    end
+                    if a0 ~= 0 then
+                        addr @a0, runner
+                        a1 = mem64[stack + frame.ent_p]
+                        a1 += sproto.DirectoryListEntry.SIZE
+                        a2 = mem64[stack + frame.nlen]
+                        a3 := t1
+                        invoke rcore.chooser_list_append
+                        cnt += 1
+                    end
+                end
+
+                t0 = mem64[stack + frame.rec_sz]
+                off += t0
+                goto .entry_loop
+
+            .next_page:
+                addr_stack @t0, frame.cursor
+                t1 = mem64[t0 + sproto.DirectoryCursor.primary]
+                a0 = mem64[t0 + sproto.DirectoryCursor.secondary]
+                t1 |= a0
+                if t1 ~= 0 then
+                    goto .page_loop
+                end
+
+            .done:
+                r0 := cnt
+            end
+            ret
+        end
+
+    // ---- Scoped Storage Protocol v1 Operations (via shared user/lib/storage.asm) ----
+
+    // os_fs_mkdir(path_ptr, path_len) -> ret0 = 1 ok, 0 fail
+    align 4
+    os_fs_mkdir:
+        do
+            let ok @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, locals(leaf_p: u64, leaf_l: u64), align 16
+                ok = 0
+                addr_stack @a2, frame.leaf_p
+                addr_stack @a3, frame.leaf_l
+                invoke resolve_parent_object
+                if r1 ~= err.OK then
+                    goto .done
+                end
+
+                a2 := r0
+                addr @t0, rstate
+                a0 = mem64[t0 + RuntimeState.storage_h]
+                a1 := t0
+                a1 += RuntimeState.fs_port_h
+                a3 = sproto.OBJECT_KIND_DIRECTORY
+                a4 = mem64[stack + frame.leaf_p]
+                a5 = mem64[stack + frame.leaf_l]
+                invoke storage.create_object
+                if r1 == err.OK then
                     ok = 1
-                end
-
-            .cleanup:
-                if own_dir ~= 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := dir_h
-                    a2 = 0
-                    a3 = 0
-                    a4 = 0
-                    a5 = 0
-                    invoke usys.u_syscall5
                 end
             .done:
                 r0 := ok
@@ -562,72 +648,26 @@ region text, exec, align=16
     align 4
     os_fs_delete:
         do
-            let pptr @ abi.s0, plen @ abi.s1, tx_id @ abi.s2, ok @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            let ok @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, locals(leaf_p: u64, leaf_l: u64), align 16
                 ok = 0
-                addr @t0, rstate
-                t1 = mem64[t0 + RuntimeState.storage_h]
-                if t1 == 0 then
-                    goto .done
-                end
-
-                invoke storage.strip_slashes
-                pptr := r0
-                plen := r1
-                if plen == 0 then
-                    goto .done
-                end
-
-                a0 = sc.SYS_FS_TX_BEGIN
-                addr @t0, rstate
-                a1 = mem64[t0 + RuntimeState.storage_h]
-                a2 = 0
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
+                addr_stack @a2, frame.leaf_p
+                addr_stack @a3, frame.leaf_l
+                invoke resolve_parent_object
                 if r1 ~= err.OK then
                     goto .done
                 end
-                tx_id := r0
 
-                addr @a0, fs_tx_op
-                a1 = devt.FsTxOp.SIZE
-                invoke mem.zero
-                addr @t0, fs_tx_op
-                t1 = devt.FS_TX_OP_UNLINK
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                mem64[t0 + devt.FsTxOp.path_ptr] = pptr
-                mem32[t0 + devt.FsTxOp.path_len] = plen:32
-
-                a0 = sc.SYS_FS_TX_STAGE
+                a2 := r0
                 addr @t0, rstate
-                a1 = mem64[t0 + RuntimeState.storage_h]
-                a2 := tx_id
-                addr @a3, fs_tx_op
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    a0 = sc.SYS_FS_TX_ABORT
-                    addr @t0, rstate
-                    a1 = mem64[t0 + RuntimeState.storage_h]
-                    a2 := tx_id
-                    a3 = 0
-                    a4 = 0
-                    a5 = 0
-                    invoke usys.u_syscall5
-                    goto .done
-                end
-
-                addr @t0, rstate
-                a0 := t0
-                a0 += RuntimeState.fs_port_h
-                a1 = mem64[t0 + RuntimeState.storage_h]
-                a2 := tx_id
-                invoke storage.tx_commit_wait
+                a0 = mem64[t0 + RuntimeState.storage_h]
+                a1 := t0
+                a1 += RuntimeState.fs_port_h
+                a3 = mem64[stack + frame.leaf_p]
+                a4 = mem64[stack + frame.leaf_l]
+                invoke storage.delete_child
                 if r0 == err.OK then
                     ok = 1
                 end
@@ -638,99 +678,53 @@ region text, exec, align=16
         end
 
     // os_fs_rename(old_ptr, old_len, new_ptr, new_len) -> ret0 = 1 ok, 0 fail
+    // Supports both same-directory renames and cross-directory moves via storage.rename_child!
     align 4
     os_fs_rename:
         do
-            let op @ abi.s0, ol @ abi.s1, np @ abi.s2, nl @ abi.s3, tx_id @ abi.s4, ok @ abi.s5
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let np @ abi.s0, nl @ abi.s1, src_pid @ abi.s2, ok @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(src_lp: u64, src_ll: u64, dst_lp: u64, dst_ll: u64, args: u8[storage.StorageRenameArgs.SIZE]), align 16
                 ok = 0
                 np := a2
                 nl := a3
-                addr @t0, rstate
-                t1 = mem64[t0 + RuntimeState.storage_h]
-                if t1 == 0 then
-                    goto .done
-                end
 
-                invoke storage.strip_slashes
-                op := r0
-                ol := r1
-                a0 := np
-                a1 := nl
-                invoke storage.strip_slashes
-                np := r0
-                nl := r1
-                if ol == 0 then
-                    goto .done
-                end
-                if nl == 0 then
-                    goto .done
-                end
-
-                // GFS FS_TX_OP_RENAME takes a single leaf name for dst_path
-                a0 := np
-                a1 := nl
-                invoke storage.split_parent_leaf
-                if r0 ~= 0 then
-                    np += r1
-                    nl -= r1
-                end
-                if nl == 0 then
-                    goto .done
-                end
-
-                a0 = sc.SYS_FS_TX_BEGIN
-                addr @t0, rstate
-                a1 = mem64[t0 + RuntimeState.storage_h]
-                a2 = 0
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
+                addr_stack @a2, frame.src_lp
+                addr_stack @a3, frame.src_ll
+                invoke resolve_parent_object
                 if r1 ~= err.OK then
                     goto .done
                 end
-                tx_id := r0
+                src_pid := r0
 
-                addr @a0, fs_tx_op
-                a1 = devt.FsTxOp.SIZE
-                invoke mem.zero
-                addr @t0, fs_tx_op
-                t1 = devt.FS_TX_OP_RENAME
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                mem64[t0 + devt.FsTxOp.path_ptr] = op
-                mem32[t0 + devt.FsTxOp.path_len] = ol:32
-                mem64[t0 + devt.FsTxOp.dst_ptr] = np
-                mem32[t0 + devt.FsTxOp.dst_len] = nl:32
-
-                a0 = sc.SYS_FS_TX_STAGE
-                addr @t0, rstate
-                a1 = mem64[t0 + RuntimeState.storage_h]
-                a2 := tx_id
-                addr @a3, fs_tx_op
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
+                a0 := np
+                a1 := nl
+                addr_stack @a2, frame.dst_lp
+                addr_stack @a3, frame.dst_ll
+                invoke resolve_parent_object
                 if r1 ~= err.OK then
-                    a0 = sc.SYS_FS_TX_ABORT
-                    addr @t0, rstate
-                    a1 = mem64[t0 + RuntimeState.storage_h]
-                    a2 := tx_id
-                    a3 = 0
-                    a4 = 0
-                    a5 = 0
-                    invoke usys.u_syscall5
                     goto .done
                 end
 
-                addr @t0, rstate
-                a0 := t0
-                a0 += RuntimeState.fs_port_h
-                a1 = mem64[t0 + RuntimeState.storage_h]
-                a2 := tx_id
-                invoke storage.tx_commit_wait
+                addr_stack @t0, frame.args
+                mem64[t0 + storage.StorageRenameArgs.src_parent_id] = src_pid
+                t1 = mem64[stack + frame.src_lp]
+                mem64[t0 + storage.StorageRenameArgs.src_name_ptr] = t1
+                t1 = mem64[stack + frame.src_ll]
+                mem64[t0 + storage.StorageRenameArgs.src_name_bytes] = t1
+                mem64[t0 + storage.StorageRenameArgs.dst_parent_id] = r0
+                t1 = mem64[stack + frame.dst_lp]
+                mem64[t0 + storage.StorageRenameArgs.dst_name_ptr] = t1
+                t1 = mem64[stack + frame.dst_ll]
+                mem64[t0 + storage.StorageRenameArgs.dst_name_bytes] = t1
+
+                addr @t1, rstate
+                a0 = mem64[t1 + RuntimeState.storage_h]
+                a1 := t1
+                a1 += RuntimeState.fs_port_h
+                a2 := t0
+                invoke storage.rename_child
                 if r0 == err.OK then
                     ok = 1
                 end
@@ -741,24 +735,20 @@ region text, exec, align=16
         end
 
     // os_fs_copy(src_ptr, src_len, dst_ptr, dst_len) -> ret0 = 1 ok, 0 fail
-    // Reads source file via SYS_FILE_AS_VMO and writes destination atomically in 4 KiB CoW chunks.
+    // Maps source file via storage.map_file_as_memory and writes destination via storage.write_path_atomic.
     align 4
     os_fs_copy:
         do
-            let src_p @ abi.s0, src_l @ abi.s1, dst_p @ abi.s2, dst_l @ abi.s3, fh @ abi.s4, vmo_h @ abi.s5
+            let src_p @ abi.s0, src_l @ abi.s1, dst_p @ abi.s2, dst_l @ abi.s3, fsize @ abi.s4, ok @ abi.s5
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(fsize: u64, map_va: u64, map_len: u64, dir_h: u64, own_dir: u64, leaf_p: u64, leaf_l: u64, tx_id: u64, off: u64, ch: u64, ok: u64), align 16
-                fh = 0
-                vmo_h = 0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(vmo_h: u64, map_va: u64, map_len: u64, info: u8[sproto.ObjectInfo.SIZE]), align 16
+                ok = 0
+                fsize = 0
                 t0 = 0
-                mem64[stack + frame.fsize] = t0
+                mem64[stack + frame.vmo_h] = t0
                 mem64[stack + frame.map_va] = t0
                 mem64[stack + frame.map_len] = t0
-                mem64[stack + frame.dir_h] = t0
-                mem64[stack + frame.own_dir] = t0
-                mem64[stack + frame.tx_id] = t0
-                mem64[stack + frame.ok] = t0
                 dst_p := a2
                 dst_l := a3
 
@@ -783,53 +773,40 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 1. Open and stat source file
-                a0 = sc.SYS_FILE_OPEN
+                // 1. Resolve source file via storage.open_path
                 addr @t0, rstate
-                a1 = mem64[t0 + RuntimeState.storage_h]
-                a2 := src_p
-                a3 := src_l
-                movi @a4, typ.RIGHT_READ | typ.RIGHT_INSPECT | typ.RIGHT_MAP
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .cleanup
+                a0 = mem64[t0 + RuntimeState.storage_h]
+                a1 := t0
+                a1 += RuntimeState.fs_port_h
+                a2 = 0
+                a3 := src_p
+                a4 := src_l
+                addr_stack @a5, frame.info
+                invoke storage.open_path
+                if r0 ~= err.OK then
+                    goto .done
                 end
-                fh := r0
+                addr_stack @t0, frame.info
+                t1 = mem16[t0 + sproto.ObjectInfo.kind]
+                if t1 ~= sproto.OBJECT_KIND_FILE then
+                    goto .done
+                end
+                fsize = mem64[t0 + sproto.ObjectInfo.size_bytes]
 
-                a0 = sc.SYS_FILE_STAT
-                a1 := fh
-                addr @a2, file_stat_b
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .cleanup
-                end
-                addr @t0, file_stat_b
-                t1 = mem64[t0 + devt.FileStat.size_bytes]
-                mem64[stack + frame.fsize] = t1
-                movi @a0, devt.GFS_FILE_VMO_MAX_PAGES * typ.PAGE_SIZE
-                if t1 >u a0 then
-                    goto .cleanup
-                end
-
-                // Map RO VMO of source file when non-empty
-                if t1 >u 0 then
-                    a0 = sc.SYS_FILE_AS_VMO
-                    a1 := fh
-                    a2 = 0
-                    a3 = 0
-                    a4 = 0
-                    a5 = 0
-                    invoke usys.u_syscall5
-                    if r1 ~= err.OK then
+                // 2. Map RO VMO of source file when non-empty
+                if fsize >u 0 then
+                    a2 = mem64[t0 + sproto.ObjectInfo.object_id]
+                    addr @t1, rstate
+                    a0 = mem64[t1 + RuntimeState.storage_h]
+                    a1 := t1
+                    a1 += RuntimeState.fs_port_h
+                    addr_stack @a3, frame.vmo_h
+                    invoke storage.map_file_as_memory
+                    if r0 ~= err.OK then
                         goto .cleanup
                     end
-                    vmo_h := r0
 
-                    t0 = mem64[stack + frame.fsize]
+                    t0 := fsize
                     t0 += 4095
                     movi @t1, typ.PAGE_MASK
                     t0 &= t1
@@ -837,7 +814,7 @@ region text, exec, align=16
 
                     movi @a0, proto.HANDLE_SELF_SPACE
                     a1 = 0
-                    a2 := vmo_h
+                    a2 = mem64[stack + frame.vmo_h]
                     a3 = 0
                     a4 := t0
                     a5 = mm.VM_PROT_READ
@@ -848,182 +825,50 @@ region text, exec, align=16
                     mem64[stack + frame.map_va] = r0
                 end
 
-                // 2. Resolve destination parent dir + leaf via shared storage.resolve_parent_dir
+                // 3. Write destination file atomically via storage.write_path_atomic
                 addr @t0, rstate
                 a0 = mem64[t0 + RuntimeState.storage_h]
-                a1 := dst_p
-                a2 := dst_l
-                movi @a3, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_FLUSH
-                addr_stack @a4, frame.leaf_p
-                addr_stack @a5, frame.leaf_l
-                invoke storage.resolve_parent_dir
-                if r0 == 0 then
-                    goto .cleanup
-                end
-                mem64[stack + frame.dir_h] = r0
-                mem64[stack + frame.own_dir] = r1
-
-                // 3. Atomic CoW create + chunked write + commit
-                a0 = sc.SYS_FS_TX_BEGIN
-                a1 = mem64[stack + frame.dir_h]
-                a2 = 0
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .cleanup
-                end
-                mem64[stack + frame.tx_id] = r0
-
-                addr @a0, fs_tx_op
-                a1 = devt.FsTxOp.SIZE
-                invoke mem.zero
-                addr @t0, fs_tx_op
-                t1 = devt.FS_TX_OP_CREATE_FILE
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                t1 = mem64[stack + frame.leaf_p]
-                mem64[t0 + devt.FsTxOp.path_ptr] = t1
-                t1 = mem64[stack + frame.leaf_l]
-                mem32[t0 + devt.FsTxOp.path_len] = t1:32
-
-                a0 = sc.SYS_FS_TX_STAGE
-                a1 = mem64[stack + frame.dir_h]
-                a2 = mem64[stack + frame.tx_id]
-                addr @a3, fs_tx_op
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    t0 = err.ERR_EXISTS
-                    if r1 ~= t0 then
-                        goto .abort_tx
-                    end
-                end
-
-                t0 = 0
-                mem64[stack + frame.off] = t0
-            .wr_loop:
-                t0 = mem64[stack + frame.off]
-                t1 = mem64[stack + frame.fsize]
-                t1 -= t0
-                movi @a0, 4096
-                if t1 >u a0 then
-                    t1 := a0
-                end
-                mem64[stack + frame.ch] = t1
-
-                addr @a0, fs_tx_op
-                a1 = devt.FsTxOp.SIZE
-                invoke mem.zero
-                addr @t0, fs_tx_op
-                t1 = devt.FS_TX_OP_WRITE_EXTENT
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                t1 = mem64[stack + frame.leaf_p]
-                mem64[t0 + devt.FsTxOp.path_ptr] = t1
-                t1 = mem64[stack + frame.leaf_l]
-                mem32[t0 + devt.FsTxOp.path_len] = t1:32
-                t1 = mem64[stack + frame.off]
-                a0 = mem64[stack + frame.map_va]
-                a0 += t1
-                mem64[t0 + devt.FsTxOp.data_ptr] = a0
-                a1 = mem64[stack + frame.ch]
-                mem32[t0 + devt.FsTxOp.data_len] = a1:32
-                mem32[t0 + devt.FsTxOp.file_off] = t1:32
-
-                a0 = sc.SYS_FS_TX_STAGE
-                a1 = mem64[stack + frame.dir_h]
-                a2 = mem64[stack + frame.tx_id]
-                addr @a3, fs_tx_op
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .abort_tx
-                end
-
-                t0 = mem64[stack + frame.off]
-                t1 = mem64[stack + frame.ch]
-                t0 += t1
-                mem64[stack + frame.off] = t0
-                t1 = mem64[stack + frame.fsize]
-                if t0 <u t1 then
-                    goto .wr_loop
-                end
-
-                addr @a0, rstate
-                a0 += RuntimeState.fs_port_h
-                a1 = mem64[stack + frame.dir_h]
-                a2 = mem64[stack + frame.tx_id]
-                t0 = 0
-                mem64[stack + frame.tx_id] = t0
-                invoke storage.tx_commit_wait
+                a1 := t0
+                a1 += RuntimeState.fs_port_h
+                a2 := dst_p
+                a3 := dst_l
+                a4 = mem64[stack + frame.map_va]
+                a5 := fsize
+                invoke storage.write_path_atomic
                 if r0 == err.OK then
-                    t0 = 1
-                    mem64[stack + frame.ok] = t0
+                    ok = 1
                 end
-                goto .cleanup
 
-            .abort_tx:
-                a2 = mem64[stack + frame.tx_id]
-                if a2 ~= 0 then
-                    a0 = sc.SYS_FS_TX_ABORT
-                    a1 = mem64[stack + frame.dir_h]
-                    a3 = 0
-                    a4 = 0
-                    a5 = 0
-                    invoke usys.u_syscall5
-                end
             .cleanup:
-                a0 := vmo_h
+                a0 = mem64[stack + frame.vmo_h]
                 a1 = mem64[stack + frame.map_va]
                 a2 = mem64[stack + frame.map_len]
                 invoke rt.free_vmo
-                if fh ~= 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := fh
-                    a2 = 0
-                    a3 = 0
-                    a4 = 0
-                    a5 = 0
-                    invoke usys.u_syscall5
-                end
-                t0 = mem64[stack + frame.own_dir]
-                if t0 ~= 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 = mem64[stack + frame.dir_h]
-                    a2 = 0
-                    a3 = 0
-                    a4 = 0
-                    a5 = 0
-                    invoke usys.u_syscall5
-                end
             .done:
-                r0 = mem64[stack + frame.ok]
+                r0 := ok
             end
             ret
         end
 
     // os_load_media(node_id: i32, path_ptr, path_len) -> ret0 = 1 ok, 0 fail
-    // Reads a .png, .gvec, or .app (GRD1) file from rstate.storage_h and decodes into on-demand media VMO.
+    // Reads a .png, .qoi, .jpg, .gvec, or .app (GRD1) file via Storage Protocol v1 and decodes into media VMO.
     align 4
     os_load_media:
         do
-            let nid @ abi.s0, p_ptr @ abi.s1, p_len @ abi.s2, fh @ abi.s3, vmo_h @ abi.s4
+            let nid @ abi.s0, p_ptr @ abi.s1, p_len @ abi.s2, fsize @ abi.s3, ok @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fsize: u64, map_va: u64, map_len: u64, ok: u64, mspec: u8[rcore.MediaDecodeSpec.SIZE]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(vmo_h: u64, map_va: u64, map_len: u64, info: u8[sproto.ObjectInfo.SIZE], mspec: u8[rcore.MediaDecodeSpec.SIZE]), align 16
                 nid := a0
                 p_ptr := a1
                 p_len := a2
-                fh = 0
-                vmo_h = 0
+                fsize = 0
+                ok = 0
                 t0 = 0
-                mem64[stack + frame.fsize] = t0
+                mem64[stack + frame.vmo_h] = t0
                 mem64[stack + frame.map_va] = t0
                 mem64[stack + frame.map_len] = t0
-                mem64[stack + frame.ok] = t0
 
                 if nid <s 0 then
                     goto .done
@@ -1043,55 +888,43 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 1. Open and stat file on GFS
-                a0 = sc.SYS_FILE_OPEN
+                // 1. Resolve file via storage.open_path
                 addr @t0, rstate
-                a1 = mem64[t0 + RuntimeState.storage_h]
-                a2 := p_ptr
-                a3 := p_len
-                movi @a4, typ.RIGHT_READ | typ.RIGHT_INSPECT | typ.RIGHT_MAP
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .cleanup
-                end
-                fh := r0
-
-                a0 = sc.SYS_FILE_STAT
-                a1 := fh
-                addr @a2, file_stat_b
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .cleanup
-                end
-                addr @t0, file_stat_b
-                t1 = mem64[t0 + devt.FileStat.size_bytes]
-                if t1 == 0 then
-                    goto .cleanup
-                end
-                movi @a0, devt.GFS_FILE_VMO_MAX_PAGES * typ.PAGE_SIZE
-                if t1 >u a0 then
-                    goto .cleanup
-                end
-                mem64[stack + frame.fsize] = t1
-
-                // 2. Map RO VMO of source file
-                a0 = sc.SYS_FILE_AS_VMO
-                a1 := fh
+                a0 = mem64[t0 + RuntimeState.storage_h]
+                a1 := t0
+                a1 += RuntimeState.fs_port_h
                 a2 = 0
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
+                a3 := p_ptr
+                a4 := p_len
+                addr_stack @a5, frame.info
+                invoke storage.open_path
+                if r0 ~= err.OK then
+                    goto .done
+                end
+
+                addr_stack @t0, frame.info
+                t1 = mem16[t0 + sproto.ObjectInfo.kind]
+                if t1 ~= sproto.OBJECT_KIND_FILE then
+                    goto .done
+                end
+                fsize = mem64[t0 + sproto.ObjectInfo.size_bytes]
+                if fsize == 0 then
+                    goto .done
+                end
+
+                // 2. Map RO VMO of source file via storage.map_file_as_memory
+                a2 = mem64[t0 + sproto.ObjectInfo.object_id]
+                addr @t1, rstate
+                a0 = mem64[t1 + RuntimeState.storage_h]
+                a1 := t1
+                a1 += RuntimeState.fs_port_h
+                addr_stack @a3, frame.vmo_h
+                invoke storage.map_file_as_memory
+                if r0 ~= err.OK then
                     goto .cleanup
                 end
-                vmo_h := r0
 
-                t0 = mem64[stack + frame.fsize]
+                t0 := fsize
                 t0 += 4095
                 movi @t1, typ.PAGE_MASK
                 t0 &= t1
@@ -1099,7 +932,7 @@ region text, exec, align=16
 
                 movi @a0, proto.HANDLE_SELF_SPACE
                 a1 = 0
-                a2 := vmo_h
+                a2 = mem64[stack + frame.vmo_h]
                 a3 = 0
                 a4 := t0
                 a5 = mm.VM_PROT_READ
@@ -1124,15 +957,14 @@ region text, exec, align=16
                     t1 := r0
                 end
 
-                // 4. Decode PNG / GVEC / GRD1 icon.gvec via runner_core
+                // 4. Decode PNG / QOI / JPEG / GVEC / GRD1 icon.gvec via runner_core
                 addr_stack @a1, frame.mspec
                 mem32[a1 + rcore.MediaDecodeSpec.node_id] = nid:32
                 t0 = 0
                 mem32[a1 + rcore.MediaDecodeSpec._pad0] = t0:32
                 t0 = mem64[stack + frame.map_va]
                 mem64[a1 + rcore.MediaDecodeSpec.src_ptr] = t0
-                t0 = mem64[stack + frame.fsize]
-                mem64[a1 + rcore.MediaDecodeSpec.src_len] = t0
+                mem64[a1 + rcore.MediaDecodeSpec.src_len] = fsize
                 mem64[a1 + rcore.MediaDecodeSpec.dst_ptr] = t1
                 movi @t0, rcore.MEDIA_PIXELS_CAP
                 mem64[a1 + rcore.MediaDecodeSpec.dst_cap] = t0
@@ -1143,46 +975,36 @@ region text, exec, align=16
 
                 addr @a0, runner
                 invoke rcore.decode_loaded_media
-                mem64[stack + frame.ok] = r0
+                ok := r0
 
             .cleanup:
-                a0 := vmo_h
+                a0 = mem64[stack + frame.vmo_h]
                 a1 = mem64[stack + frame.map_va]
                 a2 = mem64[stack + frame.map_len]
                 invoke rt.free_vmo
-                if fh ~= 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := fh
-                    a2 = 0
-                    a3 = 0
-                    a4 = 0
-                    a5 = 0
-                    invoke usys.u_syscall5
-                end
             .done:
-                r0 = mem64[stack + frame.ok]
+                r0 := ok
             end
             ret
         end
 
     // os_set_wallpaper(path_ptr, path_len) -> ret0 = 1 ok, 0 fail
     // Requires granted system_settings channel (rstate.settings_h). Supports "default:day",
-    // "default:night", "default:solid", or any GFS PNG path (transferred as RO VmObj with RIGHT_TRANSFER).
+    // "default:night", "default:solid", or any storage image path (transferred as RO VmObj with RIGHT_TRANSFER).
     align 4
     os_set_wallpaper:
         do
-            let p_ptr @ abi.s0, p_len @ abi.s1, fh @ abi.s2, vmo_h @ abi.s3, fsize @ abi.s4
+            let p_ptr @ abi.s0, p_len @ abi.s1, fsize @ abi.s2, ok @ abi.s3
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(hdr: u8[proto.Header.SIZE], desc: u8[ipc.ChanMsgDesc.SIZE], grant: u8[st.HandleGrant.SIZE], ok: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(vmo_h: u64, info: u8[sproto.ObjectInfo.SIZE], hdr: u8[proto.Header.SIZE], desc: u8[ipc.ChanMsgDesc.SIZE], grant: u8[st.HandleGrant.SIZE]), align 16
                 p_ptr := a0
                 p_len := a1
-                fh = 0
-                vmo_h = 0
                 fsize = 0
+                ok = 0
                 t0 = 0
-                mem64[stack + frame.ok] = t0
+                mem64[stack + frame.vmo_h] = t0
 
                 addr @t0, rstate
                 t1 = mem64[t0 + RuntimeState.settings_h]
@@ -1207,8 +1029,7 @@ region text, exec, align=16
                     a3 = 0
                     invoke window.send_header
                     if r0 == err.OK then
-                        t0 = 1
-                        mem64[stack + frame.ok] = t0
+                        ok = 1
                     end
                     goto .done
                 end
@@ -1226,8 +1047,7 @@ region text, exec, align=16
                     a3 = 1
                     invoke window.send_header
                     if r0 == err.OK then
-                        t0 = 1
-                        mem64[stack + frame.ok] = t0
+                        ok = 1
                     end
                     goto .done
                 end
@@ -1245,13 +1065,12 @@ region text, exec, align=16
                     a3 = 2
                     invoke window.send_header
                     if r0 == err.OK then
-                        t0 = 1
-                        mem64[stack + frame.ok] = t0
+                        ok = 1
                     end
                     goto .done
                 end
 
-                // Custom GFS PNG path: requires granted storage_h
+                // Custom image path: requires granted Storage Protocol v1 ChannelEnd (Slot 8)
                 addr @t0, rstate
                 t1 = mem64[t0 + RuntimeState.storage_h]
                 if t1 == 0 then
@@ -1267,52 +1086,40 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 1. Open and stat file on GFS
-                a0 = sc.SYS_FILE_OPEN
+                // 1. Resolve file via storage.open_path
                 addr @t0, rstate
-                a1 = mem64[t0 + RuntimeState.storage_h]
-                a2 := p_ptr
-                a3 := p_len
-                movi @a4, typ.RIGHT_READ | typ.RIGHT_INSPECT | typ.RIGHT_MAP
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .cleanup
-                end
-                fh := r0
-
-                a0 = sc.SYS_FILE_STAT
-                a1 := fh
-                addr @a2, file_stat_b
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    goto .cleanup
-                end
-                addr @t0, file_stat_b
-                fsize = mem64[t0 + devt.FileStat.size_bytes]
-                if fsize <u 33 then
-                    goto .cleanup
-                end
-                movi @a0, devt.GFS_FILE_VMO_MAX_PAGES * typ.PAGE_SIZE
-                if fsize >u a0 then
-                    goto .cleanup
-                end
-
-                // 2. Snapshot RO VMO from GFS file
-                a0 = sc.SYS_FILE_AS_VMO
-                a1 := fh
+                a0 = mem64[t0 + RuntimeState.storage_h]
+                a1 := t0
+                a1 += RuntimeState.fs_port_h
                 a2 = 0
-                a3 = 0
-                a4 = 0
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
+                a3 := p_ptr
+                a4 := p_len
+                addr_stack @a5, frame.info
+                invoke storage.open_path
+                if r0 ~= err.OK then
+                    goto .done
+                end
+                addr_stack @t0, frame.info
+                t1 = mem16[t0 + sproto.ObjectInfo.kind]
+                if t1 ~= sproto.OBJECT_KIND_FILE then
+                    goto .done
+                end
+                fsize = mem64[t0 + sproto.ObjectInfo.size_bytes]
+                if fsize <u 33 then
+                    goto .done
+                end
+
+                // 2. Snapshot RO VMO via storage.map_file_as_memory
+                a2 = mem64[t0 + sproto.ObjectInfo.object_id]
+                addr @t1, rstate
+                a0 = mem64[t1 + RuntimeState.storage_h]
+                a1 := t1
+                a1 += RuntimeState.fs_port_h
+                addr_stack @a3, frame.vmo_h
+                invoke storage.map_file_as_memory
+                if r0 ~= err.OK then
                     goto .cleanup
                 end
-                vmo_h := r0
 
                 // 3. Build SHELL_SET_WALLPAPER header + GRANT_MOVE descriptor (preserving RIGHT_TRANSFER for Rayquaza -> Porygon hop)
                 addr_stack @t0, frame.hdr
@@ -1327,7 +1134,8 @@ region text, exec, align=16
                 mem32[t0 + proto.Header.aux] = fsize:32
 
                 addr_stack @a0, frame.grant
-                mem64[a0 + st.HandleGrant.src_handle] = vmo_h
+                t1 = mem64[stack + frame.vmo_h]
+                mem64[a0 + st.HandleGrant.src_handle] = t1
                 t1 = 0
                 mem32[a0 + st.HandleGrant.dst_slot] = t1:32
                 movi @t1, typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT | typ.RIGHT_TRANSFER
@@ -1357,24 +1165,15 @@ region text, exec, align=16
                 a5 = 0
                 invoke usys.u_syscall5
                 if r1 == err.OK then
-                    vmo_h = 0               // moved atomically to Rayquaza -> Porygon
-                    t0 = 1
-                    mem64[stack + frame.ok] = t0
+                    t0 = 0
+                    mem64[stack + frame.vmo_h] = t0     // moved atomically to Rayquaza -> Porygon
+                    ok = 1
                 end
 
             .cleanup:
-                if vmo_h ~= 0 then
+                a1 = mem64[stack + frame.vmo_h]
+                if a1 ~= 0 then
                     a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := vmo_h
-                    a2 = 0
-                    a3 = 0
-                    a4 = 0
-                    a5 = 0
-                    invoke usys.u_syscall5
-                end
-                if fh ~= 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := fh
                     a2 = 0
                     a3 = 0
                     a4 = 0
@@ -1382,7 +1181,7 @@ region text, exec, align=16
                     invoke usys.u_syscall5
                 end
             .done:
-                r0 = mem64[stack + frame.ok]
+                r0 := ok
             end
             ret
         end
@@ -1576,13 +1375,17 @@ region text, exec, align=16
             ret
         end
 
-    // reload_chooser_dir() — lists runner.tree.chooser.dir_path via Slot 7 GFS (if granted) and populates entries
+    // reload_chooser_dir() — lists runner.tree.chooser.dir_path via Slot 8 Storage Protocol v1 (if granted) and populates entries
     align 4
     reload_chooser_dir:
         do
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
-            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, align 16
+                addr @a0, runner
+                invoke rcore.chooser_list_begin
+
+                // Pass 1: directories first
                 addr @t0, runner
                 movi @t1, rcore.RunnerState.tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.dir_len
                 t0 += t1
@@ -1590,12 +1393,24 @@ region text, exec, align=16
                 addr @a0, runner
                 movi @t1, rcore.RunnerState.tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.dir_path
                 a0 += t1
+                a2 = 0
+                a3 = 1
                 invoke os_list_dir
 
-                a2 := r0
+                // Pass 2: regular files second
+                addr @t0, runner
+                movi @t1, rcore.RunnerState.tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.dir_len
+                t0 += t1
+                a1 = mem16[t0]
                 addr @a0, runner
-                addr @a1, dir_entries
-                invoke rcore.populate_chooser_from_dir
+                movi @t1, rcore.RunnerState.tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.dir_path
+                a0 += t1
+                a2 = 0
+                a3 = 2
+                invoke os_list_dir
+
+                addr @a0, runner
+                invoke rcore.chooser_list_finish
             end
             ret
         end
@@ -1608,7 +1423,7 @@ region text, exec, align=16
             let vmp @ abi.s0, nid @ abi.s1, nargs @ abi.s2, nret @ abi.s3, p1_l @ abi.s4, p2_l @ abi.s5
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(vol_sum: u8[rcore.StorageVolumeSummary.SIZE], vol_info: u8[sproto.VolumeInfo.SIZE], root_info: u8[sproto.ObjectInfo.SIZE]), align 16
                 vmp := a0
                 nid:32 := a1:32
                 nargs:32 := a2:32
@@ -1617,19 +1432,26 @@ region text, exec, align=16
                     a0 := vmp
                     a1 := nargs
                     addr @a2, dir_path_buf
-                    a3 = 255
+                    movi @a3, 1023
                     invoke rcore.extract_dir_path
+                    p1_l := r0
 
-                    a1 := r0
-                    addr @a0, dir_path_buf
-                    invoke os_list_dir
+                    a0 := vmp
+                    invoke rcore.dir_list_begin
+                    p2_l := r0
 
-                    a4 := r0
+                    if p2_l ~= 0 then
+                        addr @a0, dir_path_buf
+                        a1 := p1_l
+                        a2 := vmp
+                        a3 := p2_l
+                        invoke os_list_dir
+                    end
+
                     a0 := vmp
                     a1 := nargs
-                    addr @a2, dir_entries
-                    addr @a3, dir_sizes
-                    invoke rcore.push_dir_list_result
+                    a2 := p2_l
+                    invoke rcore.dir_list_finish
                     nret := r0
 
                 elseif nid:32 == rcore.NAT_FS_MKDIR then
@@ -1637,7 +1459,7 @@ region text, exec, align=16
                     a1 := nargs
                     a2 = 0
                     addr @a3, dir_path_buf
-                    a4 = 255
+                    movi @a4, 1023
                     invoke rcore.extract_str_arg
                     a1 := r0
                     addr @a0, dir_path_buf
@@ -1653,7 +1475,7 @@ region text, exec, align=16
                     a1 := nargs
                     a2 = 0
                     addr @a3, dir_path_buf
-                    a4 = 255
+                    movi @a4, 1023
                     invoke rcore.extract_str_arg
                     a1 := r0
                     addr @a0, dir_path_buf
@@ -1669,14 +1491,14 @@ region text, exec, align=16
                     a1 := nargs
                     a2 = 0
                     addr @a3, dir_path_buf
-                    a4 = 255
+                    movi @a4, 1023
                     invoke rcore.extract_str_arg
                     p1_l := r0
                     a0 := vmp
                     a1 := nargs
                     a2 = 1
                     addr @a3, dir_path_buf2
-                    a4 = 255
+                    movi @a4, 1023
                     invoke rcore.extract_str_arg
                     p2_l := r0
                     addr @a0, dir_path_buf
@@ -1695,14 +1517,14 @@ region text, exec, align=16
                     a1 := nargs
                     a2 = 0
                     addr @a3, dir_path_buf
-                    a4 = 255
+                    movi @a4, 1023
                     invoke rcore.extract_str_arg
                     p1_l := r0
                     a0 := vmp
                     a1 := nargs
                     a2 = 1
                     addr @a3, dir_path_buf2
-                    a4 = 255
+                    movi @a4, 1023
                     invoke rcore.extract_str_arg
                     p2_l := r0
                     addr @a0, dir_path_buf
@@ -1717,36 +1539,57 @@ region text, exec, align=16
                     nret := r0
 
                 elseif nid:32 == rcore.NAT_FS_VOLUME_INFO then
-                    // List root dir and summarize files, dirs, and total bytes
-                    addr @a0, dir_path_buf
-                    a1 = 0
-                    invoke os_list_dir
-                    p1_l := r0                  // count
-                    a2 = 0                      // files
-                    a3 = 0                      // dirs
-                    a4 = 0                      // used_bytes
-                    p2_l = 0                    // idx
-                    while p2_l <u p1_l do
-                        t0 := p2_l
-                        t0 <<= 6
-                        addr @t1, dir_entries
-                        t0 += t1
-                        t1 = mem16[t0 + devt.DirEntry.kind]
-                        if t1 == devt.GFS_INO_DIR then
-                            a3 += 1
-                        else
-                            a2 += 1
-                            t0 := p2_l
-                            t0 <<= 3
-                            addr @t1, dir_sizes
-                            t0 = mem64[t1 + t0]
-                            a4 += t0
+                    // Query real total_bytes, free_bytes, preferred_block_bytes via storage.get_volume_info
+                    // and recursive root file/dir counts via storage.get_object_info(0)
+                    addr_stack @a0, frame.vol_sum
+                    a1 = rcore.StorageVolumeSummary.SIZE
+                    invoke mem.zero
+
+                    addr @t0, rstate
+                    t1 = mem64[t0 + RuntimeState.storage_h]
+                    if t1 ~= 0 then
+                        a0 := t1
+                        a1 := t0
+                        a1 += RuntimeState.fs_port_h
+                        addr_stack @a2, frame.vol_info
+                        invoke storage.get_volume_info
+                        if r0 == err.OK then
+                            addr_stack @t0, frame.vol_info
+                            addr_stack @t1, frame.vol_sum
+                            a0 = mem64[t0 + sproto.VolumeInfo.total_bytes]
+                            a1 = mem64[t0 + sproto.VolumeInfo.free_bytes]
+                            mem64[t1 + rcore.StorageVolumeSummary.total_bytes] = a0
+                            mem64[t1 + rcore.StorageVolumeSummary.free_bytes] = a1
+                            if a0 >=u a1 then
+                                a0 -= a1
+                            else
+                                a0 = 0
+                            end
+                            mem64[t1 + rcore.StorageVolumeSummary.used_bytes] = a0
+                            a0:32 = mem32[t0 + sproto.VolumeInfo.preferred_block_bytes]
+                            mem64[t1 + rcore.StorageVolumeSummary.preferred_block_bytes] = a0
                         end
-                        p2_l += 1
+
+                        addr @t0, rstate
+                        a0 = mem64[t0 + RuntimeState.storage_h]
+                        a1 := t0
+                        a1 += RuntimeState.fs_port_h
+                        a2 = 0
+                        addr_stack @a3, frame.root_info
+                        invoke storage.get_object_info
+                        if r0 == err.OK then
+                            addr_stack @t0, frame.root_info
+                            addr_stack @t1, frame.vol_sum
+                            a0 = mem64[t0 + sproto.ObjectInfo.descendant_files]
+                            mem64[t1 + rcore.StorageVolumeSummary.files] = a0
+                            a0 = mem64[t0 + sproto.ObjectInfo.descendant_directories]
+                            mem64[t1 + rcore.StorageVolumeSummary.dirs] = a0
+                        end
                     end
+
                     a0 := vmp
                     a1 := nargs
-                    movi @a5, devt.GFS_BLOCK_SIZE
+                    addr_stack @a2, frame.vol_sum
                     invoke rcore.push_volume_info_result
                     nret := r0
 
@@ -1765,7 +1608,7 @@ region text, exec, align=16
                     a1 := vmp
                     a2 := nargs
                     addr @a3, dir_path_buf
-                    a4 = 255
+                    movi @a4, 1023
                     invoke rcore.extract_media_args
                     p1_l := r0
                     p2_l := r1
@@ -1785,7 +1628,7 @@ region text, exec, align=16
                     a1 := nargs
                     a2 = 0
                     addr @a3, dir_path_buf
-                    a4 = 255
+                    movi @a4, 1023
                     invoke rcore.extract_str_arg
                     p1_l := r0
                     addr @a0, dir_path_buf
@@ -2786,8 +2629,8 @@ region text, exec, align=16
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            // 1. Inspect optional Slot 7 (HANDLE_EXTRA) & Slot 8 (HANDLE_EXTRA + 1):
-            //    supports system_settings (ChannelEnd) AND storage_folder (Dir) simultaneously!
+            // 1. Inspect canonical Slot 7 (HANDLE_EXTRA: system_settings ChannelEnd)
+            //    and Slot 8 (HANDLE_STORAGE: Storage Protocol v1 ChannelEnd)
             addr @t0, rstate
             t1 = 0
             mem32[t0 + RuntimeState.extra_kind] = t1:32
@@ -2810,17 +2653,11 @@ region text, exec, align=16
                     t1:32 = mem32[t0 + RuntimeState.extra_kind]
                     t1 |= rcore.EXTRA_SETTINGS
                     mem32[t0 + RuntimeState.extra_kind] = t1:32
-                elseif r0 == typ.OBJ_DIR then
-                    movi @t1, rcore.HANDLE_EXTRA
-                    mem64[t0 + RuntimeState.storage_h] = t1
-                    t1:32 = mem32[t0 + RuntimeState.extra_kind]
-                    t1 |= rcore.EXTRA_STORAGE
-                    mem32[t0 + RuntimeState.extra_kind] = t1:32
                 end
             end
 
             a0 = sc.SYS_HANDLE_INSPECT
-            movi @a1, rcore.HANDLE_EXTRA + 1
+            movi @a1, rcore.HANDLE_STORAGE
             a2 = 0
             a3 = 0
             a4 = 0
@@ -2830,13 +2667,7 @@ region text, exec, align=16
                 r0 &= 0xFFFF
                 addr @t0, rstate
                 if r0 == typ.OBJ_CHANNEL_END then
-                    movi @t1, rcore.HANDLE_EXTRA + 1
-                    mem64[t0 + RuntimeState.settings_h] = t1
-                    t1:32 = mem32[t0 + RuntimeState.extra_kind]
-                    t1 |= rcore.EXTRA_SETTINGS
-                    mem32[t0 + RuntimeState.extra_kind] = t1:32
-                elseif r0 == typ.OBJ_DIR then
-                    movi @t1, rcore.HANDLE_EXTRA + 1
+                    movi @t1, rcore.HANDLE_STORAGE
                     mem64[t0 + RuntimeState.storage_h] = t1
                     t1:32 = mem32[t0 + RuntimeState.extra_kind]
                     t1 |= rcore.EXTRA_STORAGE

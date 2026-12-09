@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Live QEMU End-to-End Test for Wave 3B:
-  - Blank disk safety (NEVER auto-format; SHA-256 unchanged; initrd init.lua fallback runs)
-  - Offline GFS v1 formatting via tools/mkgfs.py + real VirtIO-Blk persistence across 2 boots
-  - Shell CLI (`ls`, `cat`, `write`, `rm`, `luafile`) + Kahlua `fs_read`/`fs_write`/`fs_ls`
-  - GFS `/init.lua` precedence over initrd fallback on reboot
-  - Safe mode (`restarts >= 2` skips `init.lua`)
+"""Live QEMU End-to-End Test for Userspace storage.gex (GFS v1 over Storage Protocol v1):
+  - Blank disk safety (NEVER auto-format; SHA-256 unchanged; initrd startup.lua fallback runs)
+  - Offline GFS v1 formatting via user/gfs/tools/gfs_tool.py + real VirtIO-Blk persistence across 2 boots
+  - Shell CLI (`list`, `read`, `write`, `delete`, `newfolder`, `rename`, `run`) + Kahlua files API
+  - Arbitrary-length >27-byte (60-byte) filename creation, listing, readback, and persistence
+  - GFS `/startup.lua` precedence over initrd fallback on reboot
+  - Safe mode (`restarts >= 2` skips `startup.lua`)
+  - Offline Merkle scrub via `gfs_tool.verify_volume(...)` with zero corruption or leaks
 """
 
 import hashlib
@@ -15,6 +17,9 @@ import subprocess
 import sys
 import time
 
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "user/gfs/tools"))
+import gfs_tool  # noqa: E402
 from host_env import qemu_cmd, temp_dir
 
 
@@ -127,11 +132,15 @@ def run_suite(tmp: pathlib.Path) -> int:
     if blank_hash_before != blank_hash_after:
         raise RuntimeError("SAFETY VIOLATION: blank disk was modified (auto-formatted)!")
 
-    # ---- Phase 2: Format GFS v1 disk offline via tools/mkgfs.py, Boot 1 writes persistent files ----
-    subprocess.run(
-        [sys.executable, "tools/mkgfs.py", "-o", gfs_img, "--seed", f"seed.txt={seed_txt}"],
-        check=True,
+    # ---- Phase 2: Format GFS v1 disk offline via user/gfs/tools/gfs_tool.py, Boot 1 writes persistent files ----
+    gfs_tool.build_gfs_image(
+        gfs_img,
+        size_bytes=4 * 1024 * 1024,
+        seeds=[("seed.txt", seed_txt)],
     )
+    seed_report = gfs_tool.verify_volume(gfs_img)
+    if not seed_report.ok:
+        raise RuntimeError(f"Seed GFS v1 image failed verify_volume: {seed_report.errors}")
 
     p = spawn_qemu(gfs_img)
     out = ""
@@ -191,24 +200,31 @@ def run_suite(tmp: pathlib.Path) -> int:
         p.stdin.flush()
         ok, out = read_since(fd, pos, "groudon> ", out, timeout=5.0)
 
-        # Wave 5C folder operations: newfolder, subfolder write, 27-byte filename round-trip,
+        # Folder operations: newfolder, subfolder write, 27-byte & 60-byte (>27B!) filename round-trip,
         # rename + collision check, non-empty folder delete rejection, and Lua folder API!
         long27 = "abcdefghijklmnopqrstuvw.txt"
         assert len(long27) == 27
+        long60 = "this_is_a_60_byte_filename_proving_zero_27_byte_cap_gfs1.txt"
+        assert len(long60) == 60
         for cmd_str, exp in [
             ("newfolder notes", "created folder notes"),
             ("write notes/todo.txt buy milk", "saved 8 bytes to notes/todo.txt"),
             (f"write notes/{long27} long27-ok", f"saved 9 bytes to notes/{long27}"),
+            (f"write notes/{long60} long60-ok", f"saved 9 bytes to notes/{long60}"),
             ("list notes", long27),
+            ("list notes", long60),
             (f"read notes/{long27}", "long27-ok"),
+            (f"read notes/{long60}", "long60-ok"),
             ("rename notes/todo.txt done.txt", "renamed notes/todo.txt to done.txt"),
             (f"rename notes/done.txt {long27}", "cannot rename: already exists"),
             ("read notes/done.txt", "buy milk"),
             ("delete notes", "cannot delete: folder is not empty"),
             ("delete notes/done.txt", "deleted notes/done.txt"),
             (f"delete notes/{long27}", f"deleted notes/{long27}"),
+            (f"delete notes/{long60}", f"deleted notes/{long60}"),
             ("delete notes", "deleted notes"),
             ("lua print('MK=' .. tostring(make_folder('sub')) .. ',' .. tostring(write_file('sub/a.txt', 'from-lua')) .. ',' .. tostring(rename_file('sub/a.txt', 'b.txt')))", "MK=true,true,true"),
+            (f"write sub/{long60} persist60-ok", f"saved 12 bytes to sub/{long60}"),
             ("lua print('SUB=' .. tostring(list_files('sub')))", "b.txt"),
         ]:
             pos = len(out)
@@ -261,6 +277,14 @@ def run_suite(tmp: pathlib.Path) -> int:
             raise RuntimeError("Boot 2 did not persist sub/b.txt across reboot!")
         ok, out = read_since(fd, out.rfind("from-lua"), "groudon> ", out, timeout=5.0)
 
+        pos = len(out)
+        p.stdin.write(f"read sub/{long60}\n".encode("ascii"))
+        p.stdin.flush()
+        ok, out = read_since(fd, pos, "persist60-ok", out, timeout=5.0)
+        if not ok:
+            raise RuntimeError("Boot 2 did not persist 60-byte filename across reboot!")
+        ok, out = read_since(fd, out.rfind("persist60-ok"), "groudon> ", out, timeout=5.0)
+
         # Safe mode test: crash twice -> 3rd boot (restarts == 2) skips startup.lua!
         for _ in range(2):
             pos = len(out)
@@ -286,16 +310,16 @@ def run_suite(tmp: pathlib.Path) -> int:
             p.kill()
             p.wait(timeout=3.0)
 
-    # Verify live post-reboot disk image structural & bitmap integrity (0 leaked blocks!)
-    from pathlib import Path
-    sys.path.insert(0, str(Path("tools").resolve()))
-    import mkgfs  # noqa: E402
-    vinfo = mkgfs.verify_gfs_image(Path(gfs_img).read_bytes(), allow_live_gen=True)
+    # Verify post-reboot GFS v1 disk image Merkle & free-tree integrity via gfs_tool.verify_volume!
+    report = gfs_tool.verify_volume(gfs_img)
+    if not report.ok:
+        raise RuntimeError(f"GFS v1 verify_volume failed: {report.errors}")
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     print(
-        f"[GFS E2E PASS] x86_64 ({elapsed_ms:.1f} ms): blank-disk safety + 2-boot CoW persistence + "
-        f"folders/27B-names/rename/delete + Lua files API + startup.lua + safe mode (free={vinfo['free_blocks']}, 0 leaks) OK!"
+        f"[GFS E2E PASS] x86_64 ({elapsed_ms:.1f} ms): blank-disk safety + 2-boot GFS v1 CoW persistence + "
+        f"folders/60B-names/rename/delete + Lua files API + startup.lua + safe mode "
+        f"(gen={report.generation}, objects={report.verified_objects}, free={report.free_blocks}, 0 leaks) OK!"
     )
     return 0
 

@@ -19,6 +19,8 @@ import "std/mem.asm" as mem
 import "std/str.asm" as str
 import "user/lib/grd1.asm" as grd1
 import "user/lib/system_calls.asm" as usys
+import "user/gfs/protocol/storage_protocol.asm" as sproto
+import "user/lib/storage.asm" as storage
 
 export _start
 
@@ -90,6 +92,7 @@ str_verb_spawn_kahlua: byte "start lua", 0
 str_verb_spawn_bin: byte "start /apps/", 0
 str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "network.gex", 0
+str_storage_gex: byte "storage.gex", 0
 str_init_lua:   byte "startup.lua", 0
 str_clock_gex:  byte "clock.gex", 0
 str_kahlua_gex: byte "lua.gex", 0
@@ -101,6 +104,8 @@ msg_k_gfs_ok:   byte "[overseer] disk ready\n", 0
 msg_k_gfs_eph:  byte "[overseer] no disk found; files will not be saved\n", 0
 str_gfs_alpha:  byte "alpha.txt", 0
 str_gfs_beta:   byte "beta.txt", 0
+str_gfs_gamma:  byte "gamma.txt", 0
+str_gfs_sub:    byte "sub", 0
 str_gfs_bad1:   byte "/etc", 0
 str_gfs_bad2:   byte "../x", 0
 str_gfs_bad3:   byte "a/../b", 0
@@ -145,16 +150,23 @@ region bss, write, nobits, align=16
     m5_wr_dn:   reserve u64
     m5_wr_sk:   reserve u8[4096]
     // M6 device scratch
-    m6_info:    reserve u8[devt.DevInfo.SIZE]
-    m6_io_sq:   reserve u8[4 * ipc.IoSubmitEntry.SIZE]
-    m6_rng:     reserve u8[64]
-    m6_txop:    reserve u8[devt.FsTxOp.SIZE]
-    m6_fstat:   reserve u8[devt.FileStat.SIZE]
-    m6_dents:   reserve u8[128]
-    m6_gfs_pt:  reserve u64
-    m6_gfs_blk: reserve u64
-    m6_gfs_dir: reserve u64
-    m6_preq:    reserve u8[devt.PresentReq.SIZE]
+    m6_info:        reserve u8[devt.DevInfo.SIZE]
+    m6_io_sq:       reserve u8[4 * ipc.IoSubmitEntry.SIZE]
+    m6_rng:         reserve u8[64]
+    m6_gfs_pt:      reserve u64
+    m6_gfs_blk:     reserve u64
+    m6_stor_job:    reserve u64
+    m6_stor_proc:   reserve u64
+    m6_stor_port:   reserve u64
+    m6_stor_vinfo:  reserve u8[sproto.VolumeInfo.SIZE]
+    m6_stor_oinfo:  reserve u8[sproto.ObjectInfo.SIZE]
+    m6_stor_dirbuf: reserve u8[512]
+    m6_stor_cur:    reserve u8[sproto.DirectoryCursor.SIZE]
+    m6_stor_ren:    reserve u8[storage.StorageRenameArgs.SIZE]
+    m6_stor_span:   reserve u8[storage.StorageByteSpan.SIZE]
+    m6_stor_rdbuf:  reserve u8[64]
+    m6_stor_vmo:    reserve u64
+    m6_preq:        reserve u8[devt.PresentReq.SIZE]
     m6_isnap:   reserve u8[devt.InputOverflowSnapshot.SIZE]
     m6_comp_ch: reserve u64[2]
     m6_comp_pr: reserve u64[2]
@@ -184,22 +196,29 @@ region bss, write, nobits, align=16
     k_h_tx:         reserve u64[2]
     k_initrd_va:    reserve u64
     k_initrd_len:   reserve u64
-    k_agent_img_h:  reserve u64
-    k_netd_img_h:   reserve u64
-    k_clock_img_h:  reserve u64
-    k_kahlua_img_h: reserve u64
-    k_net_dev_h:    reserve u64
-    k_netd_job_h:   reserve u64
-    k_netd_proc_h:  reserve u64
-    k_agent_job_h:  reserve u64
-    k_agent_proc_h: reserve u64
-    k_agent_sh:     reserve u64
-    k_net_a_cli:    reserve u64
-    k_net_s_cli:    reserve u64
-    k_blk_dev_h:    reserve u64
-    k_gfs_root_h:   reserve u64
-    k_gfs_stat_buf: reserve u8[devt.FileStat.SIZE]
-    k_init_lua_h:   reserve u64
+    k_agent_img_h:   reserve u64
+    k_netd_img_h:    reserve u64
+    k_storage_img_h: reserve u64
+    k_clock_img_h:   reserve u64
+    k_kahlua_img_h:  reserve u64
+    k_net_dev_h:     reserve u64
+    k_netd_job_h:    reserve u64
+    k_netd_proc_h:   reserve u64
+    k_agent_job_h:   reserve u64
+    k_agent_proc_h:  reserve u64
+    k_agent_sh:      reserve u64
+    k_net_a_cli:     reserve u64
+    k_net_s_cli:     reserve u64
+    k_blk_dev_h:     reserve u64
+    k_storage_job_h: reserve u64
+    k_storage_proc_h: reserve u64
+    k_storage_chan_h: reserve u64
+    k_storage_port:  reserve u64
+    k_storage_vinfo: reserve u8[sproto.VolumeInfo.SIZE]
+    k_storage_oinfo: reserve u8[sproto.ObjectInfo.SIZE]
+    k_ray_gfs_cli:   reserve u64
+    k_shell_gfs_cli: reserve u64
+    k_init_lua_h:    reserve u64
     k_rng_dev_h:    reserve u64
     k_ent_vmo_h:    reserve u64
     k_rng_buf:      reserve u8[64]
@@ -2630,10 +2649,12 @@ _start:
                 invoke log_cstr
 
                 // -------------------------------------------------------------
-                // M6 TEST 3/5: Native GFS Format/Mount, Exclusion (ERR_BUSY),
-                //              Subtree Confinement (ERR_ACCESS), Atomic Multi-File
-                //              Commit, ERR_CONFLICT, dir_list & VMO_KIND_FILE_RO!
+                // M6 TEST 3/7: Partition Scoping (DEV_OP_BLK_SCOPE) + Userspace
+                //              storage.gex Format (entry_arg=1), Storage Protocol v1
+                //              VolumeInfo/Create/AtomicWrite/Open/List/MapAsMemory,
+                //              derive_root Confinement, MVCC Transaction, & Unmount!
                 // -------------------------------------------------------------
+                // 3a. Verify DEV_OP_BLK_SCOPE alignment, monotonic narrowing, & widening denial
                 a0 = sc.SYS_DEV_OPEN
                 a1 = devt.DEV_KIND_BLK
                 a2 = 0
@@ -2642,496 +2663,545 @@ _start:
                     a0 = 'a'
                     invoke fail_step
                 end
-                r_a := r0                               // blk_h
-                addr @t0, m6_gfs_blk
-                mem64[t0] = r_a
+                r_a := r0                               // temporary scope_blk
 
-                a0 = sc.SYS_PORT_CREATE
-                movi @a1, H_ROOT_JOB
-                a2 = 16
-                a3 = 0
-                invoke usys.u_syscall5
-                r_b := r0                               // gfs_port_h
-                addr @t0, m6_gfs_pt
-                mem64[t0] = r_b
-
-                // Format & mount GFS volume!
+                // Unaligned offset 513 -> ERR_INVAL
                 a0 = sc.SYS_DEV_CONTROL
                 a1 := r_a
-                a2 = devt.DEV_OP_GFS_FORMAT
-                a3 = 0
-                a4 = 0
+                a2 = devt.DEV_OP_BLK_SCOPE
+                movi @a3, 513
+                movi @a4, 4096
                 invoke usys.u_syscall5
-                if r1 ~= err.OK then
+                t1 = err.ERR_INVAL
+                if r1 ~= t1 then
                     a0 = 'b'
                     invoke fail_step
                 end
+
+                // Valid scope [4096 .. 4096 + 2 MiB) -> OK
                 a0 = sc.SYS_DEV_CONTROL
                 a1 := r_a
-                a2 = devt.DEV_OP_GFS_MOUNT
-                a3 = 0
-                a4 = 0
+                a2 = devt.DEV_OP_BLK_SCOPE
+                movi @a3, 4096
+                movi @a4, 2097152
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then
                     a0 = 'c'
                     invoke fail_step
                 end
-                r_c := r0                               // root_dir_h
-                addr @t0, m6_gfs_dir
-                mem64[t0] = r_c
 
-                // Verify duplicate mount & raw exclusive open BOTH return ERR_BUSY!
+                // Monotonic narrowing [8192 .. 8192 + 1 MiB) -> OK
                 a0 = sc.SYS_DEV_CONTROL
                 a1 := r_a
-                a2 = devt.DEV_OP_GFS_MOUNT
-                a3 = 0
-                a4 = 0
+                a2 = devt.DEV_OP_BLK_SCOPE
+                movi @a3, 8192
+                movi @a4, 1048576
                 invoke usys.u_syscall5
-                t1 = err.ERR_BUSY
-                if r1 ~= t1 then
+                if r1 ~= err.OK then
                     a0 = 'd'
                     invoke fail_step
                 end
-                a0 = sc.SYS_DEV_OPEN
-                a1 = devt.DEV_KIND_BLK
-                a2 = 1                                  // exclusive raw open
+
+                // Widening attempt [0 .. 4 MiB) -> ERR_ACCESS
+                a0 = sc.SYS_DEV_CONTROL
+                a1 := r_a
+                a2 = devt.DEV_OP_BLK_SCOPE
+                a3 = 0
+                movi @a4, 4194304
                 invoke usys.u_syscall5
-                t1 = err.ERR_BUSY
+                t1 = err.ERR_ACCESS
                 if r1 ~= t1 then
                     a0 = 'e'
                     invoke fail_step
                 end
 
-                // Verify strict subtree confinement (leading '/', '..', 'a/../b' -> ERR_ACCESS!)
-                a0 = sc.SYS_FILE_OPEN
-                a1 := r_c
-                addr @a2, str_gfs_bad1
-                a3 = 4
-                a4 = 0
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_a
                 invoke usys.u_syscall5
-                t1 = err.ERR_ACCESS
-                if r1 ~= t1 then
+
+                // 3b. Open full DEV_KIND_BLK, load storage.gex from initrd, & format fresh 4 MiB GFS v1!
+                a0 = sc.SYS_DEV_OPEN
+                a1 = devt.DEV_KIND_BLK
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
                     a0 = 'f'
                     invoke fail_step
                 end
-                a0 = sc.SYS_FILE_OPEN
-                a1 := r_c
-                addr @a2, str_gfs_bad2
-                a3 = 4
-                a4 = 0
-                invoke usys.u_syscall5
-                t1 = err.ERR_ACCESS
-                if r1 ~= t1 then
+                r_a := r0                               // m6_gfs_blk
+                addr @t0, m6_gfs_blk
+                mem64[t0] = r_a
+
+                t1 = 0
+                addr @t0, m6_stor_job
+                mem64[t0] = t1
+                addr @t0, m6_stor_proc
+                mem64[t0] = t1
+                addr @t0, m6_stor_port
+                mem64[t0] = t1
+                addr @t0, k_storage_img_h
+                mem64[t0] = t1
+
+                addr @a0, str_storage_gex
+                invoke overseer_load_initrd_gex
+                if r0 == 0 then
                     a0 = 'g'
                     invoke fail_step
                 end
-                a0 = sc.SYS_DIR_OPEN
-                a1 := r_c
-                addr @a2, str_gfs_bad3
-                a3 = 6
-                a4 = 0
-                invoke usys.u_syscall5
-                t1 = err.ERR_ACCESS
-                if r1 ~= t1 then
+                addr @t0, k_storage_img_h
+                mem64[t0] = r0
+
+                // Spawn storage.gex with entry_arg = 1 (format fresh GFS v1 volume!)
+                a1 := r0
+                a0 := r_a
+                a2 = 1
+                addr @a3, m6_stor_job
+                addr @a4, m6_stor_proc
+                invoke overseer_spawn_storage
+                if r1 ~= err.OK then
                     a0 = 'h'
                     invoke fail_step
                 end
+                r_b := r0                               // stor_cli
 
-                // Open TWO concurrent transactions tx1 & tx2 (both anchored at Gen 1!)
-                a0 = sc.SYS_FS_TX_BEGIN
-                a1 := r_c
-                a2 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
+                // Verify get_volume_info reports Storage Protocol v1 + 4 MiB capacity
+                a0 := r_b
+                addr @a1, m6_stor_port
+                addr @a2, m6_stor_vinfo
+                invoke storage.get_volume_info
+                if r0 ~= err.OK then
                     a0 = 'i'
                     invoke fail_step
                 end
-                r_d := r0                               // tx1
-                a0 = sc.SYS_FS_TX_BEGIN
-                a1 := r_c
-                a2 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
+                addr @t0, m6_stor_vinfo
+                t1:32 = mem32[t0 + sproto.VolumeInfo.protocol_version]
+                if t1:32 ~= 1 then
                     a0 = 'j'
                     invoke fail_step
                 end
-                r_e := r0                               // tx2 (will hit ERR_CONFLICT!)
+                t1 = mem64[t0 + sproto.VolumeInfo.free_bytes]
+                if t1 == 0 then
+                    a0 = 'j'
+                    invoke fail_step
+                end
 
-                // Stage atomic multi-file create+write in tx1: alpha.txt + beta.txt!
-                addr @t0, m6_txop
-                t1 = devt.FS_TX_OP_CREATE_FILE
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                addr @t1, str_gfs_alpha
-                mem64[t0 + devt.FsTxOp.path_ptr] = t1
-                t1 = 9
-                mem32[t0 + devt.FsTxOp.path_len] = t1:32
-                a0 = sc.SYS_FS_TX_STAGE
-                a1 := r_c
-                a2 := r_d
-                addr @a3, m6_txop
-                invoke usys.u_syscall5
+                // Create "sub" directory under root (object_id = 1)
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 = 1
+                a3 = sproto.OBJECT_KIND_DIRECTORY
+                addr @a4, str_gfs_sub
+                a5 = 3
+                invoke storage.create_object
                 if r1 ~= err.OK then
                     a0 = 'k'
                     invoke fail_step
                 end
-                addr @t0, m6_txop
-                t1 = devt.FS_TX_OP_WRITE_EXTENT
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                addr @t1, str_gfs_v1
-                mem64[t0 + devt.FsTxOp.data_ptr] = t1
-                t1 = 15
-                mem32[t0 + devt.FsTxOp.data_len] = t1:32
-                t1 = 0
-                mem32[t0 + devt.FsTxOp.file_off] = t1:32
-                a0 = sc.SYS_FS_TX_STAGE
-                a1 := r_c
-                a2 := r_d
-                addr @a3, m6_txop
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
+                r_c := r0                               // sub_dir_id
+
+                // Atomic write "alpha.txt" = "GROUDON-GFS-V1!" (15 B)
+                a0 := r_b
+                addr @a1, m6_stor_port
+                addr @a2, str_gfs_alpha
+                a3 = 9
+                addr @a4, str_gfs_v1
+                a5 = 15
+                invoke storage.write_path_atomic
+                if r0 ~= err.OK then
                     a0 = 'l'
                     invoke fail_step
                 end
 
-                addr @t0, m6_txop
-                t1 = devt.FS_TX_OP_CREATE_FILE
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                addr @t1, str_gfs_beta
-                mem64[t0 + devt.FsTxOp.path_ptr] = t1
-                t1 = 8
-                mem32[t0 + devt.FsTxOp.path_len] = t1:32
-                a0 = sc.SYS_FS_TX_STAGE
-                a1 := r_c
-                a2 := r_d
-                addr @a3, m6_txop
-                invoke usys.u_syscall5
-                addr @t0, m6_txop
-                t1 = devt.FS_TX_OP_WRITE_EXTENT
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                addr @t1, str_gfs_v2
-                mem64[t0 + devt.FsTxOp.data_ptr] = t1
-                t1 = 15
-                mem32[t0 + devt.FsTxOp.data_len] = t1:32
-                a0 = sc.SYS_FS_TX_STAGE
-                a1 := r_c
-                a2 := r_d
-                addr @a3, m6_txop
-                invoke usys.u_syscall5
-
-                // Commit tx1 -> expect OK, result0 == Gen 2!
-                a0 = sc.SYS_FS_TX_COMMIT
-                a1 := r_c
-                a2 := r_d
-                a3 := r_b
-                a4 = 0x201
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
+                // Open "alpha.txt" via open_path & verify kind=FILE, size=15
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 = 0
+                addr @a3, str_gfs_alpha
+                a4 = 9
+                addr @a5, m6_stor_oinfo
+                invoke storage.open_path
+                if r0 ~= err.OK then
                     a0 = 'm'
                     invoke fail_step
                 end
-                a0 = sc.SYS_PORT_WAIT
-                a1 := r_b
-                addr @a2, m5_ev_buf
-                a3 = 1
-                a4 = 0
-                invoke usys.u_syscall5
-                addr @t0, m5_ev_buf
-                t1:32 = mem32[t0 + ipc.PortEvent.status]
-                if t1:32 ~= err.OK then
+                addr @t0, m6_stor_oinfo
+                t1 = mem16[t0 + sproto.ObjectInfo.kind]
+                if t1 ~= sproto.OBJECT_KIND_FILE then
                     a0 = 'n'
                     invoke fail_step
                 end
-                t1 = mem64[t0 + ipc.PortEvent.result0]
-                if t1 ~= 2 then
+                t1 = mem64[t0 + sproto.ObjectInfo.size_bytes]
+                if t1 ~= 15 then
+                    a0 = 'n'
+                    invoke fail_step
+                end
+                r_d = mem64[t0 + sproto.ObjectInfo.object_id] // alpha_id
+
+                // List root directory and verify non-empty packed DirectoryListEntry output
+                addr @t0, m6_stor_cur
+                t1 = 0
+                mem64[t0 + sproto.DirectoryCursor.primary] = t1
+                mem64[t0 + sproto.DirectoryCursor.secondary] = t1
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 = 1
+                addr @a3, m6_stor_cur
+                addr @a4, m6_stor_dirbuf
+                movi @a5, 512
+                invoke storage.list_directory
+                if r1 ~= err.OK then
+                    a0 = 'o'
+                    invoke fail_step
+                end
+                if r0 == 0 then
                     a0 = 'o'
                     invoke fail_step
                 end
 
-                // Commit stale tx2 (anchored at Gen 1 != 2) -> MUST post ERR_CONFLICT!
-                a0 = sc.SYS_FS_TX_COMMIT
-                a1 := r_c
-                a2 := r_e
-                a3 := r_b
-                a4 = 0x202
-                a5 = 0
-                invoke usys.u_syscall5
-                a0 = sc.SYS_PORT_WAIT
-                a1 := r_b
-                addr @a2, m5_ev_buf
-                a3 = 1
-                a4 = 0
-                invoke usys.u_syscall5
-                addr @t0, m5_ev_buf
-                t1:32 = mem32[t0 + ipc.PortEvent.status]
-                a0 = err.ERR_CONFLICT
-                if t1:32 ~= a0:32 then
+                // Map alpha.txt read-only via map_file_as_memory and verify exact bytes!
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 := r_d
+                addr @a3, m6_stor_vmo
+                invoke storage.map_file_as_memory
+                if r0 ~= err.OK then
                     a0 = 'p'
                     invoke fail_step
                 end
-
-                // Verify dir_list returns 2 entries, file_stat returns size=15, and file_as_vmo maps exact bytes!
-                a0 = sc.SYS_DIR_LIST
-                a1 := r_c
-                addr @a2, m6_dents
-                a3 = 128
-                a4 = 0
-                invoke usys.u_syscall5
-                if r0 ~= 2 then
-                    a0 = 'q'
-                    invoke fail_step
-                end
-                a0 = sc.SYS_FILE_OPEN
-                a1 := r_c
-                addr @a2, str_gfs_alpha
-                a3 = 9
-                a4 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    a0 = 'r'
-                    invoke fail_step
-                end
-                r_d := r0                               // alpha file_h
-                a0 = sc.SYS_FILE_STAT
-                a1 := r_d
-                addr @a2, m6_fstat
-                invoke usys.u_syscall5
-                addr @t0, m6_fstat
-                t1 = mem64[t0 + devt.FileStat.size_bytes]
-                if t1 ~= 15 then
-                    a0 = 's'
-                    invoke fail_step
-                end
-                a0 = sc.SYS_FILE_AS_VMO
-                a1 := r_d
-                a2 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    a0 = 't'
-                    invoke fail_step
-                end
-                r_e := r0                               // ro_vmo_h (also pins Gen 2 extent!)
+                addr @t0, m6_stor_vmo
+                a2 = mem64[t0]
                 movi @a0, H_SELF_SPACE
                 a1 = 0
-                a2 := r_e
                 a3 = 0
                 movi @a4, 4096
                 a5 = mm.VM_PROT_READ
                 invoke usys.u_sys_vm_map
                 if r1 ~= err.OK then
-                    a0 = 'u'
+                    a0 = 'q'
                     invoke fail_step
                 end
-                t0 = mem64[r0]                          // first 8 bytes = "GROUDON-"
+                r_e := r0                               // mapped VA
+                t0 = mem64[r_e]                         // first 8 bytes = "GROUDON-"
                 addr @a1, str_gfs_v1
                 t1 = mem64[a1]
                 if t0 ~= t1 then
+                    a0 = 'r'
+                    invoke fail_step
+                end
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, H_SELF_SPACE
+                a2 := r_e
+                movi @a3, 4096
+                invoke usys.u_syscall5
+                addr @a0, m6_stor_vmo
+                invoke overseer_close_h
+
+                // Derive read-only subtree channel rooted at "sub" (r_c) & verify strict confinement!
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 := r_c
+                movi @a3, typ.RIGHT_READ | typ.RIGHT_INSPECT | typ.RIGHT_ENUMERATE
+                invoke storage.derive_root
+                if r1 ~= err.OK then
+                    a0 = 's'
+                    invoke fail_step
+                end
+                r_e := r0                               // sub_cli
+
+                // Accessing alpha_id (outside "sub" subtree) MUST fail with ERR_ACCESS!
+                a0 := r_e
+                addr @a1, m6_stor_port
+                a2 := r_d
+                addr @a3, m6_stor_oinfo
+                invoke storage.get_object_info
+                t1 = err.ERR_ACCESS
+                if r0 ~= t1 then
+                    a0 = 't'
+                    invoke fail_step
+                end
+
+                // Creating a file on RO sub_cli MUST fail with ERR_ACCESS!
+                a0 := r_e
+                addr @a1, m6_stor_port
+                a2 = 0
+                a3 = sproto.OBJECT_KIND_FILE
+                addr @a4, str_gfs_beta
+                a5 = 8
+                invoke storage.create_object
+                t1 = err.ERR_ACCESS
+                if r1 ~= t1 then
+                    a0 = 'u'
+                    invoke fail_step
+                end
+
+                a0 = sc.SYS_HANDLE_CLOSE
+                a1 := r_e
+                invoke usys.u_syscall5
+
+                // Explicit MVCC transaction_begin -> create_object_in_tx -> write_file_bytes_in_tx -> transaction_commit!
+                a0 := r_b
+                addr @a1, m6_stor_port
+                invoke storage.transaction_begin
+                if r1 ~= err.OK then
                     a0 = 'v'
                     invoke fail_step
                 end
+                r_c := r0                               // tx_id
+
+                addr @t0, m6_stor_span
+                addr @t1, str_gfs_beta
+                mem64[t0 + storage.StorageByteSpan.data] = t1
+                t1 = 8
+                mem64[t0 + storage.StorageByteSpan.byte_count] = t1
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 := r_c
+                a3 = 1
+                a4 = sproto.OBJECT_KIND_FILE
+                a5 := t0
+                invoke storage.create_object_in_tx
+                if r1 ~= err.OK then
+                    a0 = 'w'
+                    invoke fail_step
+                end
+                r_d := r0                               // beta_id
+
+                addr @t0, m6_stor_span
+                addr @t1, str_gfs_v2
+                mem64[t0 + storage.StorageByteSpan.data] = t1
+                t1 = 15
+                mem64[t0 + storage.StorageByteSpan.byte_count] = t1
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 := r_c
+                a3 := r_d
+                a4 = 0
+                a5 := t0
+                invoke storage.write_file_bytes_in_tx
+                if r0 ~= err.OK then
+                    a0 = 'x'
+                    invoke fail_step
+                end
+
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 := r_c
+                invoke storage.transaction_commit
+                if r0 ~= err.OK then
+                    a0 = 'y'
+                    invoke fail_step
+                end
+
+                // Cleanly unmount & stop storage.gex before remount persistence test!
+                a0 := r_b
+                addr @a1, m6_stor_port
+                invoke storage.unmount_volume
+                if r0 ~= err.OK then
+                    a0 = 'z'
+                    invoke fail_step
+                end
                 a0 = sc.SYS_HANDLE_CLOSE
-                a1 := r_d
+                a1 := r_b
                 invoke usys.u_syscall5
+                addr @a0, m6_stor_job
+                addr @a1, m6_stor_proc
+                invoke overseer_kill_job
+
                 addr @a0, msg_m6_3
                 invoke log_cstr
 
                 // -------------------------------------------------------------
-                // M6 TEST 4/5: B2 GFS Crash-Recovery Matrix (FI_GFS_POWER_CUT
-                //              1=pre-Flush1, 2=torn superblock, 3=pre-Flush2)!
+                // M6 TEST 4/7: Respawn storage.gex (entry_arg=0 Mount!) on SAME
+                //              Disk, Verify Full Crash-Safe Persistence, Readback,
+                //              rename_child, delete_child, & Clean Unmount!
                 // -------------------------------------------------------------
-                // 4a. Cut 1 (pre-Flush 1): superblocks untouched -> remount stays Gen 2!
-                a0 = sc.SYS_FS_TX_BEGIN
-                a1 := r_c
-                a2 = 0
-                invoke usys.u_syscall5
-                r_d := r0
-                addr @t0, m6_txop
-                t1 = devt.FS_TX_OP_WRITE_EXTENT
-                mem32[t0 + devt.FsTxOp.opcode] = t1:32
-                addr @t1, str_gfs_alpha
-                mem64[t0 + devt.FsTxOp.path_ptr] = t1
-                t1 = 9
-                mem32[t0 + devt.FsTxOp.path_len] = t1:32
-                addr @t1, str_gfs_cut1
-                mem64[t0 + devt.FsTxOp.data_ptr] = t1
-                t1 = 14
-                mem32[t0 + devt.FsTxOp.data_len] = t1:32
-                t1 = 0
-                mem32[t0 + devt.FsTxOp.file_off] = t1:32
-                a0 = sc.SYS_FS_TX_STAGE
-                a1 := r_c
-                a2 := r_d
-                addr @a3, m6_txop
-                invoke usys.u_syscall5
-                a0 = sc.SYS_DEV_CONTROL
-                a1 := r_a
-                a2 = devt.DEV_OP_FI_GFS_CUT
-                a3 = 1
-                a4 = 0
-                invoke usys.u_syscall5
-                a0 = sc.SYS_FS_TX_COMMIT
-                a1 := r_c
-                a2 := r_d
-                a3 := r_b
-                a4 = 0x203
-                a5 = 0
-                invoke usys.u_syscall5
-                a0 = sc.SYS_PORT_WAIT
-                a1 := r_b
-                addr @a2, m5_ev_buf
-                a3 = 1
-                a4 = 0
-                invoke usys.u_syscall5
-                addr @t0, m5_ev_buf
-                t1:32 = mem32[t0 + ipc.PortEvent.status]
-                a0 = err.ERR_IO
-                if t1:32 ~= a0:32 then
+                a0 := r_a                               // m6_gfs_blk
+                addr @t0, k_storage_img_h
+                a1 = mem64[t0]
+                a2 = 0                                  // mount existing volume!
+                addr @a3, m6_stor_job
+                addr @a4, m6_stor_proc
+                invoke overseer_spawn_storage
+                if r1 ~= err.OK then
                     a0 = 'H'
                     invoke fail_step
                 end
-                a0 = sc.SYS_DEV_CONTROL
-                a1 := r_a
-                a2 = devt.DEV_OP_GFS_REMOUNT
-                a3 = 0
-                a4 = 0
-                invoke usys.u_syscall5
-                if r0 ~= 2 then
-                    a0 = 'H'
-                    invoke fail_step
-                end
+                r_b := r0                               // remounted stor_cli
 
-                // 4b. Cut 2 (TORN superblock Slot 1): CRC32C fails -> remount falls back to Slot 0 (Gen 2)!
-                a0 = sc.SYS_FS_TX_BEGIN
-                a1 := r_c
+                // Verify alpha.txt persisted with exact bytes "GROUDON-GFS-V1!"
+                a0 := r_b
+                addr @a1, m6_stor_port
                 a2 = 0
-                invoke usys.u_syscall5
-                r_d := r0
-                addr @t0, m6_txop
-                addr @t1, str_gfs_torn
-                mem64[t0 + devt.FsTxOp.data_ptr] = t1
-                a0 = sc.SYS_FS_TX_STAGE
-                a1 := r_c
-                a2 := r_d
-                addr @a3, m6_txop
-                invoke usys.u_syscall5
-                a0 = sc.SYS_DEV_CONTROL
-                a1 := r_a
-                a2 = devt.DEV_OP_FI_GFS_CUT
-                a3 = 2
-                a4 = 0
-                invoke usys.u_syscall5
-                a0 = sc.SYS_FS_TX_COMMIT
-                a1 := r_c
-                a2 := r_d
-                a3 := r_b
-                a4 = 0x204
-                a5 = 0
-                invoke usys.u_syscall5
-                a0 = sc.SYS_PORT_WAIT
-                a1 := r_b
-                addr @a2, m5_ev_buf
-                a3 = 1
-                a4 = 0
-                invoke usys.u_syscall5
-                a0 = sc.SYS_DEV_CONTROL
-                a1 := r_a
-                a2 = devt.DEV_OP_GFS_REMOUNT
-                a3 = 0
-                a4 = 0
-                invoke usys.u_syscall5
-                if r0 ~= 2 then
+                addr @a3, str_gfs_alpha
+                a4 = 9
+                addr @a5, m6_stor_oinfo
+                invoke storage.open_path
+                if r0 ~= err.OK then
                     a0 = 'H'
                     invoke fail_step
                 end
-
-                // 4c. Cut 3 (pre-Flush 2): valid Gen 3 superblock written -> remount recovers Gen 3 intact!
-                a0 = sc.SYS_FS_TX_BEGIN
-                a1 := r_c
-                a2 = 0
-                invoke usys.u_syscall5
-                r_d := r0
-                addr @t0, m6_txop
-                addr @t1, str_gfs_gen3
-                mem64[t0 + devt.FsTxOp.data_ptr] = t1
-                t1 = 15
-                mem32[t0 + devt.FsTxOp.data_len] = t1:32
-                a0 = sc.SYS_FS_TX_STAGE
-                a1 := r_c
-                a2 := r_d
-                addr @a3, m6_txop
-                invoke usys.u_syscall5
-                a0 = sc.SYS_DEV_CONTROL
-                a1 := r_a
-                a2 = devt.DEV_OP_FI_GFS_CUT
-                a3 = 3
-                a4 = 0
-                invoke usys.u_syscall5
-                a0 = sc.SYS_FS_TX_COMMIT
-                a1 := r_c
-                a2 := r_d
-                a3 := r_b
-                a4 = 0x205
-                a5 = 0
-                invoke usys.u_syscall5
-                a0 = sc.SYS_PORT_WAIT
-                a1 := r_b
-                addr @a2, m5_ev_buf
-                a3 = 1
-                a4 = 0
-                invoke usys.u_syscall5
-                a0 = sc.SYS_DEV_CONTROL
-                a1 := r_a
-                a2 = devt.DEV_OP_GFS_REMOUNT
-                a3 = 0
-                a4 = 0
-                invoke usys.u_syscall5
-                if r0 ~= 3 then
+                addr @t0, m6_stor_oinfo
+                t1 = mem64[t0 + sproto.ObjectInfo.size_bytes]
+                if t1 ~= 15 then
                     a0 = 'H'
                     invoke fail_step
                 end
-                // Verify alpha.txt on Gen 3 contains "GEN3-SURVIVED!!"
-                a0 = sc.SYS_FILE_OPEN
-                a1 := r_c
-                addr @a2, str_gfs_alpha
-                a3 = 9
-                a4 = 0
-                invoke usys.u_syscall5
-                r_d := r0
-                a0 = sc.SYS_FILE_AS_VMO
-                a1 := r_d
-                a2 = 0
-                invoke usys.u_syscall5
-                a2 := r0
-                movi @a0, H_SELF_SPACE
-                a1 = 0
+                a2 = mem64[t0 + sproto.ObjectInfo.object_id]
+                a0 := r_b
+                addr @a1, m6_stor_port
                 a3 = 0
-                movi @a4, 4096
-                a5 = mm.VM_PROT_READ
-                invoke usys.u_sys_vm_map
-                t0 = mem64[r0]
-                addr @a1, str_gfs_gen3
+                addr @a4, m6_stor_rdbuf
+                a5 = 15
+                invoke storage.read_file_bytes
+                if r1 ~= err.OK then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+                if r0 ~= 15 then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+                addr @a0, m6_stor_rdbuf
+                t0 = mem64[a0]
+                addr @a1, str_gfs_v1
                 t1 = mem64[a1]
                 if t0 ~= t1 then
                     a0 = 'H'
                     invoke fail_step
                 end
 
-                // Unmount GFS & close handles before B5 permanent wedge test!
-                a0 = sc.SYS_DEV_CONTROL
-                a1 := r_a
-                a2 = devt.DEV_OP_GFS_UNMOUNT
+                // Verify beta.txt persisted with exact bytes "ATOMIC-PAIR-OK!"
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 = 0
+                addr @a3, str_gfs_beta
+                a4 = 8
+                addr @a5, m6_stor_oinfo
+                invoke storage.open_path
+                if r0 ~= err.OK then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+                addr @t0, m6_stor_oinfo
+                t1 = mem64[t0 + sproto.ObjectInfo.size_bytes]
+                if t1 ~= 15 then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+                a2 = mem64[t0 + sproto.ObjectInfo.object_id]
+                a0 := r_b
+                addr @a1, m6_stor_port
                 a3 = 0
-                a4 = 0
-                invoke usys.u_syscall5
-                a0 = sc.SYS_HANDLE_CLOSE
-                a1 := r_d
-                invoke usys.u_syscall5
-                a0 = sc.SYS_HANDLE_CLOSE
-                a1 := r_c
-                invoke usys.u_syscall5
+                addr @a4, m6_stor_rdbuf
+                a5 = 15
+                invoke storage.read_file_bytes
+                if r1 ~= err.OK then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+                if r0 ~= 15 then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+                addr @a0, m6_stor_rdbuf
+                t0 = mem64[a0]
+                addr @a1, str_gfs_v2
+                t1 = mem64[a1]
+                if t0 ~= t1 then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+
+                // Rename beta.txt -> gamma.txt in root (parent = 1)
+                addr @t0, m6_stor_ren
+                t1 = 1
+                mem64[t0 + storage.StorageRenameArgs.src_parent_id] = t1
+                mem64[t0 + storage.StorageRenameArgs.dst_parent_id] = t1
+                addr @t1, str_gfs_beta
+                mem64[t0 + storage.StorageRenameArgs.src_name_ptr] = t1
+                t1 = 8
+                mem64[t0 + storage.StorageRenameArgs.src_name_bytes] = t1
+                addr @t1, str_gfs_gamma
+                mem64[t0 + storage.StorageRenameArgs.dst_name_ptr] = t1
+                t1 = 9
+                mem64[t0 + storage.StorageRenameArgs.dst_name_bytes] = t1
+
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 := t0
+                invoke storage.rename_child
+                if r0 ~= err.OK then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+
+                // Old name beta.txt MUST return ERR_NOT_FOUND; new name gamma.txt MUST succeed
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 = 0
+                addr @a3, str_gfs_beta
+                a4 = 8
+                addr @a5, m6_stor_oinfo
+                invoke storage.open_path
+                t1 = err.ERR_NOT_FOUND
+                if r0 ~= t1 then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 = 0
+                addr @a3, str_gfs_gamma
+                a4 = 9
+                addr @a5, m6_stor_oinfo
+                invoke storage.open_path
+                if r0 ~= err.OK then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+
+                // Delete gamma.txt and confirm ERR_NOT_FOUND
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 = 1
+                addr @a3, str_gfs_gamma
+                a4 = 9
+                invoke storage.delete_child
+                if r0 ~= err.OK then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+                a0 := r_b
+                addr @a1, m6_stor_port
+                a2 = 0
+                addr @a3, str_gfs_gamma
+                a4 = 9
+                addr @a5, m6_stor_oinfo
+                invoke storage.open_path
+                t1 = err.ERR_NOT_FOUND
+                if r0 ~= t1 then
+                    a0 = 'H'
+                    invoke fail_step
+                end
+
+                // Cleanly unmount & tear down storage.gex Job + handles before Tests 5/6/7!
+                a0 := r_b
+                addr @a1, m6_stor_port
+                invoke storage.unmount_volume
+                if r0 ~= err.OK then
+                    a0 = 'H'
+                    invoke fail_step
+                end
                 a0 = sc.SYS_HANDLE_CLOSE
                 a1 := r_b
                 invoke usys.u_syscall5
+                addr @a0, m6_stor_job
+                addr @a1, m6_stor_proc
+                invoke overseer_kill_job
+                addr @a0, m6_stor_port
+                invoke overseer_close_h
+                addr @a0, k_storage_img_h
+                invoke overseer_close_h
                 a0 = sc.SYS_HANDLE_CLOSE
                 a1 := r_a
                 invoke usys.u_syscall5
@@ -5191,59 +5261,226 @@ _start:
             ret
         end
 
+    // overseer_spawn_storage(arg0=blk_h, arg1=img_h, arg2=entry_arg, arg3=out_job_ptr, arg4=out_proc_ptr)
+    //   -> (ret0=cli_chan_h, ret1=err.OK or negative err)
+    // Spawns userspace storage.gex in a RAM-scaled child Job (32..256 MiB, shift=3, cpu_weight=100,
+    // max_handles=128) with stack_bytes=65536, Slot 3 = blk_h (GRANT_DUP), Slot 4 = stor_srv (GRANT_MOVE).
+    align 4
+    overseer_spawn_storage:
+        do
+            let blk_h @ abi.s0, img_h @ abi.s1, earg @ abi.s2, cli_h @ abi.s3, srv_h @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(out_j: u64, out_p: u64, job_h: u64, res_e: u64, pair: u64[2]), align 16
+                blk_h := a0
+                img_h := a1
+                earg := a2
+                mem64[stack + frame.out_j] = a3
+                mem64[stack + frame.out_p] = a4
+                cli_h = 0
+                srv_h = 0
+                t0 = 0
+                mem64[stack + frame.job_h] = t0
+
+                if blk_h == 0 then
+                    r0 = 0
+                    r1 = err.ERR_BAD_HANDLE
+                    goto .done
+                end
+                if img_h == 0 then
+                    r0 = 0
+                    r1 = err.ERR_NOT_FOUND
+                    goto .done
+                end
+
+                a0 = sc.SYS_CHAN_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 16
+                a3 = 0
+                addr_stack @a4, frame.pair
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    r0 = 0
+                    goto .done
+                end
+                addr_stack @t0, frame.pair
+                cli_h = mem64[t0 + 0]
+                srv_h = mem64[t0 + 8]
+
+                a0 = sc.SYS_JOB_CREATE
+                movi @a1, H_ROOT_JOB
+                a2 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    mem64[stack + frame.res_e] = r1
+                    goto .fail
+                end
+                mem64[stack + frame.job_h] = r0
+
+                movi @a0, 33554432                      // 32..256 MiB RAM-scaled cap for storage.gex
+                a1 = 3
+                movi @a2, 268435456
+                invoke overseer_scale_quota
+                addr @t0, quota_buf
+                mem64[t0 + st.JobQuotaDesc.mem_limit] = r0
+                t1 = 100
+                mem32[t0 + st.JobQuotaDesc.cpu_weight] = t1:32
+                t1 = 128
+                mem32[t0 + st.JobQuotaDesc.max_handles] = t1:32
+                t1 = 0
+                mem64[t0 + st.JobQuotaDesc.cpu_mask] = t1
+                mem64[t0 + st.JobQuotaDesc.flags] = t1
+                a0 = sc.SYS_JOB_SET_QUOTA
+                a1 = mem64[stack + frame.job_h]
+                addr @a2, quota_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    mem64[stack + frame.res_e] = r1
+                    goto .fail
+                end
+
+                // Pre-wire storage.gex HandleGrant[2]:
+                //   Slot 3 = blk_h    (GRANT_DUP,  RIGHT_ALL)
+                //   Slot 4 = stor_srv (GRANT_MOVE, RIGHT_ALL)
+                addr @t0, grants_buf
+                mem64[t0 + st.HandleGrant.src_handle] = blk_h
+                t1 = 3
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = 0                                  // GRANT_DUP
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                t0 += st.HandleGrant.SIZE
+                mem64[t0 + st.HandleGrant.src_handle] = srv_h
+                t1 = 4
+                mem32[t0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_ALL
+                mem32[t0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[t0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[t0 + st.HandleGrant.pad] = t1:32
+
+                addr @t0, desc_buf
+                addr @t1, grants_buf
+                mem64[t0 + st.ProcSpawnDesc.grants_ptr] = t1
+                t1 = 2
+                mem32[t0 + st.ProcSpawnDesc.grants_len] = t1:32
+                t1 = 0
+                mem32[t0 + st.ProcSpawnDesc.flags] = t1:32
+                mem64[t0 + st.ProcSpawnDesc.entry_arg] = earg
+                movi @t1, 65536
+                mem64[t0 + st.ProcSpawnDesc.stack_bytes] = t1
+                t1 = 0
+                mem64[t0 + st.ProcSpawnDesc.bootstrap_vmo] = t1
+                mem64[t0 + st.ProcSpawnDesc.exception_port] = t1
+                mem64[t0 + st.ProcSpawnDesc.name_ptr] = t1
+                mem32[t0 + st.ProcSpawnDesc.name_len] = t1:32
+                mem32[t0 + st.ProcSpawnDesc.pad] = t1:32
+
+                a0 = sc.SYS_PROC_SPAWN
+                a1 = mem64[stack + frame.job_h]
+                a2 := img_h
+                addr @a3, desc_buf
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    mem64[stack + frame.res_e] = r1
+                    goto .fail
+                end
+
+                t0 = mem64[stack + frame.out_j]
+                if t0 ~= 0 then
+                    t1 = mem64[stack + frame.job_h]
+                    mem64[t0] = t1
+                end
+                t0 = mem64[stack + frame.out_p]
+                if t0 ~= 0 then
+                    mem64[t0] = r0
+                end
+                r0 := cli_h
+                r1 = err.OK
+                goto .done
+
+            .fail:
+                if cli_h ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := cli_h
+                    invoke usys.u_syscall5
+                end
+                if srv_h ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := srv_h
+                    invoke usys.u_syscall5
+                end
+                a1 = mem64[stack + frame.job_h]
+                if a1 ~= 0 then
+                    a0 = sc.SYS_JOB_KILL
+                    invoke usys.u_syscall5
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 = mem64[stack + frame.job_h]
+                    invoke usys.u_syscall5
+                end
+                r0 = 0
+                r1 = mem64[stack + frame.res_e]
+            .done:
+            end
+            ret
+        end
+
     // overseer_load_gfs_gex(arg0=rel_ptr, arg1=rel_len) -> ret0=sealed_exec_vmo_h (0 on error)
-    // Loads a disk-backed GEX1 binary from GFS (e.g. "bin/hello.gex") WITHOUT ever granting EXEC on
-    // VMO_KIND_FILE_RO: maps file VMO RO, validates GEX1 header & file_bytes (64..262144 B), copies into
-    // a fresh anonymous VmObj, unmaps both, closes file/fvmo, and calls SYS_VMOBJ_SEAL_EXEC.
+    // Loads a disk-backed GEX1 binary from userspace storage.gex (e.g. "apps/hello.gex") via
+    // Storage Protocol v1 open_path + map_file_as_memory: validates GEX1 header & file_bytes,
+    // copies into a fresh anonymous VmObj, unmaps both, closes fvmo, and calls SYS_VMOBJ_SEAL_EXEC(..., 0).
     // Guarantees zero leaked handles or VM mappings on EVERY success and error exit path!
     align 4
     overseer_load_gfs_gex:
         do
-            let rel_p @ abi.s0, rel_l @ abi.s1, fh @ abi.s2, fvmo_h @ abi.s3, exec_h @ abi.s4
+            let rel_p @ abi.s0, rel_l @ abi.s1, file_id @ abi.s2, fvmo_h @ abi.s3, exec_h @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fsize: u64, map_len: u64, src_va: u64, dst_va: u64, fbytes: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fsize: u64, map_len: u64, src_va: u64, dst_va: u64, fbytes: u64, fvmo_tmp: u64), align 16
                 rel_p = a0
                 rel_l = a1
-                fh = 0
+                file_id = 0
                 fvmo_h = 0
                 exec_h = 0
                 t0 = 0
                 mem64[stack + frame.map_len] = t0
                 mem64[stack + frame.src_va] = t0
                 mem64[stack + frame.dst_va] = t0
+                mem64[stack + frame.fvmo_tmp] = t0
 
-                addr @t0, k_gfs_root_h
-                a1 = mem64[t0]
-                if a1 == 0 then
+                addr @t0, k_storage_chan_h
+                a0 = mem64[t0]
+                if a0 == 0 then
                     goto .fail
                 end
 
-                // 1. Open file on GFS root DirHandle (READ | INSPECT only)
-                a0 = sc.SYS_FILE_OPEN
-                a2 := rel_p
-                a3 := rel_l
-                a4 = typ.RIGHT_READ | typ.RIGHT_INSPECT
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
+                // 1. Resolve file on storage.gex via Storage Protocol v1 open_path
+                addr @a1, k_storage_port
+                a2 = 0
+                a3 := rel_p
+                a4 := rel_l
+                addr @a5, k_storage_oinfo
+                invoke storage.open_path
+                if r0 ~= err.OK then
                     goto .fail
                 end
-                fh := r0
 
-                // 2. Stat file & enforce [64 .. GFS_FILE_VMO_MAX_PAGES * 4096] (~1.97 MiB) byte bounds
-                a0 = sc.SYS_FILE_STAT
-                a1 := fh
-                addr @a2, k_gfs_stat_buf
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
+                // 2. Verify regular file & enforce [GexHeader.SIZE .. 4 MiB] byte bounds
+                addr @t0, k_storage_oinfo
+                t1 = mem16[t0 + sproto.ObjectInfo.kind]
+                if t1 ~= sproto.OBJECT_KIND_FILE then
                     goto .fail
                 end
-                addr @t0, k_gfs_stat_buf
-                t1 = mem64[t0 + devt.FileStat.size_bytes]
+                file_id = mem64[t0 + sproto.ObjectInfo.object_id]
+                t1 = mem64[t0 + sproto.ObjectInfo.size_bytes]
                 if t1 <u gex_abi.GexHeader.SIZE then
                     goto .fail
                 end
-                movi @t0, devt.GFS_FILE_VMO_MAX_PAGES * typ.PAGE_SIZE
+                movi @t0, 4194304                       // 4 MiB ceiling (matches child Job quota)
                 if t1 >u t0 then
                     goto .fail
                 end
@@ -5257,15 +5494,17 @@ _start:
                 a4 &= t0
                 mem64[stack + frame.map_len] = a4
 
-                // 3. Snapshot file into strictly NX VMO_KIND_FILE_RO & map RO
-                a0 = sc.SYS_FILE_AS_VMO
-                a1 := fh
-                a2 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
+                // 3. Obtain sealed RO VmObj snapshot via map_file_as_memory & map RO
+                addr @t0, k_storage_chan_h
+                a0 = mem64[t0]
+                addr @a1, k_storage_port
+                a2 := file_id
+                addr_stack @a3, frame.fvmo_tmp
+                invoke storage.map_file_as_memory
+                if r0 ~= err.OK then
                     goto .fail
                 end
-                fvmo_h := r0
+                fvmo_h = mem64[stack + frame.fvmo_tmp]
 
                 movi @a0, H_SELF_SPACE
                 a1 = 0
@@ -5324,7 +5563,7 @@ _start:
                 a2 = mem64[stack + frame.fbytes]
                 invoke mem.copy
 
-                // 6. Unmap BOTH mappings & close file/fvmo BEFORE sealing exec_h!
+                // 6. Unmap BOTH mappings & close fvmo BEFORE sealing exec_h!
                 a0 = sc.SYS_VM_UNMAP
                 movi @a1, H_SELF_SPACE
                 a2 = mem64[stack + frame.dst_va]
@@ -5345,11 +5584,6 @@ _start:
                 a1 := fvmo_h
                 invoke usys.u_syscall5
                 fvmo_h = 0
-
-                a0 = sc.SYS_HANDLE_CLOSE
-                a1 := fh
-                invoke usys.u_syscall5
-                fh = 0
 
                 // 7. Seal anonymous VMO W^X -> RO+X!
                 a0 = sc.SYS_VMOBJ_SEAL_EXEC
@@ -5380,11 +5614,6 @@ _start:
                 if fvmo_h ~= 0 then
                     a0 = sc.SYS_HANDLE_CLOSE
                     a1 := fvmo_h
-                    invoke usys.u_syscall5
-                end
-                if fh ~= 0 then
-                    a0 = sc.SYS_HANDLE_CLOSE
-                    a1 := fh
                     invoke usys.u_syscall5
                 end
                 if exec_h ~= 0 then
@@ -5640,6 +5869,10 @@ _start:
                 addr @a0, k_net_a_cli
                 invoke overseer_close_h
                 addr @a0, k_net_s_cli
+                invoke overseer_close_h
+                addr @a0, k_ray_gfs_cli
+                invoke overseer_close_h
+                addr @a0, k_shell_gfs_cli
                 invoke overseer_close_h
                 addr @a0, k_ent_vmo_h
                 invoke overseer_close_h
@@ -6096,6 +6329,8 @@ _start:
                 mem64[t0] = t1
                 addr @t0, k_netd_img_h
                 mem64[t0] = t1
+                addr @t0, k_storage_img_h
+                mem64[t0] = t1
                 addr @t0, k_clock_img_h
                 mem64[t0] = t1
                 addr @t0, k_kahlua_img_h
@@ -6118,7 +6353,17 @@ _start:
                 mem64[t0] = t1
                 addr @t0, k_blk_dev_h
                 mem64[t0] = t1
-                addr @t0, k_gfs_root_h
+                addr @t0, k_storage_job_h
+                mem64[t0] = t1
+                addr @t0, k_storage_proc_h
+                mem64[t0] = t1
+                addr @t0, k_storage_chan_h
+                mem64[t0] = t1
+                addr @t0, k_storage_port
+                mem64[t0] = t1
+                addr @t0, k_ray_gfs_cli
+                mem64[t0] = t1
+                addr @t0, k_shell_gfs_cli
                 mem64[t0] = t1
                 addr @t0, k_init_lua_h
                 mem64[t0] = t1
@@ -6152,6 +6397,11 @@ _start:
                 addr @t0, k_netd_img_h
                 mem64[t0] = r0
 
+                addr @a0, str_storage_gex
+                invoke overseer_load_initrd_gex
+                addr @t0, k_storage_img_h
+                mem64[t0] = r0
+
                 addr @a0, str_init_lua
                 invoke overseer_load_initrd_data_vmo
                 addr @t0, k_init_lua_h
@@ -6174,6 +6424,7 @@ _start:
                 mem64[t0] = r0
 
                 // Open DEV_KIND_BLK ONCE with flags = 0 (non-exclusive; NEVER auto-format!)
+                // Spawn long-lived userspace storage.gex (entry_arg = 0 read-only probe/mount) & probe get_volume_info!
                 a0 = sc.SYS_DEV_OPEN
                 a1 = devt.DEV_KIND_BLK
                 a2 = 0
@@ -6181,21 +6432,38 @@ _start:
                 if r1 == err.OK then
                     addr @t0, k_blk_dev_h
                     mem64[t0] = r0
-                    a1 := r0
-                    a0 = sc.SYS_DEV_CONTROL
-                    a2 = devt.DEV_OP_GFS_MOUNT
-                    a3 = 0
-                    a4 = 0
-                    invoke usys.u_syscall5
+                    a0 := r0
+                    addr @t0, k_storage_img_h
+                    a1 = mem64[t0]
+                    a2 = 0                                  // entry_arg = 0: read-only blank-disk probe!
+                    addr @a3, k_storage_job_h
+                    addr @a4, k_storage_proc_h
+                    invoke overseer_spawn_storage
                     if r1 == err.OK then
-                        addr @t0, k_gfs_root_h
-                        mem64[t0] = r0
-                        addr @a0, msg_k_gfs_ok
-                        invoke log_cstr
+                        r_b := r0                           // stor_cli
+                        a0 := r_b
+                        addr @a1, k_storage_port
+                        addr @a2, k_storage_vinfo
+                        invoke storage.get_volume_info
+                        if r0 == err.OK then
+                            addr @t0, k_storage_chan_h
+                            mem64[t0] = r_b
+                            addr @a0, msg_k_gfs_ok
+                            invoke log_cstr
+                        else
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a1 := r_b
+                            invoke usys.u_syscall5
+                            addr @a0, k_storage_job_h
+                            addr @a1, k_storage_proc_h
+                            invoke overseer_kill_job
+                            addr @t0, k_storage_chan_h
+                            t1 = 0
+                            mem64[t0] = t1
+                            addr @a0, msg_k_gfs_eph
+                            invoke log_cstr
+                        end
                     else
-                        addr @t0, k_gfs_root_h
-                        t1 = 0
-                        mem64[t0] = t1
                         addr @a0, msg_k_gfs_eph
                         invoke log_cstr
                     end
@@ -6684,10 +6952,27 @@ _start:
                         addr @a2, quota_buf
                         invoke usys.u_syscall5
 
+                        // Derive a fresh Storage Protocol v1 ChannelEnd for rayquaza.gex Slot 6 if disk is ready!
+                        addr @t0, k_ray_gfs_cli
+                        t1 = 0
+                        mem64[t0] = t1
+                        addr @t0, k_storage_chan_h
+                        a0 = mem64[t0]
+                        if a0 ~= 0 then
+                            addr @a1, k_storage_port
+                            a2 = 1
+                            movi @a3, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_ENUMERATE | typ.RIGHT_INSPECT | typ.RIGHT_FLUSH
+                            invoke storage.derive_root
+                            if r1 == err.OK then
+                                addr @t0, k_ray_gfs_cli
+                                mem64[t0] = r0
+                            end
+                        end
+
                         // Grants for rayquaza.gex:
                         //   Slot 3 = DISPLAY (DUP), Slot 5 = INITRD RO (DUP), Slot 7 = r_b SHELL_IO (MOVE),
                         //   Slot 8 = r_e OVERSEER_CTL (MOVE), Slot 9 = H_CONSOLE SERIAL (DUP),
-                        //   optional Slot 4 = INPUT (DUP), optional Slot 6 = GFS_ROOT (DUP)
+                        //   optional Slot 4 = INPUT (DUP), optional Slot 6 = GFS_ROOT ChannelEnd (MOVE)
                         addr @t0, grants_buf
                         addr @a0, k_disp_dev_h
                         t1 = mem64[a0]
@@ -6760,7 +7045,7 @@ _start:
                             r_d += 1
                         end
 
-                        addr @a0, k_gfs_root_h
+                        addr @a0, k_ray_gfs_cli
                         t1 = mem64[a0]
                         if t1 ~= 0 then
                             t0 += st.HandleGrant.SIZE
@@ -6769,8 +7054,9 @@ _start:
                             mem32[t0 + st.HandleGrant.dst_slot] = t1:32
                             movi @t1, typ.RIGHT_ALL
                             mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                            t1 = 0
+                            t1 = st.GRANT_MOVE
                             mem32[t0 + st.HandleGrant.flags] = t1:32
+                            t1 = 0
                             mem32[t0 + st.HandleGrant.pad] = t1:32
                             r_d += 1
                         end
@@ -6803,6 +7089,9 @@ _start:
                             mem64[t0] = r0
                             addr @t0, k_ray_sh_con
                             mem64[t0] = r_c
+                            addr @t0, k_ray_gfs_cli
+                            t1 = 0
+                            mem64[t0] = t1                  // moved into rayquaza Slot 6
                             addr @a0, msg_k_ray
                             invoke log_cstr
                         else
@@ -6815,6 +7104,8 @@ _start:
                             a0 = sc.SYS_HANDLE_CLOSE
                             a1 := r_e
                             invoke usys.u_syscall5
+                            addr @a0, k_ray_gfs_cli
+                            invoke overseer_close_h
                             addr @a0, k_ray_ctl_h
                             invoke overseer_close_h
                             addr @a0, k_ray_job_h
@@ -6873,13 +7164,30 @@ _start:
                 addr @t0, k_ctl_h
                 mem64[t0] = r_b
 
+                // Derive a fresh Storage Protocol v1 ChannelEnd for shell.gex Slot 7 if disk is ready!
+                addr @t0, k_shell_gfs_cli
+                t1 = 0
+                mem64[t0] = t1
+                addr @t0, k_storage_chan_h
+                a0 = mem64[t0]
+                if a0 ~= 0 then
+                    addr @a1, k_storage_port
+                    a2 = 1
+                    movi @a3, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_ENUMERATE | typ.RIGHT_INSPECT | typ.RIGHT_FLUSH
+                    invoke storage.derive_root
+                    if r1 == err.OK then
+                        addr @t0, k_shell_gfs_cli
+                        mem64[t0] = r0
+                    end
+                end
+
                 // 3. Pre-wire HandleGrant[2..6]:
-                //    Slot 3 = shell_ctl    (GRANT_MOVE)
-                //    Slot 4 = H_CONSOLE    (GRANT_DUP)
-                //    Slot 5 = ag_cli       (GRANT_MOVE, optional)
-                //    Slot 6 = net_s_cli    (GRANT_MOVE, optional)
-                //    Slot 7 = k_gfs_root_h (GRANT_DUP, optional GFS root DirHandle)
-                //    Slot 8 = k_init_lua_h (GRANT_DUP, optional initrd init.lua RO VMO)
+                //    Slot 3 = shell_ctl       (GRANT_MOVE)
+                //    Slot 4 = H_CONSOLE       (GRANT_DUP)
+                //    Slot 5 = ag_cli          (GRANT_MOVE, optional)
+                //    Slot 6 = net_s_cli       (GRANT_MOVE, optional)
+                //    Slot 7 = k_shell_gfs_cli (GRANT_MOVE, optional Storage Protocol v1 ChannelEnd)
+                //    Slot 8 = k_init_lua_h    (GRANT_DUP, optional initrd init.lua RO VMO)
                 addr @t0, grants_buf
                 mem64[t0 + st.HandleGrant.src_handle] = r_c
                 t1 = 3
@@ -6951,17 +7259,18 @@ _start:
                     r_d += 1
                 end
 
-                addr @a0, k_gfs_root_h
+                addr @a0, k_shell_gfs_cli
                 a1 = mem64[a0]
                 if a1 ~= 0 then
                     t0 += st.HandleGrant.SIZE
                     mem64[t0 + st.HandleGrant.src_handle] = a1
                     t1 = 7
                     mem32[t0 + st.HandleGrant.dst_slot] = t1:32
-                    movi @t1, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_ENUMERATE | typ.RIGHT_FLUSH | typ.RIGHT_INSPECT | typ.RIGHT_WAIT
+                    movi @t1, typ.RIGHT_ALL
                     mem32[t0 + st.HandleGrant.rights_mask] = t1:32
-                    t1 = 0                                  // GRANT_DUP (overseer retains k_gfs_root_h across respawns!)
+                    t1 = st.GRANT_MOVE
                     mem32[t0 + st.HandleGrant.flags] = t1:32
+                    t1 = 0
                     mem32[t0 + st.HandleGrant.pad] = t1:32
                     r_d += 1
                 end
@@ -7019,6 +7328,8 @@ _start:
                 mem64[t0] = t1                              // moved into shell Slot 5
                 addr @t0, k_net_s_cli
                 mem64[t0] = t1                              // moved into shell Slot 6
+                addr @t0, k_shell_gfs_cli
+                mem64[t0] = t1                              // moved into shell Slot 7
 
                 // Bind shell_proc (key=1) & overseer_ctl (key=2) onto overseer's single Port!
                 a0 = sc.SYS_PORT_BIND
@@ -7289,31 +7600,28 @@ _start:
                     t1 += 1
                     mem64[t0] = t1
 
-                    // Remount GFS before respawning shell.gex to clear any orphaned half-staged transactions.
-                    // Note: DEV_OP_GFS_REMOUNT returns (recovered_gen, err) and preserves k_gfs_root_h
-                    // (pinned root DirHandle ino=1) while reloading committed disk state & aborting stale txs.
-                    addr @t0, k_blk_dev_h
-                    a1 = mem64[t0]
-                    if a1 ~= 0 then
-                        addr @t0, k_gfs_root_h
-                        t1 = mem64[t0]
-                        if t1 ~= 0 then
-                            a0 = sc.SYS_DEV_CONTROL
-                            a2 = devt.DEV_OP_GFS_REMOUNT
-                            a3 = 0
-                            a4 = 0
-                            invoke usys.u_syscall5
-                            if r1 ~= err.OK then
-                                addr @a0, k_gfs_root_h
-                                invoke overseer_close_h
-                            end
-                        end
-                    end
+                    // storage.gex auto-aborts any uncommitted transactions when the crashed shell's
+                    // ChannelEnd closes; .spawn_shell derives a fresh ChannelEnd cleanly!
                     goto .spawn_shell
                 end
                 goto .sup_loop
 
             .sup_exit:
+                // Cleanly unmount & shut down storage.gex on system power-off so all pending frees
+                // and dirty checkpoints flush durably to media before PID 1 exits!
+                addr @t0, k_storage_chan_h
+                a0 = mem64[t0]
+                if a0 ~= 0 then
+                    addr @a1, k_storage_port
+                    invoke storage.unmount_volume
+                    addr @a0, k_storage_chan_h
+                    invoke overseer_close_h
+                end
+                addr @a0, k_storage_port
+                invoke overseer_close_h
+                addr @a0, k_storage_job_h
+                addr @a1, k_storage_proc_h
+                invoke overseer_kill_job
             end
             ret
         end
@@ -7322,4 +7630,5 @@ emit mem.text
 emit str.text
 emit grd1.text
 emit usys.text
+emit storage.text
 end

@@ -704,7 +704,7 @@ LOCAL_WALLPAPERS := $(sort $(wildcard \
 LOCAL_WP_SEEDS   := $(foreach f,$(LOCAL_WALLPAPERS),wallpapers/$(notdir $(f))=$(f))
 
 define MKGFS_DISK_RECIPE
-	$(PYTHON) tools/mkgfs.py -o $@ --size-mb $(DISK_MB) --ro-dir apps \
+	$(PYTHON) user/gfs/tools/gfs_tool.py pack $@ --size $(DISK_MB)M --label "Groudon" --ro-dir apps \
 		--mkdir home home/Documents wallpapers .trash \
 		--seed startup.lua=user/startup.lua \
 			home/rayquaza-crest.gvec=user/apps/onboarding/icon.gvec \
@@ -716,10 +716,10 @@ define MKGFS_DISK_RECIPE
 			apps/Calculator.app=$(10) apps/Monitor.app=$(11) apps/ImageViewer.app=$(12)
 endef
 
-$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_X64) $(CODE_APP_X64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
+$(DISK_IMG_X64): user/gfs/tools/gfs_tool.py user/startup.lua user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_X64) $(CODE_APP_X64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
 	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(SHOWCASE_APP),$(SETTINGS_APP),$(FILES_APP),$(TERMINAL_APP_X64),$(CODE_APP_X64),$(ONBOARDING_APP),$(CALCULATOR_APP),$(MONITOR_APP),$(VIEWER_APP))
 
-$(DISK_IMG_ARM64): tools/mkgfs.py user/startup.lua user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_ARM64) $(CODE_APP_ARM64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
+$(DISK_IMG_ARM64): user/gfs/tools/gfs_tool.py user/startup.lua user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_ARM64) $(CODE_APP_ARM64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
 	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(SHOWCASE_APP),$(SETTINGS_APP),$(FILES_APP),$(TERMINAL_APP_ARM64),$(CODE_APP_ARM64),$(ONBOARDING_APP),$(CALCULATOR_APP),$(MONITOR_APP),$(VIEWER_APP))
 
 _HOST_OS   := $(shell uname -s)

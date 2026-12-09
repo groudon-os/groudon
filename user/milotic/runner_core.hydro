@@ -5,12 +5,11 @@
 //   - `app.toml` metadata parsing via shared `std/toml.asm`
 //   - Milotic Tree / Stylesheet / FontCache / VectorScratch arena partitioning
 //   - Safe fuel-metered Kahlua event callback formatting
-//   - Plain-English Kahlua host bindings (`ui_*`) including `GroudonSysPage` hardware summary & `DirEntry` marshalling
+//   - Plain-English Kahlua host bindings (`ui_*`) including `GroudonSysPage` hardware summary & Storage Protocol v1 marshalling
 //   - Granite/Milotic overlay toast pill management and ScrollView wheel handling
 
 import "src/l0_abi/types.asm" as typ
 import "src/l0_abi/sys_types.asm" as st
-import "src/l0_abi/dev_types.asm" as devt
 import "src/l0_abi/syspage.asm" as spage
 import "std/toml.asm" as toml
 import "std/gfx/png.asm" as png
@@ -32,10 +31,11 @@ import "user/kahlua/kahlua/kahlua_core.asm" as kcore
 // Runner Constants & Native Host Binding IDs
 // ============================================================================
 
-export const HANDLE_EXTRA: u64         = (1 << 16) | 7   // Optional Slot 7 capability
+export const HANDLE_EXTRA: u64         = (1 << 16) | 7   // Optional Slot 7 capability (system_settings ChannelEnd)
+export const HANDLE_STORAGE: u64       = (1 << 16) | 8   // Optional Slot 8 capability (Storage Protocol v1 ChannelEnd)
 export const EXTRA_NONE: u32           = 0
 export const EXTRA_SETTINGS: u32       = 1               // ChannelEnd (system_settings)
-export const EXTRA_STORAGE: u32        = 2               // Dir (storage_folder)
+export const EXTRA_STORAGE: u32        = 2               // ChannelEnd (storage.gex Storage Protocol v1)
 
 export const ARENA_TOTAL_BYTES: u64    = 2621440         // 2.5 MiB Milotic arenas
 export const KAHLUA_HEAP_BYTES: u64    = 1048576         // 1 MiB isolated Kahlua heap
@@ -48,7 +48,6 @@ export const RULE_CAP: u32             = 1024
 export const DECL_CAP: u32             = 4096
 export const TRACK_CAP: u32            = 256
 export const FONT_CACHE_CAP: u64       = 524288          // 512 KiB (>= MIN_CACHE_BYTES)
-export const MAX_DIR_ENTRIES: u64      = 64
 export const MEDIA_PIXELS_CAP: u64     = 12582912        // 12 MiB (up to 1920x1600 / 2560x1200 ARGB8888; auto-scaled JPEG for 4K/5K)
 export const MEDIA_SCRATCH_CAP: u64    = 16777216        // 16 MiB PNG/progressive-JPEG decode scratch
 export const MEDIA_VMO_BYTES: u64      = 29360128        // 28 MiB on-demand media VMO (allocated only when ui_load_media is called)
@@ -242,6 +241,26 @@ export struct RunnerState
     win_resize_w:         u32
     win_resize_h:         u32
 end
+
+export struct StorageVolumeSummary
+    total_bytes:           u64
+    free_bytes:            u64
+    used_bytes:            u64
+    preferred_block_bytes: u64
+    files:                 u64
+    dirs:                  u64
+end
+const assert(sizeof(StorageVolumeSummary) == 48)
+
+export struct StorageListItem
+    name_ptr:             *const u8
+    name_len:             u64
+    size_bytes:           u64
+    modified_nanoseconds: i64
+    is_dir:               u32
+    _pad0:                u32
+end
+const assert(sizeof(StorageListItem) == 40)
 
 region text
 
@@ -2214,7 +2233,7 @@ region text
         return 1
     end
 
-    export function push_volume_info_result(vm_ptr: *u8, nargs: u32, files: u64, dirs: u64, used_bytes: u64, block_bytes: u64): i64
+    export function push_volume_info_result(vm_ptr: *u8, nargs: u32, info: *const StorageVolumeSummary): i64
         local vm: *VmView = vm_ptr as *VmView
         local tbl: *u8 = kcore.ktable_new(vm_ptr, 0, 8)
         if (tbl as u64) == 0 then
@@ -2222,60 +2241,84 @@ region text
             return 1
         end
         kcore.gc_push_root(vm_ptr, tbl)
-        local used_blocks: u64 = (used_bytes + block_bytes - 1) >> 12
-        set_table_int_field(vm_ptr, tbl, "files", 5, files as i64)
-        set_table_int_field(vm_ptr, tbl, "dirs", 4, dirs as i64)
-        set_table_int_field(vm_ptr, tbl, "used_bytes", 10, used_bytes as i64)
+        local blk: u64 = 4096
+        local total_b: u64 = 0
+        local free_b: u64 = 0
+        local used_b: u64 = 0
+        local files_n: u64 = 0
+        local dirs_n: u64 = 0
+        if (info as u64) ~= 0 then
+            total_b = info.total_bytes
+            free_b = info.free_bytes
+            used_b = info.used_bytes
+            if info.preferred_block_bytes > 0 then
+                blk = info.preferred_block_bytes
+            end
+            files_n = info.files
+            dirs_n = info.dirs
+        end
+        local used_blocks: u64 = 0
+        if used_b > 0 then
+            used_blocks = (used_b + blk - 1) // blk
+        end
+        set_table_int_field(vm_ptr, tbl, "total_bytes", 11, total_b as i64)
+        set_table_int_field(vm_ptr, tbl, "free_bytes", 10, free_b as i64)
+        set_table_int_field(vm_ptr, tbl, "used_bytes", 10, used_b as i64)
         set_table_int_field(vm_ptr, tbl, "used_blocks", 11, used_blocks as i64)
-        set_table_int_field(vm_ptr, tbl, "block_bytes", 11, block_bytes as i64)
+        set_table_int_field(vm_ptr, tbl, "block_bytes", 11, blk as i64)
+        set_table_int_field(vm_ptr, tbl, "preferred_block_bytes", 21, blk as i64)
+        set_table_int_field(vm_ptr, tbl, "files", 5, files_n as i64)
+        set_table_int_field(vm_ptr, tbl, "dirs", 4, dirs_n as i64)
         kcore.kval_set_table(arg_slot(vm, nargs, 0) as *u8, tbl)
         kcore.gc_pop_roots(vm_ptr, 1)
         return 1
     end
 
-    // Marshal GFS DirEntry[0..count-1] + sizes[] into 1-indexed Kahlua array of { name, is_dir, size, is_app }
-    export function push_dir_list_result(vm_ptr: *u8, nargs: u32, entries: *const devt.DirEntry, sizes: *const u64, count: u64): i64
-        local vm: *VmView = vm_ptr as *VmView
-        local n: u64 = count
-        if n > MAX_DIR_ENTRIES then n = MAX_DIR_ENTRIES end
+    // Streaming Storage Protocol v1 directory listing into a 1-indexed Kahlua array
+    // of { name, is_dir, size, is_app, modified_ns } — zero entry-count cap, zero name-length cap!
+    export function dir_list_begin(vm_ptr: *u8): *u8
+        local arr: *u8 = kcore.ktable_new(vm_ptr, 16, 0)
+        if (arr as u64) ~= 0 then
+            kcore.gc_push_root(vm_ptr, arr)
+        end
+        return arr
+    end
 
-        local arr: *u8 = kcore.ktable_new(vm_ptr, n as u32, 0)
+    export function dir_list_append(vm_ptr: *u8, arr: *u8, item: *const StorageListItem, index_1based: u64)
+        if (arr as u64) == 0 or (item as u64) == 0 then
+            return
+        end
+        local nptr: *const u8 = item.name_ptr
+        local nlen: u64 = item.name_len
+        local is_app: u32 = 0
+        if (nptr as u64) ~= 0 and nlen >= 4 then
+            if nptr[nlen - 4] == '.' and nptr[nlen - 3] == 'a' and nptr[nlen - 2] == 'p' and nptr[nlen - 1] == 'p' then
+                is_app = 1
+            end
+        end
+
+        local row: *u8 = kcore.ktable_new(vm_ptr, 0, 6)
+        if (row as u64) ~= 0 then
+            kcore.gc_push_root(vm_ptr, row)
+            set_table_str_field(vm_ptr, row, "name", 4, nptr, nlen)
+            set_table_bool_field(vm_ptr, row, "is_dir", 6, item.is_dir)
+            set_table_int_field(vm_ptr, row, "size", 4, item.size_bytes as i64)
+            set_table_bool_field(vm_ptr, row, "is_app", 6, is_app)
+            set_table_int_field(vm_ptr, row, "modified_ns", 11, item.modified_nanoseconds)
+
+            local rv: KValView
+            kcore.kval_set_table((&rv) as *u8, row)
+            kcore.ktable_set_int(vm_ptr, arr, index_1based as i64, (&rv) as *u8)
+            kcore.gc_pop_roots(vm_ptr, 1)
+        end
+    end
+
+    export function dir_list_finish(vm_ptr: *u8, nargs: u32, arr: *u8): i64
+        local vm: *VmView = vm_ptr as *VmView
         if (arr as u64) == 0 then
             kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
             return 1
         end
-        kcore.gc_push_root(vm_ptr, arr)
-
-        for i in 0 ..< n do
-            local ent: *const devt.DirEntry = &entries[i]
-            local nlen: u64 = ent.name_len as u64
-            if nlen > 55 then nlen = 55 end
-            local is_dir: u32 = 0
-            if ent.kind == (devt.GFS_INO_DIR as u16) then
-                is_dir = 1
-            end
-            local is_app: u32 = 0
-            if nlen >= 4 then
-                if ent.name[nlen - 4] == '.' and ent.name[nlen - 3] == 'a' and ent.name[nlen - 2] == 'p' and ent.name[nlen - 1] == 'p' then
-                    is_app = 1
-                end
-            end
-
-            local row: *u8 = kcore.ktable_new(vm_ptr, 0, 4)
-            if (row as u64) ~= 0 then
-                kcore.gc_push_root(vm_ptr, row)
-                set_table_str_field(vm_ptr, row, "name", 4, &ent.name[0], nlen)
-                set_table_bool_field(vm_ptr, row, "is_dir", 6, is_dir)
-                set_table_int_field(vm_ptr, row, "size", 4, sizes[i] as i64)
-                set_table_bool_field(vm_ptr, row, "is_app", 6, is_app)
-
-                local rv: KValView
-                kcore.kval_set_table((&rv) as *u8, row)
-                kcore.ktable_set_int(vm_ptr, arr, (i + 1) as i64, (&rv) as *u8)
-                kcore.gc_pop_roots(vm_ptr, 1)
-            end
-        end
-
         kcore.kval_set_table(arg_slot(vm, nargs, 0) as *u8, arr)
         kcore.gc_pop_roots(vm_ptr, 1)
         return 1
@@ -2335,27 +2378,16 @@ region text
         return 1
     end
 
-    // Populate OverlayFileChooser entries from GFS DirEntry[] (folders first, then regular files)
-    export function populate_chooser_from_dir(runner: *RunnerState, entries: *const devt.DirEntry, count: u64)
+    // Streaming OverlayFileChooser entry helpers (Storage Protocol v1)
+    export function chooser_list_begin(runner: *RunnerState)
         milotic.file_chooser_clear_entries(&runner.tree)
-        local n: u64 = count
-        if n > MAX_DIR_ENTRIES then n = MAX_DIR_ENTRIES end
-        for i in 0 ..< n do
-            local ent: *const devt.DirEntry = &entries[i]
-            if ent.kind == (devt.GFS_INO_DIR as u16) then
-                local nlen: u64 = ent.name_len as u64
-                if nlen > 55 then nlen = 55 end
-                milotic.file_chooser_add_entry(&runner.tree, &ent.name[0], nlen, 1)
-            end
-        end
-        for i in 0 ..< n do
-            local ent: *const devt.DirEntry = &entries[i]
-            if ent.kind ~= (devt.GFS_INO_DIR as u16) then
-                local nlen: u64 = ent.name_len as u64
-                if nlen > 55 then nlen = 55 end
-                milotic.file_chooser_add_entry(&runner.tree, &ent.name[0], nlen, 0)
-            end
-        end
+    end
+
+    export function chooser_list_append(runner: *RunnerState, name_ptr: *const u8, name_len: u64, is_dir: u32)
+        milotic.file_chooser_add_entry(&runner.tree, name_ptr, name_len, is_dir)
+    end
+
+    export function chooser_list_finish(runner: *RunnerState)
         runner.tree.dirty_full = 1
         runner.need_paint = 1
     end

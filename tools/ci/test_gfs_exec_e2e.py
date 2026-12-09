@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Wave 5B/5C E2E Test: Multi-Block CoW Storage & Disk-Backed `/apps/<name>.gex` Execution (4-CPU SMP).
+"""E2E Test: Multi-Block GFS v1 CoW Storage (userspace storage.gex) & Disk-Backed `/apps/<name>.gex` Execution (4-CPU SMP).
 
 Verifies on live 4-CPU SMP QEMU:
   1. `run` with no argument lists built-in apps (`clock`, `lua`) and `/apps/` disk apps.
   2. Disk-only `/apps/info.gex` & `/apps/hello.gex` (NOT in initrd!) execute read-only in a 4 MiB Job
      with strict handle confinement (`s3=- s4=S s5=C s6=- s7=-`).
-  3. Multi-block indirect 131 KiB `/apps/lua.gex` (33 pages via GfsIndirectBlock) executes from
-     disk, evaluates interactive Lua (`print(6 * 7)` -> `42`), and exits cleanly.
+  3. Multi-extent 131 KiB `/apps/lua.gex` executes from disk via Storage Protocol v1 `map_file_as_memory`,
+     evaluates interactive Lua (`print(6 * 7)` -> `42`), and exits cleanly.
   4. Negative security gates: bad CRC32C `/apps/badcrc.gex`, wrong-arch `/apps/arm64.gex`,
      path traversal `/apps/../hello.gex`, `/bin/hello.gex`, and immutable `apps/` folder write/delete denies.
-  5. Repeated 8x disk-backed execution cycle confirms zero handle/VMO/Job leaks in supervisor & kernel.
+  5. Repeated 8x disk-backed execution cycle confirms zero handle/VMO/Job leaks in overseer & kernel.
   6. Live 10,000 B multi-block CoW write + rename persists across reboot, shrinks/deletes cleanly, and passes
-     full offline `mkgfs.verify_gfs_image(..., allow_live_gen=True)` with ZERO leaked blocks.
+     full offline `gfs_tool.verify_volume(...)` Merkle scrub & block-accounting check with ZERO leaks.
 """
 
 from __future__ import annotations
@@ -24,8 +24,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
-import mkgfs  # noqa: E402
+sys.path.insert(0, str(ROOT / "user/gfs/tools"))
+import gfs_tool  # noqa: E402
 from host_env import qemu_cmd, temp_dir
 
 
@@ -116,9 +116,10 @@ def run_suite(tmp: Path) -> int:
     badcrc[128] ^= 0x55
 
     disk = tmp / "test_gfs_exec_e2e.img"
-    img = mkgfs.build_gfs_image(
-        1024,
-        [
+    gfs_tool.build_gfs_image(
+        disk,
+        total_blocks=1024,
+        seeds=[
             ("startup.lua", startup_lua),
             ("apps/hello.gex", hello_x64),
             ("apps/info.gex", info_x64),
@@ -129,9 +130,11 @@ def run_suite(tmp: Path) -> int:
         immutable_paths={"apps/hello.gex", "apps/info.gex", "apps/lua.gex"},
         immutable_dirs={"apps"},
     )
-    seed_info = mkgfs.verify_gfs_image(img, expected_seeds=6)
-    assert seed_info["ver"] == 2 and seed_info["indirect_files"] >= 5
-    disk.write_bytes(img)
+    seed_report = gfs_tool.verify_volume(disk)
+    assert seed_report.ok, f"Seed GFS v1 image failed verify_volume: {seed_report.errors}"
+    assert seed_report.verified_objects == 8 and seed_report.verified_extents >= 5, (
+        f"Unexpected seed GFS v1 report: {seed_report}"
+    )
 
     # ---- Boot 1: App listing, disk-backed execution, security negatives, 8x soak, live 10 KiB CoW write ----
     q = QemuSession(disk)
@@ -215,9 +218,12 @@ def run_suite(tmp: Path) -> int:
     finally:
         q.close()
 
-    # Offline structural + bitmap + CRC32C check after Boot 1
-    info1 = mkgfs.verify_gfs_image(disk.read_bytes(), allow_live_gen=True)
-    assert info1["ver"] == 2 and info1["files"] == 7, f"Unexpected Boot 1 disk state: {info1}"
+    # Offline Merkle + free-tree + BLAKE3-256 verification after Boot 1
+    info1 = gfs_tool.verify_volume(disk)
+    assert info1.ok, f"Post-Boot-1 GFS v1 verify_volume failed: {info1.errors}"
+    assert info1.verified_objects == seed_report.verified_objects + 1, (
+        f"Unexpected Boot 1 object count: {info1.verified_objects} vs {seed_report.verified_objects + 1}"
+    )
 
     # ---- Boot 2: Verify renamed 10,000 B file persisted across reboot + clean shrink/delete ----
     q2 = QemuSession(disk)
@@ -250,18 +256,22 @@ def run_suite(tmp: Path) -> int:
     finally:
         q2.close()
 
-    # Final offline verification: free_blocks MUST return to EXACT seed free_blocks (ZERO leaks!)
-    info2 = mkgfs.verify_gfs_image(disk.read_bytes(), allow_live_gen=True)
-    assert info2["free_blocks"] == seed_info["free_blocks"], (
-        f"Block leak across live multi-block CoW create/rename/shrink/delete! "
-        f"seed_free={seed_info['free_blocks']} != post_free={info2['free_blocks']}"
+    # Final offline Merkle scrub: zero corruption, zero orphan objects, exact whole-volume block accounting!
+    info2 = gfs_tool.verify_volume(disk)
+    assert info2.ok, f"Post-Boot-2 GFS v1 verify_volume failed: {info2.errors}"
+    assert info2.verified_objects == seed_report.verified_objects, (
+        f"Object leak across live multi-block CoW create/rename/shrink/delete! "
+        f"seed_objects={seed_report.verified_objects} != post_objects={info2.verified_objects}"
+    )
+    assert info2.reserved_blocks + info2.allocated_blocks + info2.free_blocks == info2.total_blocks, (
+        f"Whole-volume block accounting mismatch: {info2.to_dict()}"
     )
     elapsed_ms = (time.monotonic() - t_start) * 1000.0
     print(
         f"[GFS-EXEC E2E PASS] x86_64 SMP-4 ({elapsed_ms:.1f} ms): "
-        f"run listing + /apps/info.gex + /apps/hello.gex (10x) + 131KiB indirect /apps/lua.gex + "
+        f"run listing + /apps/info.gex + /apps/hello.gex (10x) + 131KiB /apps/lua.gex + "
         f"immutable /apps/ & badcrc/arm64/traversal denies + 2-boot 10KiB CoW rename/shrink/delete "
-        f"(free={info2['free_blocks']} exact, 0 leaks) OK!"
+        f"(gen={info2.generation}, objects={info2.verified_objects}, free={info2.free_blocks}, 0 leaks) OK!"
     )
     return 0
 
