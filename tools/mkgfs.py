@@ -135,6 +135,7 @@ def build_gfs_image(
     seeds: list[tuple[str, bytes]],
     immutable_paths: set[str] | None = None,
     immutable_dirs: set[str] | None = None,
+    mkdir_paths: list[str] | None = None,
 ) -> bytearray:
     if total_blocks < GFS_MIN_BLOCKS or total_blocks > GFS_MAX_BLOCKS:
         raise ValueError(f"total_blocks must be in [{GFS_MIN_BLOCKS}..{GFS_MAX_BLOCKS}], got {total_blocks}")
@@ -152,19 +153,11 @@ def build_gfs_image(
     next_ino = 2
     used_v2 = False
 
-    for raw_path, data in seeds:
-        parts = validate_rel_path(raw_path)
-        norm = "/".join(c.decode("utf-8") for c in parts)
-        if norm in seen_files:
-            raise ValueError(f"duplicate seeded path: {raw_path!r}")
-        if len(data) > GFS_MAX_FILE_BYTES:
-            raise ValueError(f"seeded file {raw_path!r} exceeds max size ({len(data)} > {GFS_MAX_FILE_BYTES} B)")
-        seen_files.add(norm)
-
-        # Create any missing parent directories cleanly
+    def ensure_dir_chain(dir_parts: list[bytes]) -> int:
+        nonlocal next_ino
         cur_prefix: tuple[bytes, ...] = ()
         parent_ino = 1
-        for comp in parts[:-1]:
+        for comp in dir_parts:
             cur_prefix = cur_prefix + (comp,)
             if cur_prefix not in dir_inodes:
                 if len(inodes) >= GFS_MAX_INODES:
@@ -188,6 +181,25 @@ def build_gfs_image(
                     )
                 )
             parent_ino = dir_inodes[cur_prefix]
+        return parent_ino
+
+    for raw_dir in mkdir_paths or []:
+        parts = validate_rel_path(raw_dir)
+        ensure_dir_chain(parts)
+
+    for raw_path, data in seeds:
+        parts = validate_rel_path(raw_path)
+        norm = "/".join(c.decode("utf-8") for c in parts)
+        if norm in seen_files:
+            raise ValueError(f"duplicate seeded path: {raw_path!r}")
+        if tuple(parts) in dir_inodes:
+            raise ValueError(f"seeded file collides with directory: {raw_path!r}")
+        if len(data) > GFS_MAX_FILE_BYTES:
+            raise ValueError(f"seeded file {raw_path!r} exceeds max size ({len(data)} > {GFS_MAX_FILE_BYTES} B)")
+        seen_files.add(norm)
+
+        # Create any missing parent directories cleanly
+        parent_ino = ensure_dir_chain(parts[:-1])
 
         if len(inodes) >= GFS_MAX_INODES:
             raise ValueError(f"exceeded GFS_MAX_INODES ({GFS_MAX_INODES})")
@@ -482,6 +494,14 @@ def main() -> int:
         metavar="DIR",
         help="Mark one or more seeded folders as immutable (GFS_INOF_IMMUTABLE)",
     )
+    ap.add_argument(
+        "--mkdir",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="DIR",
+        help="Create one or more empty directories (and any missing parents)",
+    )
     args = ap.parse_args()
 
     if args.verify is not None:
@@ -528,6 +548,7 @@ def main() -> int:
             seeds,
             immutable_paths=immutable_paths,
             immutable_dirs=set(args.ro_dir),
+            mkdir_paths=args.mkdir,
         )
         info = verify_gfs_image(img, expected_seeds=len(seeds))
     except (ValueError, AssertionError) as exc:
