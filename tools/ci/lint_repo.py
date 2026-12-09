@@ -3,7 +3,7 @@
 - Acyclic L0..L5 import DAG (src/spine.asm sits above L0..L5)
 - Forbidden std/ isolation (std/simd/*, std/os/*, std/net/*, std/crypto/*, std/slab linux region)
 - Zero-byte-on-import rule for src/l0_abi..src/l5_sys modules (L0 must emit 0 bytes total)
-- Per-tree and total v0.1 LOC ceilings (<= 30,000 LOC)
+- Per-tree and total kernel LOC stewardship telemetry (non-blocking visibility)
 """
 
 from __future__ import annotations
@@ -33,16 +33,15 @@ PKG_LAYER_MAP = {
     "l5": 5,
 }
 
-LOC_BUDGETS = {
-    "boot": 2670,
-    "src/l0_abi": 1200,
-    "src/l1_hal": 4815,
-    "src/l2_mm": 3390,
-    "src/l3_core": 9755,
-    "src/l4_dev": 6320,
-    "src/l5_sys+spine": 1850,
-}
-TOTAL_LOC_BUDGET = 30000
+LOC_BUCKETS = (
+    "boot",
+    "src/l0_abi",
+    "src/l1_hal",
+    "src/l2_mm",
+    "src/l3_core",
+    "src/l4_dev",
+    "src/l5_sys+spine",
+)
 
 FORBIDDEN_STD_PREFIXES = (
     "std/simd/",
@@ -221,7 +220,7 @@ def check_zero_byte_on_import(rel: str, layer: int, lines: list[str], errors: li
 
 def main() -> int:
     errors: list[str] = []
-    loc_counts: dict[str, int] = {k: 0 for k in LOC_BUDGETS}
+    loc_counts: dict[str, int] = {k: 0 for k in LOC_BUCKETS}
 
     asm_files = sorted(
         list((ROOT / "src").rglob("*.asm")) + list((ROOT / "boot").rglob("*.asm"))
@@ -268,23 +267,11 @@ def main() -> int:
             check_zero_byte_on_import(rel, layer, lines, errors)
 
     total_loc = sum(loc_counts.values())
-    advisories: list[str] = []
-    for bucket, target in LOC_BUDGETS.items():
-        if loc_counts[bucket] > target:
-            advisories.append(f"{bucket}: {loc_counts[bucket]} > stewardship target {target}")
-    if total_loc > TOTAL_LOC_BUDGET:
-        advisories.append(f"TOTAL: {total_loc} > stewardship target {TOTAL_LOC_BUDGET}")
-
-    print("[G5] LOC telemetry (advisory stewardship guidelines):")
-    for bucket, target in LOC_BUDGETS.items():
-        mark = " [above guideline]" if loc_counts[bucket] > target else ""
-        print(f"  {bucket:18s}: {loc_counts[bucket]:5d} / {target:5d}{mark}")
-    total_mark = " [above guideline]" if total_loc > TOTAL_LOC_BUDGET else ""
-    print(f"  {'TOTAL':18s}: {total_loc:5d} / {TOTAL_LOC_BUDGET:5d}{total_mark}")
-
-    if advisories:
-        for a in advisories:
-            print(f"[G5 NOTE] stewardship guideline advisory: {a}")
+    print("[G5] Kernel LOC stewardship telemetry (non-blocking visibility):")
+    for bucket in LOC_BUCKETS:
+        pct = (100.0 * loc_counts[bucket] / total_loc) if total_loc else 0.0
+        print(f"  {bucket:18s}: {loc_counts[bucket]:5d} LOC ({pct:4.1f}%)")
+    print(f"  {'TOTAL':18s}: {total_loc:5d} LOC (100.0%)")
 
     if errors:
         for e in errors:

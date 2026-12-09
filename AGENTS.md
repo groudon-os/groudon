@@ -12,6 +12,11 @@ Groudon is a from-scratch, bare-metal OS written in **Kyogre assembly** and **Hy
 - No POSIX emulation (`fork()`, ambient root, POSIX signals, PTY/termios, `ioctl` sprawl).
 - No systemd-style catch-all daemons, INI unit matrices, D-Bus, Fontconfig crawls, or XML/HTML tag-soup engines.
 - No C-style coding, no duplicated logic, and no naming surprises.
+- **Real-Hardware & Security-First Mandate:** All current and future development across the kernel, bootloaders, and userspace *must* be engineered with **real bare-metal hardware** and **adversarial security** in mind:
+  - Always probe real hardware and firmware tables (ACPI `MADT`/`MCFG`/`HPET`/`FADT`/`SPCR`, bounds-checked FDT, PCIe ECAM, CPUID/`ID_AA64*` feature registers, `CTR_EL0`, UEFI GOP/GetTime) — **never** rely on hardcoded QEMU addresses, fixed dev RAM sizes, test values, or emulator-only shortcuts.
+  - Design for >4 GiB RAM with MMIO/PCI holes, real multi-CPU SMP topologies, non-coherent DMA cache maintenance, real interrupt controllers (IOAPIC/MSI-X/x2APIC/GICv3 SPI/GICv2), and real silicon quirks.
+  - Treat every Ring-3/EL0 boundary, syscall descriptor, handle slot, DMA offset, and SMP shared structure as hostile: snapshot before validate (TOCTOU-proof), check all integer arithmetic for wraparound, enforce strict capability rights and reference lifetimes, and zero-trust every user pointer and register value.
+  - **0% Idle CPU** is an explicit, non-negotiable architectural goal: engineer tickless idle (`hlt`/`wfi` with nearest-deadline arming) and interrupt-driven I/O wakeups rather than periodic polling loops.
 
 ---
 
@@ -21,7 +26,7 @@ Every service, library, and `.app` uses **one consistent name** on disk, in mani
 
 | Component | Path / Artifact | Language | Single Responsibility |
 | :--- | :--- | :--- | :--- |
-| **Groudon** | `src/l0_abi`..`src/l5_sys` | Kyogre `.asm` | Bare-metal monolithic kernel (`<= 30,000 LOC`, `0` RWX pages, `stack_max <= 12 KiB`) |
+| **Groudon** | `src/l0_abi`..`src/l5_sys` | Kyogre `.asm` | Bare-metal monolithic kernel (auditable stewardship, `0` RWX pages, `stack_max <= 12 KiB`) |
 | **`overseer`** | `user/overseer/overseer.asm` → `overseer.gex` | Kyogre `.asm` | PID 1 init: reads `boot.toml`, opens raw hardware handles once, grants scoped capabilities, supervises top-level services, handles clean shutdown. **Never** a desktop launcher, app registry, or settings daemon. |
 | **`storage`** | `user/gfs/` → `storage.gex` | Hydro + Kyogre `.asm` | Userspace CoW transactional filesystem (**GFS v1**, `"GROUDFS1"`) & **Storage Protocol v1 (`"GSTOR001"`)** server over `BlockVolume` + `DmaBuf` + `ChannelEnd`/`VmObj` (`user/gfs/docs/`). |
 | **`network`** | `user/network/` → `network.gex` | Kyogre `.asm` + Hydro | Userspace TCP/IP stack over `NetQueue` |
@@ -105,5 +110,5 @@ Write **idiomatic Kyogre assembly** and **idiomatic Hydro** — never translate 
   - Core components & apps live in dedicated repositories under `https://github.com/groudon-os/*` mounted as git submodules (`user/gfs` → `gfs`, `user/lib/gfx` → `gfx`, `assets/rayquaza/icons` → `icons`, `user/rayquaza` → `rayquaza`, `user/lib/milotic` → `milotic`, `user/apps/{terminal,code,files,klink,showcase}` → matching `groudon-os/*` repos; `user/kahlua` remains upstream `sharkkhq/kahlua`).
   - On every wave/milestone: commit & push changes inside each modified `groudon-os/*` submodule FIRST, then commit & push the updated submodule pointers in the root repo to BOTH `groudon-os` and `origin`.
 - Never claim green without running real commands: `make check`, `make all`, and relevant QEMU / host verification suites.
-- Keep kernel `G0`–`G5` gates (`<= 30,000 LOC`, `stack_max <= 12 KiB`, `--no-simd`, `0` RWX pages, acyclic `L0`–`L5` DAG) passing on every change.
+- Keep kernel `G0`–`G5` structural & safety gates (`stack_max <= 12 KiB`, `--no-simd`, `0` RWX pages, acyclic `L0`–`L5` DAG, zero-byte-on-import, stdlib isolation) passing on every change. Kernel LOC is tracked as stewardship telemetry rather than an artificial hard cap — keep complexity minimal, justified, and auditable without crippling real-hardware support or security.
 - Always verify both `x86_64` and `aarch64` builds cleanly.

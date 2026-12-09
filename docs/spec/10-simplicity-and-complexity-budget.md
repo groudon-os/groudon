@@ -38,44 +38,19 @@ Groudon's **irreducible kernel complexity** is strictly bounded to six responsib
 
 Every commit is checked against the **`G5` Complexity & Sovereignty Gate** (`09-bringup-milestones-and-verification.md`), counting non-blank, non-comment source lines across `boot/`, `src/spine.asm`, and `src/l0_abi/`–`src/l5_sys/` (reused freestanding Layer-1 `kyogre/std/` modules are audited separately under `08-kyogre-toolchain-and-gaps.md`):
 
-> **Stewardship Guideline Policy (Post-M7):** Structural invariants enforced by CI gate `G5` — strict acyclic `L0`–`L5` DAG, zero-byte-on-import, and freestanding stdlib isolation — remain **hard build gates**. The per-layer and `30,000 LOC` figures below are now **advisory stewardship guidelines** reported on every `make check` run so real drivers (such as full multi-page GOP/VirtIO-GPU blitting) are never crippled to fit an arbitrary line count while keeping kernel complexity continuously visible.
+> **Stewardship Policy:** Structural invariants enforced by CI gate `G5` — strict acyclic `L0`–`L5` DAG, zero-byte-on-import, and freestanding stdlib isolation — remain **hard build gates**. Hard-number LOC ceilings are lifted in favor of **continuous stewardship telemetry** reported on every `make check` run: real bare-metal hardware probing, interrupt-driven I/O (0% idle CPU), real device drivers (NVMe, xHCI, NICs), and airtight kernel security are never crippled to fit an arbitrary line count, while every line of Ring-0 / EL1 code must still earn its place through clear responsibility and single-engineer auditability.
 
-| Layer / Tree | Directory | Core Scope | Stewardship Guideline | Share |
-| :---: | :--- | :--- | :---: | :---: |
-| **Boot** | `boot/uefi/` + `boot/direct/` + `boot/common/` | 100% PIC UEFI PE32+ loaders (`BOOTX64.EFI`/`BOOTAA64.EFI`), QEMU CI shims & shared GEX1/PT builders (`x86_64` + `aarch64`) | **`<= 2,670 LOC`** | 8.9% |
-| **`L0`** | `src/l0_abi/` | Frozen ABI structs, constants, 18 canonical errors, syscall numbers (0 bytes emitted) | **`<= 1,200 LOC`** | 4.0% |
-| **`L1`** | `src/l1_hal/` | Dual-arch paging/TLB, traps, APIC/GICv3, timers, `uaccess`, `fpu`, SMP bring-up | **`<= 4,815 LOC`** | 16.1% |
-| **`L2`** | `src/l2_mm/` | PMM buddy + per-CPU magazines, VMM, `VmSpace`/`VmObj`/`DmaBuf`, zero-overcommit, Hydro `port_ring_math` | **`<= 3,390 LOC`** | 11.3% |
-| **`L3`** | `src/l3_core/` | `Job`/`Proc`/`Thread`, `Job`-fair SMP sched, locks/futex, handle table, `Port`/IPC + SPSC rings + full-duplex console + confinement | **`<= 9,755 LOC`** | 32.5% |
-| **`L4`** | `src/l4_dev/` | PCIe/IOMMU, VirtIO 1.x suite (batched blk), GOP/display, `DmaBuf`, `GFS`, `initrd` | **`<= 6,320 LOC`** | 21.1% |
-| **`L5`** | `src/l5_sys/` + `src/spine.asm` | Syscall dispatch, `proc_spawn` + `GEX1` loader (`std/gex.asm`), `ktest`/initrd boot, root `src/spine.asm` | **`<= 1,850 LOC`** | 6.2% |
-| **Total** | **`boot/` + `src/spine.asm` + `src/l0_abi/`–`src/l5_sys/`** | **Complete v0.1 Monolithic Kernel (excl. userspace `netd`, compositor, Rotom, Regigigas)** | **`<= 30,000 LOC`** | **100%** |
-
-> **Zero-Sum Budget Reallocation (`M2` Audit):** `boot/` increased by `+900 LOC` (`1,800 -> 2,700 LOC`) offset one-for-one by `-900 LOC` from `L5` (`3,000 -> 2,100 LOC`), keeping the `30,000 LOC` total ceiling strictly invariant. (1) **Why not userspace:** pre-kernel UEFI PE32+ Boot Services, `ExitBootServices`, and early dual-arch PVH/FDT paging execute before Ring 3 exists. (2) **Offset complexity deleted:** migrating to `GEX1` (`11-gex-executable-format.md`) + Kyogre's freestanding `std/gex.asm` permanently deleted custom ELF64 header/PHDR/relocation parsing from `L5` `proc_spawn` and absorbed explicit `contract ... end` proofs across `boot/common/`. (3) **Automated failure-path proofs:** `check_pe_uefi.py` (`BOOTX64.EFI`/`BOOTAA64.EFI`), `test-m0-neg` (6 `[BOOT-FAIL]` injections), `check_gex_wx.py`, and live OVMF `test-m2` (`8/8` `ktest` cases including `uefi_boot_and_gop_audit`).
->
-> **Zero-Sum Budget Reallocation (`M5`–`M7` Audit):** `L1` (`4,500 -> 4,800 LOC`, `+300`) and `L3` (`5,000 -> 9,450 LOC`, `+4,450`) were offset one-for-one by `-4,650 LOC` from `L4` (`11,000 -> 6,350 LOC`) and `-100 LOC` from `L5` (`2,100 -> 2,000 LOC`), keeping the `30,000 LOC` total ceiling strictly invariant (`29,482 / 30,000 LOC` at M7 closure). (1) **Why not userspace:** `L1` absorbed verified dual-arch `pio_{read,write}32`, `dma_cache_sync`, and strict contract annotations; `L2` absorbed the Hydro-compiled `port_ring_math.hydro` SPSC validation pilot (`210 LOC`); `L3` absorbed full `VmObj`/`VmSpace` zero-overcommit, `GEX1` Ring-3/EL0 loader, `GroudonSysPage`, `Port`/`PortTimer`/`ChannelEnd`/`ByteStream` zero-drop CQ reservation, hardened `port_ring_attach` (`0x36`), and `OBJ_PORT` teardown. (2) **Offset complexity deleted:** `L4` unified PCIe ECAM/Type-1 + Modern VirtIO 1.x (`blk` w/ 16-wide virtqueue batching/`rng`/`gpu`/`net`) + UEFI GOP + `DmaBuf`/`B5` quarantine + crash-safe CoW `GFS`/`B2` + `DisplayLease`/`B1` + `port_submit_batch` doorbell into `6,294 LOC` while keeping TCP/IP (`netd`) and compositing strictly in userspace. (3) **Automated failure-path proofs:** `test-m0`..`test-m7` (`B1`–`B5`, TOCTOU mutator torture, `>= 2x` SPSC ring microbench), dual-boot Direct PVH + OVMF UEFI, and rootless 2-guest `test_m6_net.py`.
-
-### 2.1 High-Weight Layer Sub-Budgets (`L1`, `L3`, `L4`)
-
-To prevent any single driver or subsystem from silently consuming its parent layer's budget, the three largest layers carry internal advisory sub-allocations audited at every milestone closure (`M1`–`M8`):
-
-| Layer | Subsystem Breakdown (Advisory Targets Summing to Layer Ceiling) |
-| :---: | :--- |
-| **`L1` (`<= 4,800`)** | `x86_64` HAL (`<= 2,250`: paging/PCID, GDT/IDT/TSS, LAPIC/IOAPIC, `uaccess`/`fpu`, PIO/DMA, INIT-SIPI) · `aarch64` HAL (`<= 2,150`: TTBR/ASID, `VBAR_EL1`, GICv3/ITS, `ldtr`/`sttr`, cache-sync, PSCI) · shared HAL glue (`<= 400`) |
-| **`L3` (`<= 9,450`)** | `Job`/`Proc`/`Thread` + `GEX1` loader (`<= 2,400`) · `VmObj`/`VmSpace` + `SysPage` (`<= 1,800`) · `Job`-fair SMP sched + `smp_stress` (`<= 1,800`) · locks/futex/handles (`<= 1,200`) · `Port`/SPSC rings/`ChannelEnd`/`ByteStream` + L3->L4 bridge (`<= 2,250`) |
-| **`L4` (`<= 6,350`)** | PCIe ECAM/Type-1 + Modern VirtIO 1.x (`blk` batched/`rng`/`gpu`/`net`, `<= 1,850`) · `DmaBuf`/`B5` + `Device` + `port_submit_batch` doorbell (`<= 1,400`) · `GFS` CoW transactional FS/`B2` (`<= 1,700`) · GOP/Display/Input/`B1` + `initrd` (`<= 1,400`) |
+| Layer / Tree | Directory | Core Scope | Stewardship Role |
+| :---: | :--- | :--- | :--- |
+| **Boot** | `boot/uefi/` + `boot/direct/` + `boot/common/` | 100% PIC UEFI PE32+ loaders (`BOOTX64.EFI`/`BOOTAA64.EFI`), QEMU CI shims & shared GEX1/PT builders (`x86_64` + `aarch64`) | Firmware handoff & clean pre-kernel setup |
+| **`L0`** | `src/l0_abi/` | Frozen ABI structs, constants, 18 canonical errors, syscall numbers (0 bytes emitted) | Zero-byte canonical contract |
+| **`L1`** | `src/l1_hal/` | Dual-arch paging/TLB, traps, APIC/x2APIC/IOAPIC/GICv3/GICv2, ACPI/FDT discovery, timers, `uaccess`, `fpu`, SMP bring-up | Real-hardware HAL & isolation |
+| **`L2`** | `src/l2_mm/` | PMM buddy + per-CPU magazines, VMM, `VmSpace`/`VmObj`/`DmaBuf`, zero-overcommit, Hydro `port_ring_math`, kernel heap | Memory & DMA safety |
+| **`L3`** | `src/l3_core/` | `Job`/`Proc`/`Thread`, `Job`-fair tickless SMP sched, locks/futex, handle table, `Port`/IPC + SPSC rings + full-duplex console + confinement | Capability core & 0% idle scheduling |
+| **`L4`** | `src/l4_dev/` | PCIe ECAM/MSI-X, VirtIO 1.x, NVMe, xHCI USB HID, bare-metal NIC, GOP/display, `DmaBuf`, RTC/RNG, `initrd` | Probed bare-metal & virtual devices |
+| **`L5`** | `src/l5_sys/` + `src/spine.asm` | Syscall dispatch, `proc_spawn` + `GEX1` loader (`std/gex.asm`), `ktest`/initrd boot, root `src/spine.asm` | Syscall entry & boot orchestration |
 
 ```kyogre
-// Canonical G5 LOC ceilings & kernel hard bounds (enforced in CI gate G5)
-const G5_BUDGET_BOOT:       u32 = 2_670
-const G5_BUDGET_L0_ABI:     u32 = 1_200
-const G5_BUDGET_L1_HAL:     u32 = 4_815
-const G5_BUDGET_L2_MM:      u32 = 3_390
-const G5_BUDGET_L3_CORE:    u32 = 9_755
-const G5_BUDGET_L4_DEV:     u32 = 6_320
-const G5_BUDGET_L5_SYS:     u32 = 1_850
-const G5_BUDGET_TOTAL_MAX:  u32 = 30_000
-
 // Structural bounds keeping kernel memory, stacks & queues finite (P0-4 / P0-5)
 const KSTACK_MAPPED_BYTES:  u32 = 16_384 // 16 KiB mapped inside 64 KiB guarded slot
 const KSTACK_PROOF_MAX:     u32 = 12_288 // <= 12 KiB static proof leaves >= 4 KiB reserve
@@ -84,8 +59,8 @@ const KERNEL_ERROR_CODES:   u32 = 18     // closed v1 negative error set (-1..-1
 const MAX_IRQ_DEPTH:        u32 = 1      // zero nested hardware IRQs in v1
 ```
 
-- **Hard Ceiling Rule (`G5` Enforcement):** Exceeding any per-layer ceiling or the `30,000 LOC` total ceiling **fails CI (`G5`) automatically**. Any subsystem requesting a ceiling increase MUST land an explicit spec review & complexity trade-off justification demonstrating: (1) why the code cannot live in userspace, (2) what complexity was simplified or deleted to offset it, and (3) which automated test proves every new failure path.
-- **Auditability Target:** At `<= 30,000 LOC` of acyclic `L0`–`L5` Kyogre code with zero hidden linker magic, a single systems engineer working with coding agents can audit every privilege boundary, allocator path, and DMA lifecycle invariant end-to-end.
+- **Stewardship Accountability (`G5` Enforcement):** Structural DAG, zero-byte-on-import, and stdlib isolation violations **fail CI (`G5`) automatically**. Kernel LOC is reported on every build as stewardship visibility rather than a hard number: every subsystem added to Ring 0 / EL1 must justify why it cannot live in userspace, avoid duplication and dev-environment hardcoding, and ship with automated tests proving both normal and adversarial failure paths.
+- **Real-Hardware, Security & 0% Idle CPU Mandate:** All kernel and bootloader development must probe real hardware/firmware tables (never hardcoded QEMU addresses), defend every Ring-3/EL0 and DMA boundary against hostile inputs, and uphold 0% idle CPU via tickless sleep and interrupt-driven I/O.
 
 ---
 
