@@ -101,7 +101,7 @@ region text
             let p @ abi.arg0, r0 @ abi.ret0
             frame save abi.lr, align 16
                 addr @p, smp_online_cnt
-                invoke atom.atomic_load_acq_u32
+                invoke atom.load_acquire_u32
             end
             ret
         end
@@ -130,7 +130,7 @@ region text
 
                 // Fast-path: flush local only when running single-CPU
                 addr @a0, smp_online_cnt
-                invoke atom.atomic_load_acq_u32
+                invoke atom.load_acquire_u32
                 online := r0
                 if online <=u 1 then
                     if op == lt.TLB_OP_PAGE then
@@ -157,7 +157,7 @@ region text
                 target_gen += 1
                 a0 := t0
                 a1 := target_gen
-                invoke atom.atomic_store_rel_u64
+                invoke atom.store_release_u64
 
                 // Flush local CPU first (and on aarch64 broadcast inner-shareable TLBI)
                 if op == lt.TLB_OP_PAGE then
@@ -186,9 +186,9 @@ region text
                     .wait_ack:
                         a0 = va
                         a0 += tt.CpuLocal.tlb_gen
-                        invoke atom.atomic_load_acq_u64
+                        invoke atom.load_acquire_u64
                         if r0 <u target_gen then
-                            invoke atom.cpu_relax
+                            invoke atom.spin_hint
                             goto .wait_ack
                         end
                     end
@@ -219,14 +219,14 @@ region text
                 mem64[t0] = in_cmd
                 addr @a0, ap_work_done
                 a1 = 0
-                invoke atom.atomic_store_rel_u32
+                invoke atom.store_release_u32
                 addr @a0, ap_work_errs
                 a1 = 0
-                invoke atom.atomic_store_rel_u32
+                invoke atom.store_release_u32
                 addr @a0, ap_work_gen
                 a1 = mem64[a0]
                 a1 += 1
-                invoke atom.atomic_store_rel_u64
+                invoke atom.store_release_u64
             end
             ret
         end
@@ -245,20 +245,20 @@ region text
             let need @ abi.s0, a0 @ abi.arg0, r0 @ abi.ret0
             frame save abi.lr, abi.s0, align 16
                 addr @a0, smp_online_cnt
-                invoke atom.atomic_load_acq_u32
+                invoke atom.load_acquire_u32
                 need := r0
                 if need >u 1 then
                     need -= 1
                 .wait_w:
                     addr @a0, ap_work_done
-                    invoke atom.atomic_load_acq_u32
+                    invoke atom.load_acquire_u32
                     if r0 <u need then
-                        invoke atom.cpu_relax
+                        invoke atom.spin_hint
                         goto .wait_w
                     end
                 end
                 addr @a0, ap_work_errs
-                invoke atom.atomic_load_acq_u32
+                invoke atom.load_acquire_u32
             end
             ret
         end
@@ -410,27 +410,27 @@ end
                 a0 = cpu
                 a0 += tt.CpuLocal.online_flags
                 a1 = tt.CPU_FLAG_ONLINE
-                invoke atom.atomic_store_rel_u32
+                invoke atom.store_release_u32
 
                 addr @a0, smp_online_cnt
                 a1 = 1
-                invoke atom.atomic_fetch_add_u32
+                invoke atom.fetch_add_u32
 
                 addr @a0, ap_ack_flags
                 t0 = cid
                 t0 <<= 3
                 a0 += t0
                 a1 = 2
-                invoke atom.atomic_store_rel_u64
+                invoke atom.store_release_u64
 
                 invoke cpu_hal.irq_enable
 
                 // Clean AP work loop (polls ap_work_gen while servicing timers & IPIs)
             .ap_loop:
                 addr @a0, ap_work_gen
-                invoke atom.atomic_load_acq_u64
+                invoke atom.load_acquire_u64
                 if r0 == last_gen then
-                    invoke atom.cpu_relax
+                    invoke atom.spin_hint
                     goto .ap_loop
                 end
                 last_gen := r0
@@ -474,11 +474,11 @@ end
                 if t_err ~= err.OK then
                     addr @a0, ap_work_errs
                     a1 = 1
-                    invoke atom.atomic_fetch_add_u32
+                    invoke atom.fetch_add_u32
                 end
                 addr @a0, ap_work_done
                 a1 = 1
-                invoke atom.atomic_fetch_add_u32
+                invoke atom.fetch_add_u32
                 goto .ap_loop
             end
         end
@@ -515,7 +515,7 @@ end
                 invoke traps.traps_set_tlb_req
                 addr @a0, smp_online_cnt
                 a1 = 1
-                invoke atom.atomic_store_rel_u32
+                invoke atom.store_release_u32
                 addr @t0, smp_use_hvc
                 t1 = mem64[boot + bi.GroudonBootInfo.flags]
                 t1 &= bi.BOOT_FLAG_PSCI_HVC
@@ -751,7 +751,7 @@ end
                         t0 <<= 3
                         a0 += t0
                         a1 = 0
-                        invoke atom.atomic_store_rel_u64
+                        invoke atom.store_release_u64
 
                         // INIT -> 10 ms -> SIPI #1 -> 200 us -> optional SIPI #2
                         addr @t1, ap_hw_ids
@@ -771,7 +771,7 @@ end
                         t0 = cid
                         t0 <<= 3
                         a0 += t0
-                        invoke atom.atomic_load_acq_u64
+                        invoke atom.load_acquire_u64
                         if r0 <u 2 then
                             addr @t1, ap_hw_ids
                             a0 = mem64[t1 + cid * 8]
@@ -789,14 +789,14 @@ end
                         t0 = cid
                         t0 <<= 3
                         a0 += t0
-                        invoke atom.atomic_load_acq_u64
+                        invoke atom.load_acquire_u64
                         if r0 >=u 2 then
                             goto .next_x64_ap
                         end
                         invoke timer.timer_now_ns
                         t0 = mem64[stack + frame.deadline]
                         if r0 <u t0 then
-                            invoke atom.cpu_relax
+                            invoke atom.spin_hint
                             goto .wait_x64_ap
                         end
                     .next_x64_ap:
@@ -972,7 +972,7 @@ end
                         t0 <<= 3
                         a0 += t0
                         a1 = 0
-                        invoke atom.atomic_store_rel_u64
+                        invoke atom.store_release_u64
 
                         addr @t1, ap_hw_ids
                         a0 = mem64[t1 + cid * 8]
@@ -991,14 +991,14 @@ end
                         t0 = cid
                         t0 <<= 3
                         a0 += t0
-                        invoke atom.atomic_load_acq_u64
+                        invoke atom.load_acquire_u64
                         if r0 >=u 2 then
                             goto .next_a64_ap
                         end
                         invoke timer.timer_now_ns
                         t0 = mem64[stack + frame.deadline]
                         if r0 <u t0 then
-                            invoke atom.cpu_relax
+                            invoke atom.spin_hint
                             goto .wait_a64_ap
                         end
                     .next_a64_ap:
@@ -1015,7 +1015,7 @@ end
                 addr @t0, smp_bringup_us
                 mem64[t0] = r0
                 addr @a0, smp_online_cnt
-                invoke atom.atomic_load_acq_u32
+                invoke atom.load_acquire_u32
             end
             ret
         end

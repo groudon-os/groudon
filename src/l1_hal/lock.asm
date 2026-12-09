@@ -147,16 +147,16 @@ region text
                 // 4. Atomically draw ticket from lock.next
                 a0 := lp
                 a1 = 1
-                invoke atom.atomic_fetch_add_u32
+                invoke atom.fetch_add_u32
                 my_tkt := r0
 
                 // 5. Spin politely until lock.serving == my_tkt (acquire ordering)
             .spin:
                 a0 = lp
                 a0 += lt.SpinLock.serving
-                invoke atom.atomic_load_acq_u32
+                invoke atom.load_acquire_u32
                 if r0:32 ~= my_tkt:32 then
-                    invoke atom.cpu_relax
+                    invoke atom.spin_hint
                     goto .spin
                 end
 
@@ -189,7 +189,7 @@ region text
                 a1:32 = mem32[in_lp + lt.SpinLock.serving]
                 a1:32 += 1
                 a0 += lt.SpinLock.serving
-                invoke atom.atomic_store_rel_u32
+                invoke atom.store_release_u32
 
                 // 2. Pop debug rank stack (if ranked)
                 if rank ~= lt.LOCK_RANK_NONE then
@@ -239,15 +239,15 @@ region text
 
                 a0 := lp
                 a1 = 1
-                invoke atom.atomic_fetch_add_u32
+                invoke atom.fetch_add_u32
                 my_tkt := r0
 
             .spin_p:
                 a0 = lp
                 a0 += lt.SpinLock.serving
-                invoke atom.atomic_load_acq_u32
+                invoke atom.load_acquire_u32
                 if r0:32 ~= my_tkt:32 then
-                    invoke atom.cpu_relax
+                    invoke atom.spin_hint
                     goto .spin_p
                 end
             end
@@ -270,7 +270,7 @@ region text
                 a1:32 = mem32[in_lp + lt.SpinLock.serving]
                 a1:32 += 1
                 a0 += lt.SpinLock.serving
-                invoke atom.atomic_store_rel_u32
+                invoke atom.store_release_u32
 
                 t0:32 = mem32[cpu + tt.CpuLocal.preempt_count]
                 if t0:32 ~= 0 then

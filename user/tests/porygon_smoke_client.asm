@@ -462,7 +462,7 @@ region text, exec, align=16
                 a2 := nw
                 a3 := nh
                 a4 := nw
-                invoke blit.blit_surface_init
+                invoke blit.surface_init
 
                 // 1. Fill full window body with Light or Dark elementary background
                 addr @t0, cstate
@@ -648,7 +648,7 @@ region text, exec, align=16
                 a2 := nw
                 a3 := nh
                 a4 := nw
-                invoke blit.blit_surface_init
+                invoke blit.surface_init
 
                 a0 = 60
                 a1 := sc_q

@@ -207,9 +207,9 @@ region text
             .wait_gate:
                 addr @a0, core_tlb_busy
                 a1 = 1
-                invoke atom.atomic_xchg_u64
+                invoke atom.exchange_u64
                 if r0 ~= 0 then
-                    invoke atom.cpu_relax
+                    invoke atom.spin_hint
                     goto .wait_gate
                 end
 
@@ -230,7 +230,7 @@ region text
                 a0 = t0
                 a0 += lt.TlbShootdownReq.gen
                 a1 := gen
-                invoke atom.atomic_store_rel_u64
+                invoke atom.store_release_u64
 
                 // Record own CPU ack
                 mem64[cpu + tt.CpuLocal.tlb_gen] = gen
@@ -248,9 +248,9 @@ region text
                     a0 <<= 8
                     a0 += tbl
                     a0 += tt.CpuLocal.tlb_gen
-                    invoke atom.atomic_load_acq_u64
+                    invoke atom.load_acquire_u64
                     if r0 <u gen then
-                        invoke atom.cpu_relax
+                        invoke atom.spin_hint
                     else
                         i += 1
                     end
@@ -258,7 +258,7 @@ region text
 
                 addr @a0, core_tlb_busy
                 a1 = 0
-                invoke atom.atomic_store_rel_u64
+                invoke atom.store_release_u64
             .done:
                 t0:32 = mem32[cpu + tt.CpuLocal.preempt_count]
                 t0:32 -= 1
@@ -2544,7 +2544,7 @@ end
                 a0 := gbuf
                 a1 = mem64[stack + frame.glen]
                 addr @a3, gex_info_buf
-                invoke sgex.gex_validate
+                invoke sgex.validate
                 if r0 ~= 0 then
                     r1 = err.ERR_INVAL
                     r0 = 0
@@ -2594,7 +2594,7 @@ end
                 while t0 <u t1 do
                     a0 := gbuf
                     a1 := t0
-                    invoke sgex.gex_get_seg
+                    invoke sgex.segment
                     mem64[stack + frame.seg_ptr] = r0
 
                     // Create zeroed VmObj of mem_size bytes (load from seg_ptr BEFORE setting a0 to avoid arm64 x0 alias!)
@@ -9432,7 +9432,7 @@ end
                 // Non-blocking single-instance gate (guards BSS batch arrays & prevents redundant SMP work)
                 addr @a0, core_reap_busy
                 a1 = 1
-                invoke atom.atomic_xchg_u64
+                invoke atom.exchange_u64
                 if r0 ~= 0 then
                     goto .busy_ret
                 end
@@ -10019,7 +10019,7 @@ end
 
                 addr @a0, core_reap_busy
                 a1 = 0
-                invoke atom.atomic_store_rel_u64
+                invoke atom.store_release_u64
             .busy_ret:
             end
             ret

@@ -1097,7 +1097,7 @@ _emit_sgr:
             t1 := r_s0
             t0 -= t1
             a1 := t0
-            invoke ansi.ansi_sgr_reset
+            invoke ansi.reset_style
             t0 := r0
             r_s4 := t0
             t0 := r_s4
@@ -2161,7 +2161,7 @@ mux_init:
             invoke _pane_vt
             t0 := r0
             a0 := t0
-            invoke vt.vt_init
+            invoke vt.init
             t0 := r_s3
             t0 += 1
             t0:32 := t0:32
@@ -2482,7 +2482,7 @@ mux_split:
             invoke _pane_vt
             t0 := r0
             a0 := t0
-            invoke vt.vt_init
+            invoke vt.init
             t0 := r_s2
             t0 += 12
             t0 = mem32[t0]
@@ -3279,7 +3279,7 @@ pane_feed:
             a2 := t0
             addr_stack @t0, frame.l7
             a3 := t0
-            invoke vt.vt_next
+            invoke vt.next
             t0 := r0
             mem64[stack + frame.l11] = t0
             t0 = mem64[stack + frame.l11]
@@ -4708,12 +4708,13 @@ mux_compose_and_diff:
             t0 := r_s0
             t0 += 16
             t0 = mem32[t0]
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.e0]
-            t1 = 1
-            if t0 ~= t1 then
-                goto .L72
+            match t0
+            when 1 goto .L71
+            when 2 goto .L72
+            when 3 goto .L73
+            else goto .L75
             end
+            .L71:
             t0 = mem64[stack + frame.l3]
             t0 -= 1
             t0:32 := t0:32
@@ -4721,11 +4722,11 @@ mux_compose_and_diff:
             mem64[stack + frame.l16] = t0
             t0 = 0
             mem64[stack + frame.l17] = t0
-            .L73:
+            .L76:
             t0 = mem64[stack + frame.l17]
             t1 = mem64[stack + frame.l5]
             if t0 >=u t1 then
-                goto .L74
+                goto .L77
             end
             t0 := r_s0
             a0 := t0
@@ -4743,15 +4744,10 @@ mux_compose_and_diff:
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l17] = t0
-            goto .L73
-            .L74:
-            goto .L71
+            goto .L76
+            .L77:
+            goto .L74
             .L72:
-            t0 = mem64[stack + frame.e0]
-            t1 = 2
-            if t0 ~= t1 then
-                goto .L75
-            end
             t0 = mem64[stack + frame.l5]
             t0 -= 1
             t0:32 := t0:32
@@ -4759,11 +4755,11 @@ mux_compose_and_diff:
             mem64[stack + frame.l18] = t0
             t0 = 0
             mem64[stack + frame.l19] = t0
-            .L76:
+            .L78:
             t0 = mem64[stack + frame.l19]
             t1 = mem64[stack + frame.l3]
             if t0 >=u t1 then
-                goto .L77
+                goto .L79
             end
             t0 := r_s0
             a0 := t0
@@ -4781,15 +4777,10 @@ mux_compose_and_diff:
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l19] = t0
-            goto .L76
-            .L77:
-            goto .L71
-            .L75:
-            t0 = mem64[stack + frame.e0]
-            t1 = 3
-            if t0 ~= t1 then
-                goto .L78
-            end
+            goto .L78
+            .L79:
+            goto .L74
+            .L73:
             t0 = mem64[stack + frame.l5]
             t0 -= 1
             t0:32 := t0:32
@@ -4807,11 +4798,11 @@ mux_compose_and_diff:
             mem64[stack + frame.l21] = t0
             t0 = 0
             mem64[stack + frame.l22] = t0
-            .L79:
+            .L80:
             t0 = mem64[stack + frame.l22]
             t1 = mem64[stack + frame.l5]
             if t0 >=u t1 then
-                goto .L80
+                goto .L81
             end
             t0 := r_s0
             a0 := t0
@@ -4829,15 +4820,15 @@ mux_compose_and_diff:
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l22] = t0
-            goto .L79
-            .L80:
+            goto .L80
+            .L81:
             t0 = 0
             mem64[stack + frame.l23] = t0
-            .L81:
+            .L82:
             t0 = mem64[stack + frame.l23]
             t1 = mem64[stack + frame.l3]
             if t0 >=u t1 then
-                goto .L82
+                goto .L83
             end
             t0 := r_s0
             a0 := t0
@@ -4855,8 +4846,8 @@ mux_compose_and_diff:
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l23] = t0
-            goto .L81
-            .L82:
+            goto .L82
+            .L83:
             t0 := r_s0
             a0 := t0
             t0 = mem64[stack + frame.l21]
@@ -4893,11 +4884,11 @@ mux_compose_and_diff:
             mem64[stack + frame.l27] = t0
             t0 = 0
             mem64[stack + frame.l28] = t0
-            .L83:
+            .L84:
             t0 = mem64[stack + frame.l28]
             t1 = mem64[stack + frame.l5]
             if t0 >=u t1 then
-                goto .L84
+                goto .L85
             end
             t0 := r_s0
             a0 := t0
@@ -4939,15 +4930,15 @@ mux_compose_and_diff:
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l28] = t0
-            goto .L83
-            .L84:
+            goto .L84
+            .L85:
             t0 = 0
             mem64[stack + frame.l29] = t0
-            .L85:
+            .L86:
             t0 = mem64[stack + frame.l29]
             t1 = mem64[stack + frame.l3]
             if t0 >=u t1 then
-                goto .L86
+                goto .L87
             end
             t0 := r_s0
             a0 := t0
@@ -4965,8 +4956,8 @@ mux_compose_and_diff:
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l29] = t0
-            goto .L85
-            .L86:
+            goto .L86
+            .L87:
             t0 := r_s0
             a0 := t0
             t0 = mem64[stack + frame.l25]
@@ -5004,9 +4995,9 @@ mux_compose_and_diff:
             a4 := t0
             invoke _back_put
             end
-            goto .L71
-            .L78:
-            .L71:
+            goto .L74
+            .L75:
+            .L74:
             t0 = mem64[stack + frame.l4]
             t0 -= 1
             t0:32 := t0:32
@@ -5094,11 +5085,11 @@ mux_compose_and_diff:
             mem64[stack + frame.l32] = t0
             t0 = 0
             mem64[stack + frame.l33] = t0
-            .L87:
+            .L88:
             t0 = mem64[stack + frame.l33]
             t1 = mem64[stack + frame.l3]
             if t0 >=u t1 then
-                goto .L88
+                goto .L89
             end
             t0 = 32
             mem64[stack + frame.l34] = t0
@@ -5128,8 +5119,8 @@ mux_compose_and_diff:
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l33] = t0
-            goto .L87
-            .L88:
+            goto .L88
+            .L89:
             t0 = 0
             r_s1 := t0
             t0 := r_s0
@@ -5150,7 +5141,7 @@ mux_compose_and_diff:
             t1 := r_s1
             t0 -= t1
             a1 := t0
-            invoke ansi.ansi_hide_cursor
+            invoke ansi.hide_cursor
             t0 := r0
             mem64[stack + frame.l38] = t0
             t0 = mem64[stack + frame.l38]
@@ -5171,7 +5162,7 @@ mux_compose_and_diff:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L89
+                goto .L90
             end
             t0 := r_s1
             t0 += 16
@@ -5181,7 +5172,7 @@ mux_compose_and_diff:
             else
                 t0 = 0
             end
-            .L89:
+            .L90:
             if t0 ~= 0 then
             t0 = mem64[stack + frame.l1]
             t1 := r_s1
@@ -5191,7 +5182,7 @@ mux_compose_and_diff:
             t1 := r_s1
             t0 -= t1
             a1 := t0
-            invoke ansi.ansi_clear_screen
+            invoke ansi.clear_screen
             t0 := r0
             mem64[stack + frame.l39] = t0
             t0 = mem64[stack + frame.l39]
@@ -5206,11 +5197,11 @@ mux_compose_and_diff:
             end
             t0 = 0
             mem64[stack + frame.l40] = t0
-            .L90:
+            .L91:
             t0 = mem64[stack + frame.l40]
             t1 = mem64[stack + frame.l4]
             if t0 >=u t1 then
-                goto .L91
+                goto .L92
             end
             t0 = mem64[stack + frame.l40]
             mem64[stack + frame.e0] = t0
@@ -5223,11 +5214,11 @@ mux_compose_and_diff:
             mem64[stack + frame.l41] = t0
             t0 = 0
             mem64[stack + frame.l42] = t0
-            .L92:
+            .L93:
             t0 = mem64[stack + frame.l42]
             t1 = mem64[stack + frame.l3]
             if t0 >=u t1 then
-                goto .L93
+                goto .L94
             end
             t0 = mem64[stack + frame.l41]
             mem64[stack + frame.e0] = t0
@@ -5284,7 +5275,7 @@ mux_compose_and_diff:
                 t0 = 0
             end
             if t0 ~= 0 then
-                goto .L95
+                goto .L96
             end
             t0 = mem64[stack + frame.l44]
             t1 = mem64[stack + frame.l46]
@@ -5293,9 +5284,9 @@ mux_compose_and_diff:
             else
                 t0 = 0
             end
-            .L95:
+            .L96:
             if t0 ~= 0 then
-                goto .L94
+                goto .L95
             end
             t0 = mem64[stack + frame.l45]
             t1 = mem64[stack + frame.l47]
@@ -5304,13 +5295,13 @@ mux_compose_and_diff:
             else
                 t0 = 0
             end
-            .L94:
+            .L95:
             if t0 ~= 0 then
             t0 := r_s1
             t0 += 24
             t1 = mem64[stack + frame.l2]
             if t0 >=u t1 then
-            goto .L93
+            goto .L94
             end
             t0 = mem64[stack + frame.l1]
             t1 := r_s1
@@ -5328,7 +5319,7 @@ mux_compose_and_diff:
             t0 += 1
             t0:32 := t0:32
             a3 := t0
-            invoke ansi.ansi_cursor_to
+            invoke ansi.cursor_to
             t0 := r0
             mem64[stack + frame.l48] = t0
             t0 = mem64[stack + frame.l48]
@@ -5340,11 +5331,11 @@ mux_compose_and_diff:
             t0 += t1
             r_s1 := t0
             end
-            .L96:
+            .L97:
             t0 = mem64[stack + frame.l42]
             t1 = mem64[stack + frame.l3]
             if t0 >=u t1 then
-                goto .L97
+                goto .L98
             end
             t0 = mem64[stack + frame.l41]
             mem64[stack + frame.e0] = t0
@@ -5401,7 +5392,7 @@ mux_compose_and_diff:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L99
+                goto .L100
             end
             t0 := r_s4
             t1 = mem64[stack + frame.l52]
@@ -5410,9 +5401,9 @@ mux_compose_and_diff:
             else
                 t0 = 0
             end
-            .L99:
+            .L100:
             if t0 == 0 then
-                goto .L98
+                goto .L99
             end
             t0 = mem64[stack + frame.l51]
             t1 = mem64[stack + frame.l53]
@@ -5421,15 +5412,15 @@ mux_compose_and_diff:
             else
                 t0 = 0
             end
-            .L98:
+            .L99:
             if t0 ~= 0 then
-            goto .L97
+            goto .L98
             end
             t0 := r_s1
             t0 += 16
             t1 = mem64[stack + frame.l2]
             if t0 >=u t1 then
-            goto .L97
+            goto .L98
             end
             t0 = mem64[stack + frame.l51]
             t1 = mem64[stack + frame.l37]
@@ -5493,22 +5484,22 @@ mux_compose_and_diff:
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l42] = t0
-            goto .L96
-            .L97:
+            goto .L97
+            .L98:
             else
             t0 = mem64[stack + frame.l42]
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l42] = t0
             end
-            goto .L92
-            .L93:
+            goto .L93
+            .L94:
             t0 = mem64[stack + frame.l40]
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l40] = t0
-            goto .L90
-            .L91:
+            goto .L91
+            .L92:
             t0 = mem64[stack + frame.l37]
             t1 = 0
             if t0 ~= t1 then
@@ -5517,7 +5508,7 @@ mux_compose_and_diff:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L101
+                goto .L102
             end
             t0 = mem64[stack + frame.l37]
             t1 = 255
@@ -5526,9 +5517,9 @@ mux_compose_and_diff:
             else
                 t0 = 0
             end
-            .L101:
+            .L102:
             if t0 == 0 then
-                goto .L100
+                goto .L101
             end
             t0 := r_s1
             t0 += 8
@@ -5538,7 +5529,7 @@ mux_compose_and_diff:
             else
                 t0 = 0
             end
-            .L100:
+            .L101:
             if t0 ~= 0 then
             t0 = mem64[stack + frame.l1]
             t1 := r_s1
@@ -5548,7 +5539,7 @@ mux_compose_and_diff:
             t1 := r_s1
             t0 -= t1
             a1 := t0
-            invoke ansi.ansi_sgr_reset
+            invoke ansi.reset_style
             t0 := r0
             mem64[stack + frame.l54] = t0
             t0 = mem64[stack + frame.l54]
@@ -5617,7 +5608,7 @@ mux_compose_and_diff:
             a2 := t0
             t0 = mem64[stack + frame.l57]
             a3 := t0
-            invoke ansi.ansi_cursor_to
+            invoke ansi.cursor_to
             t0 := r0
             mem64[stack + frame.l58] = t0
             t0 = mem64[stack + frame.l58]
@@ -5642,7 +5633,7 @@ mux_compose_and_diff:
             t1 := r_s1
             t0 -= t1
             a1 := t0
-            invoke ansi.ansi_show_cursor
+            invoke ansi.show_cursor
             t0 := r0
             mem64[stack + frame.l59] = t0
             t0 = mem64[stack + frame.l59]

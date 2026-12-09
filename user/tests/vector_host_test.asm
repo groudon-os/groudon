@@ -393,7 +393,7 @@ init_surf:
     mov edx, ebx
     mov ecx, r12d
     mov r8d, ebx
-    call blit.blit_surface_init
+    call blit.surface_init
     pop r13
     pop r12
     pop rbx
@@ -851,13 +851,13 @@ test_transactional_and_deflate:
     dec ecx
     jnz .tx_chk
 
-    // 2. Deflate round-trip: compress gvec_winding via deflate.deflate_compress, render with RENDER_DEFLATE!
+    // 2. Deflate round-trip: compress gvec_winding via deflate.compress, render with RENDER_DEFLATE!
     lea rdi, [rip + gvec_winding]
     mov rsi, gvec_winding_e - gvec_winding
     lea rdx, [rip + file_buf]
     mov rcx, FILE_BUF_CAP
     lea r8, [rip + scratch_buf]
-    call deflate.deflate_compress
+    call deflate.compress
     test rdx, rdx
     jz .fail
     push rax                        // compressed len

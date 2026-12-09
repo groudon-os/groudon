@@ -273,7 +273,7 @@ region text
     // Internal helper: transition terminal SGR state to attr bitmask (bit 0 = bold, bit 1 = reverse)
     function _emit_sgr(out: *u8, wpos: u64, cap: u64, attr: u8): u64
         local p: u64 = wpos
-        local n: isize = ansi.ansi_sgr_reset(((out as u64) + p) as *u8, (cap - p) as usize)
+        local n: isize = ansi.reset_style(((out as u64) + p) as *u8, (cap - p) as usize)
         if n > 0 then
             p += n as u64
         end
@@ -470,7 +470,7 @@ region text
             p.h_proc = 0
             p.h_job = 0
             _pane_clear_cells(ctx, i)
-            vt.vt_init(_pane_vt(ctx, i))
+            vt.init(_pane_vt(ctx, i))
             i += 1
         end
 
@@ -531,7 +531,7 @@ region text
         p.h_proc = 0
         p.h_job = 0
         _pane_clear_cells(ctx, id)
-        vt.vt_init(_pane_vt(ctx, id))
+        vt.init(_pane_vt(ctx, id))
 
         if ctx.pane_count == 1 then
             if is_horiz ~= 0 then
@@ -690,7 +690,7 @@ region text
         while pos < len do
             local ptr: *const u8 = ((data as u64) + pos) as *const u8
             local rem: usize = (len - pos) as usize
-            local n: usize = vt.vt_next(vtp, ptr, rem, &ev)
+            local n: usize = vt.next(vtp, ptr, rem, &ev)
             pos += n as u64
 
             local kind: u8 = ev.kind
@@ -1031,12 +1031,12 @@ region text
 
         // Hide cursor during frame update
         if wpos + 16 < cap then
-            local n: isize = ansi.ansi_hide_cursor(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
+            local n: isize = ansi.hide_cursor(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
             if n > 0 then wpos += n as u64 end
         end
 
         if full ~= 0 and wpos + 16 < cap then
-            local n: isize = ansi.ansi_clear_screen(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
+            local n: isize = ansi.clear_screen(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
             if n > 0 then wpos += n as u64 end
         end
 
@@ -1055,7 +1055,7 @@ region text
                     if wpos + 24 >= cap then
                         break
                     end
-                    local n: isize = ansi.ansi_cursor_to(((out as u64) + wpos) as *u8, (cap - wpos) as usize, ry + 1, rx + 1)
+                    local n: isize = ansi.cursor_to(((out as u64) + wpos) as *u8, (cap - wpos) as usize, ry + 1, rx + 1)
                     if n > 0 then wpos += n as u64 end
 
                     // Emit contiguous run of dirty cells on this row
@@ -1091,7 +1091,7 @@ region text
 
         // Reset SGR attributes before positioning and showing cursor
         if cur_sgr ~= 0 and cur_sgr ~= 255 and wpos + 8 < cap then
-            local n: isize = ansi.ansi_sgr_reset(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
+            local n: isize = ansi.reset_style(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
             if n > 0 then wpos += n as u64 end
         end
 
@@ -1100,11 +1100,11 @@ region text
         local cy: u32 = ap.y + ap.cur_y + 1
         local cx: u32 = ap.x + ap.cur_x + 1
         if wpos + 24 < cap then
-            local n: isize = ansi.ansi_cursor_to(((out as u64) + wpos) as *u8, (cap - wpos) as usize, cy, cx)
+            local n: isize = ansi.cursor_to(((out as u64) + wpos) as *u8, (cap - wpos) as usize, cy, cx)
             if n > 0 then wpos += n as u64 end
         end
         if wpos + 16 < cap then
-            local n: isize = ansi.ansi_show_cursor(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
+            local n: isize = ansi.show_cursor(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
             if n > 0 then wpos += n as u64 end
         end
 

@@ -66,7 +66,7 @@ region text
                 a0 = va
                 a0 += spg.GroudonSysPage.clock_seq
                 a1 = 1
-                invoke atom.atomic_store_rel_u32
+                invoke atom.store_release_u32
 
                 mem32[va + spg.GroudonSysPage.clock_flags] = cflags:32
                 if cflags ~= 0 then
@@ -84,7 +84,7 @@ region text
                 a0 = va
                 a0 += spg.GroudonSysPage.clock_seq
                 a1 = 2
-                invoke atom.atomic_store_rel_u32
+                invoke atom.store_release_u32
 
                 r0 := cflags
             end

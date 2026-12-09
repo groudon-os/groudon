@@ -2450,7 +2450,7 @@ region text, exec, align=16
                 a2 := nw
                 a3 := nh
                 a4 := nw
-                invoke blit.blit_surface_init
+                invoke blit.surface_init
 
                 idx = 0
                 out_n = 0
@@ -2521,7 +2521,7 @@ region text, exec, align=16
                             a2 = mem64[stack + frame.ry0]
                             a3 = mem64[stack + frame.rx1]
                             a4 = mem64[stack + frame.ry1]
-                            invoke blit.blit_set_clip
+                            invoke blit.set_clip
 
                             addr @a0, runner
                             a0 += rcore.RunnerState.tree
@@ -2575,7 +2575,7 @@ region text, exec, align=16
                 a2 := nw
                 a3 := nh
                 a4 := nw
-                invoke blit.blit_surface_init
+                invoke blit.surface_init
 
                 addr @a0, runner
                 a0 += rcore.RunnerState.tree

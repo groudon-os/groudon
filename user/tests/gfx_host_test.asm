@@ -85,7 +85,7 @@ init_canvas_surf:
     mov edx, CANVAS_W
     mov ecx, CANVAS_H
     mov r8d, CANVAS_W
-    call blit.blit_surface_init
+    call blit.surface_init
     ret
 
 // get_pixel(edi=x, esi=y) -> eax=argb32
@@ -854,7 +854,7 @@ test_surface_bordered_box:
     mov edx, 20
     mov ecx, 40
     mov r8d, 30
-    call blit.blit_set_clip
+    call blit.set_clip
 
     lea rsi, [rip + box_spec]
     mov dword [rsi + surface.RoundedBoxSpec.x], 0

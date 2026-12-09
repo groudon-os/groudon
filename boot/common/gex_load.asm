@@ -363,7 +363,7 @@ region text
                 mem8[a2 + sgex.GexPolicy.host_page_shift] = t0
 
                 a3 := info
-                invoke sgex.gex_validate
+                invoke sgex.validate
                 if r0 ~= gex.GEX_OK then
                     goto .done
                 end

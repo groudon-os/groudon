@@ -118,8 +118,8 @@ end
                 a3 := s_ssz
                 a4 := s_cnt
                 a5 = 0
-                invoke slab.slab_init_buf
-                if r0 ~= slab.SLAB_OK then
+                invoke slab.init_buffer
+                if r0 ~= slab.OK then
                     r0 = err.ERR_INVAL
                 else
                     r0 = err.OK
@@ -150,8 +150,8 @@ end
                 t0 *= idx
                 addr @pool, kern_slabs
                 pool += t0
-                invoke slab.slab_alloc
-                if r1 ~= slab.SLAB_OK then
+                invoke slab.alloc
+                if r1 ~= slab.OK then
                     r0 = 0
                     r1 = err.ERR_OOM
                 else
@@ -182,8 +182,8 @@ end
                 t0 *= idx
                 addr @pool, kern_slabs
                 pool += t0
-                invoke slab.slab_free
-                if r0 ~= slab.SLAB_OK then
+                invoke slab.free
+                if r0 ~= slab.OK then
                     r0 = err.ERR_INVAL
                 else
                     r0 = err.OK

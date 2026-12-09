@@ -548,7 +548,7 @@ tls_stream_start_inner:
                                             a0 += t0
                                             a1 = ts_s
                                             a1 += TlsStream.cfg
-                                            invoke tls.tls13_client_init
+                                            invoke tls.client_init
                                             if rv0 ~= 0 then
                                                 // Generate ClientHello directly into ts.tx_buf
                                                 t0 = TlsStream.conn
@@ -558,7 +558,7 @@ tls_stream_start_inner:
                                                 a1 = ts_s
                                                 a1 += t1
                                                 a2 = TLS_STREAM_TX_CAP
-                                                invoke tls.tls13_client_start
+                                                invoke tls.client_start
                                                 if rv1 ~= 0 then
                                                     t0 = 0
                                                     mem64[ts_s + TlsStream.tx_off] = t0
@@ -781,7 +781,7 @@ tls_stream_feed_wire:
                                             a3 += TlsStream.io
                                             t1 = 0
                                             mem64[ts_s + TlsStream.rx_len] = t1
-                                            invoke tls.tls13_feed_record
+                                            invoke tls.feed_record
 
                                             // Sync updated tx_len and plain_len from Tls13Io
                                             t0 = mem64[ts_s + TlsStream.io + tls.Tls13Io.tx_len]
@@ -922,7 +922,7 @@ tls_stream_write_plain:
                                                 a3 += t1
                                                 a4 = TLS_STREAM_TX_CAP
                                                 a4 -= t1
-                                                invoke tls.tls13_write_app
+                                                invoke tls.write_app
                                                 if rv1 == 0 then
                                                     t0 = TLS_STREAM_ERR_TLS
                                                     mem64[ts_s + TlsStream.error_code] = t0
@@ -973,7 +973,7 @@ tls_stream_write_close_notify:
                 a1 += t1
                 a2 = TLS_STREAM_TX_CAP
                 a2 -= t1
-                invoke tls.tls13_write_close_notify
+                invoke tls.close_notify
                 if rv1 ~= 0 then
                     t0 = mem64[ts_s + TlsStream.tx_len]
                     t0 += rv0

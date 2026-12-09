@@ -91,7 +91,7 @@ init_canvas_surf:
     mov edx, CANVAS_W
     mov ecx, CANVAS_H
     mov r8d, CANVAS_W
-    call blit.blit_surface_init
+    call blit.surface_init
     ret
 
 // fill_guards() -> fill guard_top and guard_bot with GUARD_MAGIC
@@ -916,7 +916,7 @@ test_clipping_safety:
     mov edx, 32
     mov ecx, 160
     mov r8d, 64
-    call blit.blit_set_clip
+    call blit.set_clip
 
     mov dword [rbx + font.DrawParams.x_q6], 0
     mov dword [rbx + font.DrawParams.base_y], 54

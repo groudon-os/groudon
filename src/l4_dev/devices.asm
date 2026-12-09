@@ -4860,7 +4860,7 @@ end
                 mem32[iva + devt.GfsIndirectBlock.crc32c] = t1:32
                 a0 := iva
                 movi @a1, devt.GFS_BLOCK_SIZE
-                invoke crc.crc32c_hash
+                invoke crc.hash
                 mem32[iva + devt.GfsIndirectBlock.crc32c] = scrc:32
                 if r0:32 ~= scrc:32 then
                     r0 = err.ERR_IO
@@ -5295,7 +5295,7 @@ end
                     end
                     a0 := iva
                     movi @a1, devt.GFS_BLOCK_SIZE
-                    invoke crc.crc32c_hash
+                    invoke crc.hash
                     mem32[iva + devt.GfsIndirectBlock.crc32c] = r0:32
 
                     a1 = mem64[stack + frame.old_ind]
@@ -5782,7 +5782,7 @@ end
                 // CRC32C over 4096 B with crc32c (+24) == 0
                 a0 := iova
                 movi @a1, 4096
-                invoke crc.crc32c_hash
+                invoke crc.hash
                 mem32[iova + 24] = r0:32
 
                 a0 := dr
@@ -5809,7 +5809,7 @@ end
                 mem8[iova + 64] = t0
                 a0 := iova
                 movi @a1, 4096
-                invoke crc.crc32c_hash
+                invoke crc.hash
                 mem32[iova + 32] = r0:32
 
                 a0 := dr
@@ -5866,7 +5866,7 @@ end
                 mem32[iova + devt.GfsSuperblock.flags] = t0:32
                 a0 := iova
                 a1 = devt.GfsSuperblock.SIZE
-                invoke crc.crc32c_hash
+                invoke crc.hash
                 mem32[iova + devt.GfsSuperblock.crc32c] = r0:32
 
                 a0 := dr
@@ -5965,7 +5965,7 @@ end
                 mem32[iova + devt.GfsSuperblock.crc32c] = t1:32
                 a0 := iova
                 a1 = devt.GfsSuperblock.SIZE
-                invoke crc.crc32c_hash
+                invoke crc.hash
                 mem32[iova + devt.GfsSuperblock.crc32c] = scrc:32
                 if r0:32 ~= scrc:32 then
                     r0 = 0
@@ -6088,7 +6088,7 @@ end
                 mem32[t0 + 24] = t1:32
                 a0 := t0
                 movi @a1, 4096
-                invoke crc.crc32c_hash
+                invoke crc.hash
                 addr @t0, gfs_io_va
                 t0 = mem64[t0]
                 mem32[t0 + 24] = g1:32
@@ -6176,7 +6176,7 @@ end
                 mem32[t0 + 32] = t1:32
                 a0 := t0
                 movi @a1, 4096
-                invoke crc.crc32c_hash
+                invoke crc.hash
                 addr @t0, gfs_io_va
                 t0 = mem64[t0]
                 mem32[t0 + 32] = g1:32
@@ -7388,7 +7388,7 @@ end
                 t1 = 0
                 mem32[a0 + 24] = t1:32
                 movi @a1, 4096
-                invoke crc.crc32c_hash
+                invoke crc.hash
                 t0 = mem64[txp + GfsTxRec.root_va]
                 mem32[t0 + 24] = r0:32
                 addr @t1, gfs_io_va
@@ -7412,7 +7412,7 @@ end
                 t1 = 0
                 mem32[a0 + 32] = t1:32
                 movi @a1, 4096
-                invoke crc.crc32c_hash
+                invoke crc.hash
                 t0 = mem64[txp + GfsTxRec.alloc_va]
                 mem32[t0 + 32] = r0:32
                 addr @t1, gfs_io_va
@@ -7498,7 +7498,7 @@ end
                 mem32[t0 + devt.GfsSuperblock.flags] = t1:32
                 a0 := t0
                 a1 = devt.GfsSuperblock.SIZE
-                invoke crc.crc32c_hash
+                invoke crc.hash
                 addr @t1, gfs_io_va
                 t0 = mem64[t1]
                 mem32[t0 + devt.GfsSuperblock.crc32c] = r0:32

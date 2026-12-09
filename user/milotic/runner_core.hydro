@@ -459,9 +459,9 @@ region text
         if tptr ~= 0 and tlen > 0 then
             local tp: toml.TomlParser
             local ev: toml.TomlEvent
-            toml.toml_init(&tp, tptr as *const u8, tlen as usize)
+            toml.init(&tp, tptr as *const u8, tlen as usize)
             while true do
-                local kind: i64 = toml.toml_next(&tp, &ev)
+                local kind: i64 = toml.next(&tp, &ev)
                 if kind == toml.TOML_EOF then
                     break
                 elseif kind == toml.TOML_ERR then
@@ -2562,7 +2562,7 @@ region text
             local pscr: png.PngScratch
             pscr.buf = spec.scratch_ptr as u64
             pscr.cap = spec.scratch_cap
-            if not png.png_decode(src, slen as usize, spec.dst_ptr, spec.dst_cap as usize, &pinfo, &pscr) then
+            if not png.decode(src, slen as usize, spec.dst_ptr, spec.dst_cap as usize, &pinfo, &pscr) then
                 return 0
             end
             if pinfo.width == 0 or pinfo.height == 0 then

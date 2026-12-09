@@ -1291,7 +1291,7 @@ test_render_suite:
     mov edx, WIN_W
     mov ecx, WIN_H
     mov r8d, WIN_W
-    call blit.blit_surface_init
+    call blit.surface_init
     test rax, rax
     jnz .fail
 
@@ -3317,7 +3317,7 @@ test_fix2a_suite:
     mov edx, WIN_W
     mov ecx, WIN_H
     mov r8d, WIN_W
-    call blit.blit_surface_init
+    call blit.surface_init
 
     lea rdi, [rip + ui_tree]
     lea rsi, [rip + paint_ctx]
@@ -3581,7 +3581,7 @@ test_enablers_suite:
     mov edx, WIN_W
     mov ecx, WIN_H
     mov r8d, WIN_W
-    call blit.blit_surface_init
+    call blit.surface_init
 
     lea rdi, [rip + ui_tree]
     lea rsi, [rip + paint_ctx]

@@ -2005,7 +2005,7 @@ load_bundle_files:
             a1 := t0
             t0 = mem64[stack + frame.l4]
             a2 := t0
-            invoke toml.toml_init
+            invoke toml.init
             .L34:
             t0 = 1
             if t0 == 0 then
@@ -2015,7 +2015,7 @@ load_bundle_files:
             a0 := t0
             addr_stack @t0, frame.l14
             a1 := t0
-            invoke toml.toml_next
+            invoke toml.next
             t0 := r0
             mem64[stack + frame.l15] = t0
             t0 = mem64[stack + frame.l15]
@@ -16315,7 +16315,7 @@ decode_loaded_media:
             a4 := t0
             addr_stack @t0, frame.l5
             a5 := t0
-            invoke png.png_decode
+            invoke png.decode
             t0 := r0
             if t0 == 0 then
                 t0 = 1
