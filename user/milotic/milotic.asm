@@ -139,6 +139,7 @@ region rodata, alloc, align=16
     str_fs_delete:          byte "fs_delete"
     str_fs_copy:            byte "fs_copy"
     str_fs_volume_info:     byte "fs_volume_info"
+    str_ui_show_file_chooser: byte "ui_show_file_chooser"
 
     align 8
     emit deflate.rodata
@@ -1596,6 +1597,30 @@ region text, exec, align=16
             ret
         end
 
+    // reload_chooser_dir() — lists runner.tree.chooser.dir_path via Slot 7 GFS (if granted) and populates entries
+    align 4
+    reload_chooser_dir:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, align 16
+                addr @t0, runner
+                movi @t1, rcore.RunnerState.tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.dir_len
+                t0 += t1
+                a1 = mem16[t0]
+                addr @a0, runner
+                movi @t1, rcore.RunnerState.tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.dir_path
+                a0 += t1
+                invoke os_list_dir
+
+                a2 := r0
+                addr @a0, runner
+                addr @a1, dir_entries
+                invoke rcore.populate_chooser_from_dir
+            end
+            ret
+        end
+
     // host_dispatch(vm_ptr=arg0, nat_id=arg1, nargs=arg2) -> nret=ret0
     // Invoked synchronously by Kahlua VM via rt.rt_host_call for all registered `ui_*` & `fs_*` natives.
     align 4
@@ -1745,6 +1770,16 @@ region text, exec, align=16
                     movi @a5, devt.GFS_BLOCK_SIZE
                     invoke rcore.push_volume_info_result
                     nret := r0
+
+                elseif nid:32 == rcore.NAT_UI_SHOW_FILE_CHOOSER then
+                    addr @a0, runner
+                    a1 := vmp
+                    a2 := nargs
+                    invoke rcore.open_file_chooser_from_lua
+                    if r0 ~= 0 then
+                        invoke reload_chooser_dir
+                    end
+                    nret = 0
 
                 else
                     addr @a0, runner
@@ -1937,6 +1972,12 @@ region text, exec, align=16
                 addr @a1, str_fs_volume_info
                 a2 = 14
                 a3 = rcore.NAT_FS_VOLUME_INFO
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_show_file_chooser
+                a2 = 20
+                a3 = rcore.NAT_UI_SHOW_FILE_CHOOSER
                 invoke klua.kahlua_register_native
             end
             ret
@@ -2462,6 +2503,19 @@ region text, exec, align=16
                             movi @a0, proto.HANDLE_WINDOW
                             a1 = proto.REQUEST_MINIMIZE
                             invoke window.request_state
+                        elseif r0 == mtypes.EVENT_CLIPBOARD_COPY then
+                            addr @t0, runner
+                            a1 = mem64[t0 + rcore.RunnerState.tree + mtypes.Tree.strings]
+                            t1:32 = mem32[t0 + rcore.RunnerState.tree + mtypes.Tree.clip_span + mtypes.Span.off]
+                            a1 += t1
+                            a2:32 = mem32[t0 + rcore.RunnerState.tree + mtypes.Tree.clip_span + mtypes.Span.len]
+                            movi @a0, proto.HANDLE_WINDOW
+                            invoke window.clipboard_set
+                        elseif r0 == mtypes.EVENT_CLIPBOARD_PASTE then
+                            movi @a0, proto.HANDLE_WINDOW
+                            invoke window.clipboard_get
+                        elseif r0 == mtypes.EVENT_CHOOSER_NAV then
+                            invoke reload_chooser_dir
                         elseif r0 ~= mtypes.EVENT_NONE then
                             invoke dispatch_kahlua_callback
                         end
@@ -2511,6 +2565,8 @@ region text, exec, align=16
                         movi @a0, proto.HANDLE_WINDOW
                         a1 = proto.REQUEST_MINIMIZE
                         invoke window.request_state
+                    elseif r0 == mtypes.EVENT_CHOOSER_NAV then
+                        invoke reload_chooser_dir
                     elseif r0 ~= mtypes.EVENT_NONE then
                         invoke dispatch_kahlua_callback
                     end

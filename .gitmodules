@@ -37,3 +37,6 @@
 	path = user/apps/showcase
 	url = https://github.com/groudon-os/showcase.git
 	branch = main
+[submodule "user/apps/onboarding"]
+	path = user/apps/onboarding
+	url = https://github.com/groudon-os/onboarding.git

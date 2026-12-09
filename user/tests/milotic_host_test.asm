@@ -2412,6 +2412,623 @@ test_plan08_overlays_and_direct_suite:
     ret
 
 // ============================================================================
+// Suite 9: Plan 03 Context Menu Icons/Accels, TextField Right-Click Menu & File Chooser
+// ============================================================================
+
+// count_rect_dark_pixels(edi=x, esi=y, edx=w, ecx=h, r8d=r_thresh) -> eax = pixels with R channel < r_thresh
+count_rect_dark_pixels:
+    push rbx
+    push r12
+    lea r12, [rip + fb_pixels]
+    xor eax, eax
+    xor r9d, r9d
+.y_lp:
+    cmp r9d, ecx
+    jge .done
+    mov r10d, esi
+    add r10d, r9d
+    imul r10d, WIN_W
+    xor r11d, r11d
+.x_lp:
+    cmp r11d, edx
+    jge .next_y
+    mov ebx, edi
+    add ebx, r11d
+    add ebx, r10d
+    mov ebx, dword [r12 + rbx * 4]
+    shr ebx, 16
+    and ebx, 0xFF
+    cmp ebx, r8d
+    jae .bright
+    inc eax
+.bright:
+    inc r11d
+    jmp .x_lp
+.next_y:
+    inc r9d
+    jmp .y_lp
+.done:
+    pop r12
+    pop rbx
+    ret
+
+test_plan03_suite:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 128
+
+    call reset_tree_arena
+    call reset_sheet_arena
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + uiml_plan08]
+    mov rdx, uiml_plan08_end - uiml_plan08
+    lea rcx, [rip + diag_buf]
+    call milotic.load_uiml
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_file_buf]
+    mov rdx, qword [rip + css_file_len]
+    lea rcx, [rip + diag_buf]
+    call milotic.load_css
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+    lea rdi, [rip + ui_tree]
+    mov esi, WIN_W
+    mov edx, WIN_H
+    mov ecx, math.SCALE_ONE
+    lea r8, [rip + font_svc]
+    call milotic.layout
+
+    // 9.1: HeaderBar right-click Close item has Alt+F4 accel & window-close-symbolic icon
+    lea rdi, [rip + ui_tree]
+    mov esi, 500
+    mov edx, 18
+    mov ecx, 2
+    mov r8d, 1
+    call milotic.on_pointer_button
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.visible], 1
+    jne .fail
+    lea rax, [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.items + 3 * mtypes.MenuItem.SIZE]
+    cmp byte [rax + mtypes.MenuItem.shortcut_len], 6
+    jne .fail
+    cmp byte [rax + mtypes.MenuItem.shortcut + 0], 'A'
+    jne .fail
+    cmp byte [rax + mtypes.MenuItem.shortcut + 5], '4'
+    jne .fail
+    cmp byte [rax + mtypes.MenuItem.icon_len], 21
+    jne .fail
+    lea rdi, [rip + ui_tree]
+    call milotic.menu_dismiss
+
+    // 9.1b: Menu item icon + accel storage & pixel rendering (baseline w/o icon/accel vs w/ icon+accel!)
+    lea rdi, [rip + ui_tree]
+    mov esi, 100
+    mov edx, 100
+    call milotic.menu_begin
+
+    // First paint empty-label item WITHOUT icon or accel -> icon & accel rects MUST have 0 dark pixels (< 0xD8)
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, mtypes.MenuItemSpec.SIZE
+    rep stosb
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.menu_add_item
+    lea rdi, [rip + ui_tree]
+    call milotic.menu_finish
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + paint_ctx]
+    call milotic.paint
+
+    mov r12d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.x]
+    mov r13d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.y]
+    mov r14d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.w]
+    lea edi, [r12d + 12]
+    lea esi, [r13d + 11]
+    mov edx, 16
+    mov ecx, 16
+    mov r8d, 0xD8
+    call count_rect_dark_pixels
+    test eax, eax
+    jnz .fail
+    mov edi, r12d
+    add edi, r14d
+    sub edi, 66
+    lea esi, [r13d + 5]
+    mov edx, 54
+    mov ecx, 28
+    mov r8d, 0xD8
+    call count_rect_dark_pixels
+    test eax, eax
+    jnz .fail
+
+    // Now populate item WITH icon="document-open-symbolic" + accel="Ctrl+O" + id="open"
+    lea rdi, [rip + ui_tree]
+    mov esi, 100
+    mov edx, 100
+    call milotic.menu_begin
+
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, mtypes.MenuItemSpec.SIZE
+    rep stosb
+    lea rax, [rip + s_menu_open]
+    mov qword [rsp + mtypes.MenuItemSpec.label_ptr], rax
+    mov qword [rsp + mtypes.MenuItemSpec.label_len], 4
+    lea rax, [rip + s_p3_icon_open]
+    mov qword [rsp + mtypes.MenuItemSpec.icon_ptr], rax
+    mov qword [rsp + mtypes.MenuItemSpec.icon_len], 22
+    lea rax, [rip + s_p3_accel_open]
+    mov qword [rsp + mtypes.MenuItemSpec.shortcut_ptr], rax
+    mov qword [rsp + mtypes.MenuItemSpec.shortcut_len], 6
+    lea rax, [rip + s_menu_cb]
+    mov qword [rsp + mtypes.MenuItemSpec.cb_ptr], rax
+    mov qword [rsp + mtypes.MenuItemSpec.cb_len], 7
+    lea rax, [rip + s_p3_id_open]
+    mov qword [rsp + mtypes.MenuItemSpec.id_ptr], rax
+    mov qword [rsp + mtypes.MenuItemSpec.id_len], 4
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.menu_add_item
+    lea rdi, [rip + ui_tree]
+    call milotic.menu_finish
+
+    lea rax, [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.items]
+    cmp byte [rax + mtypes.MenuItem.icon_len], 22
+    jne .fail
+    cmp byte [rax + mtypes.MenuItem.shortcut_len], 6
+    jne .fail
+    cmp byte [rax + mtypes.MenuItem.id_len], 4
+    jne .fail
+
+    // Paint menu into fb_pixels
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + paint_ctx]
+    call milotic.paint
+
+    mov r12d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.x]
+    mov r13d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.y]
+    mov r14d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.w]
+
+    // Verify 16x16 icon rect at (mx + 12, my + 11) has >= 16 dark foreground pixels!
+    lea edi, [r12d + 12]
+    lea esi, [r13d + 11]
+    mov edx, 16
+    mov ecx, 16
+    mov r8d, 0xD8
+    call count_rect_dark_pixels
+    cmp eax, 16
+    jb .fail
+
+    // Verify right-aligned accel rect at (mx + mw - 66, my + 5, 54, 28) has >= 16 dark foreground pixels!
+    mov edi, r12d
+    add edi, r14d
+    sub edi, 66
+    lea esi, [r13d + 5]
+    mov edx, 54
+    mov ecx, 28
+    mov r8d, 0xD8
+    call count_rect_dark_pixels
+    cmp eax, 16
+    jb .fail
+
+    lea rdi, [rip + ui_tree]
+    call milotic.menu_dismiss
+
+    // 9.2: Automatic built-in <text-field> right-click Cut/Copy/Paste/Select All menu
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_p8_input]
+    mov edx, 8
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax               // input node_id
+    mov edi, r12d
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_pt + mtypes.Rect.x]
+    add r13d, 12
+    mov r14d, dword [rax + mtypes.Node.box_pt + mtypes.Rect.y]
+    add r14d, 12
+
+    // Right-click unfocused text field (no selection): Cut & Copy disabled, Paste & Select All enabled
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 2
+    mov r8d, 1
+    call milotic.on_pointer_button
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.visible], 1
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.item_count], 5
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.focused_id], r12d
+    jne .fail
+    // Item 0 (Cut) disabled == 1
+    lea rax, [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.items + 0 * mtypes.MenuItem.SIZE]
+    cmp byte [rax + mtypes.MenuItem.kind], mtypes.MENU_ITEM_TEXT_CUT
+    jne .fail
+    cmp byte [rax + mtypes.MenuItem.disabled], 1
+    jne .fail
+    // Item 1 (Copy) disabled == 1
+    lea rax, [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.items + 1 * mtypes.MenuItem.SIZE]
+    cmp byte [rax + mtypes.MenuItem.disabled], 1
+    jne .fail
+    // Item 2 (Paste) disabled == 0
+    lea rax, [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.items + 2 * mtypes.MenuItem.SIZE]
+    cmp byte [rax + mtypes.MenuItem.disabled], 0
+    jne .fail
+    // Item 3 Separator
+    lea rax, [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.items + 3 * mtypes.MenuItem.SIZE]
+    cmp byte [rax + mtypes.MenuItem.kind], mtypes.MENU_ITEM_SEPARATOR
+    jne .fail
+    // Item 4 (Select All) disabled == 0
+    lea rax, [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.items + 4 * mtypes.MenuItem.SIZE]
+    cmp byte [rax + mtypes.MenuItem.disabled], 0
+    jne .fail
+
+    // Click item 4 ("Select All"): y = menu.y + 5 + 28*3 + 9 + 14 = menu.y + 112
+    mov ebx, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.x]
+    add ebx, 30
+    mov r15d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.y]
+    add r15d, 112
+    lea rdi, [rip + ui_tree]
+    mov esi, ebx
+    mov edx, r15d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, ebx
+    mov edx, r15d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.visible], 0
+    jne .fail
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.sel_anchor], 0
+    jne .fail
+    cmp dword [rax + mtypes.Node.caret_pos], 5
+    jne .fail
+
+    // Right-click again with selection active: Cut & Copy MUST now be enabled! Click Copy -> EVENT_CLIPBOARD_COPY
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 2
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rax, [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.items + 0 * mtypes.MenuItem.SIZE]
+    cmp byte [rax + mtypes.MenuItem.disabled], 0
+    jne .fail
+    lea rax, [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.items + 1 * mtypes.MenuItem.SIZE]
+    cmp byte [rax + mtypes.MenuItem.disabled], 0
+    jne .fail
+    // Click item 1 (Copy): y = menu.y + 5 + 28 + 14 = menu.y + 47
+    mov ebx, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.x]
+    add ebx, 30
+    mov r15d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.y]
+    add r15d, 47
+    lea rdi, [rip + ui_tree]
+    mov esi, ebx
+    mov edx, r15d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, ebx
+    mov edx, r15d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    cmp eax, mtypes.EVENT_CLIPBOARD_COPY
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.clip_span + mtypes.Span.len], 5
+    jne .fail
+
+    // Right-click & click Cut (item 0: y = menu.y + 19) -> EVENT_CLIPBOARD_COPY & field emptied!
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 2
+    mov r8d, 1
+    call milotic.on_pointer_button
+    mov ebx, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.x]
+    add ebx, 30
+    mov r15d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.y]
+    add r15d, 19
+    lea rdi, [rip + ui_tree]
+    mov esi, ebx
+    mov edx, r15d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, ebx
+    mov edx, r15d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    cmp eax, mtypes.EVENT_CLIPBOARD_COPY
+    jne .fail
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.value + mtypes.Span.len], 0
+    jne .fail
+
+    // Right-click empty field -> Select All disabled, click Paste (item 2: y = menu.y + 75) -> EVENT_CLIPBOARD_PASTE
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 2
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rax, [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.items + 4 * mtypes.MenuItem.SIZE]
+    cmp byte [rax + mtypes.MenuItem.disabled], 1
+    jne .fail
+    mov ebx, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.x]
+    add ebx, 30
+    mov r15d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.y]
+    add r15d, 75
+    lea rdi, [rip + ui_tree]
+    mov esi, ebx
+    mov edx, r15d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, ebx
+    mov edx, r15d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    cmp eax, mtypes.EVENT_CLIPBOARD_PASTE
+    jne .fail
+
+    // 9.3: OverlayFileChooser open, entry population, folder nav, filename typing, confirm & Esc cancel
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, mtypes.FileChooserSpec.SIZE
+    rep stosb
+    mov dword [rsp + mtypes.FileChooserSpec.mode], mtypes.CHOOSER_MODE_OPEN
+    lea rax, [rip + s_p3_dir_home]
+    mov qword [rsp + mtypes.FileChooserSpec.dir_ptr], rax
+    mov qword [rsp + mtypes.FileChooserSpec.dir_len], 5
+    lea rax, [rip + s_p3_cb_pick]
+    mov qword [rsp + mtypes.FileChooserSpec.cb_ptr], rax
+    mov qword [rsp + mtypes.FileChooserSpec.cb_len], 7
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.file_chooser_open
+    cmp byte [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.visible], 1
+    jne .fail
+    cmp word [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.dir_len], 5
+    jne .fail
+
+    // Populate "docs" (dir) and "readme.md" (file)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + s_p3_ent_docs]
+    mov edx, 4
+    mov ecx, 1
+    call milotic.file_chooser_add_entry
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + s_p3_ent_file]
+    mov edx, 9
+    xor ecx, ecx
+    call milotic.file_chooser_add_entry
+    cmp dword [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.entry_count], 2
+    jne .fail
+
+    // Paint with File Chooser visible (verifies full modal sheet rendering cleanly!)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + paint_ctx]
+    call milotic.paint
+
+    // Double-click row 0 ("docs") -> EVENT_CHOOSER_NAV with dir_path == "/home/docs" (len 10)
+    mov r13d, dword [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.list_rect_pt + mtypes.Rect.x]
+    add r13d, 24
+    mov r14d, dword [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.list_rect_pt + mtypes.Rect.y]
+    add r14d, 14
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    mov r9d, 1000
+    call milotic.on_pointer_button_at
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    mov r9d, 1010
+    call milotic.on_pointer_button_at
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    mov r9d, 1150
+    call milotic.on_pointer_button_at
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    mov r9d, 1160
+    call milotic.on_pointer_button_at
+    cmp eax, mtypes.EVENT_CHOOSER_NAV
+    jne .fail
+    cmp word [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.dir_len], 10
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.dir_path + 6], 'd'
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.dir_path + 9], 's'
+    jne .fail
+
+    // Click Up button -> EVENT_CHOOSER_NAV back to "/home" (len 5)
+    mov r13d, dword [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.up_rect_pt + mtypes.Rect.x]
+    add r13d, 14
+    mov r14d, dword [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.up_rect_pt + mtypes.Rect.y]
+    add r14d, 12
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    cmp eax, mtypes.EVENT_CHOOSER_NAV
+    jne .fail
+    cmp word [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.dir_len], 5
+    jne .fail
+
+    // Re-populate entries, arrow down to "readme.md", Backspace + type 'd', Enter -> EVENT_CHOOSER_CONFIRM "/home/readme.md"
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + s_p3_ent_docs]
+    mov edx, 4
+    mov ecx, 1
+    call milotic.file_chooser_add_entry
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + s_p3_ent_file]
+    mov edx, 9
+    xor ecx, ecx
+    call milotic.file_chooser_add_entry
+
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x51               // HID_DOWN -> row 0 ("docs")
+    xor edx, edx
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x51               // HID_DOWN -> row 1 ("readme.md")
+    xor edx, edx
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    cmp word [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.filename_len], 9
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x2A               // HID_BACKSPACE -> len 8
+    mov edx, 8
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    cmp word [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.filename_len], 8
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    xor esi, esi
+    mov edx, 'd'
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    cmp word [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.filename_len], 9
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x28               // HID_ENTER -> confirm!
+    mov edx, 13
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    cmp eax, mtypes.EVENT_CHOOSER_CONFIRM
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.visible], 0
+    jne .fail
+    cmp word [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.result_len], 15
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.result_path + 0], '/'
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.result_path + 5], '/'
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.result_path + 6], 'r'
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.result_path + 14], 'd'
+    jne .fail
+
+    // Save mode with default filename + Confirm button click -> "/home/a.txt" (len 11)
+    mov dword [rsp + mtypes.FileChooserSpec.mode], mtypes.CHOOSER_MODE_SAVE
+    lea rax, [rip + s_p3_def_save]
+    mov qword [rsp + mtypes.FileChooserSpec.default_ptr], rax
+    mov qword [rsp + mtypes.FileChooserSpec.default_len], 5
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.file_chooser_open
+
+    mov r13d, dword [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.confirm_rect_pt + mtypes.Rect.x]
+    add r13d, 24
+    mov r14d, dword [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.confirm_rect_pt + mtypes.Rect.y]
+    add r14d, 14
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    cmp eax, mtypes.EVENT_CHOOSER_CONFIRM
+    jne .fail
+    cmp word [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.result_len], 11
+    jne .fail
+
+    // Re-open & Esc cancels cleanly -> EVENT_CHOOSER_CANCEL + visible == 0
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.file_chooser_open
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x29               // HID_ESC
+    mov edx, 27
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    cmp eax, mtypes.EVENT_CHOOSER_CANCEL
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.chooser + mtypes.OverlayFileChooser.visible], 0
+    jne .fail
+
+    lea rdi, [rip + t_p3_suite]
+    mov rsi, t_p3_suite_end - t_p3_suite
+    call record_pass
+    jmp .done
+.fail:
+    lea rdi, [rip + t_p3_suite]
+    mov rsi, t_p3_suite_end - t_p3_suite
+    call record_fail
+.done:
+    add rsp, 128
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+// ============================================================================
 // Entry Point
 // ============================================================================
 
@@ -2442,6 +3059,7 @@ _start:
     call test_plan08_dynamic_suite
     call test_plan08_clicks_suite
     call test_plan08_overlays_and_direct_suite
+    call test_plan03_suite
 
     // Summary line
     lea rdi, [rip + s_sum_pre]
@@ -2556,6 +3174,17 @@ t_p8_clicks:    byte "7.  Plan 08 Double-Click (timing/distance/HeaderBar), Righ
 t_p8_clicks_end:
 t_p8_overlays:  byte "8.  Plan 08 Overlays (Menu/Dialog), SplitPane Drag, ScrollView Scrollbar, TextField Caret/Clipboard & Cursors"
 t_p8_overlays_end:
+t_p3_suite:     byte "9.  Plan 03 Context Menu Icons/Accels, Built-In TextField Right-Click Menu & Native File Chooser"
+t_p3_suite_end:
+
+s_p3_icon_open:  byte "document-open-symbolic"
+s_p3_accel_open: byte "Ctrl+O"
+s_p3_id_open:    byte "open"
+s_p3_dir_home:   byte "/home"
+s_p3_cb_pick:    byte "on_pick"
+s_p3_ent_docs:   byte "docs"
+s_p3_ent_file:   byte "readme.md"
+s_p3_def_save:   byte "a.txt"
 
 id_p8_list:     byte "p8-list"
 id_p8_row:      byte "p8-row"

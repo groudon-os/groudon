@@ -78,6 +78,7 @@ export const NAT_FS_RENAME: u32          = 124
 export const NAT_FS_DELETE: u32          = 125
 export const NAT_FS_COPY: u32            = 126
 export const NAT_FS_VOLUME_INFO: u32     = 127
+export const NAT_UI_SHOW_FILE_CHOOSER: u32 = 128
 
 // Kahlua value layout mirrors (verified against user/kahlua/kahlua/kahlua_core.hydro)
 const KVAL_NIL: u32   = 0
@@ -710,6 +711,9 @@ region text
 
         milotic.resolve(&runner.tree, &runner.sheet, runner.theme, runner.accent)
         milotic.layout(&runner.tree, runner.log_w, runner.log_h, runner.scale_q16, fonts)
+        if runner.tree.chooser.visible ~= 0 then
+            milotic.file_chooser_layout(&runner.tree)
+        end
         runner.tree.dirty_full = 1
         runner.need_resolve = 0
         runner.need_layout = 0
@@ -745,6 +749,11 @@ region text
 
     export function on_scroll(runner: *RunnerState, x_pt: i32, y_pt: i32, delta_y: i32)
         if delta_y == 0 then
+            return
+        end
+        if runner.tree.chooser.visible ~= 0 then
+            milotic.file_chooser_scroll(&runner.tree, -delta_y)
+            runner.need_paint = 1
             return
         end
         local cur: i32 = milotic.hit_test(&runner.tree, x_pt, y_pt)
@@ -960,7 +969,14 @@ region text
             p = buf_append(out_buf, p, out_cap, ") == \"function\" then ", 21)
             p = buf_append(out_buf, p, out_cap, &it.callback[0], it.cb_len as u64)
             p = buf_append_byte(out_buf, p, out_cap, '(')
-            p = buf_append_i64(out_buf, p, out_cap, (ev.value + 1) as i64)
+            if it.id_len > 0 then
+                p = buf_append_byte(out_buf, p, out_cap, '"')
+                p = buf_append_lua_escaped(out_buf, p, out_cap, &it.item_id[0], it.id_len as u64)
+                p = buf_append(out_buf, p, out_cap, "\", ", 3)
+                p = buf_append_i64(out_buf, p, out_cap, (ev.value + 1) as i64)
+            else
+                p = buf_append_i64(out_buf, p, out_cap, (ev.value + 1) as i64)
+            end
             p = buf_append(out_buf, p, out_cap, ") end", 5)
             return p
         end
@@ -976,6 +992,35 @@ region text
             p = buf_append(out_buf, p, out_cap, ") == \"function\" then ", 21)
             p = buf_append(out_buf, p, out_cap, &runner.tree.dialog.confirm_cb[0], runner.tree.dialog.cb_len as u64)
             p = buf_append(out_buf, p, out_cap, "() end", 6)
+            return p
+        end
+
+        // Native File Chooser confirm / cancel callbacks
+        if ev.kind == mtypes.EVENT_CHOOSER_CONFIRM then
+            if not is_valid_lua_ident(&runner.tree.chooser.result_cb[0], runner.tree.chooser.cb_len as u64) then
+                return 0
+            end
+            local p: u64 = 0
+            p = buf_append(out_buf, p, out_cap, "if type(", 8)
+            p = buf_append(out_buf, p, out_cap, &runner.tree.chooser.result_cb[0], runner.tree.chooser.cb_len as u64)
+            p = buf_append(out_buf, p, out_cap, ") == \"function\" then ", 21)
+            p = buf_append(out_buf, p, out_cap, &runner.tree.chooser.result_cb[0], runner.tree.chooser.cb_len as u64)
+            p = buf_append(out_buf, p, out_cap, "(\"", 2)
+            p = buf_append_lua_escaped(out_buf, p, out_cap, &runner.tree.chooser.result_path[0], runner.tree.chooser.result_len as u64)
+            p = buf_append(out_buf, p, out_cap, "\") end", 6)
+            return p
+        end
+
+        if ev.kind == mtypes.EVENT_CHOOSER_CANCEL then
+            if not is_valid_lua_ident(&runner.tree.chooser.result_cb[0], runner.tree.chooser.cb_len as u64) then
+                return 0
+            end
+            local p: u64 = 0
+            p = buf_append(out_buf, p, out_cap, "if type(", 8)
+            p = buf_append(out_buf, p, out_cap, &runner.tree.chooser.result_cb[0], runner.tree.chooser.cb_len as u64)
+            p = buf_append(out_buf, p, out_cap, ") == \"function\" then ", 21)
+            p = buf_append(out_buf, p, out_cap, &runner.tree.chooser.result_cb[0], runner.tree.chooser.cb_len as u64)
+            p = buf_append(out_buf, p, out_cap, "(nil) end", 9)
             return p
         end
 
@@ -1650,6 +1695,15 @@ region text
             if (not ok_x) or (not ok_y) or a2.tag ~= KVAL_TABLE or a2.data == 0 then
                 return 0
             end
+            local def_cb_p: *const u8 = 0 as *const u8
+            local def_cb_l: u64 = 0
+            if nargs >= 4 then
+                local cp, cl = extract_str(arg_slot(vm, nargs, 3))
+                if (cp as u64) ~= 0 and cl > 0 then
+                    def_cb_p = cp
+                    def_cb_l = cl
+                end
+            end
             local arr: *u8 = a2.data as *u8
             local cnt: i64 = kcore.ktable_len(arr)
             if cnt <= 0 then return 0 end
@@ -1670,8 +1724,10 @@ region text
                 sp.icon_len = 0
                 sp.shortcut_ptr = 0 as *const u8
                 sp.shortcut_len = 0
-                sp.cb_ptr = 0 as *const u8
-                sp.cb_len = 0
+                sp.cb_ptr = def_cb_p
+                sp.cb_len = def_cb_l
+                sp.id_ptr = 0 as *const u8
+                sp.id_len = 0
 
                 if iv.tag == KVAL_STR then
                     local s_p, s_l = extract_str(&iv)
@@ -1688,6 +1744,12 @@ region text
                         milotic.menu_add_item(&runner.tree, &sp)
                         continue
                     end
+                    table_get_field(vm_ptr, itbl, "id", 2, &fv)
+                    if fv.tag == KVAL_STR then
+                        local p, l = extract_str(&fv)
+                        sp.id_ptr = p
+                        sp.id_len = l
+                    end
                     table_get_field(vm_ptr, itbl, "label", 5, &fv)
                     if fv.tag == KVAL_STR then
                         local p, l = extract_str(&fv)
@@ -1700,7 +1762,10 @@ region text
                         sp.icon_ptr = p
                         sp.icon_len = l
                     end
-                    table_get_field(vm_ptr, itbl, "shortcut", 8, &fv)
+                    table_get_field(vm_ptr, itbl, "accel", 5, &fv)
+                    if fv.tag == KVAL_NIL then
+                        table_get_field(vm_ptr, itbl, "shortcut", 8, &fv)
+                    end
                     if fv.tag == KVAL_STR then
                         local p, l = extract_str(&fv)
                         sp.shortcut_ptr = p
@@ -2003,6 +2068,85 @@ region text
         kcore.kval_set_table(arg_slot(vm, nargs, 0) as *u8, arr)
         kcore.gc_pop_roots(vm_ptr, 1)
         return 1
+    end
+
+    // Open Native File Chooser from Kahlua: ui_show_file_chooser(mode, start_dir, default_name, on_result)
+    export function open_file_chooser_from_lua(runner: *RunnerState, vm_ptr: *u8, nargs: u32): u32
+        local vm: *VmView = vm_ptr as *VmView
+        local sp: mtypes.FileChooserSpec
+        sp.mode = mtypes.CHOOSER_MODE_OPEN as u32
+        sp._pad0 = 0
+        sp.dir_ptr = "/"
+        sp.dir_len = 1
+        sp.default_ptr = 0 as *const u8
+        sp.default_len = 0
+        sp.cb_ptr = 0 as *const u8
+        sp.cb_len = 0
+
+        if nargs >= 1 then
+            local a0: *const KValView = arg_slot(vm, nargs, 0)
+            if a0.tag == KVAL_STR then
+                local mp, ml = extract_str(a0)
+                if mtypes.bytes_equal(mp, ml, "save", 4) then
+                    sp.mode = mtypes.CHOOSER_MODE_SAVE as u32
+                end
+            else
+                local mv, ok_m = extract_int(a0)
+                if ok_m and mv ~= 0 then
+                    sp.mode = mtypes.CHOOSER_MODE_SAVE as u32
+                end
+            end
+        end
+        if nargs >= 2 then
+            local dp, dl = extract_str(arg_slot(vm, nargs, 1))
+            if (dp as u64) ~= 0 and dl > 0 then
+                sp.dir_ptr = dp
+                sp.dir_len = dl
+            end
+        end
+        if nargs >= 3 then
+            local np, nl = extract_str(arg_slot(vm, nargs, 2))
+            if (np as u64) ~= 0 and nl > 0 then
+                sp.default_ptr = np
+                sp.default_len = nl
+            end
+        end
+        if nargs >= 4 then
+            local cp, cl = extract_str(arg_slot(vm, nargs, 3))
+            if (cp as u64) ~= 0 and cl > 0 then
+                sp.cb_ptr = cp
+                sp.cb_len = cl
+            end
+        end
+
+        milotic.file_chooser_open(&runner.tree, &sp)
+        runner.need_paint = 1
+        return 1
+    end
+
+    // Populate OverlayFileChooser entries from GFS DirEntry[] (folders first, then regular files)
+    export function populate_chooser_from_dir(runner: *RunnerState, entries: *const devt.DirEntry, count: u64)
+        milotic.file_chooser_clear_entries(&runner.tree)
+        local n: u64 = count
+        if n > MAX_DIR_ENTRIES then n = MAX_DIR_ENTRIES end
+        for i in 0 ..< n do
+            local ent: *const devt.DirEntry = &entries[i]
+            if ent.kind == (devt.GFS_INO_DIR as u16) then
+                local nlen: u64 = ent.name_len as u64
+                if nlen > 55 then nlen = 55 end
+                milotic.file_chooser_add_entry(&runner.tree, &ent.name[0], nlen, 1)
+            end
+        end
+        for i in 0 ..< n do
+            local ent: *const devt.DirEntry = &entries[i]
+            if ent.kind ~= (devt.GFS_INO_DIR as u16) then
+                local nlen: u64 = ent.name_len as u64
+                if nlen > 55 then nlen = 55 end
+                milotic.file_chooser_add_entry(&runner.tree, &ent.name[0], nlen, 0)
+            end
+        end
+        runner.tree.dirty_full = 1
+        runner.need_paint = 1
     end
 
 end

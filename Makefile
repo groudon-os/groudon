@@ -66,6 +66,7 @@ RAYQUAZA_GRD     := $(BUILD_DIR)/rayquaza.grd
 SHOWCASE_APP     := $(BUILD_DIR)/apps/Showcase.app
 SETTINGS_APP     := $(BUILD_DIR)/apps/Settings.app
 FILES_APP        := $(BUILD_DIR)/apps/Files.app
+ONBOARDING_APP   := $(BUILD_DIR)/apps/Onboarding.app
 TERMINAL_APP_X64   := $(BUILD_DIR)/x64/apps/Terminal.app
 TERMINAL_APP_ARM64 := $(BUILD_DIR)/arm64/apps/Terminal.app
 CODE_APP_X64       := $(BUILD_DIR)/x64/apps/Code.app
@@ -358,6 +359,10 @@ $(FILES_APP): $(wildcard user/apps/files/*) tools/mkapp.py | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/apps
 	$(PYTHON) tools/mkapp.py user/apps/files -o $@
 
+$(ONBOARDING_APP): $(wildcard user/apps/onboarding/*) tools/mkapp.py | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/apps
+	$(PYTHON) tools/mkapp.py user/apps/onboarding -o $@
+
 $(TERMINAL_APP_X64): user/apps/terminal/app.toml user/apps/terminal/icon.gvec $(TERMINAL_X64) tools/mkapp.py | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64/apps $(BUILD_DIR)/stage/x64/Terminal.app
 	@cp user/apps/terminal/app.toml user/apps/terminal/icon.gvec $(BUILD_DIR)/stage/x64/Terminal.app/
@@ -645,14 +650,14 @@ define MKGFS_DISK_RECIPE
 		--seed startup.lua=user/startup.lua \
 		--seed-ro apps/hello.gex=$(1) apps/info.gex=$(2) apps/lua.gex=$(3) \
 			apps/Showcase.app=$(4) apps/Settings.app=$(5) apps/Files.app=$(6) \
-			apps/Terminal.app=$(7) apps/Code.app=$(8)
+			apps/Terminal.app=$(7) apps/Code.app=$(8) apps/Onboarding.app=$(9)
 endef
 
-$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_X64) $(CODE_APP_X64) | $(BUILD_DIR)
-	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(SHOWCASE_APP),$(SETTINGS_APP),$(FILES_APP),$(TERMINAL_APP_X64),$(CODE_APP_X64))
+$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_X64) $(CODE_APP_X64) $(ONBOARDING_APP) | $(BUILD_DIR)
+	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(SHOWCASE_APP),$(SETTINGS_APP),$(FILES_APP),$(TERMINAL_APP_X64),$(CODE_APP_X64),$(ONBOARDING_APP))
 
-$(DISK_IMG_ARM64): tools/mkgfs.py user/startup.lua $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_ARM64) $(CODE_APP_ARM64) | $(BUILD_DIR)
-	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(SHOWCASE_APP),$(SETTINGS_APP),$(FILES_APP),$(TERMINAL_APP_ARM64),$(CODE_APP_ARM64))
+$(DISK_IMG_ARM64): tools/mkgfs.py user/startup.lua $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_ARM64) $(CODE_APP_ARM64) $(ONBOARDING_APP) | $(BUILD_DIR)
+	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(SHOWCASE_APP),$(SETTINGS_APP),$(FILES_APP),$(TERMINAL_APP_ARM64),$(CODE_APP_ARM64),$(ONBOARDING_APP))
 
 _HOST_OS   := $(shell uname -s)
 _HOST_M    := $(shell uname -m)

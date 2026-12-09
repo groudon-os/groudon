@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live QEMU End-to-End Verification for the Full Rayquaza Desktop Environment (Phase 6).
+"""Live QEMU End-to-End Verification for the Full Rayquaza Desktop Environment (Phase 6+).
 
 Boots the REAL OS images (`build/groudon-pvh.elf` + `build/initrd-x64.img` + `build/groudon_disk.img`)
 with ZERO mock launchers:
@@ -8,19 +8,25 @@ with ZERO mock launchers:
     -> wingull.gex (Dynamic-Transparency Top Bar)
     -> pelipper.gex (Floating Frosted Dock)
     -> Terminal.app (Standalone Native Hydro Terminal -> shell.gex)
-    -> GFS /apps/{Showcase,Settings,Files,Code}.app
+    -> GFS /apps/{Onboarding,Showcase,Settings,Files,Code}.app
 
 Verifies:
+  0. First-run Onboarding.app auto-launch on fresh GFS disk:
+     - Renders Page 1 (Welcome), steps to Page 2 (Look & Style), switches Dark + Green live and back,
+       steps through Page 3 (Display & Scale), Page 4 (Apps & Ergonomics), Page 5 (You're All Set),
+       and clicks Get Started -> persists `onboarding_complete = true` to `/settings/desktop.toml` & closes cleanly
   1. VirtIO-GPU + VirtIO-Keyboard + VirtIO-Tablet + GFS boot to Rayquaza desktop (1024x768)
      - Wallpaper, transparent Wingull top bar, floating frosted Pelipper dock, dark Terminal.app
   2. Launching Showcase.app (Kahlua + UIML + CSS, zero extra perms) via Pelipper Dock click
   3. Launching Settings.app (Klink) via Pelipper Dock click & live Dark Style + Purple Accent switch
   4. Launching Files.app via Pelipper Dock click (GFS storage_folder capability)
   5. Launching Code.app (native Hydro GFS editor) via Pelipper Dock click
-  6. Maximizing active window -> Wingull transitions to opaque solid black (#000000)
+  6. Wingull Applications Launcher renders cleanly
   7. Super+S Multitasking View overview -> renders live thumbnails & exits cleanly
-  8. Wingull Applications Launcher & Quick Settings Shut Down -> clean overseer power off (rc=33)
-  9. OVMF UEFI GOP boot (`BOOTX64.EFI` + `groudon.gex` + `initrd.lz4`) reaches full Rayquaza desktop!
+  8. Wingull Quick Settings Shut Down -> clean overseer power off (rc=33)
+  9. Second boot with the SAME GFS disk verifies `onboarding_complete = true` persistence
+     (Onboarding.app does NOT re-open) and persisted Dark+Purple appearance
+  10. OVMF UEFI GOP boot (`BOOTX64.EFI` + `groudon.gex` + `initrd.lz4`) reaches full Rayquaza desktop!
 """
 
 from __future__ import annotations
@@ -228,13 +234,14 @@ def run_virtio_gpu_suite(save_dir: str | None) -> None:
         out = ""
         qmp = None
         try:
-            # 1. Boot real overseer -> rayquaza -> porygon + wingull + pelipper + Terminal
+            # 0. Boot real overseer -> rayquaza -> porygon + wingull + pelipper + Terminal + first-run Welcome
             for beacon in (
                 "[overseer] desktop session ready",
                 "[rayquaza] desktop session online",
                 "[porygon] opened Wingull",
                 "[porygon] opened Pelipper",
                 "[porygon] opened Terminal",
+                "[porygon] opened Welcome",
             ):
                 ok, out = read_until(fd, beacon, out, timeout=20.0)
                 if not ok:
@@ -242,6 +249,100 @@ def run_virtio_gpu_suite(save_dir: str | None) -> None:
 
             qmp = QmpClient(qmp_sock)
             time.sleep(0.5)
+            qmp.pointer_abs(960, 400, w, h)
+            time.sleep(0.15)
+
+            # Capture Page 1 (Welcome)
+            ppm_onb1 = os.path.join(td, "00a_onboarding_p1.ppm")
+            qmp.screendump(ppm_onb1)
+            if save_dir:
+                save_ppm_as_png(ppm_onb1, os.path.join(save_dir, "00a_onboarding_p1.png"))
+            ow, oh, op = parse_ppm(ppm_onb1)
+            if (ow, oh) != (w, h):
+                raise RuntimeError(f"expected {w}x{h} screendump, got {ow}x{oh}")
+            onb_colors = distinct_colors(ow, op, 260, 180, 900, 680)
+            if onb_colors < 20:
+                raise RuntimeError(f"Onboarding.app Page 1 looks blank: colors={onb_colors}")
+
+            # Step Page 1 -> Page 2 via Right arrow key
+            qmp.send_keys(["right"], hold_ms=35)
+            time.sleep(0.3)
+            ppm_onb2l = os.path.join(td, "00b_onboarding_p2_light.ppm")
+            qmp.screendump(ppm_onb2l)
+            if save_dir:
+                save_ppm_as_png(ppm_onb2l, os.path.join(save_dir, "00b_onboarding_p2_light.png"))
+
+            # On Page 2: click Dark style card & Green accent swatch (live desktop preview),
+            # then switch back to Default Light & Blue so Check 1 & Check 5 start from Light!
+            # Welcome window (640x500, surface_id=4) opens at x0=264, y0=220 (work_y=28, work_h=740, cascade=72).
+            onb_x0, onb_y0 = 264, 220
+            pos = len(out)
+            qmp.click(onb_x0 + 435, onb_y0 + 225, w, h)
+            ok, out = read_since(fd, pos, "[porygon] appearance theme=1", out, timeout=8.0)
+            if not ok:
+                raise RuntimeError(f"Onboarding Page 2 Dark style click did not apply\n--- serial tail ---\n{out[pos:]}")
+            # Click Green accent swatch (index 6 of 8: center_x=320, 8*28 + 7*12 = 308 -> start=166, idx6 = 166 + 6*40 + 14 = 420)
+            pos = len(out)
+            qmp.click(onb_x0 + 420, onb_y0 + 345, w, h)
+            ok, out = read_since(fd, pos, "[porygon] appearance theme=1 accent=6", out, timeout=8.0)
+            if not ok:
+                raise RuntimeError(f"Onboarding Page 2 Green accent click did not apply\n--- serial tail ---\n{out[pos:]}")
+            time.sleep(0.35)
+            ppm_onb2d = os.path.join(td, "00c_onboarding_p2_dark.ppm")
+            qmp.screendump(ppm_onb2d)
+            if save_dir:
+                save_ppm_as_png(ppm_onb2d, os.path.join(save_dir, "00c_onboarding_p2_dark.png"))
+
+            # Switch back to Light + Blue so Check 1 & Check 5 start from default Light theme
+            pos = len(out)
+            qmp.click(onb_x0 + 205, onb_y0 + 225, w, h)
+            ok, out = read_since(fd, pos, "[porygon] appearance theme=0", out, timeout=8.0)
+            if not ok:
+                raise RuntimeError(f"Onboarding Page 2 Light style restore did not apply\n--- serial tail ---\n{out[pos:]}")
+            pos = len(out)
+            qmp.click(onb_x0 + 180, onb_y0 + 345, w, h)
+            ok, out = read_since(fd, pos, "[porygon] appearance theme=0 accent=0", out, timeout=8.0)
+            if not ok:
+                raise RuntimeError(f"Onboarding Page 2 Blue accent restore did not apply\n--- serial tail ---\n{out[pos:]}")
+
+            # Step Page 2 -> Page 3 (Display & Scale) via Next button (bottom-right: x0+584, y0+469)
+            qmp.click(onb_x0 + 584, onb_y0 + 469, w, h)
+            time.sleep(0.3)
+            ppm_onb3 = os.path.join(td, "00d_onboarding_p3.ppm")
+            qmp.screendump(ppm_onb3)
+            if save_dir:
+                save_ppm_as_png(ppm_onb3, os.path.join(save_dir, "00d_onboarding_p3.png"))
+
+            # Step Page 3 -> Page 4 (Apps & Ergonomics) via Next button
+            qmp.click(onb_x0 + 584, onb_y0 + 469, w, h)
+            time.sleep(0.3)
+            ppm_onb4 = os.path.join(td, "00e_onboarding_p4.ppm")
+            qmp.screendump(ppm_onb4)
+            if save_dir:
+                save_ppm_as_png(ppm_onb4, os.path.join(save_dir, "00e_onboarding_p4.png"))
+
+            # Step Page 4 -> Page 5 (You're All Set) via Next button
+            qmp.click(onb_x0 + 584, onb_y0 + 469, w, h)
+            time.sleep(0.3)
+            ppm_onb5 = os.path.join(td, "00f_onboarding_p5.ppm")
+            qmp.screendump(ppm_onb5)
+            if save_dir:
+                save_ppm_as_png(ppm_onb5, os.path.join(save_dir, "00f_onboarding_p5.png"))
+
+            # Click Get Started button (bottom-right: x0+568, y0+469) -> persists onboarding_complete=true & closes cleanly!
+            pos = len(out)
+            qmp.click(onb_x0 + 568, onb_y0 + 469, w, h)
+            ok, out = read_since(fd, pos, "[porygon] closed Welcome", out, timeout=10.0)
+            if not ok:
+                raise RuntimeError(f"Onboarding.app did not close cleanly after Get Started\n--- serial tail ---\n{out[pos:]}")
+            if "[porygon] prefs " not in out[pos:]:
+                ok2, out = read_since(fd, pos, "[porygon] prefs ", out, timeout=5.0)
+                if not ok2:
+                    raise RuntimeError(f"Onboarding.app did not persist prefs via SHELL_SET_PREFS\n--- serial tail ---\n{out[pos:]}")
+            time.sleep(0.35)
+            print(f"  [PASS 0/8] First-run Onboarding.app auto-launched, stepped Pages 1-5 (Dark+Green live), persisted & closed (colors={onb_colors})")
+
+            # 1. Verify clean Rayquaza desktop behind Onboarding
             qmp.pointer_abs(900, 350, w, h)
             time.sleep(0.2)
 
@@ -397,6 +498,53 @@ def run_virtio_gpu_suite(save_dir: str | None) -> None:
             if p.poll() is None:
                 p.kill()
                 p.wait()
+
+        # 9. Reboot with the SAME persisted GFS disk: verify Onboarding does NOT re-launch & Dark+Purple persisted!
+        qmp_sock2 = os.path.join(td, "qmp2.sock")
+        cmd2 = qemu_cmd("x86_64") + [
+            "-M", "q35",
+            "-cpu", "qemu64,+smep,+smap,+nx",
+            "-smp", "4", "-m", "512M",
+            "-vga", "none", "-display", "none",
+            "-kernel", "build/groudon-pvh.elf",
+            "-initrd", "build/initrd-x64.img",
+            "-drive", f"if=none,id=gfs0,format=raw,file={disk},cache=writeback",
+            "-device", "virtio-blk-pci,drive=gfs0,disable-legacy=on",
+            "-object", "rng-random,id=rng0,filename=/dev/urandom",
+            "-device", "virtio-rng-pci,rng=rng0,disable-legacy=on",
+            "-device", f"virtio-gpu-pci,xres={w},yres={h},disable-legacy=on",
+            "-device", "virtio-keyboard-pci,disable-legacy=on",
+            "-device", "virtio-tablet-pci,disable-legacy=on",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-qmp", f"unix:{qmp_sock2},server,nowait",
+            "-serial", "stdio",
+            "-no-reboot",
+        ]
+        p2 = subprocess.Popen(cmd2, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        fd2 = p2.stdout.fileno()
+        out2 = ""
+        try:
+            for beacon in (
+                "[overseer] desktop session ready",
+                "[rayquaza] desktop session online",
+                "[porygon] opened Wingull",
+                "[porygon] opened Pelipper",
+                "[porygon] opened Terminal",
+            ):
+                ok, out2 = read_until(fd2, beacon, out2, timeout=20.0)
+                if not ok:
+                    raise RuntimeError(f"second boot missing beacon {beacon!r}\n--- serial ---\n{out2}")
+            # Drain any trailing serial output briefly to be certain Onboarding does NOT re-launch
+            _, out2 = read_until(fd2, "[porygon] opened Welcome", out2, timeout=0.8)
+            if "[porygon] opened Welcome" in out2 or "Onboarding.app" in out2:
+                raise RuntimeError(f"Onboarding.app unexpectedly re-launched after onboarding_complete=true!\n--- serial ---\n{out2}")
+            if "[porygon] appearance theme=1 accent=1" not in out2:
+                raise RuntimeError(f"Persisted Dark+Purple appearance not restored from /settings/desktop.toml!\n--- serial ---\n{out2}")
+            print("  [PASS 9/9] Second boot skipped Onboarding.app & restored persisted /settings/desktop.toml (Dark + Purple)")
+        finally:
+            if p2.poll() is None:
+                p2.kill()
+                p2.wait()
 
 
 def run_uefi_gop_smoke() -> None:
