@@ -13,6 +13,7 @@ import "src/l0_abi/sys_types.asm" as st
 import "src/l0_abi/dev_types.asm" as devt
 import "src/l0_abi/syspage.asm" as spage
 import "std/toml.asm" as toml
+import "std/gfx/png.asm" as png
 import "std/gfx/blit.asm" as blit
 import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
@@ -45,6 +46,10 @@ export const DECL_CAP: u32             = 4096
 export const TRACK_CAP: u32            = 256
 export const FONT_CACHE_CAP: u64       = 524288          // 512 KiB (>= MIN_CACHE_BYTES)
 export const MAX_DIR_ENTRIES: u64      = 64
+export const MEDIA_PIXELS_CAP: u64     = 3145728         // 3 MiB (up to 1024x768 ARGB8888)
+export const MEDIA_SCRATCH_CAP: u64    = 3670016         // 3.5 MiB PNG decode scratch
+export const MEDIA_VMO_BYTES: u64      = 6815744         // 6.5 MiB on-demand media VMO
+export const MEDIA_GVEC_MAX: u64       = 65536           // 64 KiB max GVEC media source
 
 export const MAGIC_GFNT: u32           = 0x544E4647      // "GFNT" LE
 export const MAGIC_GVP2: u32           = 0x32505647      // "GVP2" LE
@@ -79,6 +84,9 @@ export const NAT_FS_DELETE: u32          = 125
 export const NAT_FS_COPY: u32            = 126
 export const NAT_FS_VOLUME_INFO: u32     = 127
 export const NAT_UI_SHOW_FILE_CHOOSER: u32 = 128
+export const NAT_UI_FOCUS: u32             = 129
+export const NAT_UI_SCROLL_TO: u32         = 130
+export const NAT_UI_LOAD_MEDIA: u32        = 131
 
 // Kahlua value layout mirrors (verified against user/kahlua/kahlua/kahlua_core.hydro)
 const KVAL_NIL: u32   = 0
@@ -138,6 +146,17 @@ export struct BundleFiles
     app_name:   [48]u8
 end
 
+export struct MediaDecodeSpec
+    node_id:     i32
+    _pad0:       u32
+    src_ptr:     *const u8
+    src_len:     u64
+    dst_ptr:     *u8
+    dst_cap:     u64
+    scratch_ptr: *u8
+    scratch_cap: u64
+end
+
 export struct RunnerState
     tree:            mtypes.Tree
     sheet:           mtypes.Stylesheet
@@ -195,7 +214,12 @@ export struct RunnerState
     prefs_onboarding_done: u32
     prefs_clock_24h:      u32
     prefs_dnd:            u32
-    _pad1:                u32
+    media_kind:           u32
+    media_node_id:        i32
+    media_w:              u32
+    media_h:              u32
+    media_ptr:            u64
+    media_len:            u64
 end
 
 region text
@@ -532,6 +556,12 @@ region text
         runner.prefs_onboarding_done = 0xFFFFFFFF
         runner.prefs_clock_24h = 0xFFFFFFFF
         runner.prefs_dnd = 0xFFFFFFFF
+        runner.media_kind = mtypes.MEDIA_KIND_NONE
+        runner.media_node_id = -1
+        runner.media_w = 0
+        runner.media_h = 0
+        runner.media_ptr = 0
+        runner.media_len = 0
 
         // Partition the 2.5 MiB caller-provided RW arena into 16B-aligned pools
         local cur: u64 = align16(arena_base)
@@ -589,15 +619,15 @@ region text
             return rc
         end
 
-        // Built-in .hidden utility rule so runner & scripts can toggle visibility cleanly
-        milotic.append_css(&runner.sheet, ".hidden { display: none; }\n", 27, &runner.diag)
-
         if files.style_ptr ~= 0 and files.style_len > 0 then
             rc = milotic.append_css(&runner.sheet, files.style_ptr as *const u8, files.style_len, &runner.diag)
             if rc ~= mtypes.OK then
                 return rc
             end
         end
+
+        // Built-in .hidden utility rule appended AFTER app style.css so it always wins same-specificity cascade
+        milotic.append_css(&runner.sheet, ".hidden { display: none; }\n", 27, &runner.diag)
 
         runner.icon_gvec_ptr = files.icon_ptr
         runner.icon_gvec_len = files.icon_len
@@ -915,6 +945,12 @@ region text
         elseif hid == 0x58 then
             copy_bytes(out_buf, "enter", 5)
             return 5
+        elseif hid >= 0x59 and hid <= 0x61 then
+            out_buf[0] = ('1' + ((hid - 0x59) as u8))
+            return 1
+        elseif hid == 0x62 then
+            out_buf[0] = '0'
+            return 1
         elseif hid >= 0x3A and hid <= 0x45 then
             // F1..F12
             local n: u32 = (hid - 0x3A) + 1
@@ -1508,6 +1544,7 @@ region text
                 if ok_t and tv >= 0 and tv <= (color.THEME_DARK as i64) then
                     req_theme = tv as u32
                     runner.theme = req_theme
+                    runner.tree.theme = req_theme
                 end
             end
             if nargs >= 2 then
@@ -1515,12 +1552,15 @@ region text
                 if ok_a and av >= 0 and av < (color.ACCENT_COUNT as i64) then
                     req_accent = av as u32
                     runner.accent = req_accent
+                    runner.tree.accent = req_accent
                 end
             end
             if nargs >= 3 then
                 local sv, ok_s = extract_int(arg_slot(vm, nargs, 2))
                 if ok_s and sv >= 32768 and sv <= 262144 then
                     req_scale = sv as u32
+                    runner.scale_q16 = req_scale
+                    runner.tree.scale_q16 = req_scale
                 end
             end
 
@@ -1569,7 +1609,7 @@ region text
             sp_len = buf_append_i64(&sum[0], sp_len, 128, ram_mib)
             sp_len = buf_append(&sum[0], sp_len, 128, " MiB RAM", 8)
 
-            local tbl: *u8 = kcore.ktable_new(vm_ptr, 0, 8)
+            local tbl: *u8 = kcore.ktable_new(vm_ptr, 0, 12)
             if (tbl as u64) == 0 then
                 kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
                 return 1
@@ -1580,6 +1620,9 @@ region text
             set_table_str_field(vm_ptr, tbl, "arch", 4, arch_p, arch_l)
             set_table_str_field(vm_ptr, tbl, "version", 7, "0.1.0", 5)
             set_table_str_field(vm_ptr, tbl, "summary", 7, &sum[0], sp_len)
+            set_table_int_field(vm_ptr, tbl, "theme", 5, runner.tree.theme as i64)
+            set_table_int_field(vm_ptr, tbl, "accent", 6, runner.tree.accent as i64)
+            set_table_int_field(vm_ptr, tbl, "scale_q16", 9, runner.tree.scale_q16 as i64)
             kcore.kval_set_table(arg_slot(vm, nargs, 0) as *u8, tbl)
             kcore.gc_pop_roots(vm_ptr, 1)
             return 1
@@ -1995,6 +2038,38 @@ region text
             if nargs >= 6 then runner.prefs_dnd = extract_pref_u32(arg_slot(vm, nargs, 5)) end
             runner.prefs_pending = 1
             return 0
+
+        elseif nat_id == NAT_UI_FOCUS then
+            local nid: i32 = -1
+            if nargs >= 1 then
+                local a0: *const KValView = arg_slot(vm, nargs, 0)
+                if a0.tag ~= KVAL_NIL then
+                    nid = resolve_node_arg(&runner.tree, a0)
+                    if nid < 0 then return 0 end
+                end
+            end
+            milotic.set_focus(&runner.tree, nid)
+            runner.need_resolve = 1
+            runner.need_paint = 1
+            return 0
+
+        elseif nat_id == NAT_UI_SCROLL_TO then
+            if nargs < 2 then return 0 end
+            local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
+            if nid < 0 then return 0 end
+            local yv, ok_y = extract_int(arg_slot(vm, nargs, 1))
+            if ok_y then
+                milotic.scroll_to(&runner.tree, nid, yv as i32)
+            end
+            if nargs >= 3 then
+                local xv, ok_x = extract_int(arg_slot(vm, nargs, 2))
+                if ok_x then
+                    milotic.scroll_to_x(&runner.tree, nid, xv as i32)
+                end
+            end
+            runner.need_layout = 1
+            runner.need_paint = 1
+            return 0
         end
 
         return 0
@@ -2171,6 +2246,173 @@ region text
         end
         runner.tree.dirty_full = 1
         runner.need_paint = 1
+    end
+
+    // ========================================================================
+    // Media Loader (PNG, GVEC, and GRD1 .app icon.gvec) for ui_load_media
+    // ========================================================================
+
+    function probe_gvec_dims(ptr: *const u8, len: u64): (u32, u32)
+        // Scan first 128 bytes for `viewbox x y w h` or `size w h`
+        local limit: u64 = len
+        if limit > 128 then limit = 128 end
+        local i: u64 = 0
+        while i + 7 < limit do
+            if mtypes.bytes_equal(((ptr as u64) + i) as *const u8, 7, "viewbox", 7) then
+                local p: u64 = i + 7
+                // Skip x and y, parse w and h
+                local vals: [4]u32
+                local vc: u32 = 0
+                while p < limit and vc < 4 do
+                    while p < limit and (ptr[p] == 32 or ptr[p] == 9 or ptr[p] == '-' or ptr[p] == '.') do
+                        p += 1
+                    end
+                    if p >= limit or ptr[p] < '0' or ptr[p] > '9' then break end
+                    local v: u32 = 0
+                    while p < limit and ptr[p] >= '0' and ptr[p] <= '9' do
+                        v = (v * 10) + ((ptr[p] - '0') as u32)
+                        p += 1
+                    end
+                    while p < limit and ptr[p] ~= 32 and ptr[p] ~= 9 and ptr[p] ~= 10 and ptr[p] ~= 13 do
+                        p += 1
+                    end
+                    vals[vc as u64] = v
+                    vc += 1
+                end
+                if vc == 4 and vals[2] > 0 and vals[3] > 0 then
+                    return vals[2], vals[3]
+                end
+            end
+            i += 1
+        end
+        return 64, 64
+    end
+
+    // Extract (node_id, path_len) for ui_load_media(id, gfs_path)
+    export function extract_media_args(runner: *const RunnerState, vm_ptr: *u8, nargs: u32, path_buf: *u8, path_cap: u64): (i32, u64)
+        if nargs < 2 then
+            return -1, 0
+        end
+        local vm: *VmView = vm_ptr as *VmView
+        local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
+        if nid < 0 then
+            return -1, 0
+        end
+        local plen: u64 = extract_str_arg(vm_ptr, nargs, 1, path_buf, path_cap)
+        return nid, plen
+    end
+
+    // Decode raw GFS file bytes (.png, .gvec, or .app GRD1 bundle) into caller-owned media VMO buffer
+    export function decode_loaded_media(runner: *RunnerState, spec: *const MediaDecodeSpec): u32
+        if (spec.src_ptr as u64) == 0 or spec.src_len < 6 or (spec.dst_ptr as u64) == 0 then
+            return 0
+        end
+        local src: *const u8 = spec.src_ptr
+        local slen: u64 = spec.src_len
+
+        // 1. PNG signature: 89 50 4E 47 0D 0A 1A 0A
+        if slen >= 8 and src[0] == 0x89 and src[1] == 0x50 and src[2] == 0x4E and src[3] == 0x47 and src[4] == 0x0D and src[5] == 0x0A and src[6] == 0x1A and src[7] == 0x0A then
+            local pinfo: png.PngInfo
+            local pscr: png.PngScratch
+            pscr.buf = spec.scratch_ptr as u64
+            pscr.cap = spec.scratch_cap
+            if not png.png_decode(src, slen as usize, spec.dst_ptr, spec.dst_cap as usize, &pinfo, &pscr) then
+                return 0
+            end
+            if pinfo.width == 0 or pinfo.height == 0 then
+                return 0
+            end
+            // Convert decoded straight RGBA8888 bytes in-place to premultiplied ARGB8888 u32 pixels
+            local npix: u64 = (pinfo.width as u64) * (pinfo.height as u64)
+            local pix_u32: *u32 = spec.dst_ptr as *u32
+            local pix_u8: *u8 = spec.dst_ptr
+            for i in 0 ..< npix do
+                local off: u64 = i << 2
+                local r: u32 = pix_u8[off] as u32
+                local g: u32 = pix_u8[off + 1] as u32
+                local b: u32 = pix_u8[off + 2] as u32
+                local a: u32 = pix_u8[off + 3] as u32
+                if a == 255 then
+                    pix_u32[i] = 0xFF000000 | (r << 16) | (g << 8) | b
+                elseif a == 0 then
+                    pix_u32[i] = 0
+                else
+                    local pr: u32 = blit.mul255(r, a)
+                    local pg: u32 = blit.mul255(g, a)
+                    local pb: u32 = blit.mul255(b, a)
+                    pix_u32[i] = (a << 24) | (pr << 16) | (pg << 8) | pb
+                end
+            end
+            runner.media_kind = mtypes.MEDIA_KIND_PNG
+            runner.media_node_id = spec.node_id
+            runner.media_w = pinfo.width
+            runner.media_h = pinfo.height
+            runner.media_ptr = spec.dst_ptr as u64
+            runner.media_len = slen
+            runner.tree.dirty_full = 1
+            runner.need_paint = 1
+            return 1
+        end
+
+        // 2. GRD1 .app bundle (raw at +0 or 8-byte len-prefixed at +8) -> extract icon.gvec
+        local gvec_ptr: *const u8 = 0 as *const u8
+        local gvec_len: u64 = 0
+        if slen >= 32 and read_u32_le(src, 0) == MAGIC_GRD1 then
+            local ip, il = grd1_find(src, slen, "icon.gvec", 9)
+            gvec_ptr = ip as *const u8
+            gvec_len = il
+        elseif slen >= 40 and read_u32_le(src, 8) == MAGIC_GRD1 then
+            local ip, il = grd1_find(((src as u64) + 8) as *const u8, slen - 8, "icon.gvec", 9)
+            gvec_ptr = ip as *const u8
+            gvec_len = il
+        elseif (src[0] == 'g' and src[1] == 'v' and src[2] == 'e' and src[3] == 'c' and (src[4] == ' ' or src[4] == 9 or src[4] == 10)) or read_u32_le(src, 0) == 0x43455647 then
+            // 3. Raw .gvec text or binary .gvecb
+            gvec_ptr = src
+            gvec_len = slen
+        end
+
+        if (gvec_ptr as u64) ~= 0 and gvec_len > 0 and gvec_len <= MEDIA_GVEC_MAX and gvec_len <= spec.dst_cap then
+            copy_bytes(spec.dst_ptr, gvec_ptr, gvec_len)
+            local vw, vh = probe_gvec_dims(spec.dst_ptr as *const u8, gvec_len)
+            runner.media_kind = mtypes.MEDIA_KIND_GVEC
+            runner.media_node_id = spec.node_id
+            runner.media_w = vw
+            runner.media_h = vh
+            runner.media_ptr = spec.dst_ptr as u64
+            runner.media_len = gvec_len
+            runner.tree.dirty_full = 1
+            runner.need_paint = 1
+            return 1
+        end
+
+        return 0
+    end
+
+    // Push { ok = true, kind = "png"|"gvec", width = w, height = h, bytes = n } or { ok = false } to Kahlua
+    export function push_media_result(runner: *const RunnerState, vm_ptr: *u8, nargs: u32, ok: u32): i64
+        local vm: *VmView = vm_ptr as *VmView
+        local tbl: *u8 = kcore.ktable_new(vm_ptr, 0, 8)
+        if (tbl as u64) == 0 then
+            kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+            return 1
+        end
+        kcore.gc_push_root(vm_ptr, tbl)
+        if ok ~= 0 then
+            set_table_bool_field(vm_ptr, tbl, "ok", 2, 1)
+            if runner.media_kind == mtypes.MEDIA_KIND_PNG then
+                set_table_str_field(vm_ptr, tbl, "kind", 4, "png", 3)
+            else
+                set_table_str_field(vm_ptr, tbl, "kind", 4, "gvec", 4)
+            end
+            set_table_int_field(vm_ptr, tbl, "width", 5, runner.media_w as i64)
+            set_table_int_field(vm_ptr, tbl, "height", 6, runner.media_h as i64)
+            set_table_int_field(vm_ptr, tbl, "bytes", 5, runner.media_len as i64)
+        else
+            set_table_bool_field(vm_ptr, tbl, "ok", 2, 0)
+        end
+        kcore.kval_set_table(arg_slot(vm, nargs, 0) as *u8, tbl)
+        kcore.gc_pop_roots(vm_ptr, 1)
+        return 1
     end
 
 end

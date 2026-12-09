@@ -274,8 +274,8 @@ def run_virtio_gpu_suite(save_dir: str | None) -> None:
 
             # On Page 2: click Dark style card & Green accent swatch (live desktop preview),
             # then switch back to Default Light & Blue so Check 1 & Check 5 start from Light!
-            # Welcome window (640x500, surface_id=4) opens at x0=264, y0=220 (work_y=28, work_h=740, cascade=72).
-            onb_x0, onb_y0 = 264, 220
+            # Welcome window (640x500, surface_id=4) opens at x0=264, y0=182 (work_y=28, dock_clearance=76, cascade=72).
+            onb_x0, onb_y0 = 264, 182
             pos = len(out)
             qmp.click(onb_x0 + 435, onb_y0 + 225, w, h)
             ok, out = read_since(fd, pos, "[porygon] appearance theme=1", out, timeout=8.0)

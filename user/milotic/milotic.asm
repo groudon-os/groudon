@@ -100,8 +100,10 @@ struct RuntimeState, layout=c
     _pad1:           u32        // +0xEC
     settings_h:      u64        // +0xF0  optional system_settings ChannelEnd (Slot 7)
     storage_h:       u64        // +0xF8  optional storage_folder Dir (Slot 7 or Slot 8)
+    media_vmo_h:     u64        // +0x100 on-demand decoded media RW VmObj
+    media_va:        u64        // +0x108 mapped VA of media_vmo_h
 end
-assert RuntimeState.SIZE == 0x100
+assert RuntimeState.SIZE == 0x110
 
 // ============================================================================
 // Read-Only Data (1:1 elementary system.css embedded ONCE — zero duplication!)
@@ -140,8 +142,11 @@ region rodata, alloc, align=16
     str_fs_rename:          byte "fs_rename"
     str_fs_delete:          byte "fs_delete"
     str_fs_copy:            byte "fs_copy"
-    str_fs_volume_info:     byte "fs_volume_info"
+    str_fs_volume_info:       byte "fs_volume_info"
     str_ui_show_file_chooser: byte "ui_show_file_chooser"
+    str_ui_focus:             byte "ui_focus"
+    str_ui_scroll_to:         byte "ui_scroll_to"
+    str_ui_load_media:        byte "ui_load_media"
 
     align 8
     emit deflate.rodata
@@ -1361,6 +1366,167 @@ region text, exec, align=16
             ret
         end
 
+    // os_load_media(node_id: i32, path_ptr, path_len) -> ret0 = 1 ok, 0 fail
+    // Reads a .png, .gvec, or .app (GRD1) file from rt.storage_h and decodes into on-demand media VMO.
+    align 4
+    os_load_media:
+        do
+            let nid @ abi.s0, p_ptr @ abi.s1, p_len @ abi.s2, fh @ abi.s3, vmo_h @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fsize: u64, map_va: u64, map_len: u64, ok: u64, mspec: u8[rcore.MediaDecodeSpec.SIZE]), align 16
+                nid := a0
+                p_ptr := a1
+                p_len := a2
+                fh = 0
+                vmo_h = 0
+                t0 = 0
+                mem64[stack + frame.fsize] = t0
+                mem64[stack + frame.map_va] = t0
+                mem64[stack + frame.map_len] = t0
+                mem64[stack + frame.ok] = t0
+
+                if nid <s 0 then
+                    goto .done
+                end
+                addr @t0, rt
+                t1 = mem64[t0 + RuntimeState.storage_h]
+                if t1 == 0 then
+                    goto .done
+                end
+
+                a0 := p_ptr
+                a1 := p_len
+                invoke fs_strip_slashes
+                p_ptr := r0
+                p_len := r1
+                if p_len == 0 then
+                    goto .done
+                end
+
+                // 1. Open and stat file on GFS
+                a0 = sc.SYS_FILE_OPEN
+                addr @t0, rt
+                a1 = mem64[t0 + RuntimeState.storage_h]
+                a2 := p_ptr
+                a3 := p_len
+                movi @a4, typ.RIGHT_READ | typ.RIGHT_INSPECT | typ.RIGHT_MAP
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .cleanup
+                end
+                fh := r0
+
+                a0 = sc.SYS_FILE_STAT
+                a1 := fh
+                addr @a2, file_stat_b
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .cleanup
+                end
+                addr @t0, file_stat_b
+                t1 = mem64[t0 + devt.FileStat.size_bytes]
+                if t1 == 0 then
+                    goto .cleanup
+                end
+                movi @a0, devt.GFS_FILE_VMO_MAX_PAGES * typ.PAGE_SIZE
+                if t1 >u a0 then
+                    goto .cleanup
+                end
+                mem64[stack + frame.fsize] = t1
+
+                // 2. Map RO VMO of source file
+                a0 = sc.SYS_FILE_AS_VMO
+                a1 := fh
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .cleanup
+                end
+                vmo_h := r0
+
+                t0 = mem64[stack + frame.fsize]
+                t0 += 4095
+                movi @t1, typ.PAGE_MASK
+                t0 &= t1
+                mem64[stack + frame.map_len] = t0
+
+                movi @a0, proto.HANDLE_SELF_SPACE
+                a1 = 0
+                a2 := vmo_h
+                a3 = 0
+                a4 := t0
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    goto .cleanup
+                end
+                mem64[stack + frame.map_va] = r0
+
+                // 3. Allocate on-demand media RW VMO if not yet created
+                addr @t0, rt
+                t1 = mem64[t0 + RuntimeState.media_va]
+                if t1 == 0 then
+                    movi @a0, rcore.MEDIA_VMO_BYTES
+                    invoke alloc_rw_vmo
+                    if r0 == 0 then
+                        goto .cleanup
+                    end
+                    addr @t0, rt
+                    mem64[t0 + RuntimeState.media_va] = r0
+                    mem64[t0 + RuntimeState.media_vmo_h] = r1
+                    t1 := r0
+                end
+
+                // 4. Decode PNG / GVEC / GRD1 icon.gvec via runner_core
+                addr_stack @a1, frame.mspec
+                mem32[a1 + rcore.MediaDecodeSpec.node_id] = nid:32
+                t0 = 0
+                mem32[a1 + rcore.MediaDecodeSpec._pad0] = t0:32
+                t0 = mem64[stack + frame.map_va]
+                mem64[a1 + rcore.MediaDecodeSpec.src_ptr] = t0
+                t0 = mem64[stack + frame.fsize]
+                mem64[a1 + rcore.MediaDecodeSpec.src_len] = t0
+                mem64[a1 + rcore.MediaDecodeSpec.dst_ptr] = t1
+                movi @t0, rcore.MEDIA_PIXELS_CAP
+                mem64[a1 + rcore.MediaDecodeSpec.dst_cap] = t0
+                t1 += t0
+                mem64[a1 + rcore.MediaDecodeSpec.scratch_ptr] = t1
+                movi @t0, rcore.MEDIA_SCRATCH_CAP
+                mem64[a1 + rcore.MediaDecodeSpec.scratch_cap] = t0
+
+                addr @a0, runner
+                invoke rcore.decode_loaded_media
+                mem64[stack + frame.ok] = r0
+
+            .cleanup:
+                a0 := vmo_h
+                a1 = mem64[stack + frame.map_va]
+                a2 = mem64[stack + frame.map_len]
+                invoke free_vmo
+                if fh ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := fh
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+            .done:
+                r0 = mem64[stack + frame.ok]
+            end
+            ret
+        end
+
     // sync_cursor_if_changed() — sends MSG_SET_CURSOR only when tree.active_cursor changes
     align 4
     sync_cursor_if_changed:
@@ -1649,7 +1815,7 @@ region text, exec, align=16
         do
             let vmp @ abi.s0, nid @ abi.s1, nargs @ abi.s2, nret @ abi.s3, p1_l @ abi.s4, p2_l @ abi.s5
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
                 vmp := a0
                 nid:32 := a1:32
@@ -1801,6 +1967,26 @@ region text, exec, align=16
                         invoke reload_chooser_dir
                     end
                     nret = 0
+
+                elseif nid:32 == rcore.NAT_UI_LOAD_MEDIA then
+                    addr @a0, runner
+                    a1 := vmp
+                    a2 := nargs
+                    addr @a3, dir_path_buf
+                    a4 = 255
+                    invoke rcore.extract_media_args
+                    p1_l := r0
+                    p2_l := r1
+                    a0 := p1_l
+                    addr @a1, dir_path_buf
+                    a2 := p2_l
+                    invoke os_load_media
+                    a3 := r0
+                    addr @a0, runner
+                    a1 := vmp
+                    a2 := nargs
+                    invoke rcore.push_media_result
+                    nret := r0
 
                 else
                     addr @a0, runner
@@ -2000,6 +2186,24 @@ region text, exec, align=16
                 a2 = 20
                 a3 = rcore.NAT_UI_SHOW_FILE_CHOOSER
                 invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_focus
+                a2 = 8
+                a3 = rcore.NAT_UI_FOCUS
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_scroll_to
+                a2 = 12
+                a3 = rcore.NAT_UI_SCROLL_TO
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_load_media
+                a2 = 13
+                a3 = rcore.NAT_UI_LOAD_MEDIA
+                invoke klua.kahlua_register_native
             end
             ret
         end
@@ -2161,6 +2365,18 @@ region text, exec, align=16
                 mem64[a0 + mtypes.PaintContext.vector_src] = t1
                 t1 = mem64[t0 + rcore.RunnerState.icon_gvec_len]
                 mem64[a0 + mtypes.PaintContext.vector_len] = t1
+                t1 = mem64[t0 + rcore.RunnerState.media_ptr]
+                mem64[a0 + mtypes.PaintContext.media_data] = t1
+                t1 = mem64[t0 + rcore.RunnerState.media_len]
+                mem64[a0 + mtypes.PaintContext.media_len] = t1
+                t1:32 = mem32[t0 + rcore.RunnerState.media_kind]
+                mem32[a0 + mtypes.PaintContext.media_kind] = t1:32
+                t1:32 = mem32[t0 + rcore.RunnerState.media_w]
+                mem32[a0 + mtypes.PaintContext.media_w] = t1:32
+                t1:32 = mem32[t0 + rcore.RunnerState.media_h]
+                mem32[a0 + mtypes.PaintContext.media_h] = t1:32
+                t1:32 = mem32[t0 + rcore.RunnerState.media_node_id]
+                mem32[a0 + mtypes.PaintContext.media_node] = t1:32
 
                 addr @t0, rt
                 nw:32 = mem32[t0 + RuntimeState.native_w]
@@ -2959,6 +3175,12 @@ region text, exec, align=16
             a0 = mem64[t0 + RuntimeState.old_vmo_h]
             a1 = mem64[t0 + RuntimeState.old_vmo_va]
             a2 = mem64[t0 + RuntimeState.old_vmo_bytes]
+            invoke free_vmo
+
+            addr @t0, rt
+            a0 = mem64[t0 + RuntimeState.media_vmo_h]
+            a1 = mem64[t0 + RuntimeState.media_va]
+            movi @a2, rcore.MEDIA_VMO_BYTES
             invoke free_vmo
 
             a0 = sc.SYS_PROC_EXIT

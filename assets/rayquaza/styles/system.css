@@ -140,8 +140,8 @@ header-bar {
     display: flex;
     direction: row;
     align: center;
-    height: 38pt;
-    min-height: 38pt;
+    height: 42pt;
+    min-height: 42pt;
     padding: 0pt 10pt;
     gap: 6pt;
     background: linear-gradient(vertical, @header-bg-top, @header-bg-bottom);
@@ -187,6 +187,7 @@ button {
     direction: row;
     align: center;
     justify: center;
+    shrink: 0;
     min-height: 28pt;
     padding: 4pt 12pt;
     gap: 6pt;
@@ -242,45 +243,47 @@ button.flat:active {
     border: none;
 }
 
-/* elementary OS 6-8 HIG: Suggested action uses high-contrast accent tint + strong accent border & text */
+/* elementary OS 8 HIG: Suggested action uses vibrant solid Aqua gradient + crisp white bold text */
 button.suggested {
-    background: @accent-bg;
-    color: @accent-text;
-    border: 1pt @accent-border;
-    inner-highlight: 1pt @inner-highlight;
+    background: linear-gradient(vertical, @accent-500, @accent-700);
+    color: #FFFFFF;
+    border: 1pt @accent-700;
+    inner-highlight: 1pt rgba(255, 255, 255, 0.30);
     font-weight: semibold;
 }
 
 button.suggested:hover {
-    background: @accent-bg;
-    border: 1pt @accent;
+    background: linear-gradient(vertical, @accent-300, @accent-500);
+    color: #FFFFFF;
+    border: 1pt @accent-700;
 }
 
 button.suggested:active {
-    background: @accent;
+    background: @accent-700;
     color: #FFFFFF;
-    border: 1pt @accent-700;
+    border: 1pt @accent-900;
     inner-highlight: none;
 }
 
-/* Destructive action uses Red 5-shade contrast ramp */
+/* Destructive action uses vibrant solid Red gradient + crisp white bold text */
 button.destructive {
-    background: @destructive-bg;
-    color: @destructive-text;
-    border: 1pt @destructive-border;
-    inner-highlight: 1pt @inner-highlight;
+    background: linear-gradient(vertical, @destructive, #A10705);
+    color: #FFFFFF;
+    border: 1pt #A10705;
+    inner-highlight: 1pt rgba(255, 255, 255, 0.28);
     font-weight: semibold;
 }
 
 button.destructive:hover {
-    background: @destructive-bg;
-    border: 1pt @destructive;
+    background: linear-gradient(vertical, #ED5353, @destructive);
+    color: #FFFFFF;
+    border: 1pt #A10705;
 }
 
 button.destructive:active {
-    background: @destructive;
+    background: #A10705;
     color: #FFFFFF;
-    border: 1pt @destructive;
+    border: 1pt #7A0000;
     inner-highlight: none;
 }
 
@@ -308,6 +311,7 @@ back-button {
     display: flex;
     direction: row;
     align: center;
+    shrink: 0;
     min-height: 26pt;
     padding: 3pt 10pt 3pt 6pt;
     gap: 4pt;
@@ -346,6 +350,7 @@ mode-buttons {
     display: flex;
     direction: row;
     align: center;
+    shrink: 0;
     min-height: 28pt;
     background: linear-gradient(vertical, @button-bg-top, @button-bg-bottom);
     color: @text-primary;
@@ -370,6 +375,7 @@ switch {
     height: 22pt;
     min-width: 40pt;
     min-height: 22pt;
+    shrink: 0;
     border-radius: 11pt;
     cursor: pointer;
 }
@@ -383,6 +389,7 @@ check-box, radio-button {
     display: flex;
     direction: row;
     align: center;
+    shrink: 0;
     min-height: 22pt;
     padding: 2pt 0pt;
     color: @text-primary;
@@ -408,7 +415,7 @@ text-field, search-field {
     color: @text-primary;
     border: 1pt @border-subtle;
     border-radius: 4pt;
-    inner-highlight: 1pt @inner-highlight;
+    inner-highlight: 1pt rgba(0, 0, 0, 0.08);
     font-size: 13pt;
     cursor: text;
 }
@@ -448,6 +455,10 @@ progress-bar {
     height: 6pt;
     min-height: 6pt;
     border-radius: 3pt;
+}
+
+progress-bar:disabled {
+    opacity: 0.45;
 }
 
 spin-button {
@@ -541,7 +552,6 @@ list-box > box:disabled {
 /* ---- Inter & Roboto Mono Typography Scale (6pt / 12pt HIG Rhythm) ---- */
 
 label {
-    color: @text-primary;
     font-size: 13pt;
     font-weight: regular;
     text-align: start;
@@ -601,4 +611,9 @@ label {
 icon {
     align: center;
     justify: center;
+    shrink: 0;
+}
+
+vector {
+    shrink: 0;
 }

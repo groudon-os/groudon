@@ -3029,6 +3029,468 @@ test_plan03_suite:
     ret
 
 // ============================================================================
+// Suite 10: Fix 2A Regression Tests (All P0 & P1 Defects)
+// ============================================================================
+
+test_fix2a_suite:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 128
+
+    // Load real system.css + .hidden BEFORE app CSS (exact historical failure order!) + Fix 2A app CSS
+    call reset_sheet_arena
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_file_buf]
+    mov rdx, qword [rip + css_file_len]
+    lea rcx, [rip + diag_buf]
+    call milotic.load_css
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_f2a_hidden]
+    mov rdx, css_f2a_hidden_end - css_f2a_hidden
+    lea rcx, [rip + diag_buf]
+    call milotic.append_css
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_f2a_app]
+    mov rdx, css_f2a_app_end - css_f2a_app
+    lea rcx, [rip + diag_buf]
+    call milotic.append_css
+    test eax, eax
+    jnz .fail
+
+    call reset_tree_arena
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + uiml_f2a]
+    mov rdx, uiml_f2a_end - uiml_f2a
+    lea rcx, [rip + diag_buf]
+    call milotic.load_uiml
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+
+    lea rdi, [rip + ui_tree]
+    mov esi, 800
+    mov edx, 560
+    mov ecx, 65536
+    lea r8, [rip + font_svc]
+    call milotic.layout
+
+    // 10.1: .hidden cascade immunity (app CSS .tab-bar { display: flex; } MUST NOT unhide .hidden!)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_hid]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.display], mtypes.DISPLAY_NONE
+    jne .fail
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 0
+    jne .fail
+
+    // Remove .hidden -> becomes DISPLAY_FLEX & visible
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    lea rdx, [rip + s_f2a_hidden]
+    mov ecx, 6
+    call milotic.remove_class
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+    lea rdi, [rip + ui_tree]
+    mov esi, 800
+    mov edx, 560
+    mov ecx, 65536
+    lea r8, [rip + font_svc]
+    call milotic.layout
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.display], mtypes.DISPLAY_FLEX
+    jne .fail
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 0
+    jle .fail
+
+    // 10.2: <label> color inheritance (checked list row -> @accent-text = 0xFF0D52BF; .suggested button -> #FFFFFF)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_lbl]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.color], 0xFF0D52BF
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_sug]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.bg_kind], mtypes.BG_GRAD_V
+    jne .fail
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.bg_color0], 0xFF3689E6
+    jne .fail
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.color], 0xFFFFFFFF
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_sug_lbl]
+    mov edx, 11
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.color], 0xFFFFFFFF
+    jne .fail
+
+    // 10.3: shrink: 0 on icons & fixed-pt columns (never crushed by long sibling label!)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_ic]
+    mov edx, 6
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 24
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_col]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 60
+    jne .fail
+
+    // 10.4: <button> honors text-align: start
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_bstart]
+    mov edx, 10
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.text_align], mtypes.TEXT_START
+    jne .fail
+    test dword [rax + mtypes.Node.style + mtypes.ComputedStyle.style_flags], mtypes.SFLAG_TEXT_ALIGN_SET
+    jz .fail
+
+    // 10.5: text-overflow: wrap 2+ line height & wrap: wrap container height + sibling Y offset
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_wrap]
+    mov edx, 8
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.h], 34
+    jl .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_wrow]
+    mov edx, 8
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax
+    mov edi, r12d
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_pt + mtypes.Rect.h]
+    cmp r13d, 110
+    jne .fail
+    mov r14d, dword [rax + mtypes.Node.box_pt + mtypes.Rect.y]
+    add r14d, r13d
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_after]
+    mov edx, 9
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.y], r14d
+    jl .fail
+
+    // 10.6: HeaderBar 42pt height & center grow: 1 expansion
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_hdr]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.h], 42
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_loc]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r15d, eax               // save loc_id for 10.10 focus test
+    mov edi, r15d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 400
+    jl .fail
+
+    // 10.7: icon: ModeButtons compact measurement (3 icon segments <= 120pt, not ~400pt text!)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_mb]
+    mov edx, 6
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 120
+    jg .fail
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 60
+    jl .fail
+
+    // 10.8: Per-corner radii on .linked buttons + seamless 1px seam pixel check + UTF-8 ellipsis render
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_lk1]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.radius + mtypes.Edges.top], 4
+    jne .fail
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.radius + mtypes.Edges.right], 0
+    jne .fail
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.radius + mtypes.Edges.left], 4
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_lk2]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r13d, eax
+    mov edi, r13d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.radius + mtypes.Edges.top], 0
+    jne .fail
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.radius + mtypes.Edges.right], 4
+    jne .fail
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.radius + mtypes.Edges.bottom], 4
+    jne .fail
+
+    // Render entire Fix 2A scene into fb_surf (also exercises UTF-8 ellipsis, icon: ModeButtons, .linked seams)
+    lea rdi, [rip + fb_surf]
+    lea rsi, [rip + fb_pixels]
+    mov edx, WIN_W
+    mov ecx, WIN_H
+    mov r8d, WIN_W
+    call blit.blit_surface_init
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + paint_ctx]
+    call milotic.paint
+
+    // Check seamless .linked seam: lk2's left edge pixel at (lk2.x, lk2.y + lk2.h/2) must match interior (lk2.x + 2, mid_y)
+    // and be brighter than lk1's right border pixel at (lk2.x - 1, mid_y)!
+    mov edi, r13d
+    call node_ptr_by_id
+    mov r14d, dword [rax + mtypes.Node.box_px + mtypes.Rect.x]
+    mov ebx, dword [rax + mtypes.Node.box_px + mtypes.Rect.y]
+    mov ecx, dword [rax + mtypes.Node.box_px + mtypes.Rect.h]
+    shr ecx, 1
+    add ebx, ecx                // mid_y
+    imul rbx, rbx, WIN_W
+    movsxd rcx, r14d
+    add rbx, rcx
+    lea rdx, [rip + fb_pixels]
+    mov eax, dword [rdx + rbx*4]        // pixel at lk2.x (should be fill, NO left border!)
+    mov ecx, dword [rdx + rbx*4 + 8]    // pixel at lk2.x + 2 (interior fill)
+    cmp eax, ecx
+    jne .fail
+    mov ecx, dword [rdx + rbx*4 - 4]    // pixel at lk2.x - 1 (lk1's 1px right border!)
+    cmp eax, ecx
+    je .fail
+
+    // 10.9: >64-child DFS traversal (100 siblings inside ScrollView — resolves, lays out, paints 100th child!)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_f2a_sv]
+    mov edx, 6
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax               // sv_id
+    xor ebx, ebx
+    mov r14d, -1
+.add100_lp:
+    cmp ebx, 100
+    jae .add100_done
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    mov edx, mtypes.Tag__Box
+    call milotic.add_node
+    test eax, eax
+    js .fail
+    mov r14d, eax
+    lea rdi, [rip + ui_tree]
+    mov esi, r14d
+    lea rdx, [rip + s_f2a_h20]
+    mov ecx, 3
+    call milotic.add_class
+    inc ebx
+    jmp .add100_lp
+.add100_done:
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+    lea rdi, [rip + ui_tree]
+    mov esi, 800
+    mov edx, 560
+    mov ecx, 65536
+    lea r8, [rip + font_svc]
+    call milotic.layout
+
+    // 100th child must have height == 20 and y > 1800, and sv.content_h >= 2000!
+    mov edi, r14d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.h], 20
+    jne .fail
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.y], 1800
+    jl .fail
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.content_h], 2000
+    jl .fail
+
+    // Paint the 100-child tree to prove O(depth) paint traversal handles >64 siblings!
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + paint_ctx]
+    call milotic.paint
+
+    // 10.10: ui_focus (milotic.set_focus), ui_scroll_to (milotic.scroll_to -1 & 50), clear_children reset & 48B MenuItem.icon
+    lea rdi, [rip + ui_tree]
+    mov esi, r15d
+    call milotic.set_focus
+    cmp dword [rip + ui_tree + mtypes.Tree.focused_id], r15d
+    jne .fail
+    mov edi, r15d
+    call node_ptr_by_id
+    test byte [rax + mtypes.Node.state_flags], mtypes.STATE_FOCUS
+    jz .fail
+
+    // Clear dirty flags so layout is up to date, then scroll_to(-1) -> exact max_scroll!
+    lea rdi, [rip + ui_tree]
+    call mtypes.clear_dirty
+    mov byte [rip + ui_tree + mtypes.Tree.need_relayout], 0
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    mov edx, -1
+    call milotic.scroll_to
+    mov edi, r12d
+    call node_ptr_by_id
+    mov ecx, dword [rax + mtypes.Node.content_h]
+    sub ecx, dword [rax + mtypes.Node.box_pt + mtypes.Rect.h]
+    cmp dword [rax + mtypes.Node.scroll_y], ecx
+    jne .fail
+    cmp ecx, 1000
+    jl .fail
+
+    // scroll_to(50) -> scroll_y == 50
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    mov edx, 50
+    call milotic.scroll_to
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.scroll_y], 50
+    jne .fail
+
+    // clear_children resets scroll_y == 0
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    call milotic.clear_children
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.scroll_y], 0
+    jne .fail
+
+    // MenuItem.icon 48-byte buffer holds 33-byte "application-x-executable-symbolic" untruncated!
+    lea rdi, [rip + ui_tree]
+    mov esi, 100
+    mov edx, 100
+    call milotic.menu_begin
+    mov byte [rsp + mtypes.MenuItemSpec.kind], mtypes.MENU_ITEM_NORMAL
+    mov byte [rsp + mtypes.MenuItemSpec.flags], 0
+    lea rax, [rip + s_f2a_run]
+    mov qword [rsp + mtypes.MenuItemSpec.label_ptr], rax
+    mov qword [rsp + mtypes.MenuItemSpec.label_len], 3
+    lea rax, [rip + s_f2a_long_icon]
+    mov qword [rsp + mtypes.MenuItemSpec.icon_ptr], rax
+    mov qword [rsp + mtypes.MenuItemSpec.icon_len], 33
+    mov qword [rsp + mtypes.MenuItemSpec.shortcut_ptr], 0
+    mov qword [rsp + mtypes.MenuItemSpec.shortcut_len], 0
+    mov qword [rsp + mtypes.MenuItemSpec.cb_ptr], 0
+    mov qword [rsp + mtypes.MenuItemSpec.cb_len], 0
+    mov qword [rsp + mtypes.MenuItemSpec.id_ptr], 0
+    mov qword [rsp + mtypes.MenuItemSpec.id_len], 0
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.menu_add_item
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.items + mtypes.MenuItem.icon_len], 33
+    jne .fail
+
+    lea rdi, [rip + t_f2a_suite]
+    mov rsi, t_f2a_suite_end - t_f2a_suite
+    call record_pass
+    jmp .done
+.fail:
+    lea rdi, [rip + t_f2a_suite]
+    mov rsi, t_f2a_suite_end - t_f2a_suite
+    call record_fail
+.done:
+    add rsp, 128
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+// ============================================================================
 // Entry Point
 // ============================================================================
 
@@ -3060,6 +3522,7 @@ _start:
     call test_plan08_clicks_suite
     call test_plan08_overlays_and_direct_suite
     call test_plan03_suite
+    call test_fix2a_suite
 
     // Summary line
     lea rdi, [rip + s_sum_pre]
@@ -3176,6 +3639,8 @@ t_p8_overlays:  byte "8.  Plan 08 Overlays (Menu/Dialog), SplitPane Drag, Scroll
 t_p8_overlays_end:
 t_p3_suite:     byte "9.  Plan 03 Context Menu Icons/Accels, Built-In TextField Right-Click Menu & Native File Chooser"
 t_p3_suite_end:
+t_f2a_suite:    byte "10. Fix 2A (.hidden, >64 DFS, .linked seams, color inherit, shrink:0, wrap, UTF-8, HeaderBar, icon:ModeButtons, focus/scroll)"
+t_f2a_suite_end:
 
 s_p3_icon_open:  byte "document-open-symbolic"
 s_p3_accel_open: byte "Ctrl+O"
@@ -3401,6 +3866,83 @@ css_layout:
     byte "split-pane { direction: row; grow: 1; }", 10
     byte "stack { grow: 1; }", 10
 css_layout_end:
+
+// Suite 10 (Fix 2A) fixtures
+id_f2a_hid:     byte "f2a-hid"
+id_f2a_lbl:     byte "f2a-lbl"
+id_f2a_sug:     byte "f2a-sug"
+id_f2a_sug_lbl: byte "f2a-sug-lbl"
+id_f2a_ic:      byte "f2a-ic"
+id_f2a_col:     byte "f2a-col"
+id_f2a_bstart:  byte "f2a-bstart"
+id_f2a_wrap:    byte "f2a-wrap"
+id_f2a_wrow:    byte "f2a-wrow"
+id_f2a_after:   byte "f2a-after"
+id_f2a_hdr:     byte "f2a-hdr"
+id_f2a_loc:     byte "f2a-loc"
+id_f2a_mb:      byte "f2a-mb"
+id_f2a_lk1:     byte "f2a-lk1"
+id_f2a_lk2:     byte "f2a-lk2"
+id_f2a_sv:      byte "f2a-sv"
+s_f2a_hidden:   byte "hidden"
+s_f2a_h20:      byte "h20"
+s_f2a_run:      byte "Run"
+s_f2a_long_icon: byte "application-x-executable-symbolic"
+
+css_f2a_hidden:
+    byte ".hidden { display: none; }", 10
+css_f2a_hidden_end:
+
+css_f2a_app:
+    byte ".tab-bar { display: flex; direction: row; height: 30pt; }", 10
+    byte ".tight-row { direction: row; width: 120pt; }", 10
+    byte ".fixed-col { width: 60pt; height: 20pt; }", 10
+    byte ".btn-start { text-align: start; width: 160pt; }", 10
+    byte ".wrap-col { width: 100pt; }", 10
+    byte ".wrap-lbl { text-overflow: wrap; text-align: center; }", 10
+    byte ".wrap-host { width: 220pt; }", 10
+    byte ".wrap-row { direction: row; wrap: wrap; gap: 10pt; }", 10
+    byte ".tile { width: 90pt; height: 30pt; }", 10
+    byte ".h20 { height: 20pt; }", 10
+    byte ".loc-bar { grow: 1; }", 10
+    byte ".ellip-lbl { width: 60pt; text-overflow: ellipsis; }", 10
+    byte ".sv-box { height: 120pt; }", 10
+css_f2a_app_end:
+
+uiml_f2a:
+    byte "<window title=\"Fix 2A\" width=\"800\" height=\"560\">", 10
+    byte "  <header-bar id=\"f2a-hdr\">", 10
+    byte "    <button slot=\"start\">Back</button>", 10
+    byte "    <text-field id=\"f2a-loc\" slot=\"center\" class=\"loc-bar\" value=\"/home/sky/Documents\"/>", 10
+    byte "    <button slot=\"end\">Menu</button>", 10
+    byte "  </header-bar>", 10
+    byte "  <box id=\"f2a-hid\" class=\"tab-bar hidden\"><label>Hidden Tab</label></box>", 10
+    byte "  <list-box><box checked=\"true\"><label id=\"f2a-lbl\">Selected Row</label></box></list-box>", 10
+    byte "  <box class=\"row spaced\">", 10
+    byte "    <button id=\"f2a-sug\" class=\"suggested\"><label id=\"f2a-sug-lbl\">Save</label></button>", 10
+    byte "    <button id=\"f2a-bstart\" class=\"btn-start\">Left</button>", 10
+    byte "    <mode-buttons id=\"f2a-mb\" items=\"icon:view-grid-symbolic|icon:view-list-symbolic|icon:view-dual-symbolic\" selected=\"1\"/>", 10
+    byte "    <box class=\"linked\"><button id=\"f2a-lk1\">A</button><button id=\"f2a-lk2\">B</button></box>", 10
+    byte "    <label class=\"ellip-lbl\">Hello ", 0xE2, 0x80, 0x94, " World ", 0xE2, 0x80, 0xA6, " ", 0xE2, 0x80, 0xBA, " ", 0xE2, 0x86, 0x91, "</label>", 10
+    byte "  </box>", 10
+    byte "  <box class=\"tight-row\">", 10
+    byte "    <icon id=\"f2a-ic\" name=\"folder-symbolic\" size=\"24\"/>", 10
+    byte "    <box id=\"f2a-col\" class=\"fixed-col\"/>", 10
+    byte "    <label>Extremely Long Filename That Would Crush Siblings.txt</label>", 10
+    byte "  </box>", 10
+    byte "  <box class=\"wrap-col\">", 10
+    byte "    <label id=\"f2a-wrap\" class=\"wrap-lbl\">Very Long Filename That Wraps Onto Multiple Lines</label>", 10
+    byte "  </box>", 10
+    byte "  <box class=\"wrap-host\">", 10
+    byte "    <box id=\"f2a-wrow\" class=\"wrap-row\">", 10
+    byte "      <box class=\"tile\"/><box class=\"tile\"/><box class=\"tile\"/>", 10
+    byte "      <box class=\"tile\"/><box class=\"tile\"/><box class=\"tile\"/>", 10
+    byte "    </box>", 10
+    byte "    <box id=\"f2a-after\" class=\"h20\"/>", 10
+    byte "  </box>", 10
+    byte "  <scroll-view id=\"f2a-sv\" class=\"sv-box\"/>", 10
+    byte "</window>", 10
+uiml_f2a_end:
 
 align 4096
 text_end:
