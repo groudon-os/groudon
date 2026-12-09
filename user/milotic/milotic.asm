@@ -26,6 +26,7 @@ import "std/toml.asm" as toml
 import "std/enc/codec.asm" as codec
 import "std/compress/deflate.asm" as deflate
 import "std/gfx/png.asm" as png
+import "std/gfx/qoi.asm" as qoi
 import "std/gfx/blit.asm" as blit
 import "user/lib/system_calls.asm" as usys
 import "user/lib/grd1.asm" as grd1
@@ -36,6 +37,7 @@ import "user/lib/gfx/surface.asm" as surf
 import "user/lib/gfx/blur_shadow.asm" as effects
 import "user/lib/gfx/font.asm" as font
 import "user/lib/gfx/vector.asm" as vec
+import "user/lib/gfx/jpeg.asm" as jpeg
 import "user/lib/rayquaza/protocol.asm" as proto
 import "user/lib/rayquaza/client.asm" as window
 import "user/lib/rayquaza/runtime.asm" as rt
@@ -3159,6 +3161,7 @@ region text, exec, align=16
     emit deflate.text
     emit codec.text
     emit png.text
+    emit qoi.text
     emit blit.text
     emit math.text
     emit color.text
@@ -3166,6 +3169,7 @@ region text, exec, align=16
     emit effects.text
     emit font.text
     emit vec.text
+    emit jpeg.text
     emit window.text
     emit rt.text
     emit mtypes.text

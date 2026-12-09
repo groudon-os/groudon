@@ -5042,6 +5042,12 @@ end
                 mem64[stack + frame.old_ind] = t0
 
                 t0 = mem16[inop + GfsInode.flags]
+                t1 := t0
+                t1 &= devt.GFS_INOF_CONTIG
+                if t1 ~= 0 then
+                    r0 = err.ERR_ACCESS
+                    goto .done
+                end
                 t0 &= devt.GFS_INOF_INDIRECT
                 if t0 ~= 0 then
                     a0 = mem64[inop + GfsInode.ext_block]
@@ -5997,28 +6003,47 @@ end
                     t1:32 = mem32[t0 + GfsInode.ino]
                     if t1:32 ~= 0 then
                         t1 = mem16[t0 + GfsInode.flags]
-                        movi @a2, ~(devt.GFS_INOF_INDIRECT | devt.GFS_INOF_IMMUTABLE)
+                        movi @a2, ~(devt.GFS_INOF_INDIRECT | devt.GFS_INOF_IMMUTABLE | devt.GFS_INOF_CONTIG)
                         a2 &= t1
                         if a2 ~= 0 then
                             goto .io_err
                         end
                         a2 = t1
-                        a2 &= devt.GFS_INOF_INDIRECT
+                        a2 &= devt.GFS_INOF_CONTIG
                         if a2 ~= 0 then
+                            a2 = t1
+                            a2 &= devt.GFS_INOF_INDIRECT
+                            if a2 ~= 0 then
+                                goto .io_err
+                            end
                             t1 = mem64[stack + frame.sb_ver]
                             if t1 ~= devt.GFS_VERSION_2 then
                                 goto .io_err
                             end
                             t1 = mem64[t0 + GfsInode.size_bytes]
-                            movi @a2, devt.GFS_MAX_INDIR_BLKS * devt.GFS_BLOCK_SIZE
+                            movi @a2, devt.GFS_FILE_VMO_MAX_PAGES * devt.GFS_BLOCK_SIZE
                             if t1 >u a2 then
                                 goto .io_err
                             end
                         else
-                            t1 = mem64[t0 + GfsInode.size_bytes]
-                            movi @a2, devt.GFS_BLOCK_SIZE
-                            if t1 >u a2 then
-                                goto .io_err
+                            a2 = t1
+                            a2 &= devt.GFS_INOF_INDIRECT
+                            if a2 ~= 0 then
+                                t1 = mem64[stack + frame.sb_ver]
+                                if t1 ~= devt.GFS_VERSION_2 then
+                                    goto .io_err
+                                end
+                                t1 = mem64[t0 + GfsInode.size_bytes]
+                                movi @a2, devt.GFS_MAX_INDIR_BLKS * devt.GFS_BLOCK_SIZE
+                                if t1 >u a2 then
+                                    goto .io_err
+                                end
+                            else
+                                t1 = mem64[t0 + GfsInode.size_bytes]
+                                movi @a2, devt.GFS_BLOCK_SIZE
+                                if t1 >u a2 then
+                                    goto .io_err
+                                end
                             end
                         end
                     end
@@ -6786,6 +6811,28 @@ end
                 end
                 t0 = mem64[stack + frame.dino]
                 t1 = mem16[t0 + GfsInode.flags]
+                a2 := t1
+                a2 &= devt.GFS_INOF_CONTIG
+                if a2 ~= 0 then
+                    a1 = mem64[t0 + GfsInode.ext_block]
+                    a3:32 = mem32[t0 + GfsInode.ext_blocks]
+                    if a1 ~= 0 then
+                        a2 = 0
+                        while a2 <u a3 do
+                            mem64[stack + frame.blk_s] = a2
+                            t0 = mem64[stack + frame.dino]
+                            a1 = mem64[t0 + GfsInode.ext_block]
+                            a1 += a2
+                            a0 = mem64[txp + GfsTxRec.alloc_va]
+                            invoke gfs_free_blk_tx_locked
+                            a2 = mem64[stack + frame.blk_s]
+                            a2 += 1
+                            t0 = mem64[stack + frame.dino]
+                            a3:32 = mem32[t0 + GfsInode.ext_blocks]
+                        end
+                    end
+                    goto .unlink_clear
+                end
                 t1 &= devt.GFS_INOF_INDIRECT
                 if t1 ~= 0 then
                     // Free every data block referenced by GfsIndirectBlock, then the indirect block itself!
@@ -6825,6 +6872,7 @@ end
                     a0 = mem64[txp + GfsTxRec.alloc_va]
                     invoke gfs_free_blk_tx_locked
                 end
+            .unlink_clear:
                 t0 = mem64[stack + frame.dino]
                 t1 = 0
                 mem32[t0 + GfsInode.ino] = t1:32
@@ -7096,7 +7144,8 @@ end
                     t1:32 = mem32[a3 + GfsInode.ino]
                     if t1:32 ~= 0 then
                         t1 = mem16[a3 + GfsInode.flags]
-                        t1 &= devt.GFS_INOF_INDIRECT
+                        movi @t0, devt.GFS_INOF_INDIRECT | devt.GFS_INOF_CONTIG
+                        t1 &= t0
                         if t1 ~= 0 then
                             a0 = devt.GFS_VERSION_2
                             break
@@ -7372,6 +7421,58 @@ end
                 mem64[stack + frame.ecnt_s] = t0
 
                 t1 = mem16[r0 + GfsInode.flags]
+                t0 := t1
+                t0 &= devt.GFS_INOF_CONTIG
+                if t0 ~= 0 then
+                    // Contiguous extent file (GFS v2, up to 16 MiB): read ext_block + pg sequentially!
+                    a0 = mem64[r0 + GfsInode.ext_block]
+                    t1 = mem64[stack + frame.ecnt_s]
+                    if a0 <u 2 then
+                        res = err.ERR_IO
+                        goto .rel
+                    end
+                    a1 := a0
+                    a1 += t1
+                    addr @t0, gfs_total_blks
+                    t0 = mem64[t0]
+                    if a1 >u t0 then
+                        res = err.ERR_IO
+                        goto .rel
+                    end
+                    mem64[stack + frame.np_s] = a0          // base_lba (reuse np_s after VMO creation)
+                    t0 = 0
+                    mem64[stack + frame.pg_s] = t0
+                    t1 = mem64[stack + frame.ecnt_s]
+                    while t0 <u t1 do
+                        a2 = mem64[stack + frame.np_s]
+                        a2 += t0
+                        addr @t1, gfs_vol_dr
+                        a0 = mem64[t1]
+                        a1 = VIRTIO_BLK_T_IN
+                        addr @t1, gfs_data_pa
+                        a3 = mem64[t1]
+                        invoke gfs_blk_io_locked
+                        if r0 ~= err.OK then
+                            res := r0
+                            goto .rel
+                        end
+                        t0 = mem64[stack + frame.pg_s]
+                        t0 <<= 3
+                        t1 = mem64[stack + frame.pva]
+                        a0 = mem64[t1 + t0]
+                        movi @t1, typ.GROUDON_HHDM_BASE
+                        a0 += t1
+                        addr @t1, gfs_data_va
+                        a1 = mem64[t1]
+                        movi @a2, 4096
+                        invoke smem.copy
+                        t0 = mem64[stack + frame.pg_s]
+                        t0 += 1
+                        mem64[stack + frame.pg_s] = t0
+                        t1 = mem64[stack + frame.ecnt_s]
+                    end
+                    goto .rel_ok
+                end
                 t1 &= devt.GFS_INOF_INDIRECT
                 if t1 ~= 0 then
                     // Indirect multi-block file: load & validate GfsIndirectBlock, then read each non-zero data block!
@@ -7446,6 +7547,7 @@ end
                         end
                     end
                 end
+            .rel_ok:
                 res = err.OK
 
             .rel:

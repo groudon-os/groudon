@@ -227,6 +227,9 @@ user/lib/milotic/milotic.asm: user/lib/milotic/milotic.hydro user/lib/milotic/ty
 user/milotic/runner_core.asm: user/milotic/runner_core.hydro $(wildcard user/lib/milotic/*.hydro) user/lib/rayquaza/protocol.asm user/lib/grd1.asm
 	$(HYDRO) compile -t portable -I . $< -o $@
 
+user/lib/gfx/jpeg.asm: user/lib/gfx/jpeg.hydro
+	$(HYDRO) compile -t portable -I . $< -o $@
+
 user/rayquaza/common/panel_ui.asm: user/rayquaza/common/panel_ui.hydro user/lib/rayquaza/protocol.asm $(wildcard user/lib/gfx/*.asm)
 	$(HYDRO) compile -t portable -I . $< -o $@
 
@@ -663,7 +666,13 @@ test-porygon: check direct initrd
 test-rayquaza: check direct uefi initrd $(DISK_IMG_X64)
 	$(PYTHON) tools/ci/test_rayquaza_e2e.py
 
-LOCAL_WALLPAPERS := $(sort $(wildcard assets/rayquaza/wallpapers/local/*.png))
+LOCAL_WALLPAPERS := $(sort $(wildcard \
+	assets/rayquaza/wallpapers/local/*.png \
+	assets/rayquaza/wallpapers/local/*.jpg \
+	assets/rayquaza/wallpapers/local/*.jpeg \
+	assets/rayquaza/wallpapers/local/*.qoi \
+	assets/rayquaza/wallpapers/local/*.bmp \
+	assets/rayquaza/wallpapers/local/*.gvec))
 LOCAL_WP_SEEDS   := $(foreach f,$(LOCAL_WALLPAPERS),wallpapers/$(notdir $(f))=$(f))
 
 define MKGFS_DISK_RECIPE
@@ -718,7 +727,7 @@ XRES    ?= 1920
 YRES    ?= 1080
 SMP     ?= 4
 MEM     ?= 512M
-DISK_MB ?= 24
+DISK_MB ?= 48
 
 _RUN_ACCEL := $(ACCEL)
 ifeq ($(_RUN_ACCEL),auto)

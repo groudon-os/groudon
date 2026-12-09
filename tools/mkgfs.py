@@ -34,9 +34,11 @@ GFS_INO_DIR = 1
 GFS_INO_FILE = 2
 GFS_INOF_INDIRECT = 1 << 0
 GFS_INOF_IMMUTABLE = 1 << 1
+GFS_INOF_CONTIG = 1 << 2
 GFS_MAX_INODES = 63
 GFS_MAX_INDIR_BLKS = 504
-GFS_MAX_FILE_BYTES = GFS_MAX_INDIR_BLKS * GFS_BLOCK_SIZE
+GFS_MAX_CONTIG_BLKS = 4096
+GFS_MAX_FILE_BYTES = GFS_MAX_CONTIG_BLKS * GFS_BLOCK_SIZE
 GFS_SUPERBLOCK_SIZE = 128
 GFS_MIN_BLOCKS = 16
 GFS_MAX_BLOCKS = 32000
@@ -221,7 +223,7 @@ def build_gfs_image(
             ext_blocks = 1
             blk_off = ext_blk * GFS_BLOCK_SIZE
             img[blk_off : blk_off + len(data)] = data
-        else:
+        elif len(data) <= GFS_MAX_INDIR_BLKS * GFS_BLOCK_SIZE:
             # Multi-block CoW indirect file (GFS_INOF_INDIRECT + GfsIndirectBlock)
             used_v2 = True
             inof |= GFS_INOF_INDIRECT
@@ -243,6 +245,22 @@ def build_gfs_image(
             ind_bytes = pack_indirect_block(gen=1, ino=ino, data_blocks=data_lbas)
             img[ind_lba * GFS_BLOCK_SIZE : (ind_lba + 1) * GFS_BLOCK_SIZE] = ind_bytes
             ext_blk = ind_lba
+            ext_blocks = nblks
+        else:
+            # Large contiguous extent file (GFS_INOF_CONTIG, up to 16 MiB)
+            used_v2 = True
+            inof |= GFS_INOF_CONTIG
+            nblks = (len(data) + GFS_BLOCK_SIZE - 1) // GFS_BLOCK_SIZE
+            if next_ext_blk + nblks > total_blocks:
+                raise ValueError("disk image too small for contiguous seeded file")
+            ext_blk = next_ext_blk
+            for p in range(nblks):
+                lba = next_ext_blk
+                next_ext_blk += 1
+                alloc_bits.append(lba)
+                chunk = data[p * GFS_BLOCK_SIZE : (p + 1) * GFS_BLOCK_SIZE]
+                boff = lba * GFS_BLOCK_SIZE
+                img[boff : boff + len(chunk)] = chunk
             ext_blocks = nblks
 
         inodes.append(
@@ -397,11 +415,23 @@ def verify_gfs_image(
         if ino == 0:
             continue
         assert ino not in live_inodes, f"duplicate inode {ino}"
-        assert (iflags & ~(GFS_INOF_INDIRECT | GFS_INOF_IMMUTABLE)) == 0, f"unknown inode flags {iflags:#x}"
+        assert (iflags & ~(GFS_INOF_INDIRECT | GFS_INOF_IMMUTABLE | GFS_INOF_CONTIG)) == 0, f"unknown inode flags {iflags:#x}"
         live_inodes[ino] = (parent_ino, kind, iflags, size_b, ext_b, ext_cnt)
         if kind == GFS_INO_FILE:
             file_count += 1
-            if iflags & GFS_INOF_INDIRECT:
+            if iflags & GFS_INOF_CONTIG:
+                assert (iflags & GFS_INOF_INDIRECT) == 0, f"inode {ino} has both CONTIG and INDIRECT"
+                assert sb["ver"] == GFS_VERSION_2, "contig inode present in v1 superblock!"
+                exp_cnt = (size_b + GFS_BLOCK_SIZE - 1) // GFS_BLOCK_SIZE if size_b > 0 else 0
+                assert 1 <= exp_cnt <= GFS_MAX_CONTIG_BLKS and ext_cnt == exp_cnt, (
+                    f"contig count mismatch: ext_cnt={ext_cnt} exp={exp_cnt}"
+                )
+                assert 2 <= ext_b and ext_b + exp_cnt <= total_blocks, f"bad contig range {ext_b}..{ext_b + exp_cnt}"
+                for p in range(exp_cnt):
+                    dlba = ext_b + p
+                    assert dlba not in ref_blocks, f"duplicate block ref on contig LBA {dlba}"
+                    ref_blocks.add(dlba)
+            elif iflags & GFS_INOF_INDIRECT:
                 indirect_files += 1
                 assert sb["ver"] == GFS_VERSION_2, "indirect inode present in v1 superblock!"
                 assert 2 <= ext_b < total_blocks, f"bad indirect LBA {ext_b}"

@@ -34,13 +34,14 @@ GFS_VERSION_1                = 1
 GFS_VERSION_2                = 2
 GFS_BLOCK_SIZE               = 4096
 GFS_MAX_INDIR_BLKS           = 504
-GFS_FILE_VMO_MAX_PAGES       = 504              // ~1.97 MiB per file VMO snapshot (matches GFS_MAX_INDIR_BLKS)
+GFS_FILE_VMO_MAX_PAGES       = 4096             // 16 MiB per file VMO snapshot (direct, indirect <=504p, or contiguous extent <=4096p)
 GFS_F_RDONLY                 = 1 << 0
 GFS_F_CLEAN                  = 1 << 1
 GFS_INO_DIR                  = 1
 GFS_INO_FILE                 = 2
 GFS_INOF_INDIRECT            = 1 << 0           // ext_block points to 4 KiB GfsIndirectBlock
 GFS_INOF_IMMUTABLE           = 1 << 1           // read-only / non-modifiable inode or dir
+GFS_INOF_CONTIG              = 1 << 2           // contiguous data extent [ext_block .. ext_block + ext_blocks) (GFS v2, up to 16 MiB)
 FS_TX_F_NO_TRUNC             = 1 << 0           // WRITE_EXTENT keeps max(old_size, off+len)
 FS_TX_OP_CREATE_FILE         = 1
 FS_TX_OP_CREATE_DIR          = 2

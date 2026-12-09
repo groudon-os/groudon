@@ -14,11 +14,13 @@ import "src/l0_abi/dev_types.asm" as devt
 import "src/l0_abi/syspage.asm" as spage
 import "std/toml.asm" as toml
 import "std/gfx/png.asm" as png
+import "std/gfx/qoi.asm" as qoi
 import "std/gfx/blit.asm" as blit
 import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
 import "user/lib/gfx/surface.asm" as surf
 import "user/lib/gfx/font.asm" as font
+import "user/lib/gfx/jpeg.asm" as jpeg
 import "user/lib/grd1.asm" as grd1
 import "user/lib/rayquaza/protocol.asm" as proto
 import "user/lib/milotic/types.hydro" as mtypes
@@ -47,9 +49,9 @@ export const DECL_CAP: u32             = 4096
 export const TRACK_CAP: u32            = 256
 export const FONT_CACHE_CAP: u64       = 524288          // 512 KiB (>= MIN_CACHE_BYTES)
 export const MAX_DIR_ENTRIES: u64      = 64
-export const MEDIA_PIXELS_CAP: u64     = 3145728         // 3 MiB (up to 1024x768 ARGB8888)
-export const MEDIA_SCRATCH_CAP: u64    = 3670016         // 3.5 MiB PNG decode scratch
-export const MEDIA_VMO_BYTES: u64      = 6815744         // 6.5 MiB on-demand media VMO
+export const MEDIA_PIXELS_CAP: u64     = 12582912        // 12 MiB (up to 1920x1600 / 2560x1200 ARGB8888; auto-scaled JPEG for 4K/5K)
+export const MEDIA_SCRATCH_CAP: u64    = 16777216        // 16 MiB PNG/progressive-JPEG decode scratch
+export const MEDIA_VMO_BYTES: u64      = 29360128        // 28 MiB on-demand media VMO (allocated only when ui_load_media is called)
 export const MEDIA_GVEC_MAX: u64       = 65536           // 64 KiB max GVEC media source
 
 export const MAGIC_GFNT: u32           = 0x544E4647      // "GFNT" LE
@@ -2448,7 +2450,9 @@ region text
         local src: *const u8 = spec.src_ptr
         local slen: u64 = spec.src_len
 
-        // 1. PNG signature: 89 50 4E 47 0D 0A 1A 0A
+        // 1. Raster images: PNG, JPEG (baseline + progressive), QOI -> RGBA8 -> premul ARGB8888
+        local raster_w: u32 = 0
+        local raster_h: u32 = 0
         if slen >= 8 and src[0] == 0x89 and src[1] == 0x50 and src[2] == 0x4E and src[3] == 0x47 and src[4] == 0x0D and src[5] == 0x0A and src[6] == 0x1A and src[7] == 0x0A then
             local pinfo: png.PngInfo
             local pscr: png.PngScratch
@@ -2457,11 +2461,30 @@ region text
             if not png.decode(src, slen as usize, spec.dst_ptr, spec.dst_cap as usize, &pinfo, &pscr) then
                 return 0
             end
-            if pinfo.width == 0 or pinfo.height == 0 then
+            raster_w = pinfo.width
+            raster_h = pinfo.height
+        elseif slen >= 16 and src[0] == 0xFF and src[1] == 0xD8 and src[2] == 0xFF then
+            local jinfo: jpeg.JpegInfo
+            local jscr: jpeg.JpegScratch
+            jscr.buf = spec.scratch_ptr
+            jscr.cap = spec.scratch_cap
+            if jpeg.decode_rgba8(src, slen, spec.dst_ptr, spec.dst_cap, &jinfo, &jscr) == 0 then
                 return 0
             end
+            raster_w = jinfo.width
+            raster_h = jinfo.height
+        elseif slen >= 22 and src[0] == 'q' and src[1] == 'o' and src[2] == 'i' and src[3] == 'f' then
+            local qinfo: qoi.QoiInfo
+            if not qoi.decode_rgba8(src, slen as usize, spec.dst_ptr, spec.dst_cap as usize, &qinfo) then
+                return 0
+            end
+            raster_w = qinfo.width
+            raster_h = qinfo.height
+        end
+
+        if raster_w > 0 and raster_h > 0 then
             // Convert decoded straight RGBA8888 bytes in-place to premultiplied ARGB8888 u32 pixels
-            local npix: u64 = (pinfo.width as u64) * (pinfo.height as u64)
+            local npix: u64 = (raster_w as u64) * (raster_h as u64)
             local pix_u32: *u32 = spec.dst_ptr as *u32
             local pix_u8: *u8 = spec.dst_ptr
             for i in 0 ..< npix do
@@ -2483,8 +2506,8 @@ region text
             end
             runner.media_kind = mtypes.MEDIA_KIND_PNG
             runner.media_node_id = spec.node_id
-            runner.media_w = pinfo.width
-            runner.media_h = pinfo.height
+            runner.media_w = raster_w
+            runner.media_h = raster_h
             runner.media_ptr = spec.dst_ptr as u64
             runner.media_len = slen
             runner.tree.dirty_full = 1
