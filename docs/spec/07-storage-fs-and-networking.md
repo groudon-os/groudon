@@ -1,6 +1,6 @@
 # 07 — Storage, Transactional Filesystem & Userspace Networking
 
-> **Core Contract:** Groudon mediates every shared hardware queue to enforce LBA/flow isolation while transferring payloads zero-copy through registered `DmaBuf`s, ships exactly one native CoW transactional filesystem (`GFS`) with atomic multi-file commits, and keeps the entire TCP/IP stack in one restartable userspace service (`netd`) per network namespace.
+> **Core Contract:** Groudon mediates every shared hardware queue to enforce LBA/flow isolation while transferring payloads zero-copy through registered `DmaBuf`s, executes its single native CoW transactional filesystem (**GFS v1**) and all foreign filesystem shims in restartable userspace services (`storage.gex`) over **Groudon Storage Protocol v1 (`"GSTOR001"`)**, and keeps the entire TCP/IP stack in one restartable userspace service (`netd`) per network namespace.
 
 ---
 
@@ -72,82 +72,49 @@ assert BlockCq.SIZE == 32
 | **`BLOCK_F_FUA`** | Forces media persistence for that single write before completing; sets `BLOCK_CQ_MEDIA`. |
 | **`BLOCK_OP_FLUSH`** | Drains all previously **completed** writes on the same `BlockVolume` to non-volatile media before completing with `BLOCK_CQ_MEDIA`. |
 | **Cross-Queue Ordering** | **Never implicit.** Independent queues or concurrent in-flight requests may reorder freely; callers must wait for completion before issuing dependent writes or `FLUSH`. |
-| **Raw vs Mounted Exclusion** | A writable backing extent may **never** be exposed as both a raw `BlockVolume` and a mounted filesystem simultaneously; conflicting open/mount returns `ERR_BUSY`. |
+| **Partition LBA Scoping** | `DEV_OP_BLK_SCOPE` (`0x14`) monotonically narrows a `BlockVolume` session to a 512-byte-aligned `[base_bytes, base_bytes + len_bytes)` extent; any attempt to widen returns `ERR_ACCESS`, allowing `overseer` / `storage.gex` to hand isolated sub-volumes to untrusted shims with zero kernel partition-table parser. |
 
 ---
 
-## 2. Native Copy-on-Write Transactional Filesystem (`GFS`)
+## 2. Userspace Storage Service (`storage.gex`), GFS v1 & Storage Protocol v1
 
-Groudon rejects a 50-filesystem Linux VFS maze (`10-simplicity-and-complexity-budget.md`). The in-kernel filesystem layer is frozen at three minimal implementations:
+> **Decisive Architecture Call:** Mirroring `netd` (§3), **all** filesystem parsing, B+Tree indexing, CoW allocation, caching, encryption/checksum verification, and foreign filesystem shims execute in **isolated, restartable userspace services** (`storage.gex` from `groudon-os/gfs`). Groudon maintains **zero in-kernel VFS and zero in-kernel filesystem drivers** beyond boot-time read-only `initrd.lz4` extraction (`VMO_KIND_FILE_RO`, `02-boot-and-platform.md`). Legacy syscall slots `0x50..0x58` and `DEV_OP_GFS_*` (`0x10..0x13`) are permanently retired and return `ERR_UNSUPPORTED`.
 
-| Filesystem | Backing | Role in Groudon v1 |
+Authoritative standalone specifications live in the `groudon-os/gfs` component repository:
+- **On-Disk Format & CoW Engine:** `user/gfs/docs/gfs-v1-format.md` (**GFS v1**, `"GROUDFS1"`)
+- **Wire Protocol & Shim Contract:** `user/gfs/docs/storage-protocol-v1.md` (**Groudon Storage Protocol v1**, `"GSTOR001"`)
+
+### 2.1 Kernel vs `storage.gex` Responsibility Split
+
+| Layer | Owner | Exact Scope & Primitives |
 | :--- | :--- | :--- |
-| **`GFS`** | `BlockVolume` | Single native read/write Copy-on-Write (CoW) extent filesystem with atomic multi-file transactions |
-| **`tmpfs`** | `VmObj` (RAM) | Volatile scratch storage; every byte billed deterministically to owning `Job` (`03-memory-and-vmm.md`) |
-| **`initrd.lz4`** | Boot RAM | Read-only `/sys` asset tree (system binaries, `netd`, `/sys/fonts`, shaders; `02-boot-and-platform.md`) |
+| **Block Hardware & LBA Scoping** | **Kernel** | Mediated VirtIO-Blk / NVMe drivers, zero-copy `DmaBuf` scatter-gather, `IO_OP_READ` / `IO_OP_WRITE` / `IO_OP_FLUSH` / `IO_OP_DISCARD`, `BLOCK_F_FUA` / `BLOCK_F_ATOMIC`, and monotonic `DEV_OP_BLK_SCOPE` partition confinement (§1). |
+| **Boot Assets (`initrd.lz4`)** | **Kernel (boot-only)** | Read-only boot archive mapped into PID 1 (`overseer`) as an immutable `VMO_KIND_FILE_RO` (`Slot 5`, `H_INITRD`) so `overseer` can launch `storage.gex` and `network.gex` before any disk is mounted. |
+| **Native Filesystem (`GFS v1`)** | **`storage.gex` (Userspace)** | Standalone `groudon-os/gfs` service launched by `overseer` in its own bounded `Job` with an exclusive `BlockVolume` handle: 4-slot primary superblock ring + end-of-volume backup superblock, CoW B+Trees (`TreePageHeader` + `TreeKey`), end-to-end Merkle BLAKE3-256 / XXH3-128 integrity, dual-flush atomic commits, Sync Intent Log replay, full 64-bit sizes/IDs, arbitrary-length UTF-8 filenames/attributes, and iterative arbitrary-depth directories. |
+| **Foreign / Virtual Shims** | **Sandboxed Userspace Shims** | Optional per-volume shims (FAT32, exFAT, ext4, `.tar`, `.zip`, `virtio-fs`, SFTP, etc.) granted only a `DEV_OP_BLK_SCOPE`-confined `BlockVolume` (or `netd` stream) and speaking the identical `"GSTOR001"` protocol with `0 LOC` of kernel VFS code. |
+| **Application Storage API** | **Apps via `ChannelEnd` + `VmObj`** | Applications hold capability-rooted `ChannelEnd` handles speaking **Groudon Storage Protocol v1 (`"GSTOR001"`)** via `user/lib/storage.asm` (native) or Milotic/Kahlua (`fs.*`), with zero raw block privilege. |
 
-*FAT32 note:* The UEFI PE32+ loader reads the ESP before `ExitBootServices()` (`02-boot-and-platform.md`). A minimal read-only FAT32 driver is added **only** if a concrete installer/update tool requires post-boot ESP inspection.
+### 2.2 Capability-Rooted Confinement & Four-Tier Zero-Copy Transport (`"GSTOR001"`)
 
-### 2.1 Capability-Rooted `Dir` Confined Resolution
+Every client `ChannelEnd` served by `storage.gex` (or any filesystem shim) is permanently anchored to `(root_object_id, rights_ceiling)` — there is no ambient `/` namespace:
+- **Subtree Confinement (`OPERATION_DERIVE_ROOT`):** `overseer`, `rayquaza`, or any holder can derive a fresh attenuated `ChannelEnd` anchored to `(object_id, rights_ceiling & rights_mask)`. Path traversal rejects leading `/`, `..` escape above the anchor, and missing rights with `ERR_ACCESS`.
+- **Four-Tier Zero-Copy Transport (`user/gfs/docs/storage-protocol-v1.md` §2):**
+  1. **Inline Frame Payload (`<= 3840` B):** Fast zero-mapping path for metadata, directory entries, attributes, and small files.
+  2. **Registered `VmObj` Transfer Slabs (`OPERATION_REGISTER_SLAB` / `UNREGISTER_SLAB`):** Bulk reads, writes, directory listings, and arbitrarily long names transfer directly through reusable `VmObj` slabs with zero per-op handle churn.
+  3. **Immutable Read-Only `VmObj` View (`OPERATION_MAP_AS_MEMORY`):** Returns a `VMO_F_SEALED_RO` `VmObj` (`RIGHT_READ | RIGHT_MAP`, or `SYS_VMOBJ_SEAL_EXEC` for disk-hosted `.gex` binaries) backed by `storage.gex`'s `Job`-budgeted cache, enabling shared zero-copy mappings across processes (`milotic.gex`, `fonts.gfnt`, `icons.gvp`, `/apps/*.app`).
+  4. **Optional SPSC Shared Rings (`OPERATION_ATTACH_RINGS`) & Extent Leases (`OPERATION_ACQUIRE_EXTENT_LEASE`):** High-IOPS rings and revocable LBA-confined sub-`BlockVolume` delegation.
+- **Profile Tiers (0–3):** Tier 0 (Read-Only Tree), Tier 1 (Mutable Tree), Tier 2 (Atomic Transactions & Extended Attributes), and Tier 3 (CoW Clones, Snapshots & Integrity Verification — native **GFS v1**). Unsupported verbs deterministically return `ERR_UNSUPPORTED`.
 
-- **Subtree Confinement:** Every `Dir` handle anchors a strict subtree root—there is no ambient `/` namespace (`01-architecture-and-objects.md`). Path walks reject leading `/` (absolute paths), any `..` traversal escaping above the anchor `Dir`, absolute symlink targets (v1 omits symlinks entirely), unauthorized mount crossings, and missing rights with `ERR_ACCESS`.
-- **Inode-Pinned Handles & Concurrent Renames:** Path resolution runs against consistent metadata generation snapshots using lock-free validation-and-retry. Once opened, a `File` or `Dir` handle identifies its immutable inode/object ID, never a pathname, so concurrent renames never detach or redirect live handles.
+### 2.3 Atomic Multi-File Transactions & Crash-Consistency Guarantees
 
-### 2.2 First-Class Multi-File Transactions (`fs_tx_begin` / `fs_tx_stage` / `fs_tx_commit`)
-
-Native multi-file transactions directly eliminate Regigigas's fragile 4-step `fsync` + `renameat2` + `flock` persistence dance (`01-architecture-and-objects.md`):
-
-1. **`fs_tx_begin(dir, flags) -> (tx_id, err)`:** Opens a transaction token (`tx_id: u64`, scoped to the owning `Proc` and `GFS` volume—not a 13th public object type) anchored at the volume's current committed `generation`.
-2. **`fs_tx_stage(dir, tx_id, op_desc_ptr)`:** Records file creations, staged data writes, unlinks, and intra-volume atomic renames into private CoW staging extents and metadata deltas without mutating live visible trees.
-3. **`fs_tx_commit(dir, tx_id, port, user_key, flags) -> (req_id, err)`:** Submits an async durability commit executing a strict 4-step serialized barrier—**explicitly awaiting hardware completion of EVERY step before issuing the next**—and posting a terminal `PortEvent` (`05-syscall-abi-ports-and-ipc.md`):
-   1. **Freeze & Write CoW Payload:** Freeze `tx_id` against further `fs_tx_stage` mutations; write all new data extents and CoW B-tree metadata nodes to unallocated blocks and **await completion of every write** (abort with `ERR_IO` / `ERR_DEVICE_LOST` on any error before touching any superblock).
-   2. **Pre-Superblock Media Barrier:** Issue `BLOCK_OP_FLUSH` on the backing `BlockVolume` and **await `BLOCK_CQ_MEDIA` completion** before touching any superblock so every referenced block is durable on non-volatile media before any root pointer moves.
-   3. **Alternating 4 KiB Superblock Write:** Write the alternating dual-slot `GfsSuperblock` (with incremented `generation` and freshly computed `crc32c`) to its dedicated **4 KiB-aligned filesystem block** (`block_idx = (generation + 1) & 1`, i.e., **Block 0 at byte `0` or Block 1 at byte `4096`** — two non-overlapping 4 KiB physical failure units so 512e drives never share a physical sector between superblock slots) and **await write completion**.
-   4. **Post-Superblock Media Barrier:** Issue a second `BLOCK_OP_FLUSH`, **await `BLOCK_CQ_MEDIA` completion**, and only then advance the volume's committed `generation` and post `OK` to `port`.
-
-**Concurrency, Recovery & Failure Invariants:**
-- **Serialized Commits + Whole-Volume Generation Check (v1):** v1 serializes `fs_tx_commit` per volume and **rejects ANY transaction whose base `generation` != current volume `generation` with `ERR_CONFLICT`**—keeping v1 commit dead-simple and eliminating unverified tree-merging or rebasing. Callers retry deterministically from a fresh `fs_tx_begin`.
-- **Retained Previous Generation & Live Views:** Blocks reachable from the previous committed superblock **must not** be reclaimed or overwritten by the allocator until the new checkpoint's post-superblock `FLUSH` completes (and blocks referenced by active `VMO_KIND_FILE_RO` views stay pinned until those views drop; see `§2.3`). On power loss, mount selects the highest-`generation` superblock slot (`Block 0` or `Block 1`) with a valid `crc32c`.
-- **No Cross-Volume Atomic Rename:** Renames across distinct `GFS` volumes return `ERR_UNSUPPORTED`.
-- **Lost Completion != Rollback:** If the caller crashes or the device disconnects mid-commit (`ERR_DEVICE_LOST` / `ERR_IO`), the transaction's outcome is **unknown** (never assumed rolled back); recovery inspects committed state on restart.
-
-| Operation | Required Rights | Semantics & Canonical Errors |
-| :--- | :--- | :--- |
-| `fs_tx_begin(dir, flags)` | `RIGHT_WRITE` on `Dir` | Snapshots volume `generation`, returns `(tx_id, OK)` or `ERR_QUOTA` / `ERR_UNSUPPORTED` (non-`GFS`). |
-| `fs_tx_stage(dir, tx_id, op_desc_ptr)` | `RIGHT_WRITE` on target `Dir`/`File` | Stages `WRITE_EXTENT`, `CREATE`, `UNLINK`, or intra-volume `RENAME`; validates confinement (`ERR_ACCESS`, `ERR_NOT_FOUND`, `ERR_EXISTS`, `ERR_UNSUPPORTED`). |
-| `fs_tx_commit(dir, tx_id, port, user_key, flags)` | `RIGHT_FLUSH` on anchor `Dir` | Async serialized 4-step barrier (await CoW writes → await `FLUSH` → await 4 KiB superblock write → await `FLUSH`); rejects stale base `generation` (`PortEvent`: `OK`, `ERR_CONFLICT`, `ERR_IO`, `ERR_DEVICE_LOST`). |
-| `fs_tx_abort(dir, tx_id)` | Owning `Proc` (auto on exit) | Discards all private staging extents and metadata deltas with zero media mutation (`OK`). |
-
-```kyogre
-const GFS_SUPER_MAGIC: u64 = 0x47524F5544465331 // "GROUDFS1"
-const GFS_VERSION_1:   u32 = 1
-
-// GfsSuperblock.flags bits
-const GFS_F_RDONLY:    u32 = 1 << 0 // read-only volume seal
-const GFS_F_CLEAN:     u32 = 1 << 1 // cleanly unmounted checkpoint
-
-struct GfsSuperblock align 8 {
-    magic:          u64,    // +0x00  GFS_SUPER_MAGIC ("GROUDFS1")
-    version:        u32,    // +0x08  GFS_VERSION_1 (1)
-    block_size:     u32,    // +0x0C  extent block size in bytes (4096 in v1)
-    generation:     u64,    // +0x10  monotonic checkpoint generation (4 KiB block_idx = generation & 1)
-    root_tree_lba:  u64,    // +0x18  block LBA of CoW inode/dir/extent root B-tree
-    alloc_tree_lba: u64,    // +0x20  block LBA of CoW free-extent allocator B-tree
-    total_blocks:   u64,    // +0x28  total volume capacity in block_size units
-    free_blocks:    u64,    // +0x30  unallocated blocks at this committed generation
-    volume_uuid:    u8[16], // +0x38  RFC 4122 volume identifier
-    flags:          u32,    // +0x48  GFS_F_* volume flags
-    crc32c:         u32,    // +0x4C  Castagnoli CRC32C over [0x00..0x80) with crc32c == 0
-    _pad:           u8[48], // +0x50  zero-filled reserved pad to 2 cache lines
-}
-assert GfsSuperblock.SIZE == 128
-```
-
-### 2.3 Page Cache, `VmObj` Backing & Deferred Features
-
-- **Immutable Read Mappings, Pinned Extents & Zero-Copy I/O:** Read-only `File` mappings share immutable page-cache `VmObj`s (`VMO_KIND_FILE_RO`, created via `file_as_vmo`, `03-memory-and-vmm.md`); whole-page aligned reads/writes bypass double buffering. Extents referenced by any active immutable file-backed `VmObj` remain pinned in a live-view reference set and **must not** be reclaimed by the `GFS` allocator until the final `VmObj` view drops, even across subsequent checkpoints. Transactional writes populate private staging objects frozen at `fs_tx_commit`—Groudon **never** promises atomic durability for arbitrary mutations through live shared mappings.
-- **Userspace Storage Engines:** `std/storage/wal` and `std/storage/kkv` remain userspace libraries consuming `BlockVolume` + `GFS` durable primitives rather than bloating kernel space.
-- **Explicitly Deferred in v1 (`10-simplicity-and-complexity-budget.md`):** User-visible snapshots, reflinks, transparent FS compression, deduplication, and symlinks.
+GFS v1 natively eliminates fragile `fsync` + `renameat2` + `flock` persistence dances:
+1. **First-Class `transaction_id`:** `OPERATION_TRANSACTION_BEGIN` opens a channel-scoped transaction token (`tx_id > 0`). Every mutating operation (`CREATE_OBJECT`, `WRITE_BYTES`, `SET_FILE_SIZE`, `DELETE_CHILD`, `RENAME_CHILD`, `ATTRIBUTE_SET`, `ATTRIBUTE_DELETE`, `SET_OBJECT_INFO`, `CLONE_RANGE`) carries `transaction_id` directly (`0` = immediate standalone atomic commit; `> 0` = staged into that transaction).
+2. **4-Step Dual-Flush CoW Checkpoint (`OPERATION_TRANSACTION_COMMIT`):**
+   1. Write all new data extents and CoW B+Tree pages to unallocated blocks and **await completion of every write**.
+   2. Issue `IO_OP_FLUSH` (`BLOCK_CQ_MEDIA`) on the `BlockVolume` and **await media barrier completion** before touching any superblock.
+   3. Write the next alternating `Superblock` (`"GROUDFS1"`, `generation + 1`, BLAKE3-256 digest) to primary ring slot `(generation + 1) & 3` (four dedicated `>= 4 KiB` failure units, Blocks `0..3`, plus backup at Block `N-1`) and **await write completion**.
+   4. Issue a second `IO_OP_FLUSH` (`BLOCK_CQ_MEDIA`), **await completion**, and only then advance the live generation and reply `OK`.
+3. **Crash & Client-Death Safety:** Blocks reachable from the prior committed generation are never overwritten before step 4 completes; torn or corrupt superblock slots are rejected by BLAKE3-256 verification and mount deterministically recovers the highest valid `generation`. Closing a client `ChannelEnd` or crashing a client process automatically aborts all of its uncommitted transactions with zero media mutation. If `storage.gex` itself crashes or restarts, clients observe `ERR_PEER_CLOSED` / `ERR_DEVICE_LOST` honestly and reopen against clean on-disk committed state.
 
 ---
 

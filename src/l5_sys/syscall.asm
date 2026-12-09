@@ -185,25 +185,7 @@ end
                 when sc.SYS_STREAM_HALF_CLOSE then
                     invoke core.core_sys_stream_half_close
 
-                // Storage & GFS (0x50..0x58)
-                when sc.SYS_DIR_OPEN then
-                    invoke dev.dev_sys_dir_open
-                when sc.SYS_DIR_LIST then
-                    invoke dev.dev_sys_dir_list
-                when sc.SYS_FILE_OPEN then
-                    invoke dev.dev_sys_file_open
-                when sc.SYS_FILE_STAT then
-                    invoke dev.dev_sys_file_stat
-                when sc.SYS_FS_TX_BEGIN then
-                    invoke dev.dev_sys_fs_tx_begin
-                when sc.SYS_FS_TX_STAGE then
-                    invoke dev.dev_sys_fs_tx_stage
-                when sc.SYS_FS_TX_COMMIT then
-                    invoke dev.dev_sys_fs_tx_commit
-                when sc.SYS_FS_TX_ABORT then
-                    invoke dev.dev_sys_fs_tx_abort
-                when sc.SYS_FILE_AS_VMO then
-                    invoke dev.dev_sys_file_as_vmo
+                // 0x50..0x58 reserved/retired (filesystem served in userspace by storage.gex -> ERR_UNSUPPORTED)
 
                 // Devices (0x60..0x64)
                 when sc.SYS_DEV_OPEN then

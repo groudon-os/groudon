@@ -9420,59 +9420,6 @@ end
             ret
         end
 
-    // core_vmo_create_file_ro(arg0=job_idx, arg1=src_pa_va, arg2=npages, cpu) -> (ret0=vmo_idx, ret1=err)
-    // Allocates a sealed read-only VMO_KIND_FILE_RO populated with page copies (for GFS file_as_vmo).
-    align 4
-    contract core_vmo_create_file_ro
-        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
-        outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 352
-        stack_net 0
-    end
-    core_vmo_create_file_ro:
-        do
-            let in_j @ abi.arg0, in_src @ abi.arg1, in_np @ abi.arg2
-            let jidx @ abi.s0, src @ abi.s1, np @ abi.s2, saved @ abi.s3, vidx @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(err_s: u64), align 16
-                jidx = in_j
-                src = in_src
-                np = in_np
-                invoke core_lock_take
-                saved := r0
-
-                a0 := jidx
-                a1 = np
-                a1 <<= typ.PAGE_SHIFT
-                a2 = 0
-                invoke core_vmo_create_locked
-                vidx := r0
-                mem64[stack + frame.err_s] = r1
-                if r1 == err.OK then
-                    // Copy bytes from src (np * 4096) if src != 0; else leave zeroed for caller to populate!
-                    if src ~= 0 then
-                        a0 := vidx
-                        a1 = 0
-                        a2 := src
-                        a3 = np
-                        a3 <<= typ.PAGE_SHIFT
-                        invoke core_vmo_write_bytes_locked
-                    end
-                    t0 = vidx
-                    invoke vmo_slot
-                    t1 = mm.VMO_KIND_FILE_RO
-                    mem16[t0 + st.VmObjRec.kind] = t1
-                end
-
-                a0 := saved
-                invoke core_lock_release
-                r0 := vidx
-                r1 = mem64[stack + frame.err_s]
-            end
-            ret
-        end
-
     // core_port_reserve_credits(arg0=port_idx, arg1=credits, arg2=caller_req_id, cpu) -> (ret0=req_id, ret1=err)
     // Atomically validates CQ headroom (copy-mode or mapped SPSC ring!) & reserves credits under ipc_lock!
     align 4

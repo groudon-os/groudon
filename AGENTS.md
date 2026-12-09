@@ -23,6 +23,7 @@ Every service, library, and `.app` uses **one consistent name** on disk, in mani
 | :--- | :--- | :--- | :--- |
 | **Groudon** | `src/l0_abi`..`src/l5_sys` | Kyogre `.asm` | Bare-metal monolithic kernel (`<= 30,000 LOC`, `0` RWX pages, `stack_max <= 12 KiB`) |
 | **`overseer`** | `user/overseer/overseer.asm` → `overseer.gex` | Kyogre `.asm` | PID 1 init: reads `boot.toml`, opens raw hardware handles once, grants scoped capabilities, supervises top-level services, handles clean shutdown. **Never** a desktop launcher, app registry, or settings daemon. |
+| **`storage`** | `user/gfs/` → `storage.gex` | Hydro + Kyogre `.asm` | Userspace CoW transactional filesystem (**GFS v1**, `"GROUDFS1"`) & **Storage Protocol v1 (`"GSTOR001"`)** server over `BlockVolume` + `DmaBuf` + `ChannelEnd`/`VmObj` (`user/gfs/docs/`). |
 | **`network`** | `user/network/` → `network.gex` | Kyogre `.asm` + Hydro | Userspace TCP/IP stack over `NetQueue` |
 | **Rayquaza** | `user/rayquaza/` → `rayquaza.gex` | Hydro | Desktop session coordinator: runs in its own child `Job`, starts Porygon/Wingull/Pelipper/Terminal, launches `/apps/*.app` bundles from `app.toml`, persists `/settings/desktop.toml`. |
 | **Porygon** | `user/rayquaza/porygon/` → `porygon.gex` | **Kyogre `.asm`** | Pure-CSD compositor & window manager: display lease, input seat, workspaces, tiling, Multitasking View, shadows, animations, Layer-Shell. **Zero built-in apps, zero server-side widgets.** |
@@ -97,7 +98,7 @@ Write **idiomatic Kyogre assembly** and **idiomatic Hydro** — never translate 
 ## 6. Multi-Repo Organization (`groudon-os/*`) & Verification Discipline
 
 - **Standalone Component & App Repositories (`groudon-os/*`):**
-  - Core components & apps live in dedicated repositories under `https://github.com/groudon-os/*` mounted as git submodules (`user/lib/gfx` → `gfx`, `assets/rayquaza/icons` → `icons`, `user/rayquaza` → `rayquaza`, `user/lib/milotic` → `milotic`, `user/apps/{terminal,code,files,klink,showcase}` → matching `groudon-os/*` repos; `user/kahlua` remains upstream `sharkkhq/kahlua`).
+  - Core components & apps live in dedicated repositories under `https://github.com/groudon-os/*` mounted as git submodules (`user/gfs` → `gfs`, `user/lib/gfx` → `gfx`, `assets/rayquaza/icons` → `icons`, `user/rayquaza` → `rayquaza`, `user/lib/milotic` → `milotic`, `user/apps/{terminal,code,files,klink,showcase}` → matching `groudon-os/*` repos; `user/kahlua` remains upstream `sharkkhq/kahlua`).
   - On every wave/milestone: commit & push changes inside each modified `groudon-os/*` submodule FIRST, then commit & push the updated submodule pointers in the root repo to BOTH `groudon-os` and `origin`.
 - Never claim green without running real commands: `make check`, `make all`, and relevant QEMU / host verification suites.
 - Keep kernel `G0`–`G5` gates (`<= 30,000 LOC`, `stack_max <= 12 KiB`, `--no-simd`, `0` RWX pages, acyclic `L0`–`L5` DAG) passing on every change.

@@ -40,8 +40,8 @@ OBJ_DMABUF              = 6
 OBJ_CHANNEL_END         = 7
 OBJ_BYTE_STREAM         = 8
 OBJ_PORT                = 9
-OBJ_DIR                 = 10
-OBJ_FILE                = 11
+OBJ_DIR                 = 10   // retired (reserved; legacy in-kernel GFS removed)
+OBJ_FILE                = 11   // retired (reserved; legacy in-kernel GFS removed)
 OBJ_DEVICE              = 12
 KERNEL_OBJECT_TYPES     = 12
 

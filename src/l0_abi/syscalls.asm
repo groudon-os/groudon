@@ -51,16 +51,8 @@ SYS_STREAM_WRITE     = 0x44
 SYS_STREAM_READ      = 0x45
 SYS_STREAM_HALF_CLOSE = 0x46
 
-// Storage & FS (0x50..0x5F)
-SYS_DIR_OPEN         = 0x50
-SYS_DIR_LIST         = 0x51
-SYS_FILE_OPEN        = 0x52
-SYS_FILE_STAT        = 0x53
-SYS_FS_TX_BEGIN      = 0x54
-SYS_FS_TX_STAGE      = 0x55
-SYS_FS_TX_COMMIT     = 0x56
-SYS_FS_TX_ABORT      = 0x57
-SYS_FILE_AS_VMO      = 0x58
+// Storage & FS (0x50..0x5F) — retired; served in userspace by storage.gex over ChannelEnd/VmObj
+// (0x50..0x58 reserved and return ERR_UNSUPPORTED)
 
 // Devices (0x60..0x6F)
 SYS_DEV_OPEN         = 0x60
@@ -70,4 +62,4 @@ SYS_DEV_LEASE_ACQUIRE = 0x63
 SYS_DEV_LEASE_REVOKE = 0x64
 
 SYS_TABLE_SIZE       = 0x70
-SYS_COUNT_V1         = 54
+SYS_COUNT_V1         = 45
