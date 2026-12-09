@@ -1,17 +1,16 @@
 // user/tests/gfx_host_test.asm — Native Linux x86_64 Host Verification Suite for user/lib/gfx/*
-// Build: .kyogre-pinned/kyogre build --target sysv_x64 -o build/gfx_host_test user/tests/gfx_host_test.asm
+// Build: .kyogre-pinned/kyogre build --target sysv_x64 -I . -o build/gfx_host_test user/tests/gfx_host_test.asm
 // Run:   ./build/gfx_host_test
 
-bits 64
 org 0x400000
 
 import "std/abi/elf64.asm" as elf
-import "std/os/linux.asm" as linux
 import "std/gfx/blit.asm" as blit
 import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
 import "user/lib/gfx/surface.asm" as surface
 import "user/lib/gfx/blur_shadow.asm" as effects
+import "user/tests/host_harness.asm" as harness
 
 CANVAS_W = 64
 CANVAS_H = 64
@@ -23,54 +22,20 @@ ehdr:
 // Test Runner Helpers
 // ============================================================================
 
-// print_str(rdi=ptr, rsi=len)
-print_str:
-    push rdi
-    push rsi
-    mov rdx, rsi
-    mov rsi, rdi
-    mov rdi, 1
-    call linux.write_all
-    pop rsi
-    pop rdi
-    ret
-
 // record_pass(rdi=name, rsi=name_len)
 record_pass:
-    push rdi
-    push rsi
-    lea rdi, [rip + s_pass]
-    mov rsi, 7
-    call print_str
-    pop rsi
-    pop rdi
-    call print_str
-    lea rdi, [rip + s_nl]
-    mov rsi, 1
-    call print_str
     inc qword [rip + n_pass]
-    ret
+    jmp harness.report_pass
 
 // record_fail(rdi=name, rsi=name_len)
 record_fail:
-    push rdi
-    push rsi
-    lea rdi, [rip + s_fail]
-    mov rsi, 7
-    call print_str
-    pop rsi
-    pop rdi
-    call print_str
-    lea rdi, [rip + s_nl]
-    mov rsi, 1
-    call print_str
     inc qword [rip + n_fail]
-    ret
+    jmp harness.report_fail
 
 // clear_canvas(edi=argb32)
 clear_canvas:
     lea rsi, [rip + canvas_buf]
-    mov rcx, CANVAS_W * CANVAS_H
+    mov ecx, CANVAS_W * CANVAS_H
 .loop:
     mov dword [rsi], edi
     add rsi, 4
@@ -149,28 +114,28 @@ test_math_div_sqrt:
 
     // divide_unsigned_64 & divide_signed_64
     mov rdi, 1000000000000
-    mov rsi, 3
+    mov esi, 3
     call math.divide_unsigned_64
     mov rbx, 333333333333
     cmp rax, rbx
     jne .fail
-    mov rdi, 99
-    xor rsi, rsi
+    mov edi, 99
+    xor esi, esi
     call math.divide_unsigned_64
     test rax, rax
     jnz .fail
 
     mov rdi, -1000000000000
-    mov rsi, 3
+    mov esi, 3
     call math.divide_signed_64
     mov rbx, -333333333333
     cmp rax, rbx
     jne .fail
-    mov rdi, 1
+    mov edi, 1
     shl rdi, 63
     mov rsi, -1
     call math.divide_signed_64
-    mov rbx, 1
+    mov ebx, 1
     shl rbx, 63
     cmp rax, rbx
     jne .fail
@@ -283,8 +248,8 @@ test_math_scale_fixed:
     jne .fail
 
     // fixed_mul_q16: 1.5 * 2.5 = 3.75 (245760), ovf=0
-    mov rdi, 98304
-    mov rsi, 163840
+    mov edi, 98304
+    mov esi, 163840
     call math.fixed_mul_q16
     test rdx, rdx
     jnz .fail
@@ -293,7 +258,7 @@ test_math_scale_fixed:
 
     // fixed_mul_q16: -2.0 * 3.0 = -6.0, ovf=0
     mov rdi, -131072
-    mov rsi, 196608
+    mov esi, 196608
     call math.fixed_mul_q16
     test rdx, rdx
     jnz .fail
@@ -302,7 +267,7 @@ test_math_scale_fixed:
 
     // fixed_mul_q16: boundary FIXED_MAX * 1.0 -> ok; FIXED_MAX * 2.0 -> overflow!
     mov rdi, math.FIXED_MAX
-    mov rsi, math.FIXED_ONE
+    mov esi, math.FIXED_ONE
     call math.fixed_mul_q16
     test rdx, rdx
     jnz .fail
@@ -311,13 +276,13 @@ test_math_scale_fixed:
     jne .fail
 
     mov rdi, math.FIXED_MAX
-    mov rsi, 131072
+    mov esi, 131072
     call math.fixed_mul_q16
     cmp rdx, 1
     jne .fail
 
     // 128-bit high-word overflow: (1 << 40) * (1 << 40) -> overflow!
-    mov rdi, 1
+    mov edi, 1
     shl rdi, 40
     mov rsi, rdi
     call math.fixed_mul_q16
@@ -325,8 +290,8 @@ test_math_scale_fixed:
     jne .fail
 
     // fixed_div_q16: 1.0 / 2.0 = 0.5; -1.0 / 0.5 = -2.0; div-by-0 -> ovf=1; overflow -> ovf=1
-    mov rdi, 65536
-    mov rsi, 131072
+    mov edi, 65536
+    mov esi, 131072
     call math.fixed_div_q16
     test rdx, rdx
     jnz .fail
@@ -334,40 +299,40 @@ test_math_scale_fixed:
     jne .fail
 
     mov rdi, -65536
-    mov rsi, 32768
+    mov esi, 32768
     call math.fixed_div_q16
     test rdx, rdx
     jnz .fail
     cmp rax, -131072
     jne .fail
 
-    mov rdi, 65536
-    xor rsi, rsi
+    mov edi, 65536
+    xor esi, esi
     call math.fixed_div_q16
     cmp rdx, 1
     jne .fail
 
     mov rdi, math.FIXED_MAX
-    mov rsi, 1
+    mov esi, 1
     call math.fixed_div_q16
     cmp rdx, 1
     jne .fail
 
     // read_le16_u, read_le16_s, read_le32_u (unaligned offsets + sign extension)
     lea rdi, [rip + le_test_bytes]
-    mov rsi, 1
+    mov esi, 1
     call math.read_le16_u
     cmp rax, 0xFFFE
     jne .fail
 
     lea rdi, [rip + le_test_bytes]
-    mov rsi, 1
+    mov esi, 1
     call math.read_le16_s
     cmp rax, -2
     jne .fail
 
     lea rdi, [rip + le_test_bytes]
-    mov rsi, 3
+    mov esi, 3
     call math.read_le32_u
     mov ebx, 0xDEADBEEF
     cmp rax, rbx
@@ -406,31 +371,31 @@ test_math_trig:
     test rax, rax
     jnz .fail
 
-    mov rdi, 30 * 65536
+    mov edi, 30 * 65536
     call math.sine_degrees_q16
-    mov rdi, 32768
-    mov rsi, 2
+    mov edi, 32768
+    mov esi, 2
     call check_near
     jnz .fail
 
-    mov rdi, 45 * 65536
+    mov edi, 45 * 65536
     call math.sine_degrees_q16
-    mov rdi, 46341
-    mov rsi, 2
+    mov edi, 46341
+    mov esi, 2
     call check_near
     jnz .fail
 
-    mov rdi, 90 * 65536
+    mov edi, 90 * 65536
     call math.sine_degrees_q16
     cmp rax, 65536
     jne .fail
 
-    mov rdi, 180 * 65536
+    mov edi, 180 * 65536
     call math.sine_degrees_q16
     test rax, rax
     jnz .fail
 
-    mov rdi, 270 * 65536
+    mov edi, 270 * 65536
     call math.sine_degrees_q16
     cmp rax, -65536
     jne .fail
@@ -440,45 +405,45 @@ test_math_trig:
     cmp rax, -65536
     jne .fail
 
-    mov rdi, 450 * 65536
+    mov edi, 450 * 65536
     call math.sine_degrees_q16
     cmp rax, 65536
     jne .fail
 
     // Fractional angles: 30.5 deg -> 33262; 89.5 deg -> 65534 (error <= 2/65536!)
-    mov rdi, 30 * 65536 + 32768
+    mov edi, 30 * 65536 + 32768
     call math.sine_degrees_q16
-    mov rdi, 33262
-    mov rsi, 2
+    mov edi, 33262
+    mov esi, 2
     call check_near
     jnz .fail
 
-    mov rdi, 89 * 65536 + 32768
+    mov edi, 89 * 65536 + 32768
     call math.sine_degrees_q16
-    mov rdi, 65534
-    mov rsi, 2
+    mov edi, 65534
+    mov esi, 2
     call check_near
     jnz .fail
 
     // cosine_degrees_q16 at 0, 60, 90, 180, -90
-    xor rdi, rdi
+    xor edi, edi
     call math.cosine_degrees_q16
     cmp rax, 65536
     jne .fail
 
-    mov rdi, 60 * 65536
+    mov edi, 60 * 65536
     call math.cosine_degrees_q16
-    mov rdi, 32768
-    mov rsi, 2
+    mov edi, 32768
+    mov esi, 2
     call check_near
     jnz .fail
 
-    mov rdi, 90 * 65536
+    mov edi, 90 * 65536
     call math.cosine_degrees_q16
     test rax, rax
     jnz .fail
 
-    mov rdi, 180 * 65536
+    mov edi, 180 * 65536
     call math.cosine_degrees_q16
     cmp rax, -65536
     jne .fail
@@ -489,31 +454,31 @@ test_math_trig:
     jnz .fail
 
     // atan2_degrees_q16 across all 4 quadrants + axes (dy, dx)
-    mov rdi, 0
-    mov rsi, 10
+    xor edi, edi
+    mov esi, 10
     call math.atan2_degrees_q16
     test rax, rax
     jnz .fail
 
-    mov rdi, 10
-    mov rsi, 10
+    mov edi, 10
+    mov esi, 10
     call math.atan2_degrees_q16
     cmp rax, 45 * 65536
     jne .fail
 
-    mov rdi, 10
-    mov rsi, 0
+    mov edi, 10
+    xor esi, esi
     call math.atan2_degrees_q16
     cmp rax, 90 * 65536
     jne .fail
 
-    mov rdi, 10
+    mov edi, 10
     mov rsi, -10
     call math.atan2_degrees_q16
     cmp rax, 135 * 65536
     jne .fail
 
-    mov rdi, 0
+    xor edi, edi
     mov rsi, -10
     call math.atan2_degrees_q16
     cmp rax, 180 * 65536
@@ -526,23 +491,23 @@ test_math_trig:
     jne .fail
 
     mov rdi, -10
-    mov rsi, 0
+    xor esi, esi
     call math.atan2_degrees_q16
     cmp rax, 270 * 65536
     jne .fail
 
     mov rdi, -10
-    mov rsi, 10
+    mov esi, 10
     call math.atan2_degrees_q16
     cmp rax, 315 * 65536
     jne .fail
 
     // Non-diagonal Q1: atan2(1000, 1732) ~= 30.0 deg (1966080 Q16, tol 128)
-    mov rdi, 1000
-    mov rsi, 1732
+    mov edi, 1000
+    mov esi, 1732
     call math.atan2_degrees_q16
-    mov rdi, 30 * 65536
-    mov rsi, 256
+    mov edi, 30 * 65536
+    mov esi, 256
     call check_near
     jnz .fail
 
@@ -550,8 +515,8 @@ test_math_trig:
     mov rdi, -1000
     mov rsi, -1732
     call math.atan2_degrees_q16
-    mov rdi, 210 * 65536
-    mov rsi, 256
+    mov edi, 210 * 65536
+    mov esi, 256
     call check_near
     jnz .fail
 
@@ -1068,7 +1033,7 @@ test_blur_separable:
     push r12
     // 1. Uniform-color preservation across 32x32 with radius=5
     lea rdi, [rip + blur_buf]
-    mov rcx, 32 * 32
+    mov ecx, 32 * 32
 .u_fill:
     mov dword [rdi], 0xCC804020
     add rdi, 4
@@ -1084,7 +1049,7 @@ test_blur_separable:
     call effects.blur_box_separable
 
     lea rdi, [rip + blur_buf]
-    mov rcx, 32 * 32
+    mov ecx, 32 * 32
 .u_chk:
     cmp dword [rdi], 0xCC804020
     jne .fail
@@ -1094,7 +1059,7 @@ test_blur_separable:
 
     // 2. Impulse response: single white pixel at (16, 16) blurred with radius=2 (5x5 kernel)
     lea rdi, [rip + blur_buf]
-    mov rcx, 32 * 32
+    mov ecx, 32 * 32
 .z_fill:
     mov dword [rdi], 0
     add rdi, 4
@@ -1261,8 +1226,8 @@ test_elevation_shadow:
 
 _start:
     lea rdi, [rip + s_banner]
-    mov rsi, s_banner_e - s_banner
-    call print_str
+    mov esi, s_banner_e - s_banner
+    call harness.write_stdout
 
     call test_math_div_sqrt
     call test_math_scale_fixed
@@ -1280,23 +1245,23 @@ _start:
     test rax, rax
     jnz .exit_fail
     lea rdi, [rip + s_all_ok]
-    mov rsi, s_all_ok_e - s_all_ok
-    call print_str
-    xor rdi, rdi
-    call linux.exit
+    mov esi, s_all_ok_e - s_all_ok
+    call harness.write_stdout
+    xor edi, edi
+    call harness.exit_process
 
 .exit_fail:
     lea rdi, [rip + s_some_fail]
-    mov rsi, s_some_fail_e - s_some_fail
-    call print_str
-    mov rdi, 1
-    call linux.exit
+    mov esi, s_some_fail_e - s_some_fail
+    call harness.write_stdout
+    mov edi, 1
+    call harness.exit_process
 
 // ============================================================================
 // Emitted Library Code & Read-Only Data
 // ============================================================================
 
-emit linux.text
+emit harness.text
 emit blit.text
 emit math.text
 emit color.text
@@ -1304,6 +1269,7 @@ emit surface.text
 emit effects.text
 
 align 8
+emit harness.rodata
 emit math.rodata
 emit color.rodata
 
@@ -1327,9 +1293,6 @@ expected_accents:
 
 s_banner:       byte "=== Rayquaza Graphics Foundation (user/lib/gfx/*) Host Verification ===\n"
 s_banner_e:
-s_pass:         byte "[PASS] "
-s_fail:         byte "[FAIL] "
-s_nl:           byte "\n"
 s_all_ok:       byte "=== ALL 11 GFX HOST TESTS PASSED ===\n"
 s_all_ok_e:
 s_some_fail:    byte "=== SOME GFX HOST TESTS FAILED ===\n"

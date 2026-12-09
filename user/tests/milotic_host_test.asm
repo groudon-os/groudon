@@ -15,12 +15,9 @@
 //   5. Real Pixel Rendering with fonts.gfnt + core_icons.gvp + system.css in Light & Dark modes,
 //      writing /tmp/opencode/milotic_light.ppm and /tmp/opencode/milotic_dark.ppm
 
-bits 64
 org 0x400000
 
 import "std/abi/elf64.asm" as elf
-import "std/abi/linux.asm" as sys
-import "std/os/linux.asm" as linux
 import "std/enc/codec.asm" as codec
 import "std/compress/deflate.asm" as deflate
 import "std/gfx/png.asm" as png
@@ -39,6 +36,7 @@ import "user/lib/milotic/css.asm" as mcss
 import "user/lib/milotic/layout.asm" as mlay
 import "user/lib/milotic/render.asm" as mren
 import "user/lib/milotic/milotic.asm" as milotic
+import "user/tests/host_harness.asm" as harness
 
 WIN_W        = 800
 WIN_H        = 520
@@ -59,141 +57,41 @@ ehdr:
     emit elf.elf64_wx_header(entry=_start, base=ehdr, rx_size=text_end - ehdr, rw_off=text_end - ehdr, rw_vaddr=text_end, rw_filesz=0, rw_memsz=mem_end - text_end)
 
 // ============================================================================
-// Print, File I/O, Test Accounting & PPM Helpers
+// Test Accounting & PPM Helpers
 // ============================================================================
 
-print_str:
-    push rdi
-    push rsi
-    mov rdx, rsi
-    mov rsi, rdi
-    mov edi, 1
-    call linux.write_all
-    pop rsi
-    pop rdi
-    ret
-
-print_u64:
-    sub rsp, 32
-    lea rsi, [rsp + 31]
-    xor ecx, ecx
-    mov rax, rdi
-    test rax, rax
-    jnz .lp
-    mov byte [rsi], '0'
-    mov ecx, 1
-    jmp .emit
-.lp:
-    test rax, rax
-    jz .emit
-    xor edx, edx
-    mov r8, 10
-    div r8
-    add dl, '0'
-    mov byte [rsi], dl
-    dec rsi
-    inc ecx
-    jmp .lp
-.emit:
-    lea rdi, [rsp + 32]
-    sub rdi, rcx
-    mov rsi, rcx
-    call print_str
-    add rsp, 32
-    ret
-
 record_pass:
-    push rdi
-    push rsi
-    lea rdi, [rip + s_pass]
-    mov esi, 7
-    call print_str
-    pop rsi
-    pop rdi
-    call print_str
-    lea rdi, [rip + s_nl]
-    mov esi, 1
-    call print_str
     inc qword [rip + n_pass]
-    ret
+    jmp harness.report_pass
 
 record_fail:
     push rdi
     push rsi
     lea rdi, [rip + s_fail]
     mov esi, 7
-    call print_str
+    call harness.write_stdout
     pop rsi
     pop rdi
-    call print_str
+    call harness.write_stdout
     lea rdi, [rip + s_diag_pre]
     mov esi, 8
-    call print_str
+    call harness.write_stdout
     mov edi, dword [rip + diag_buf + mtypes.Diagnostic.error_code]
-    call print_u64
+    call harness.print_u64
     lea rdi, [rip + s_colon]
     mov esi, 1
-    call print_str
+    call harness.write_stdout
     mov edi, dword [rip + diag_buf + mtypes.Diagnostic.line]
-    call print_u64
+    call harness.print_u64
     lea rdi, [rip + s_colon]
     mov esi, 1
-    call print_str
+    call harness.write_stdout
     mov edi, dword [rip + diag_buf + mtypes.Diagnostic.column]
-    call print_u64
+    call harness.print_u64
     lea rdi, [rip + s_nl]
     mov esi, 1
-    call print_str
+    call harness.write_stdout
     inc qword [rip + n_fail]
-    ret
-
-// read_entire_file(rdi=path_cstr, rsi=dst_buf, rdx=max_cap) -> rax=bytes_read or -1
-read_entire_file:
-    push rbx
-    push r12
-    push r13
-    push r14
-    mov r12, rsi
-    mov r13, rdx
-    mov rsi, rdi
-    mov rdi, sys.AT_FDCWD
-    mov edx, sys.O_RDONLY
-    xor ecx, ecx
-    call linux.openat
-    test rax, rax
-    js .fail
-    mov rbx, rax
-    xor r14d, r14d
-.rd_lp:
-    mov rdx, r13
-    sub rdx, r14
-    jz .rd_done
-    mov rdi, rbx
-    lea rsi, [r12 + r14]
-    call linux.read
-    test rax, rax
-    js .rd_err
-    jz .rd_done
-    add r14, rax
-    jmp .rd_lp
-.rd_done:
-    mov rdi, rbx
-    call linux.close
-    mov rax, r14
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-.rd_err:
-    mov rdi, rbx
-    call linux.close
-.fail:
-    mov rax, -1
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
     ret
 
 // write_ppm_file(rdi=path_cstr, rsi=pixels, edx=w, ecx=h) -> eax=0 ok, -1 err
@@ -237,34 +135,10 @@ write_ppm_file:
 .px_done:
     lea rax, [rip + ppm_buf]
     sub rdi, rax
-    mov r14, rdi                // total bytes
-
-    mov rdi, sys.AT_FDCWD
-    mov rsi, r12
-    mov edx, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC
-    mov ecx, 0x1A4              // 0644
-    call linux.openat
-    test rax, rax
-    js .fail
-    mov rbx, rax
-    mov rdi, rbx
+    mov rdx, rdi                // total bytes
+    mov rdi, r12
     lea rsi, [rip + ppm_buf]
-    mov rdx, r14
-    call linux.write_all
-    mov r15, rax
-    mov rdi, rbx
-    call linux.close
-    test r15, r15
-    js .fail
-    xor eax, eax
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-.fail:
-    mov eax, -1
+    call harness.write_entire_file
     pop r15
     pop r14
     pop r13
@@ -544,8 +418,8 @@ test_css_suite:
     // Load real assets/rayquaza/styles/system.css from disk
     lea rdi, [rip + s_syscss_path]
     lea rsi, [rip + css_file_buf]
-    mov rdx, CSS_BUF_CAP
-    call read_entire_file
+    mov edx, CSS_BUF_CAP
+    call harness.read_entire_file
     test rax, rax
     jle .t2a_fail
     mov qword [rip + css_file_len], rax
@@ -1279,8 +1153,8 @@ test_render_suite:
     // Load real assets/rayquaza/icons/core_icons.gvp
     lea rdi, [rip + s_icons_path]
     lea rsi, [rip + icons_buf]
-    mov rdx, ICONS_CAP
-    call read_entire_file
+    mov edx, ICONS_CAP
+    call harness.read_entire_file
     test rax, rax
     jle .fail
     mov qword [rip + icons_len], rax
@@ -4176,15 +4050,15 @@ _start:
     // Load real assets/rayquaza/fonts/fonts.gfnt & initialize FontService once
     lea rdi, [rip + s_font_path]
     lea rsi, [rip + font_pack_buf]
-    mov rdx, FONT_CAP
-    call read_entire_file
+    mov edx, FONT_CAP
+    call harness.read_entire_file
     test rax, rax
     jle .fatal_assets
     lea rdi, [rip + font_svc]
     lea rsi, [rip + font_pack_buf]
     mov rdx, rax
     lea rcx, [rip + font_cache_buf]
-    mov r8, CACHE_CAP
+    mov r8d, CACHE_CAP
     call font.init
     test rax, rax
     jnz .fatal_assets
@@ -4203,40 +4077,40 @@ _start:
 
     // Summary line
     lea rdi, [rip + s_sum_pre]
-    mov rsi, s_sum_pre_end - s_sum_pre
-    call print_str
+    mov esi, s_sum_pre_end - s_sum_pre
+    call harness.write_stdout
     mov rdi, qword [rip + n_pass]
-    call print_u64
+    call harness.print_u64
     lea rdi, [rip + s_sum_mid]
-    mov rsi, s_sum_mid_end - s_sum_mid
-    call print_str
+    mov esi, s_sum_mid_end - s_sum_mid
+    call harness.write_stdout
     mov rdi, qword [rip + n_fail]
-    call print_u64
+    call harness.print_u64
     lea rdi, [rip + s_sum_end]
-    mov rsi, s_sum_end_end - s_sum_end
-    call print_str
+    mov esi, s_sum_end_end - s_sum_end
+    call harness.write_stdout
 
     mov rdi, qword [rip + n_fail]
     test rdi, rdi
     jz .exit_ok
     mov edi, 1
-    call linux.exit
+    call harness.exit_process
 .exit_ok:
     xor edi, edi
-    call linux.exit
+    call harness.exit_process
 .fatal_assets:
     lea rdi, [rip + s_fatal_assets]
-    mov rsi, s_fatal_assets_end - s_fatal_assets
-    call print_str
+    mov esi, s_fatal_assets_end - s_fatal_assets
+    call harness.write_stdout
     mov edi, 2
-    call linux.exit
+    call harness.exit_process
 
 // ============================================================================
 // Emitted Libraries (Zero Duplication)
 // ============================================================================
 
 align 16
-emit linux.text
+emit harness.text
 emit blit.text
 emit ppm.text
 emit deflate.text
@@ -4256,6 +4130,7 @@ emit mren.text
 emit milotic.text
 
 align 8
+emit harness.rodata
 emit deflate.rodata
 emit codec.rodata
 emit png.rodata
@@ -4274,7 +4149,6 @@ emit milotic.rodata
 // ============================================================================
 
 align 8
-s_pass:         byte "[PASS] "
 s_fail:         byte "[FAIL] "
 s_diag_pre:     byte " [diag="
 s_colon:        byte ":"

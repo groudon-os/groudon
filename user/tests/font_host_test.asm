@@ -2,16 +2,15 @@
 // Build: .kyogre-pinned/kyogre build --target sysv_x64 -I . -o build/font_host_test user/tests/font_host_test.asm
 // Run:   ./build/font_host_test
 
-bits 64
 org 0x400000
 
 import "std/abi/elf64.asm" as elf
-import "std/os/linux.asm" as linux
 import "std/gfx/blit.asm" as blit
 import "std/compress/deflate.asm" as deflate
 import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
 import "user/lib/gfx/font.asm" as font
+import "user/tests/host_harness.asm" as harness
 
 CANVAS_W    = 512
 CANVAS_H    = 128
@@ -20,7 +19,6 @@ PACK_CAP    = 2 * 1024 * 1024
 CACHE_CAP   = 2 * 1024 * 1024
 GUARD_WORDS = 1024
 GUARD_MAGIC = 0xDEADBEEF
-AT_FDCWD    = -100
 
 ehdr:
     emit elf.elf64_wx_header(entry=_start, base=ehdr, rx_size=text_end - ehdr, rw_off=text_end - ehdr, rw_vaddr=text_end, rw_filesz=0, rw_memsz=mem_end - text_end)
@@ -29,49 +27,15 @@ ehdr:
 // Test Runner & Canvas Helpers
 // ============================================================================
 
-// print_str(rdi=ptr, rsi=len)
-print_str:
-    push rdi
-    push rsi
-    mov rdx, rsi
-    mov rsi, rdi
-    mov edi, 1
-    call linux.write_all
-    pop rsi
-    pop rdi
-    ret
-
 // record_pass(rdi=name, rsi=name_len)
 record_pass:
-    push rdi
-    push rsi
-    lea rdi, [rip + s_pass]
-    mov esi, 7
-    call print_str
-    pop rsi
-    pop rdi
-    call print_str
-    lea rdi, [rip + s_nl]
-    mov esi, 1
-    call print_str
     inc qword [rip + n_pass]
-    ret
+    jmp harness.report_pass
 
 // record_fail(rdi=name, rsi=name_len)
 record_fail:
-    push rdi
-    push rsi
-    lea rdi, [rip + s_fail]
-    mov esi, 7
-    call print_str
-    pop rsi
-    pop rdi
-    call print_str
-    lea rdi, [rip + s_nl]
-    mov esi, 1
-    call print_str
     inc qword [rip + n_fail]
-    ret
+    jmp harness.report_fail
 
 // clear_canvas(edi=argb32)
 clear_canvas:
@@ -136,56 +100,6 @@ check_guards:
     ret
 .bad:
     xor eax, eax
-    ret
-
-// load_font_pack() -> rax=bytes read (<= 0 on error)
-load_font_pack:
-    push rbx
-    push r12
-    push r13
-
-    mov rdi, AT_FDCWD
-    lea rsi, [rip + s_pack_path]
-    xor edx, edx                // O_RDONLY
-    xor ecx, ecx
-    call linux.openat
-    test rax, rax
-    js .fail_open
-    mov rbx, rax                // fd
-
-    xor r12, r12                // total bytes read
-    lea r13, [rip + pack_buf]
-.read_loop:
-    mov edx, PACK_CAP
-    sub rdx, r12
-    jbe .close_ok
-    mov rdi, rbx
-    lea rsi, [r13 + r12]
-    call linux.read
-    test rax, rax
-    js .fail_read
-    jz .close_ok
-    add r12, rax
-    jmp .read_loop
-
-.close_ok:
-    mov rdi, rbx
-    call linux.close
-    mov [rip + pack_len], r12
-    mov rax, r12
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-.fail_read:
-    mov rdi, rbx
-    call linux.close
-.fail_open:
-    mov rax, -1
-    pop r13
-    pop r12
-    pop rbx
     ret
 
 // count_canvas_pixels(edi=bg_argb, esi=fg_argb)
@@ -995,12 +909,16 @@ test_clipping_safety:
 
 _start:
     lea rdi, [rip + s_banner]
-    mov rsi, s_banner_e - s_banner
-    call print_str
+    mov esi, s_banner_e - s_banner
+    call harness.write_stdout
 
-    call load_font_pack
+    lea rdi, [rip + s_pack_path]
+    lea rsi, [rip + pack_buf]
+    mov edx, PACK_CAP
+    call harness.read_entire_file
     test rax, rax
     jle .load_fail
+    mov [rip + pack_len], rax
 
     call test_init_validation
     call test_line_metrics
@@ -1014,30 +932,30 @@ _start:
     test rax, rax
     jnz .exit_fail
     lea rdi, [rip + s_all_ok]
-    mov rsi, s_all_ok_e - s_all_ok
-    call print_str
+    mov esi, s_all_ok_e - s_all_ok
+    call harness.write_stdout
     xor edi, edi
-    call linux.exit
+    call harness.exit_process
 
 .load_fail:
     lea rdi, [rip + s_load_fail]
-    mov rsi, s_load_fail_e - s_load_fail
-    call print_str
+    mov esi, s_load_fail_e - s_load_fail
+    call harness.write_stdout
     mov edi, 2
-    call linux.exit
+    call harness.exit_process
 
 .exit_fail:
     lea rdi, [rip + s_some_fail]
-    mov rsi, s_some_fail_e - s_some_fail
-    call print_str
+    mov esi, s_some_fail_e - s_some_fail
+    call harness.write_stdout
     mov edi, 1
-    call linux.exit
+    call harness.exit_process
 
 // ============================================================================
 // Emitted Library Code & Read-Only Data
 // ============================================================================
 
-emit linux.text
+emit harness.text
 emit blit.text
 emit deflate.text
 emit math.text
@@ -1045,6 +963,7 @@ emit color.text
 emit font.text
 
 align 8
+emit harness.rodata
 emit deflate.rodata
 emit math.rodata
 emit color.rodata
@@ -1069,9 +988,6 @@ str_rayquaza_e:
 
 s_banner:       byte "=== Rayquaza FontService (user/lib/gfx/font.asm) Host Verification ===\n"
 s_banner_e:
-s_pass:         byte "[PASS] "
-s_fail:         byte "[FAIL] "
-s_nl:           byte "\n"
 s_load_fail:    byte "[FATAL] Failed to open/read assets/rayquaza/fonts/fonts.gfnt\n"
 s_load_fail_e:
 s_all_ok:       byte "=== ALL 7 FONT HOST TESTS PASSED ===\n"

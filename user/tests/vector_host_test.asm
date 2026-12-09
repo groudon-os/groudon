@@ -1,16 +1,13 @@
 // user/tests/vector_host_test.asm — Native Linux x86_64 Host Test Suite & CLI for GVEC v1 (`user/lib/gfx/vector.asm`)
-// Build: .kyogre-pinned/kyogre build --target sysv_x64 -o build/vector_host_test user/tests/vector_host_test.asm
+// Build: .kyogre-pinned/kyogre build --target sysv_x64 -I . -o build/vector_host_test user/tests/vector_host_test.asm
 // Usage:
 //   ./build/vector_host_test
 //   ./build/vector_host_test --pack <gvp> --icon <name> --size <N> [--tint <hex>] [--out-ppm <path>]
 //   ./build/vector_host_test --file <gvec> --size <N> [--tint <hex>] [--stretch] [--validate-only] [--check-tx] [--out-ppm <path>]
 
-bits 64
 org 0x400000
 
 import "std/abi/elf64.asm" as elf
-import "std/abi/linux.asm" as sys
-import "std/os/linux.asm" as linux
 import "std/enc/codec.asm" as codec
 import "std/compress/deflate.asm" as deflate
 import "std/gfx/png.asm" as png
@@ -21,6 +18,7 @@ import "user/lib/gfx/color.asm" as color
 import "user/lib/gfx/surface.asm" as surface
 import "user/lib/gfx/blur_shadow.asm" as effects
 import "user/lib/gfx/vector.asm" as vector
+import "user/tests/host_harness.asm" as harness
 
 MAX_DIM       = 512
 SCRATCH_BYTES = 4194304             // 4 MiB scratch arena
@@ -32,20 +30,8 @@ ehdr:
     emit elf.elf64_wx_header(entry=_start, base=ehdr, rx_size=text_end - ehdr, rw_off=text_end - ehdr, rw_vaddr=text_end, rw_filesz=0, rw_memsz=mem_end - text_end)
 
 // ============================================================================
-// I/O, String & Number Formatting Helpers
+// String & Number Parsing Helpers
 // ============================================================================
-
-// print_str(rdi=ptr, rsi=len)
-print_str:
-    push rdi
-    push rsi
-    mov rdx, rsi
-    mov rsi, rdi
-    mov rdi, 1
-    call linux.write_all
-    pop rsi
-    pop rdi
-    ret
 
 // cstr_len(rdi=cstr) -> rax=len
 cstr_len:
@@ -75,36 +61,6 @@ cstr_eq:
     ret
 .no:
     xor eax, eax
-    ret
-
-// print_u64(rdi=val)
-print_u64:
-    sub rsp, 32
-    lea rsi, [rsp + 31]
-    xor ecx, ecx
-    mov rax, rdi
-    test rax, rax
-    jnz .lp
-    mov byte [rsi], '0'
-    mov ecx, 1
-    jmp .emit
-.lp:
-    test rax, rax
-    jz .emit
-    xor edx, edx
-    mov r8, 10
-    div r8
-    add dl, '0'
-    mov byte [rsi], dl
-    dec rsi
-    inc ecx
-    jmp .lp
-.emit:
-    lea rdi, [rsp + 32]
-    sub rdi, rcx
-    mov rsi, rcx
-    call print_str
-    add rsp, 32
     ret
 
 // parse_u64_dec(rdi=cstr) -> rax=val
@@ -180,55 +136,6 @@ parse_hex_argb:
 .ret:
     ret
 
-// read_entire_file(rdi=path_cstr, rsi=dst_buf, rdx=max_cap) -> rax=bytes_read or -1
-read_entire_file:
-    push rbx
-    push r12
-    push r13
-    push r14
-    mov r12, rsi                    // dst_buf
-    mov r13, rdx                    // cap
-    mov rsi, rdi                    // path_cstr
-    mov rdi, sys.AT_FDCWD
-    mov edx, sys.O_RDONLY
-    xor ecx, ecx
-    call linux.openat
-    test rax, rax
-    js .fail
-    mov rbx, rax                    // fd
-    xor r14d, r14d                  // total read
-.rd_lp:
-    mov rdx, r13
-    sub rdx, r14
-    jz .rd_done
-    mov rdi, rbx
-    lea rsi, [r12 + r14]
-    call linux.read
-    test rax, rax
-    js .rd_err
-    jz .rd_done
-    add r14, rax
-    jmp .rd_lp
-.rd_done:
-    mov rdi, rbx
-    call linux.close
-    mov rax, r14
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-.rd_err:
-    mov rdi, rbx
-    call linux.close
-.fail:
-    mov rax, -1
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
 // write_ppm_file(rdi=path_cstr, rsi=argb_pixels, edx=width, ecx=height) -> eax=0 ok, -1 err
 write_ppm_file:
     push rbx
@@ -299,35 +206,10 @@ write_ppm_file:
 .px_done:
     lea rax, [rip + ppm_buf]
     sub rdi, rax
-    mov r14, rdi                    // total bytes to write
-
-    mov rdi, sys.AT_FDCWD
-    mov rsi, r12
-    mov edx, sys.O_WRCREAT
-    mov ecx, 0x1A4                  // 0644
-    call linux.openat
-    test rax, rax
-    js .fail
-    mov rbx, rax
-    mov rdi, rbx
+    mov rdx, rdi                    // total bytes to write
+    mov rdi, r12
     lea rsi, [rip + ppm_buf]
-    mov rdx, r14
-    call linux.write_all
-    push rax
-    mov rdi, rbx
-    call linux.close
-    pop rax
-    test rax, rax
-    js .fail
-    xor eax, eax
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-.fail:
-    mov eax, -1
+    call harness.write_entire_file
     pop r15
     pop r14
     pop r13
@@ -337,35 +219,13 @@ write_ppm_file:
 
 // record_pass(rdi=name, rsi=len)
 record_pass:
-    push rdi
-    push rsi
-    lea rdi, [rip + s_pass]
-    mov rsi, 7
-    call print_str
-    pop rsi
-    pop rdi
-    call print_str
-    lea rdi, [rip + s_nl]
-    mov rsi, 1
-    call print_str
     inc qword [rip + n_pass]
-    ret
+    jmp harness.report_pass
 
 // record_fail(rdi=name, rsi=len)
 record_fail:
-    push rdi
-    push rsi
-    lea rdi, [rip + s_fail]
-    mov rsi, 7
-    call print_str
-    pop rsi
-    pop rdi
-    call print_str
-    lea rdi, [rip + s_nl]
-    mov rsi, 1
-    call print_str
     inc qword [rip + n_fail]
-    ret
+    jmp harness.report_fail
 
 // init_surf(edi=w, esi=h, edx=clear_argb)
 init_surf:
@@ -855,7 +715,7 @@ test_transactional_and_deflate:
     lea rdi, [rip + gvec_winding]
     mov rsi, gvec_winding_e - gvec_winding
     lea rdx, [rip + file_buf]
-    mov rcx, FILE_BUF_CAP
+    mov ecx, FILE_BUF_CAP
     lea r8, [rip + scratch_buf]
     call deflate.compress
     test rdx, rdx
@@ -1288,8 +1148,8 @@ test_surface_bordered_box_ex:
 
 run_builtin_tests:
     lea rdi, [rip + s_banner]
-    mov rsi, s_banner_e - s_banner
-    call print_str
+    mov esi, s_banner_e - s_banner
+    call harness.write_stdout
 
     call test_primitives_and_winding
     call test_curves_arcs_strokes
@@ -1306,16 +1166,16 @@ run_builtin_tests:
     test rax, rax
     jnz .fail
     lea rdi, [rip + s_all_ok]
-    mov rsi, s_all_ok_e - s_all_ok
-    call print_str
-    xor rdi, rdi
-    call linux.exit
+    mov esi, s_all_ok_e - s_all_ok
+    call harness.write_stdout
+    xor edi, edi
+    call harness.exit_process
 .fail:
     lea rdi, [rip + s_some_fail]
-    mov rsi, s_some_fail_e - s_some_fail
-    call print_str
-    mov rdi, 1
-    call linux.exit
+    mov esi, s_some_fail_e - s_some_fail
+    call harness.write_stdout
+    mov edi, 1
+    call harness.exit_process
 
 // ============================================================================
 // CLI Entry Point
@@ -1341,7 +1201,7 @@ _start:
     mov dword [rip + opt_check_tx], 0
 
     // Parse argv[1 .. argc-1]
-    mov rbx, 1
+    mov ebx, 1
 .arg_lp:
     cmp rbx, r12
     jae .arg_done
@@ -1476,14 +1336,14 @@ _start:
     test rdi, rdi
     jnz .mode_file
 .cli_bad:
-    mov rdi, 2
-    call linux.exit
+    mov edi, 2
+    call harness.exit_process
 
 // ---- Mode: --pack <gvp> --icon <name> ----
 .mode_pack:
     lea rsi, [rip + file_buf]
-    mov rdx, FILE_BUF_CAP
-    call read_entire_file
+    mov edx, FILE_BUF_CAP
+    call harness.read_entire_file
     test rax, rax
     js .cli_bad
     mov r14, rax                    // pack_len
@@ -1516,8 +1376,8 @@ _start:
 // ---- Mode: --file <gvec> ----
 .mode_file:
     lea rsi, [rip + file_buf]
-    mov rdx, FILE_BUF_CAP
-    call read_entire_file
+    mov edx, FILE_BUF_CAP
+    call harness.read_entire_file
     test rax, rax
     js .cli_bad
     lea r14, [rip + file_buf]
@@ -1535,10 +1395,10 @@ _start:
     jnz .print_err_diag
 
     lea rdi, [rip + s_ok]
-    mov rsi, s_ok_e - s_ok
-    call print_str
-    xor rdi, rdi
-    call linux.exit
+    mov esi, s_ok_e - s_ok
+    call harness.write_stdout
+    xor edi, edi
+    call harness.exit_process
 
 .do_render_src:
     mov rax, qword [rip + opt_size]
@@ -1566,16 +1426,16 @@ _start:
 
     // Print OK + nonzero pixel count
     lea rdi, [rip + s_ok_px]
-    mov rsi, s_ok_px_e - s_ok_px
-    call print_str
+    mov esi, s_ok_px_e - s_ok_px
+    call harness.write_stdout
     mov edi, dword [rip + opt_size]
     mov esi, edi
     call count_nonzero_px
     mov rdi, rax
-    call print_u64
+    call harness.print_u64
     lea rdi, [rip + s_nl]
-    mov rsi, 1
-    call print_str
+    mov esi, 1
+    call harness.write_stdout
 
     // Optional --out-ppm
     mov rdi, qword [rip + opt_ppm]
@@ -1588,8 +1448,8 @@ _start:
     test eax, eax
     jnz .cli_bad
 .exit_ok:
-    xor rdi, rdi
-    call linux.exit
+    xor edi, edi
+    call harness.exit_process
 
 .render_failed:
     push rax
@@ -1612,57 +1472,57 @@ _start:
 
 .tx_corrupt:
     lea rdi, [rip + s_tx_bad]
-    mov rsi, s_tx_bad_e - s_tx_bad
-    call print_str
-    mov rdi, 99
-    call linux.exit
+    mov esi, s_tx_bad_e - s_tx_bad
+    call harness.write_stdout
+    mov edi, 99
+    call harness.exit_process
 
 .print_err_code:
     push rax
     lea rdi, [rip + s_err_code]
-    mov rsi, s_err_code_e - s_err_code
-    call print_str
+    mov esi, s_err_code_e - s_err_code
+    call harness.write_stdout
     pop rdi
-    call print_u64
+    call harness.print_u64
     lea rdi, [rip + s_nl]
-    mov rsi, 1
-    call print_str
-    mov rdi, 1
-    call linux.exit
+    mov esi, 1
+    call harness.write_stdout
+    mov edi, 1
+    call harness.exit_process
 
 .print_err_diag:
     push rax
     lea rdi, [rip + s_err_code]
-    mov rsi, s_err_code_e - s_err_code
-    call print_str
+    mov esi, s_err_code_e - s_err_code
+    call harness.write_stdout
     pop rdi
     push rdi
-    call print_u64
+    call harness.print_u64
     lea rdi, [rip + s_err_lc]
-    mov rsi, s_err_lc_e - s_err_lc
-    call print_str
+    mov esi, s_err_lc_e - s_err_lc
+    call harness.write_stdout
     mov edi, dword [rip + diag_buf + vector.Diagnostic.line]
-    call print_u64
+    call harness.print_u64
     lea rdi, [rip + s_err_col]
-    mov rsi, s_err_col_e - s_err_col
-    call print_str
+    mov esi, s_err_col_e - s_err_col
+    call harness.write_stdout
     mov edi, dword [rip + diag_buf + vector.Diagnostic.column]
-    call print_u64
+    call harness.print_u64
     lea rdi, [rip + s_nl]
-    mov rsi, 1
-    call print_str
+    mov esi, 1
+    call harness.write_stdout
     pop rdi
     test rdi, rdi
     jnz .ex1
-    mov rdi, 1
+    mov edi, 1
 .ex1:
-    call linux.exit
+    call harness.exit_process
 
 // ============================================================================
 // Emitted Library Code & Read-Only Data
 // ============================================================================
 
-emit linux.text
+emit harness.text
 emit codec.text
 emit deflate.text
 emit png.text
@@ -1675,6 +1535,7 @@ emit effects.text
 emit vector.text
 
 align 8
+emit harness.rodata
 emit codec.rodata
 emit deflate.rodata
 emit png.rodata
@@ -1949,8 +1810,6 @@ gvec_blur_half_e:
 
 s_banner:       byte "=== GVEC v1 (user/lib/gfx/vector*.asm) Built-In Host Verification ===\n"
 s_banner_e:
-s_pass:         byte "[PASS] "
-s_fail:         byte "[FAIL] "
 s_nl:           byte "\n"
 s_all_ok:       byte "=== ALL 6 GVEC BUILT-IN HOST TESTS PASSED ===\n"
 s_all_ok_e:
