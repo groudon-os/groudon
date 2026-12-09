@@ -21,7 +21,6 @@ import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 
 if_arch x86
-    bits 64
     SMP_IS_ARM64   = 0
     SMP_TLB_VEC    = tt.VEC_TLB_SHOOTDOWN_X64
     SMP_RESCHED_VEC = tt.VEC_RESCHED_X64
@@ -438,14 +437,15 @@ end
                 cmd = mem64[t0]
                 t_err = err.OK
 
-                if cmd == WORK_LOCK_100K then
+                match cmd
+                when WORK_LOCK_100K then
                     movi @a0, 25000
                     invoke smp_do_lock_chunk
-                elseif cmd == WORK_PMM_MAG_100K then
+                when WORK_PMM_MAG_100K then
                     movi @a0, 25000
                     invoke smp_do_pmm_mag_chunk
                     t_err := r0
-                elseif cmd == WORK_TLB_READ then
+                when WORK_TLB_READ then
                     addr @t0, stress_test_va
                     t0 = mem64[t0]
                     t0 = mem64[t0]
@@ -454,20 +454,16 @@ end
                     if t0 ~= t1 then
                         t_err = err.ERR_INVAL
                     end
-                elseif cmd == WORK_PIN_TORTURE then
+                when WORK_PIN_TORTURE then
                     a0 = 6
                     movi @a1, 0xdeadbeefcafebabe
                     invoke cpu_hal.cpu_torture_clobber_under_irq
                     t_err := r0
-                elseif cmd == WORK_ENTER_SCHED then
+                when WORK_ENTER_SCHED then
                     addr @t0, ap_sched_cb
                     t0 = mem64[t0]
                     if t0 ~= 0 then
-                        if_arch x86
-                            call @t0 // advise:contract lt.cb_sched_tick_fn
-                        elseif_arch aarch64
-                            blr @t0 // advise:contract lt.cb_sched_tick_fn
-                        end
+                        invoke_ind @t0 // advise:contract lt.cb_sched_tick_fn
                     end
                 end
 
@@ -483,6 +479,43 @@ end
             end
         end
 
+    // smp_wait_ap_ack(arg0=cid) — spin-wait up to 100 ms for ap_ack_flags[cid] >= 2
+    align 4
+    contract smp_wait_ap_ack
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 64
+        stack_net 0
+    end
+    smp_wait_ap_ack:
+        do
+            let in_cid @ abi.arg0, flag_p @ abi.s0, deadline @ abi.s1
+            let a0 @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                addr @flag_p, ap_ack_flags
+                t0 := in_cid
+                t0 <<= 3
+                flag_p += t0
+                invoke timer.timer_now_ns
+                movi @t0, 100000000
+                deadline := r0
+                deadline += t0
+                a0 := flag_p
+                invoke atom.load_acquire_u64
+                while r0 <u 2 do
+                    invoke timer.timer_now_ns
+                    if r0 >=u deadline then
+                        break
+                    end
+                    invoke atom.spin_hint
+                    a0 := flag_p
+                    invoke atom.load_acquire_u64
+                end
+            end
+            ret
+        end
+
     // smp_bringup_all(arg0=boot_va, cpu) -> ret0=online_cpu_count
     // Discovers secondary CPUs (ACPI MADT via temporary RO+NX fw window on x64; FDT /cpus or MADT GICC on arm64),
     // allocates per-AP VM_GUARD_BOTH kstacks & GDT/TSS/IST, starts all APs, tears down low trampolines cleanly.
@@ -491,7 +524,7 @@ end
         inputs    abi.arg0, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 512
+        stack_max 576
         stack_net 0
     end
     smp_bringup_all:
@@ -501,7 +534,7 @@ end
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(rsdp_va: u64, sdt_va: u64, is_xsdt: u64, sdt_cnt: u64, madt_va: u64, idx: u64, p0: u64, p1: u64, p2: u64, p3: u64, root_pa: u64, deadline: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(rsdp_va: u64, sdt_va: u64, is_xsdt: u64, sdt_cnt: u64, madt_va: u64, idx: u64, pas: u8[32], root_pa: u64), align 16
                 boot = in_boot
                 invoke timer.timer_now_ns
                 start_ns := r0
@@ -636,40 +669,28 @@ end
                 cid = 1
                 while cid <=u ap_cnt do
                     // Allocate 4 order-0 pages from kernel reserve for VM_GUARD_BOTH stack slot `cid`
-                    a0 = 0
-                    a1 = 1
-                    invoke pmm.pmm_alloc_order
-                    if r1 ~= err.OK then
-                        goto .done_bringup
+                    t0 = 0
+                    mem64[stack + frame.idx] = t0
+                    while t0 <u 4 do
+                        a0 = 0
+                        a1 = 1
+                        invoke pmm.pmm_alloc_order
+                        if r1 ~= err.OK then
+                            goto .done_bringup
+                        end
+                        t0 = mem64[stack + frame.idx]
+                        addr_stack @t1, frame.pas
+                        mem64[t1 + t0 * 8] = r0
+                        t0 += 1
+                        mem64[stack + frame.idx] = t0
                     end
-                    mem64[stack + frame.p0] = r0
-                    a0 = 0
-                    a1 = 1
-                    invoke pmm.pmm_alloc_order
-                    if r1 ~= err.OK then
-                        goto .done_bringup
-                    end
-                    mem64[stack + frame.p1] = r0
-                    a0 = 0
-                    a1 = 1
-                    invoke pmm.pmm_alloc_order
-                    if r1 ~= err.OK then
-                        goto .done_bringup
-                    end
-                    mem64[stack + frame.p2] = r0
-                    a0 = 0
-                    a1 = 1
-                    invoke pmm.pmm_alloc_order
-                    if r1 ~= err.OK then
-                        goto .done_bringup
-                    end
-                    mem64[stack + frame.p3] = r0
 
                     a0 := cid
-                    a1 = mem64[stack + frame.p0]
-                    a2 = mem64[stack + frame.p1]
-                    a3 = mem64[stack + frame.p2]
-                    a4 = mem64[stack + frame.p3]
+                    addr_stack @t1, frame.pas
+                    a1 = mem64[t1 + 0]
+                    a2 = mem64[t1 + 8]
+                    a3 = mem64[t1 + 16]
+                    a4 = mem64[t1 + 24]
                     invoke vmm.vmm_map_kstack_slot
                     if r1 ~= err.OK then
                         goto .done_bringup
@@ -780,26 +801,8 @@ end
                         end
 
                         // Wait up to 100 ms for AP to report ack_flag == 2 (online + IPI ready)
-                        invoke timer.timer_now_ns
-                        movi @t0, 100000000
-                        r0 += t0
-                        mem64[stack + frame.deadline] = r0
-                    .wait_x64_ap:
-                        addr @a0, ap_ack_flags
-                        t0 = cid
-                        t0 <<= 3
-                        a0 += t0
-                        invoke atom.load_acquire_u64
-                        if r0 >=u 2 then
-                            goto .next_x64_ap
-                        end
-                        invoke timer.timer_now_ns
-                        t0 = mem64[stack + frame.deadline]
-                        if r0 <u t0 then
-                            invoke atom.spin_hint
-                            goto .wait_x64_ap
-                        end
-                    .next_x64_ap:
+                        a0 := cid
+                        invoke smp_wait_ap_ack
                         cid += 1
                     end
 
@@ -818,35 +821,21 @@ end
                     r0 += t0
                     mem64[stack + frame.madt_va] = r0       // tramp_pa
 
-                    // Allocate 4 pages for identity TTBR0 (L0..L3) + 1 page for ApBootInfo mailbox
-                    a0 = 0
-                    a1 = 1
-                    invoke pmm.pmm_alloc_order
-                    if r1 ~= err.OK then
-                        goto .done_bringup
+                    // Allocate & zero 4 pages for identity TTBR0 (L0..L3) + 1 page for ApBootInfo mailbox
+                    t0 = 0
+                    mem64[stack + frame.idx] = t0
+                    while t0 <u 4 do
+                        a0 = 1
+                        invoke pmm.pmm_alloc_zero_page
+                        if r1 ~= err.OK then
+                            goto .done_bringup
+                        end
+                        t0 = mem64[stack + frame.idx]
+                        addr_stack @t1, frame.pas
+                        mem64[t1 + t0 * 8] = r0
+                        t0 += 1
+                        mem64[stack + frame.idx] = t0
                     end
-                    mem64[stack + frame.p0] = r0            // ttbr0_l0
-                    a0 = 0
-                    a1 = 1
-                    invoke pmm.pmm_alloc_order
-                    if r1 ~= err.OK then
-                        goto .done_bringup
-                    end
-                    mem64[stack + frame.p1] = r0            // ttbr0_l1
-                    a0 = 0
-                    a1 = 1
-                    invoke pmm.pmm_alloc_order
-                    if r1 ~= err.OK then
-                        goto .done_bringup
-                    end
-                    mem64[stack + frame.p2] = r0            // ttbr0_l2
-                    a0 = 0
-                    a1 = 1
-                    invoke pmm.pmm_alloc_order
-                    if r1 ~= err.OK then
-                        goto .done_bringup
-                    end
-                    mem64[stack + frame.p3] = r0            // ttbr0_l3
                     a0 = 0
                     a1 = 1
                     invoke pmm.pmm_alloc_order
@@ -855,71 +844,41 @@ end
                     end
                     mem64[stack + frame.rsdp_va] = r0       // mbox_pa
 
-                    // Zero all 4 PT pages and wire 1 identity RX leaf for tramp_pa
+                    // Wire 1 identity RX leaf for tramp_pa across L0..L3
                     movi @t1, typ.GROUDON_HHDM_BASE
-                    movi @a2, typ.PAGE_SIZE
-                    a0 = mem64[stack + frame.p0]
-                    a0 += t1
-                    a1 = 0
-                    t0 = 0
-                    while a1 <u a2 do
-                        mem64[a0 + a1] = t0
-                        a1 += 8
-                    end
-                    a0 = mem64[stack + frame.p1]
-                    a0 += t1
-                    a1 = 0
-                    while a1 <u a2 do
-                        mem64[a0 + a1] = t0
-                        a1 += 8
-                    end
-                    a0 = mem64[stack + frame.p2]
-                    a0 += t1
-                    a1 = 0
-                    while a1 <u a2 do
-                        mem64[a0 + a1] = t0
-                        a1 += 8
-                    end
-                    a0 = mem64[stack + frame.p3]
-                    a0 += t1
-                    a1 = 0
-                    while a1 <u a2 do
-                        mem64[a0 + a1] = t0
-                        a1 += 8
-                    end
-
                     a2 = mem64[stack + frame.madt_va]       // tramp_pa
+                    addr_stack @a3, frame.pas
                     a0 = a2
                     a0 >>= 39
                     a0 &= 0x1ff
-                    a1 = mem64[stack + frame.p0]
+                    a1 = mem64[a3 + 0]
                     a1 += t1
-                    t0 = mem64[stack + frame.p1]
+                    t0 = mem64[a3 + 8]
                     t0 |= 3
                     mem64[a1 + a0 * 8] = t0
 
                     a0 = a2
                     a0 >>= 30
                     a0 &= 0x1ff
-                    a1 = mem64[stack + frame.p1]
+                    a1 = mem64[a3 + 8]
                     a1 += t1
-                    t0 = mem64[stack + frame.p2]
+                    t0 = mem64[a3 + 16]
                     t0 |= 3
                     mem64[a1 + a0 * 8] = t0
 
                     a0 = a2
                     a0 >>= 21
                     a0 &= 0x1ff
-                    a1 = mem64[stack + frame.p2]
+                    a1 = mem64[a3 + 16]
                     a1 += t1
-                    t0 = mem64[stack + frame.p3]
+                    t0 = mem64[a3 + 24]
                     t0 |= 3
                     mem64[a1 + a0 * 8] = t0
 
                     a0 = a2
                     a0 >>= 12
                     a0 &= 0x1ff
-                    a1 = mem64[stack + frame.p3]
+                    a1 = mem64[a3 + 24]
                     a1 += t1
                     movi @t0, typ.PAGE_MASK
                     a2 &= t0
@@ -928,22 +887,19 @@ end
                     mem64[a1 + a0 * 8] = a2
 
                     // Clean PT pages to PoC for MMU-off APs
-                    a0 = mem64[stack + frame.p0]
-                    a0 += t1
-                    a1 = typ.PAGE_SIZE
-                    invoke smp_hal.smp_a64_clean_poc
-                    a0 = mem64[stack + frame.p1]
-                    a0 += t1
-                    a1 = typ.PAGE_SIZE
-                    invoke smp_hal.smp_a64_clean_poc
-                    a0 = mem64[stack + frame.p2]
-                    a0 += t1
-                    a1 = typ.PAGE_SIZE
-                    invoke smp_hal.smp_a64_clean_poc
-                    a0 = mem64[stack + frame.p3]
-                    a0 += t1
-                    a1 = typ.PAGE_SIZE
-                    invoke smp_hal.smp_a64_clean_poc
+                    t0 = 0
+                    mem64[stack + frame.idx] = t0
+                    while t0 <u 4 do
+                        addr_stack @t1, frame.pas
+                        a0 = mem64[t1 + t0 * 8]
+                        movi @t1, typ.GROUDON_HHDM_BASE
+                        a0 += t1
+                        a1 = typ.PAGE_SIZE
+                        invoke smp_hal.smp_a64_clean_poc
+                        t0 = mem64[stack + frame.idx]
+                        t0 += 1
+                        mem64[stack + frame.idx] = t0
+                    end
 
                     cid = 1
                     while cid <=u ap_cnt do
@@ -956,7 +912,8 @@ end
                         mem64[t0 + lt.ApBootInfo.hw_id] = a1
                         a2 = mem64[stack + frame.root_pa]
                         mem64[t0 + lt.ApBootInfo.root_hi_pa] = a2
-                        a2 = mem64[stack + frame.p0]
+                        addr_stack @t1, frame.pas
+                        a2 = mem64[t1 + 0]
                         mem64[t0 + lt.ApBootInfo.root_lo_pa] = a2
                         addr @t1, ap_kstack_tops
                         a2 = mem64[t1 + cid * 8]
@@ -982,26 +939,8 @@ end
                         a3:32 = mem32[t0]
                         invoke smp_hal.smp_psci_cpu_on
 
-                        invoke timer.timer_now_ns
-                        movi @t0, 100000000
-                        r0 += t0
-                        mem64[stack + frame.deadline] = r0
-                    .wait_a64_ap:
-                        addr @a0, ap_ack_flags
-                        t0 = cid
-                        t0 <<= 3
-                        a0 += t0
-                        invoke atom.load_acquire_u64
-                        if r0 >=u 2 then
-                            goto .next_a64_ap
-                        end
-                        invoke timer.timer_now_ns
-                        t0 = mem64[stack + frame.deadline]
-                        if r0 <u t0 then
-                            invoke atom.spin_hint
-                            goto .wait_a64_ap
-                        end
-                    .next_a64_ap:
+                        a0 := cid
+                        invoke smp_wait_ap_ack
                         cid += 1
                     end
                 end
@@ -1211,52 +1150,41 @@ end
                 movi @t1, 0x5555666677778888
                 mem64[t0 + pa_b] = t1
 
-                // 1. Map test_va -> pa_a and prime TLB on ALL 4 CPUs
-                a0 := test_va
-                a1 := pa_a
-                a2 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
-                a3 = typ.MEM_ATTR_WB
-                invoke vmm.vmm_map_page
-                if r0 ~= err.OK then
-                    goto .free_both
-                end
-                a0 = lt.TLB_OP_PAGE
-                a1 := test_va
-                a2 = 1
-                invoke smp_tlb_shootdown
-
-                movi @t0, 0x1111222233334444
-                addr @t1, stress_expect_val
-                mem64[t1] = t0
-                a0 = WORK_TLB_READ
-                invoke smp_run_ap_work
-                invoke smp_wait_ap_work
-                if r0 ~= 0 then
-                    goto .unmap_out
-                end
-
-                // 2. Remap test_va -> pa_b + broadcast TLB_SHOOTDOWN; every AP MUST read new value!
-                a0 := test_va
-                a1 := pa_b
-                a2 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
-                a3 = typ.MEM_ATTR_WB
-                invoke vmm.vmm_map_page
-                if r0 ~= err.OK then
-                    goto .unmap_out
-                end
-                a0 = lt.TLB_OP_PAGE
-                a1 := test_va
-                a2 = 1
-                invoke smp_tlb_shootdown
-
-                movi @t0, 0x5555666677778888
-                addr @t1, stress_expect_val
-                mem64[t1] = t0
-                a0 = WORK_TLB_READ
-                invoke smp_run_ap_work
-                invoke smp_wait_ap_work
-                if r0 ~= 0 then
-                    goto .unmap_out
+                // 1 & 2. Map test_va -> pa_a (prime TLBs on all 4 CPUs), then remap -> pa_b + TLB_SHOOTDOWN!
+                a0 = 0
+                while a0 <u 2 do
+                    if a0 == 0 then
+                        a1 := pa_a
+                        movi @t0, 0x1111222233334444
+                    else
+                        a1 := pa_b
+                        movi @t0, 0x5555666677778888
+                    end
+                    addr @t1, stress_expect_val
+                    mem64[t1] = t0
+                    res := a0                           // save pass index across calls
+                    a0 := test_va
+                    a2 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                    a3 = typ.MEM_ATTR_WB
+                    invoke vmm.vmm_map_page
+                    if r0 ~= err.OK then
+                        res = err.ERR_INVAL
+                        goto .unmap_out
+                    end
+                    a0 = lt.TLB_OP_PAGE
+                    a1 := test_va
+                    a2 = 1
+                    invoke smp_tlb_shootdown
+                    a0 = WORK_TLB_READ
+                    invoke smp_run_ap_work
+                    invoke smp_wait_ap_work
+                    if r0 ~= 0 then
+                        res = err.ERR_INVAL
+                        goto .unmap_out
+                    end
+                    a0 := res
+                    a0 += 1
+                    res = err.ERR_INVAL
                 end
 
                 // 3. Verify RESCHED IPI delivery across all APs

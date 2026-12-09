@@ -2,6 +2,7 @@
 // Spec: docs/spec/01-architecture-and-objects.md, 03-memory-and-vmm.md, 04-arch-hal-traps-and-scheduling.md, 05-syscall-abi-ports-and-ipc.md, 11-gex-executable-format.md
 
 import "std/atomic.asm" as atom
+import "std/mem.asm" as smem
 import "std/abi/gex.asm" as gex_abi
 import "std/gex.asm" as sgex
 import "l0/errors.asm" as err
@@ -12,6 +13,7 @@ import "l0/lock_types.asm" as lt
 import "l0/sys_types.asm" as st
 import "l0/ipc_types.asm" as ipc
 import "l0/dev_types.asm" as devt
+import "l1/mmio.asm" as mmio
 import "l1/cpu.asm" as cpu_hal
 import "l1/traps.asm" as traps
 import "l1/timer.asm" as timer
@@ -27,7 +29,6 @@ import "l2/syspage.asm" as sysp
 import "l2/port_ring_math.asm" as rmath
 
 if_arch x86
-    bits 64
     CORE_GEX_ARCH     = gex_abi.GEX_ARCH_X64
     CORE_TLB_VEC      = tt.VEC_TLB_SHOOTDOWN_X64
     CORE_RESCHED_VEC  = tt.VEC_RESCHED_X64
@@ -59,6 +60,13 @@ CORE_MAX_CPUS      = 64
 HANDLE_SLOT_SHIFT  = 7                      // 1 << 7 == 128 == st.MAX_HANDLES_PER_PROC
 assert (1 << HANDLE_SLOT_SHIFT) == st.MAX_HANDLES_PER_PROC
 assert st.MAX_VMSPACES <= 254               // ARMv8.0 8-bit ASID 1..254 safety
+assert ipc.ChanEndRec.SIZE == ipc.StreamEndRec.SIZE
+assert ipc.ChanEndRec.in_use == ipc.StreamEndRec.in_use
+assert ipc.ChanEndRec.ref_count == ipc.StreamEndRec.ref_count
+assert ipc.ChanEndRec.max_msgs == ipc.StreamEndRec.cap_bytes
+assert ipc.ChanEndRec.head == ipc.StreamEndRec.head
+assert ipc.ChanEndRec.tail == ipc.StreamEndRec.tail
+assert ipc.ChanEndRec.slots_va == ipc.StreamEndRec.ring_va
 CONSOLE_STREAM_IDX = 1
 
 // Kernel-private attached SPSC ring state (64B, parallel to ports_pool[MAX_PORTS])
@@ -139,6 +147,508 @@ region bss, nobits, align=16
 end
 
 region text
+    // ---- Compact Leaf Pool-Slot, Lock & Utility Helpers ----
+    // Pool-slot leaf helpers take index in abi.t0, return pointer in abi.t0, and clobber ONLY {abi.t0, abi.t1, flags}
+    // (preserving all abi.arg0..arg5 and abi.ret0..ret1 registers on both sysv_x64 and aapcs64!).
+    align 4
+    contract proc_slot
+        inputs    abi.t0
+        outputs   abi.t0
+        clobbers  abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    proc_slot:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1
+            movi @t1, st.ProcObj.SIZE
+            t0 *= t1
+            addr @t1, procs_pool
+            t0 += t1
+            ret
+        end
+
+    align 4
+    contract thread_slot
+        inputs    abi.t0
+        outputs   abi.t0
+        clobbers  abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    thread_slot:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1
+            movi @t1, st.ThreadObj.SIZE
+            t0 *= t1
+            addr @t1, threads_pool
+            t0 += t1
+            ret
+        end
+
+    align 4
+    contract job_slot
+        inputs    abi.t0
+        outputs   abi.t0
+        clobbers  abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    job_slot:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1
+            movi @t1, st.JobObj.SIZE
+            t0 *= t1
+            addr @t1, jobs_pool
+            t0 += t1
+            ret
+        end
+
+    align 4
+    contract vmo_slot
+        inputs    abi.t0
+        outputs   abi.t0
+        clobbers  abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    vmo_slot:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1
+            t0 <<= 6
+            addr @t1, vmobjs_pool
+            t0 += t1
+            ret
+        end
+
+    align 4
+    contract space_slot
+        inputs    abi.t0
+        outputs   abi.t0
+        clobbers  abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    space_slot:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1
+            t0 <<= 6
+            addr @t1, vmspaces_pool
+            t0 += t1
+            ret
+        end
+
+    align 4
+    contract port_slot
+        inputs    abi.t0
+        outputs   abi.t0
+        clobbers  abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    port_slot:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1
+            t0 <<= 6
+            addr @t1, ports_pool
+            t0 += t1
+            ret
+        end
+
+    align 4
+    contract port_ring_slot
+        inputs    abi.t0
+        outputs   abi.t0
+        clobbers  abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    port_ring_slot:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1
+            t0 <<= 6
+            addr @t1, port_rings_pool
+            t0 += t1
+            ret
+        end
+
+    align 4
+    contract stream_slot
+        inputs    abi.t0
+        outputs   abi.t0
+        clobbers  abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    stream_slot:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1
+            movi @t1, ipc.StreamEndRec.SIZE
+            t0 *= t1
+            addr @t1, streams_pool
+            t0 += t1
+            ret
+        end
+
+    align 4
+    contract chan_slot
+        inputs    abi.t0
+        outputs   abi.t0
+        clobbers  abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    chan_slot:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1
+            movi @t1, ipc.ChanEndRec.SIZE
+            t0 *= t1
+            addr @t1, chans_pool
+            t0 += t1
+            ret
+        end
+
+    align 4
+    contract bind_slot
+        inputs    abi.t0
+        outputs   abi.t0
+        clobbers  abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    bind_slot:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1
+            movi @t1, ipc.PortBindRec.SIZE
+            t0 *= t1
+            addr @t1, binds_pool
+            t0 += t1
+            ret
+        end
+
+    // vma_ptr(arg0=space_idx, arg1=vma_idx) -> ret0=&VmaNode
+    align 4
+    contract vma_ptr
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    vma_ptr:
+        do
+            let sp_i @ abi.arg0, vi @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            r0 := sp_i
+            movi @t0, st.MAX_VMAS_PER_SPACE * st.VmaNode.SIZE
+            r0 *= t0
+            addr @t0, vmas_pool
+            r0 += t0
+            t0 := vi
+            movi @t1, st.VmaNode.SIZE
+            t0 *= t1
+            r0 += t0
+            ret
+        end
+
+    // core_lock_take(cpu) -> ret0=saved_irq
+    align 4
+    contract core_lock_take
+        inputs    cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 48
+        stack_net 0
+    end
+    core_lock_take:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1
+            addr @a0, core_lock
+            a1 = lt.LOCK_RANK_JOB
+            tail_invoke lck.lock_take
+        end
+
+    // core_lock_release(arg0=saved_irq, cpu)
+    align 4
+    contract core_lock_release
+        inputs    abi.arg0, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, flags
+        stack_max 48
+        stack_net 0
+    end
+    core_lock_release:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            a1 := a0
+            addr @a0, core_lock
+            a2 = lt.LOCK_RANK_JOB
+            tail_invoke lck.lock_release
+        end
+
+    // core_lock_resolve_cur(arg0=h, arg1=req_kind, arg2=req_rights, arg3=out_saved_ptr, cpu) -> (ret0=obj_idx, ret1=err, t0=pidx)
+    // Takes core_lock(1) and resolves `h` in current Proc. On error, releases core_lock(1) automatically and returns (0, err).
+    // On OK, leaves core_lock(1) held, stores saved_irq into [out_saved_ptr], and returns (obj_idx, OK, t0=pidx).
+    align 4
+    contract core_lock_resolve_cur
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
+        outputs   abi.ret0, abi.ret1, abi.t0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 112
+        stack_net 0
+    end
+    core_lock_resolve_cur:
+        do
+            let in_h @ abi.arg0, in_k @ abi.arg1, in_r @ abi.arg2, in_out @ abi.arg3
+            let h @ abi.s0, rk @ abi.s1, rr @ abi.s2, out_p @ abi.s3, pidx @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                h = in_h
+                rk = in_k
+                rr = in_r
+                out_p = in_out
+                invoke core_cur_proc_idx
+                pidx := r0
+                invoke core_lock_take
+                mem64[out_p] = r0
+
+                a0 := pidx
+                a1 := h
+                a2 := rk
+                a3 := rr
+                invoke core_handle_resolve_locked
+                if r1 ~= err.OK then
+                    h := r1
+                    a0 = mem64[out_p]
+                    invoke core_lock_release
+                    r0 = 0
+                    r1 := h
+                end
+                t0 := pidx
+            end
+            ret
+        end
+
+    // ipc_lock_take(cpu) -> ret0=saved_irq
+    align 4
+    contract ipc_lock_take
+        inputs    cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 48
+        stack_net 0
+    end
+    ipc_lock_take:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1
+            addr @a0, ipc_lock
+            a1 = lt.LOCK_RANK_PORT
+            tail_invoke lck.lock_take
+        end
+
+    // ipc_lock_release(arg0=saved_irq, cpu)
+    align 4
+    contract ipc_lock_release
+        inputs    abi.arg0, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, flags
+        stack_max 48
+        stack_net 0
+    end
+    ipc_lock_release:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            a1 := a0
+            addr @a0, ipc_lock
+            a2 = lt.LOCK_RANK_PORT
+            tail_invoke lck.lock_release
+        end
+
+    // bytes_to_buddy_order(arg0=bytes) -> (ret0=order, ret1=alloc_bytes)
+    align 4
+    contract bytes_to_buddy_order
+        inputs    abi.arg0
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.ret0, abi.ret1, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    bytes_to_buddy_order:
+        do
+            let need @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            t0 := need
+            r0 = 0
+            r1 = typ.PAGE_SIZE
+            while r1 <u t0 do
+                r0 += 1
+                r1 <<= 1
+            end
+            ret
+        end
+
+    // mod_u32(arg0=val, arg1=cap) -> ret0=(val % cap)
+    align 4
+    contract mod_u32
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    mod_u32:
+        do
+            let val @ abi.arg0, cap @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0
+            if_arch x86
+                mov eax, @val:32
+                mov @t0:32, @cap:32
+                xor edx, edx
+                div @t0:32
+                mov @r0:32, edx
+            elseif_arch aarch64
+                udiv @t0:32, @val:32, @cap:32
+                msub @r0:32, @t0:32, @cap:32, @val:32
+            end
+            ret
+        end
+
+    // handle_invalidate_entry(arg0=ent_ptr) — clear obj_kind and saturate-bump generation
+    align 4
+    contract handle_invalidate_entry
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    handle_invalidate_entry:
+        do
+            let ent @ abi.arg0, t0 @ abi.t0, t1 @ abi.t1
+            t0 = 0
+            mem16[ent + st.HandleEntry.obj_kind] = t0
+            t0:32 = mem32[ent + st.HandleEntry.gen]
+            movi @t1, 0xffffffff
+            if t0:32 <u t1:32 then
+                t0:32 += 1
+                mem32[ent + st.HandleEntry.gen] = t0:32
+            end
+            ret
+        end
+
+    // core_vmo_unmap_ref_locked(arg0=vmo_idx, arg1=prot) -> ret0=vmo_id (0 if none/invalid)
+    // Caller holds core_lock(1). Decrements map_count, write_maps (if VM_PROT_WRITE), and ref_count on VmObjRec.
+    align 4
+    contract core_vmo_unmap_ref_locked
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    core_vmo_unmap_ref_locked:
+        do
+            let vidx @ abi.arg0, prot @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            if vidx >=u st.MAX_VMOBJS then
+                r0 = 0
+                ret
+            end
+            t0 := vidx
+            t0 <<= 6
+            addr @t1, vmobjs_pool
+            t0 += t1
+            r0 = mem64[t0 + st.VmObjRec.id]
+            t1:32 = mem32[t0 + st.VmObjRec.map_count]
+            if t1:32 ~= 0 then
+                t1:32 -= 1
+                mem32[t0 + st.VmObjRec.map_count] = t1:32
+            end
+            t1:32 = mem32[t0 + st.VmObjRec.ref_count]
+            if t1:32 ~= 0 then
+                t1:32 -= 1
+                mem32[t0 + st.VmObjRec.ref_count] = t1:32
+            end
+            t1 := prot
+            t1 &= mm.VM_PROT_WRITE
+            if t1 ~= 0 then
+                t1:32 = mem32[t0 + st.VmObjRec.write_maps]
+                if t1:32 ~= 0 then
+                    t1:32 -= 1
+                    mem32[t0 + st.VmObjRec.write_maps] = t1:32
+                end
+            end
+            ret
+        end
+
+    // job_ref_dec_locked(arg0=job_idx) — caller holds core_lock(1)
+    align 4
+    contract job_ref_dec_locked
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    job_ref_dec_locked:
+        do
+            let jidx @ abi.arg0, p @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            if jidx <u st.MAX_JOBS then
+                p := jidx
+                movi @t0, st.JobObj.SIZE
+                p *= t0
+                addr @t0, jobs_pool
+                p += t0
+                t1:32 = mem32[p + st.JobObj.ref_count]
+                if t1:32 ~= 0 then
+                    t1:32 -= 1
+                    mem32[p + st.JobObj.ref_count] = t1:32
+                end
+            end
+            ret
+        end
+
+    // core_proc_terminate_locked(arg0=pidx, arg1=abrupt, cpu) — caller holds core_lock(1)
+    // Marks all threads of pidx DEAD, closes all handles, and notifies Ports bound to (OBJ_PROC, pidx).
+    align 4
+    contract core_proc_terminate_locked
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 416
+        stack_net 0
+    end
+    core_proc_terminate_locked:
+        do
+            let in_p @ abi.arg0, in_ab @ abi.arg1
+            let pidx @ abi.s0, ab @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                pidx = in_p
+                ab = in_ab
+                a0 = 0
+                while a0 <u st.MAX_THREADS do
+                    t0 = a0
+                    invoke thread_slot
+                    t1:32 = mem32[t0 + st.ThreadObj.in_use]
+                    if t1:32 ~= 0 then
+                        t1:32 = mem32[t0 + st.ThreadObj.proc_idx]
+                        if t1:32 == pidx:32 then
+                            t1 = st.THREAD_DEAD
+                            mem32[t0 + st.ThreadObj.state] = t1:32
+                        end
+                    end
+                    a0 += 1
+                end
+                a0 := pidx
+                a1 := ab
+                invoke core_proc_close_all_handles_locked
+                a0 = typ.OBJ_PROC
+                a1 := pidx
+                a2 = ipc.SIG_PROC_TERMINATED
+                invoke core_ipc_notify_locked
+            end
+            ret
+        end
+
     // ---- Helper: core_ensure_pt_pages(arg0=min_needed, arg1=allow_reserve, cpu) -> ret0=OK or ERR_OOM ----
     align 4
     contract core_ensure_pt_pages
@@ -362,11 +872,9 @@ region text
                 // Initialize per-CPU idle threads (thread indices 0..ncpu-1)
                 i = 0
                 while i <u ncpu do
-                    p = i
-                    movi @t1, st.ThreadObj.SIZE
-                    p *= t1
-                    addr @t0, threads_pool
-                    p += t0
+                    t0 = i
+                    invoke thread_slot
+                    p := t0
 
                     t0 = i
                     t0 += 1
@@ -407,7 +915,7 @@ region text
     contract handle_slot_ptr
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.ret0, abi.t0, flags
+        clobbers  abi.arg0, abi.ret0, abi.t0, flags
         stack_max 0
         stack_net 0
     end
@@ -429,46 +937,50 @@ region text
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 0
+        stack_max 32
         stack_net 0
     end
     core_handle_alloc_locked:
         do
-            let pidx @ abi.arg0, kind @ abi.arg1, oidx @ abi.arg2, rights @ abi.arg3
-            let slot @ abi.arg4, lim @ abi.arg5, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            let in_pidx @ abi.arg0, in_kind @ abi.arg1, oidx @ abi.arg2, rights @ abi.arg3
+            let pidx @ abi.s0, kind @ abi.arg5, slot @ abi.arg4
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            slot = 0
-            while slot <u st.MAX_HANDLES_PER_PROC do
-                t0 = pidx
-                t0 <<= HANDLE_SLOT_SHIFT
-                t0 += slot
-                t0 <<= 4
-                addr @t1, handles_pool
-                t0 += t1
+            frame save abi.lr, abi.s0, align 16
+                pidx = in_pidx
+                kind = in_kind
+                slot = 0
+                while slot <u st.MAX_HANDLES_PER_PROC do
+                    a0 := pidx
+                    a1 := slot
+                    invoke handle_slot_ptr
+                    t0 := r0
 
-                t1 = mem16[t0 + st.HandleEntry.obj_kind]
-                if t1 == 0 then
-                    t1:32 = mem32[t0 + st.HandleEntry.gen]
-                    if t1:32 == 0 then
-                        t1:32 = 1
-                        mem32[t0 + st.HandleEntry.gen] = t1:32
+                    t1 = mem16[t0 + st.HandleEntry.obj_kind]
+                    if t1 == 0 then
+                        t1:32 = mem32[t0 + st.HandleEntry.gen]
+                        if t1:32 == 0 then
+                            t1:32 = 1
+                            mem32[t0 + st.HandleEntry.gen] = t1:32
+                        end
+                        movi @a0, 0xffffffff
+                        if t1:32 <u a0:32 then
+                            mem16[t0 + st.HandleEntry.obj_kind] = kind
+                            mem16[t0 + st.HandleEntry.obj_idx] = oidx
+                            mem32[t0 + st.HandleEntry.rights] = rights:32
+                            r0 = t1
+                            r0 <<= 16
+                            r0 |= slot
+                            r1 = err.OK
+                            goto .done
+                        end
                     end
-                    movi @lim, 0xffffffff
-                    if t1:32 <u lim:32 then
-                        mem16[t0 + st.HandleEntry.obj_kind] = kind
-                        mem16[t0 + st.HandleEntry.obj_idx] = oidx
-                        mem32[t0 + st.HandleEntry.rights] = rights:32
-                        r0 = t1
-                        r0 <<= 16
-                        r0 |= slot
-                        r1 = err.OK
-                        ret
-                    end
+                    slot += 1
                 end
-                slot += 1
+                r0 = 0
+                r1 = err.ERR_QUOTA
+            .done:
             end
-            r0 = 0
-            r1 = err.ERR_QUOTA
             ret
         end
 
@@ -478,7 +990,7 @@ region text
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 0
+        stack_max 16
         stack_net 0
     end
     core_handle_alloc_at_locked:
@@ -491,99 +1003,89 @@ region text
                 r1 = err.ERR_RANGE
                 ret
             end
-            t0 = pidx
-            t0 <<= HANDLE_SLOT_SHIFT
-            t0 += slot
-            t0 <<= 4
-            addr @t1, handles_pool
-            t0 += t1
+            frame save abi.lr, align 16
+                invoke handle_slot_ptr
+                t0 := r0
 
-            t1:32 = mem32[t0 + st.HandleEntry.gen]
-            if t1:32 == 0 then
-                t1:32 = 1
-                mem32[t0 + st.HandleEntry.gen] = t1:32
+                t1:32 = mem32[t0 + st.HandleEntry.gen]
+                if t1:32 == 0 then
+                    t1:32 = 1
+                    mem32[t0 + st.HandleEntry.gen] = t1:32
+                end
+                mem16[t0 + st.HandleEntry.obj_kind] = kind
+                mem16[t0 + st.HandleEntry.obj_idx] = oidx
+                mem32[t0 + st.HandleEntry.rights] = rights:32
+                r0 = t1
+                r0 <<= 16
+                r0 |= slot
+                r1 = err.OK
             end
-            mem16[t0 + st.HandleEntry.obj_kind] = kind
-            mem16[t0 + st.HandleEntry.obj_idx] = oidx
-            mem32[t0 + st.HandleEntry.rights] = rights:32
-            r0 = t1
-            r0 <<= 16
-            r0 |= slot
-            r1 = err.OK
             ret
         end
 
     // core_handle_resolve_locked(arg0=proc_idx, arg1=handle, arg2=req_kind [0=any], arg3=req_rights) -> (ret0=obj_idx, ret1=err)
-    // Also returns obj_kind in abi.arg2 if req_kind==0? No, keep ret0=obj_idx, ret1=err (or rights via inspect).
     align 4
     contract core_handle_resolve_locked
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 0
+        stack_max 16
         stack_net 0
     end
     core_handle_resolve_locked:
         do
             let pidx @ abi.arg0, h @ abi.arg1, rkind @ abi.arg2, rrights @ abi.arg3
-            let ent @ abi.arg4, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            let exp_gen @ abi.arg4, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
             if h == 0 then
-                r0 = 0
-                r1 = err.ERR_BAD_HANDLE
-                ret
+                goto .bad_pre
             end
             t0 = h
             t0 &= 0xffff                                // slot
             if t0 >=u st.MAX_HANDLES_PER_PROC then
+                goto .bad_pre
+            end
+            exp_gen = h
+            exp_gen >>= 16                              // expected gen
+            if exp_gen == 0 then
+            .bad_pre:
                 r0 = 0
                 r1 = err.ERR_BAD_HANDLE
                 ret
             end
-            t1 = h
-            t1 >>= 16                                   // expected gen
-            if t1 == 0 then
-                r0 = 0
-                r1 = err.ERR_BAD_HANDLE
-                ret
-            end
-            ent = pidx
-            ent <<= HANDLE_SLOT_SHIFT
-            ent += t0
-            ent <<= 4
-            addr @t0, handles_pool
-            ent += t0                                   // ent = *HandleEntry
+            frame save abi.lr, align 16
+                h := t0                                 // arg1 = slot
+                invoke handle_slot_ptr
+                t1 := r0                                // t1 = *HandleEntry
 
-            t0 = mem16[ent + st.HandleEntry.obj_kind]
-            if t0 == 0 then
-                r0 = 0
-                r1 = err.ERR_BAD_HANDLE
-                ret
-            end
-            r0:32 = mem32[ent + st.HandleEntry.gen]
-            if r0:32 ~= t1:32 then
-                r0 = 0
-                r1 = err.ERR_BAD_HANDLE
-                ret
-            end
-            if rkind ~= 0 then
-                if t0 ~= rkind then
-                    r0 = 0
-                    r1 = err.ERR_INVAL
-                    ret
+                t0 = mem16[t1 + st.HandleEntry.obj_kind]
+                if t0 == 0 then
+                    goto .bad_h
                 end
+                r0:32 = mem32[t1 + st.HandleEntry.gen]
+                if r0:32 ~= exp_gen:32 then
+                .bad_h:
+                    r1 = err.ERR_BAD_HANDLE
+                    goto .err
+                end
+                if rkind ~= 0 then
+                    if t0 ~= rkind then
+                        r1 = err.ERR_INVAL
+                        goto .err
+                    end
+                end
+                t0:32 = mem32[t1 + st.HandleEntry.rights]
+                t0 &= rrights
+                if t0 ~= rrights then
+                    r1 = err.ERR_ACCESS
+                .err:
+                    r0 = 0
+                    goto .done
+                end
+                r0 = mem16[t1 + st.HandleEntry.obj_idx]
+                r1 = err.OK
+            .done:
             end
-            t0:32 = mem32[ent + st.HandleEntry.rights]
-            t1 = t0
-            t1 &= rrights
-            if t1 ~= rrights then
-                r0 = 0
-                r1 = err.ERR_ACCESS
-                ret
-            end
-            t0 = mem16[ent + st.HandleEntry.obj_idx]
-            r0 = t0
-            r1 = err.OK
             ret
         end
 
@@ -682,28 +1184,6 @@ region text
             ret
         end
 
-    // ---- Helper: core_vmo_pa_order(arg0=npages) -> ret0=buddy order (0..8) for pages_pa_va ----
-    align 4
-    contract core_vmo_pa_order
-        inputs    abi.arg0
-        outputs   abi.ret0
-        clobbers  abi.ret0, abi.t0, abi.t1, flags
-        stack_max 0
-        stack_net 0
-    end
-    core_vmo_pa_order:
-        do
-            let in_np @ abi.arg0, ord @ abi.ret0, cap @ abi.t0, np @ abi.t1
-            np := in_np
-            ord = 0
-            cap = 512
-            while cap <u np do
-                ord += 1
-                cap <<= 1
-            end
-            ret
-        end
-
     // ---- core_vmo_create_locked(arg0=job_idx, arg1=size_bytes, arg2=allow_reserve, cpu) -> (ret0=vmo_idx, ret1=err) ----
     // Dual-Gate Zero-Overcommit: Job ancestor quota + physical zeroed pages with 100% rollback on failure.
     align 4
@@ -752,9 +1232,7 @@ region text
                 vidx = 0
                 while vidx <u st.MAX_VMOBJS do
                     t0 = vidx
-                    t0 <<= 6
-                    addr @t1, vmobjs_pool
-                    t0 += t1
+                    invoke vmo_slot
                     t1:32 = mem32[t0 + st.VmObjRec.in_use]
                     if t1:32 == 0 then
                         goto .got_vslot
@@ -779,7 +1257,8 @@ region text
 
                 // Gate 2a: Allocate PA array (dynamic buddy order 0..8 -> up to 512 MiB VmObj)
                 a0 := npages
-                invoke core_vmo_pa_order
+                a0 <<= 3
+                    invoke bytes_to_buddy_order
                 if r0 ~= 0 then
                     a0 := r0
                     a1 = mem64[stack + frame.resv_s]
@@ -814,9 +1293,7 @@ region text
 
                 // Publish VmObjRec
                 t0 = vidx
-                t0 <<= 6
-                addr @t1, vmobjs_pool
-                t0 += t1
+                invoke vmo_slot
                 addr @a0, core_next_id
                 a1 = mem64[a0]
                 a1 += 1
@@ -843,10 +1320,7 @@ region text
 
                 // Hold owning Job reference until VmObj is reaped & uncharged!
                 t0 = jidx
-                movi @t1, st.JobObj.SIZE
-                t0 *= t1
-                addr @t1, jobs_pool
-                t0 += t1
+                invoke job_slot
                 a0:32 = mem32[t0 + st.JobObj.ref_count]
                 a0:32 += 1
                 mem32[t0 + st.JobObj.ref_count] = a0:32
@@ -866,7 +1340,8 @@ region text
                     invoke pmm.pmm_free_order
                 end
                 a0 := npages
-                invoke core_vmo_pa_order
+                a0 <<= 3
+                    invoke bytes_to_buddy_order
                 a1 := r0
                 a0 := arr_pa
                 invoke pmm.pmm_free_order
@@ -938,10 +1413,9 @@ region text
             let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
-                vrec = in_vidx
-                vrec <<= 6
-                addr @t0, vmobjs_pool
-                vrec += t0
+                t0 = in_vidx
+                invoke vmo_slot
+                vrec := t0
 
                 t0:32 = mem32[vrec + st.VmObjRec.write_maps]
                 if t0:32 ~= 0 then
@@ -1024,9 +1498,7 @@ region text
                 sidx = 0
                 while sidx <u st.MAX_VMSPACES do
                     t0 = sidx
-                    t0 <<= 6
-                    addr @t1, vmspaces_pool
-                    t0 += t1
+                    invoke space_slot
                     t1:32 = mem32[t0 + st.VmSpaceRec.in_use]
                     if t1:32 == 0 then
                         goto .got_sp
@@ -1078,9 +1550,7 @@ region text
 
                 // Populate VmSpaceRec
                 t0 = sidx
-                t0 <<= 6
-                addr @t1, vmspaces_pool
-                t0 += t1
+                invoke space_slot
                 addr @a0, core_next_id
                 a1 = mem64[a0]
                 a1 += 1
@@ -1104,10 +1574,7 @@ region text
 
                 // Hold owning Job reference until VmSpace is reaped!
                 t0 = jidx
-                movi @t1, st.JobObj.SIZE
-                t0 *= t1
-                addr @t1, jobs_pool
-                t0 += t1
+                invoke job_slot
                 a0:32 = mem32[t0 + st.JobObj.ref_count]
                 a0:32 += 1
                 mem32[t0 + st.JobObj.ref_count] = a0:32
@@ -1163,22 +1630,93 @@ region text
 
     // ---- core_vm_map_locked(arg0=space_idx, arg1=hint_va, arg2=vmo_idx [0xFFFFFFFF=reserve], arg3=vmo_off, arg4=len, arg5=prot_and_flags, cpu) -> (ret0=usable_va, ret1=err) ----
     // prot_and_flags packs: low 32 bits = prot (VM_PROT_*), high 32 bits = map flags (VM_GUARD_*, VM_MAP_FIXED)
+    // core_vm_map_vmo_pages_locked(arg0=root_pa, arg1=u_va, arg2=vmo_idx, arg3=vmo_page_off, arg4=u_len, arg5=prot, cpu) -> ret0=OK or ERR_OOM
+    // Ensures PT cache headroom and maps all pages of [vmo_page_off .. +u_len>>12) at u_va, rolling back cleanly on OOM.
+    align 4
+    contract core_vm_map_vmo_pages_locked
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 352
+        stack_net 0
+    end
+    core_vm_map_vmo_pages_locked:
+        do
+            let in_root @ abi.arg0, in_va @ abi.arg1, in_vmo @ abi.arg2, in_poff @ abi.arg3, in_len @ abi.arg4, in_prot @ abi.arg5
+            let root @ abi.s0, uva @ abi.s1, npgs @ abi.s2, prot @ abi.s3, i @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(pa_arr: u64, poff: u64), align 16
+                root = in_root
+                uva = in_va
+                npgs = in_len
+                npgs >>= typ.PAGE_SHIFT
+                prot = in_prot
+                mem64[stack + frame.poff] = in_poff
+
+                t0 = in_vmo
+                invoke vmo_slot
+                t0 = mem64[t0 + st.VmObjRec.pages_pa_va]
+                mem64[stack + frame.pa_arr] = t0
+
+                a0 = in_len
+                a0 >>= 20
+                a0 += 16
+                a1 = 0
+                invoke core_ensure_pt_pages
+                if r0 ~= err.OK then
+                    r0 = err.ERR_OOM
+                    goto .done
+                end
+
+                i = 0
+                while i <u npgs do
+                    a0 = mem64[stack + frame.pa_arr]
+                    a1 = mem64[stack + frame.poff]
+                    a1 += i
+                    a2 = mem64[a0 + a1 * 8]             // pa
+                    a0 := root
+                    a1 = i
+                    a1 <<= typ.PAGE_SHIFT
+                    a1 += uva
+                    a3 := prot
+                    invoke vmm.vmm_map_user_page
+                    if r0 ~= err.OK then
+                        while i ~= 0 do
+                            i -= 1
+                            a0 := root
+                            a1 = i
+                            a1 <<= typ.PAGE_SHIFT
+                            a1 += uva
+                            invoke vmm.vmm_unmap_user_page
+                        end
+                        r0 = err.ERR_OOM
+                        goto .done
+                    end
+                    i += 1
+                end
+                r0 = err.OK
+            .done:
+            end
+            ret
+        end
+
     align 4
     contract core_vm_map_locked
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 400
+        stack_max 480
         stack_net 0
     end
     core_vm_map_locked:
         do
             let in_sp @ abi.arg0, in_hint @ abi.arg1, in_vmo @ abi.arg2, in_off @ abi.arg3, in_len @ abi.arg4, in_pf @ abi.arg5
             let sidx @ abi.s0, u_va @ abi.s1, vidx @ abi.s2, u_len @ abi.s3, prot @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(vmo_off: u64, mflags: u64, resv_start: u64, resv_end: u64, root_pa: u64, mapped_i: u64, hint_s: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(vmo_off: u64, mflags: u64, resv_start: u64, resv_end: u64, root_pa: u64, hint_s: u64), align 16
 
                 sidx = in_sp
                 vidx = in_vmo
@@ -1194,30 +1732,23 @@ region text
 
                 // Validate alignment & nonzero length
                 if u_len == 0 then
-                    r0 = 0
-                    r1 = err.ERR_INVAL
-                    goto .done
+                    goto .err_inval
                 end
                 t0 = u_len
                 t0 |= in_hint
                 t0 |= in_off
                 t0 &= typ.PAGE_OFFSET_MASK
                 if t0 ~= 0 then
-                    r0 = 0
-                    r1 = err.ERR_INVAL
-                    goto .done
+                    goto .err_inval
                 end
 
                 // Check VMA slot availability
                 t0 = sidx
-                t0 <<= 6
-                addr @t1, vmspaces_pool
-                t0 += t1
+                invoke space_slot
                 t1:32 = mem32[t0 + st.VmSpaceRec.vma_count]
                 if t1:32 >=u st.MAX_VMAS_PER_SPACE then
-                    r0 = 0
                     r1 = err.ERR_QUOTA
-                    goto .done
+                    goto .err_ret
                 end
                 t1 = mem64[t0 + st.VmSpaceRec.root_pa]
                 mem64[stack + frame.root_pa] = t1
@@ -1228,26 +1759,18 @@ region text
                     t1 = prot
                     t1 &= mm.VM_PROT_WRITE | mm.VM_PROT_EXEC
                     if t1 == mm.VM_PROT_WRITE | mm.VM_PROT_EXEC then
-                        r0 = 0
-                        r1 = err.ERR_INVAL
-                        goto .done
+                        goto .err_inval
                     end
                     if prot == 0 then
-                        r0 = 0
-                        r1 = err.ERR_INVAL
-                        goto .done
+                        goto .err_inval
                     end
                     t0 = vidx
-                    t0 <<= 6
-                    addr @t1, vmobjs_pool
-                    t0 += t1
+                    invoke vmo_slot
                     a0 = mem64[t0 + st.VmObjRec.size_bytes]
                     a1 = mem64[stack + frame.vmo_off]
                     a1 += u_len
                     if a1 >u a0 then
-                        r0 = 0
-                        r1 = err.ERR_RANGE
-                        goto .done
+                        goto .err_range
                     end
                     t1 = mem16[t0 + st.VmObjRec.flags]
                     a0 = prot
@@ -1256,9 +1779,7 @@ region text
                         a1 = t1
                         a1 &= mm.VMO_F_SEALED_EXEC
                         if a1 == 0 then
-                            r0 = 0
-                            r1 = err.ERR_ACCESS
-                            goto .done
+                            goto .err_access
                         end
                     end
                     a0 = prot
@@ -1267,9 +1788,7 @@ region text
                         a1 = t1
                         a1 &= mm.VMO_F_SEALED_EXEC
                         if a1 ~= 0 then
-                            r0 = 0
-                            r1 = err.ERR_ACCESS
-                            goto .done
+                            goto .err_access
                         end
                     end
                 end
@@ -1294,17 +1813,13 @@ region text
                     u_va := t0
                 else
                     t0 = sidx
-                    t0 <<= 6
-                    addr @t1, vmspaces_pool
-                    t0 += t1
+                    invoke space_slot
                     u_va = mem64[t0 + st.VmSpaceRec.next_va]
                     u_va += a0                          // leave room for low guard
                 end
 
                 if u_va <u a0 then
-                    r0 = 0
-                    r1 = err.ERR_RANGE
-                    goto .done
+                    goto .err_range
                 end
                 t0 = u_va
                 t0 -= a0
@@ -1317,15 +1832,11 @@ region text
                 // Bounds: [USER_NULL_GUARD_END, USER_SPACE_END)
                 movi @a2, typ.USER_NULL_GUARD_END
                 if t0 <u a2 then
-                    r0 = 0
-                    r1 = err.ERR_RANGE
-                    goto .done
+                    goto .err_range
                 end
                 movi @a2, typ.USER_SPACE_END
                 if t1 >u a2 then
-                    r0 = 0
-                    r1 = err.ERR_RANGE
-                    goto .done
+                    goto .err_range
                 end
 
                 // Reject overlap with existing VMAs
@@ -1334,76 +1845,29 @@ region text
                 a2 = mem64[stack + frame.resv_end]
                 invoke core_vma_check_overlap_locked
                 if r0 ~= 0 then
-                    r0 = 0
                     r1 = err.ERR_EXISTS
-                    goto .done
+                    goto .err_ret
                 end
 
-                // If VmObj-backed, ensure PT cache headroom scaled to mapping length (rollback on OOM!)
+                // If VmObj-backed, ensure PT cache headroom & map all pages (rollback on OOM!)
                 movi @t1, 0xffffffff
                 if vidx ~= t1 then
-                    a0 = u_len
-                    a0 >>= 20
-                    a0 += 16
-                    a1 = 0
-                    invoke core_ensure_pt_pages
+                    a0 = mem64[stack + frame.root_pa]
+                    a1 := u_va
+                    a2 := vidx
+                    a3 = mem64[stack + frame.vmo_off]
+                    a3 >>= typ.PAGE_SHIFT
+                    a4 := u_len
+                    a5 := prot
+                    invoke core_vm_map_vmo_pages_locked
                     if r0 ~= err.OK then
-                        r0 = 0
                         r1 = err.ERR_OOM
-                        goto .done
-                    end
-
-                    t0 = 0
-                    mem64[stack + frame.mapped_i] = t0
-                    a2 = u_len
-                    a2 >>= typ.PAGE_SHIFT
-                    while t0 <u a2 do
-                        // Look up page PA from VmObjRec.pages_pa_va[(vmo_off>>12) + i]
-                        a0 = vidx
-                        a0 <<= 6
-                        addr @a1, vmobjs_pool
-                        a0 += a1
-                        a0 = mem64[a0 + st.VmObjRec.pages_pa_va]
-                        a1 = mem64[stack + frame.vmo_off]
-                        a1 >>= typ.PAGE_SHIFT
-                        a1 += t0
-                        a2 = mem64[a0 + a1 * 8]         // pa
-
-                        a0 = mem64[stack + frame.root_pa]
-                        a1 = t0
-                        a1 <<= typ.PAGE_SHIFT
-                        a1 += u_va                      // va
-                        a3 := prot
-                        invoke vmm.vmm_map_user_page
-                        if r0 ~= err.OK then
-                            // Rollback already-mapped pages
-                            t0 = mem64[stack + frame.mapped_i]
-                            while t0 ~= 0 do
-                                t0 -= 1
-                                mem64[stack + frame.mapped_i] = t0
-                                a0 = mem64[stack + frame.root_pa]
-                                a1 = t0
-                                a1 <<= typ.PAGE_SHIFT
-                                a1 += u_va
-                                invoke vmm.vmm_unmap_user_page
-                                t0 = mem64[stack + frame.mapped_i]
-                            end
-                            r0 = 0
-                            r1 = err.ERR_OOM
-                            goto .done
-                        end
-                        t0 = mem64[stack + frame.mapped_i]
-                        t0 += 1
-                        mem64[stack + frame.mapped_i] = t0
-                        a2 = u_len
-                        a2 >>= typ.PAGE_SHIFT
+                        goto .err_ret
                     end
 
                     // Update VmObj ref_count, map_count & write_maps
                     t0 = vidx
-                    t0 <<= 6
-                    addr @t1, vmobjs_pool
-                    t0 += t1
+                    invoke vmo_slot
                     t1:32 = mem32[t0 + st.VmObjRec.ref_count]
                     t1:32 += 1
                     mem32[t0 + st.VmObjRec.ref_count] = t1:32
@@ -1421,9 +1885,7 @@ region text
 
                 // Append VmaNode to VmSpace
                 t0 = sidx
-                t0 <<= 6
-                addr @t1, vmspaces_pool
-                t0 += t1
+                invoke space_slot
                 a0:32 = mem32[t0 + st.VmSpaceRec.vma_count]
                 a1 = a0
                 a1 += 1
@@ -1440,14 +1902,10 @@ region text
                     mem64[t0 + st.VmSpaceRec.next_va] = a1
                 end
 
-                t0 = sidx
-                movi @t1, st.MAX_VMAS_PER_SPACE * st.VmaNode.SIZE
-                t0 *= t1
-                addr @t1, vmas_pool
-                t0 += t1
-                movi @t1, st.VmaNode.SIZE
-                a0 *= t1
-                t0 += a0
+                a1 := a0
+                a0 := sidx
+                invoke vma_ptr
+                t0 := r0
 
                 a1 = mem64[stack + frame.resv_start]
                 mem64[t0 + st.VmaNode.resv_start] = a1
@@ -1464,6 +1922,17 @@ region text
 
                 r0 := u_va
                 r1 = err.OK
+                goto .done
+            .err_inval:
+                r1 = err.ERR_INVAL
+                goto .err_ret
+            .err_range:
+                r1 = err.ERR_RANGE
+                goto .err_ret
+            .err_access:
+                r1 = err.ERR_ACCESS
+            .err_ret:
+                r0 = 0
             .done:
             end
             ret
@@ -1647,11 +2116,7 @@ end
             a1 = mem64[t0 + st.ThreadObj.user_sp]
             a2 = mem64[t0 + st.ThreadObj.user_arg0]
             a3 = mem64[t0 + st.ThreadObj.user_tls]
-            if_arch x86
-                jmp ctx_hal.enter_user_first
-            elseif_arch aarch64
-                b ctx_hal.enter_user_first
-            end
+            tail_invoke ctx_hal.enter_user_first
         end
 
     // core_sched_resched(cpu) — bill elapsed Job CPU-ns, expire futex deadlines, pick Job-fair next thread & switch!
@@ -1708,11 +2173,9 @@ end
                 // 1. Bill elapsed CPU-ns to outgoing thread & its Job (weighted vruntime!)
                 addr @t0, cpu_cur_tid
                 prev_tid:32 = mem32[t0 + cid * 4]
-                a0 = prev_tid
-                movi @t1, st.ThreadObj.SIZE
-                a0 *= t1
-                addr @t1, threads_pool
-                a0 += t1
+                t0 = prev_tid
+                invoke thread_slot
+                a0 := t0
                 mem64[stack + frame.prev_ptr] = a0
 
                 addr @t0, cpu_last_ts
@@ -1732,10 +2195,7 @@ end
                             mem64[a0 + st.ThreadObj.vruntime] = t0
 
                             t0:32 = mem32[a0 + st.ThreadObj.job_idx]
-                            movi @t1, st.JobObj.SIZE
-                            t0 *= t1
-                            addr @t1, jobs_pool
-                            t0 += t1
+                            invoke job_slot
                             a2 = mem64[t0 + st.JobObj.cpu_ns_total]
                             a2 += a1
                             mem64[t0 + st.JobObj.cpu_ns_total] = a2
@@ -1781,10 +2241,7 @@ end
                 a0 = 0
                 while a0 <u st.MAX_THREADS do
                     t0 = a0
-                    movi @t1, st.ThreadObj.SIZE
-                    t0 *= t1
-                    addr @t1, threads_pool
-                    t0 += t1
+                    invoke thread_slot
                     t1:32 = mem32[t0 + st.ThreadObj.state]
                     if t1:32 == st.THREAD_BLOCKED then
                         t1 = mem64[t0 + st.ThreadObj.wake_deadline]
@@ -1830,10 +2287,7 @@ end
                 end
                 while a0 <u st.MAX_THREADS do
                     t0 = a0
-                    movi @t1, st.ThreadObj.SIZE
-                    t0 *= t1
-                    addr @t1, threads_pool
-                    t0 += t1
+                    invoke thread_slot
                     t1:32 = mem32[t0 + st.ThreadObj.state]
                     if t1:32 ~= st.THREAD_RUNNABLE then
                         goto .next_scan
@@ -1882,11 +2336,9 @@ end
                 end
 
                 // Mark chosen next thread RUNNING and arm next preemption quantum (4 ms)
-                a0 = next_tid
-                movi @t1, st.ThreadObj.SIZE
-                a0 *= t1
-                addr @t1, threads_pool
-                a0 += t1
+                t0 = next_tid
+                invoke thread_slot
+                a0 := t0
                 mem64[stack + frame.next_ptr] = a0
                 t0 = st.THREAD_RUNNING
                 mem32[a0 + st.ThreadObj.state] = t0:32
@@ -1923,14 +2375,9 @@ end
                 t0:32 = mem32[a2 + st.ThreadObj.is_user]
                 if t0:32 ~= 0 then
                     t0:32 = mem32[a2 + st.ThreadObj.proc_idx]
-                    movi @t1, st.ProcObj.SIZE
-                    t0 *= t1
-                    addr @t1, procs_pool
-                    t0 += t1
+                    invoke proc_slot
                     t0:32 = mem32[t0 + st.ProcObj.vmspace_idx]
-                    t0 <<= 6
-                    addr @t1, vmspaces_pool
-                    t0 += t1
+                    invoke space_slot
                     a0 = mem64[t0 + st.VmSpaceRec.root_pa]
                     a1:32 = mem32[t0 + st.VmSpaceRec.asid]
                     invoke tlb.tlb_switch_user_root
@@ -2151,23 +2598,15 @@ end
                 addr @t1, cpu_cur_tid
                 tid:32 = mem32[t1 + t0 * 4]
                 t0 = tid
-                movi @t1, st.ThreadObj.SIZE
-                t0 *= t1
-                addr @t1, threads_pool
-                t0 += t1
+                invoke thread_slot
                 pidx:32 = mem32[t0 + st.ThreadObj.proc_idx]
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 // Classify fault against VmSpace VMAs (detects FAULT_STACK_GUARD & FAULT_PAGE_UNCOMMITTED!)
                 t0 = pidx
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 a0:32 = mem32[t0 + st.ProcObj.vmspace_idx]
                 a1 := faddr
                 a2 := reason
@@ -2176,10 +2615,7 @@ end
 
                 // First-writer-wins atomic FaultRecord latch
                 t0 = pidx
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 t1:32 = mem32[t0 + st.ProcObj.fault_latched]
                 if t1:32 == 0 then
                     t1 = 1
@@ -2194,12 +2630,11 @@ end
                     mem64[a0 + tt.FaultRecord.pc] = t1
                     t1 = mem64[stack + frame.sp_s]
                     mem64[a0 + tt.FaultRecord.sp] = t1
-                    t1 = tid
-                    movi @a1, st.ThreadObj.SIZE
-                    t1 *= a1
-                    addr @a1, threads_pool
-                    t1 += a1
-                    t1 = mem64[t1 + st.ThreadObj.id]
+                    a1 := t0
+                    t0 = tid
+                    invoke thread_slot
+                    t1 = mem64[t0 + st.ThreadObj.id]
+                    t0 := a1
                     mem64[a0 + tt.FaultRecord.thread_id] = t1
                     t1 = mem64[stack + frame.ac_s]
                     mem64[a0 + tt.FaultRecord.arch_code] = t1
@@ -2212,42 +2647,17 @@ end
                 t1 = st.PROC_FAULTED
                 mem32[t0 + st.ProcObj.state] = t1:32
 
-                // Mark all threads belonging to this process DEAD
-                a0 = 0
-                while a0 <u st.MAX_THREADS do
-                    t0 = a0
-                    movi @t1, st.ThreadObj.SIZE
-                    t0 *= t1
-                    addr @t1, threads_pool
-                    t0 += t1
-                    t1:32 = mem32[t0 + st.ThreadObj.in_use]
-                    if t1:32 ~= 0 then
-                        t1:32 = mem32[t0 + st.ThreadObj.proc_idx]
-                        if t1:32 == pidx:32 then
-                            t1 = st.THREAD_DEAD
-                            mem32[t0 + st.ThreadObj.state] = t1:32
-                        end
-                    end
-                    a0 += 1
-                end
-
                 a0 := pidx
                 a1 = 1                                  // abrupt fault -> STREAM_ABORT on open streams
-                invoke core_proc_close_all_handles_locked
-                a0 = typ.OBJ_PROC
-                a1 := pidx
-                a2 = ipc.SIG_PROC_TERMINATED
-                invoke core_ipc_notify_locked
+                invoke core_proc_terminate_locked
                 addr @t0, dev_teardown_pending
                 t1 = 1
                 mem8[t0 + pidx] = t1
                 addr @t0, dev_teardown_any
                 mem64[t0] = t1
 
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
 
                 // Broadcast non-halting PROC_HALT IPI so running siblings drop off other CPUs
                 a0 = CORE_PROCHALT_VEC
@@ -2275,7 +2685,7 @@ end
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(pc_s: u64, sp_s: u64, ua_s: u64, tls_s: u64, run_s: u64, p0: u64, p1: u64, p2: u64, p3: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(pc_s: u64, sp_s: u64, ua_s: u64, tls_s: u64, run_s: u64, pas: u8[32], alloc_n: u64), align 16
                 pidx = in_pidx
                 mem64[stack + frame.pc_s] = in_pc
                 mem64[stack + frame.sp_s] = in_sp
@@ -2288,10 +2698,7 @@ end
                 tid = mem64[t0]
                 while tid <u st.MAX_THREADS do
                     t0 = tid
-                    movi @t1, st.ThreadObj.SIZE
-                    t0 *= t1
-                    addr @t1, threads_pool
-                    t0 += t1
+                    invoke thread_slot
                     t1:32 = mem32[t0 + st.ThreadObj.in_use]
                     if t1:32 == 0 then
                         goto .got_t
@@ -2305,10 +2712,7 @@ end
             .got_t:
                 // Reuse permanently bound 16 KiB guarded kstack on recycled ThreadObj slot (0 shootdowns!)
                 t0 = tid
-                movi @t1, st.ThreadObj.SIZE
-                t0 *= t1
-                addr @t1, threads_pool
-                t0 += t1
+                invoke thread_slot
                 ktop = mem64[t0 + st.ThreadObj.kstack_top]
                 if ktop ~= 0 then
                     kslot:32 = mem32[t0 + st.ThreadObj.kstack_slot]
@@ -2324,32 +2728,20 @@ end
                     r1 = err.ERR_OOM
                     goto .done
                 end
-                a0 = 1
-                invoke pmm.pmm_alloc_zero_page
-                if r1 ~= err.OK then
-                    r0 = 0
-                    r1 = err.ERR_OOM
-                    goto .done
+                t0 = 0
+                mem64[stack + frame.alloc_n] = t0
+                while t0 <u 4 do
+                    a0 = 1
+                    invoke pmm.pmm_alloc_zero_page
+                    if r1 ~= err.OK then
+                        goto .err_free_pas
+                    end
+                    t0 = mem64[stack + frame.alloc_n]
+                    addr_stack @t1, frame.pas
+                    mem64[t1 + t0 * 8] = r0
+                    t0 += 1
+                    mem64[stack + frame.alloc_n] = t0
                 end
-                mem64[stack + frame.p0] = r0
-                a0 = 1
-                invoke pmm.pmm_alloc_zero_page
-                if r1 ~= err.OK then
-                    goto .err_p0
-                end
-                mem64[stack + frame.p1] = r0
-                a0 = 1
-                invoke pmm.pmm_alloc_zero_page
-                if r1 ~= err.OK then
-                    goto .err_p1
-                end
-                mem64[stack + frame.p2] = r0
-                a0 = 1
-                invoke pmm.pmm_alloc_zero_page
-                if r1 ~= err.OK then
-                    goto .err_p2
-                end
-                mem64[stack + frame.p3] = r0
 
                 addr @t0, core_kstack_slot
                 kslot = mem64[t0]
@@ -2358,31 +2750,26 @@ end
                 mem64[t0] = t1
 
                 a0 := kslot
-                a1 = mem64[stack + frame.p0]
-                a2 = mem64[stack + frame.p1]
-                a3 = mem64[stack + frame.p2]
-                a4 = mem64[stack + frame.p3]
+                addr_stack @t1, frame.pas
+                a1 = mem64[t1 + 0]
+                a2 = mem64[t1 + 8]
+                a3 = mem64[t1 + 16]
+                a4 = mem64[t1 + 24]
                 invoke vmm.vmm_map_kstack_slot
                 if r1 ~= err.OK then
-                    goto .err_p3
+                    goto .err_free_pas
                 end
                 ktop := r0
 
             .have_kstack:
                 // Fetch owning Job index from ProcObj
                 t0 = pidx
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 jidx:32 = mem32[t0 + st.ProcObj.job_idx]
 
                 // Initialize ThreadObj + FPU state + initial sched_switch_ctx frame
                 t0 = tid
-                movi @t1, st.ThreadObj.SIZE
-                t0 *= t1
-                addr @t1, threads_pool
-                t0 += t1
+                invoke thread_slot
 
                 addr @a0, core_next_id
                 a1 = mem64[a0]
@@ -2399,10 +2786,7 @@ end
                 invoke ctx_hal.sched_prepare_kstack
                 // Recompute t0 (clobbered by sched_prepare_kstack!)
                 t0 = tid
-                movi @t1, st.ThreadObj.SIZE
-                t0 *= t1
-                addr @t1, threads_pool
-                t0 += t1
+                invoke thread_slot
                 mem64[t0 + st.ThreadObj.saved_sp] = r0
 
                 a0 = mem64[stack + frame.pc_s]
@@ -2425,10 +2809,7 @@ end
 
                 // Recompute t0 (clobbered by fpu_init_state)
                 t0 = tid
-                movi @t1, st.ThreadObj.SIZE
-                t0 *= t1
-                addr @t1, threads_pool
-                t0 += t1
+                invoke thread_slot
 
                 a0 = 0
                 mem64[t0 + st.ThreadObj.vruntime] = a0
@@ -2453,10 +2834,7 @@ end
 
                 // Increment ProcObj.live_threads
                 t0 = pidx
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 a0:32 = mem32[t0 + st.ProcObj.live_threads]
                 a0:32 += 1
                 mem32[t0 + st.ProcObj.live_threads] = a0:32
@@ -2465,22 +2843,17 @@ end
                 r1 = err.OK
                 goto .done
 
-            .err_p3:
-                a0 = mem64[stack + frame.p3]
-                a1 = 0
-                invoke pmm.pmm_free_order
-            .err_p2:
-                a0 = mem64[stack + frame.p2]
-                a1 = 0
-                invoke pmm.pmm_free_order
-            .err_p1:
-                a0 = mem64[stack + frame.p1]
-                a1 = 0
-                invoke pmm.pmm_free_order
-            .err_p0:
-                a0 = mem64[stack + frame.p0]
-                a1 = 0
-                invoke pmm.pmm_free_order
+            .err_free_pas:
+                t0 = mem64[stack + frame.alloc_n]
+                while t0 ~= 0 do
+                    t0 -= 1
+                    mem64[stack + frame.alloc_n] = t0
+                    addr_stack @t1, frame.pas
+                    a0 = mem64[t1 + t0 * 8]
+                    a1 = 0
+                    invoke pmm.pmm_free_order
+                    t0 = mem64[stack + frame.alloc_n]
+                end
                 r0 = 0
                 r1 = err.ERR_OOM
             .done:
@@ -2523,9 +2896,7 @@ end
                 t0 = 0
                 mem64[stack + frame.need_tlb] = t0
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 // 1. Validate GEX1 USER image via std/gex.asm (CRC32C + W^X + segment bounds + entry_rva)
@@ -2563,10 +2934,7 @@ end
                 pidx = 1
                 while pidx <u st.MAX_PROCS do
                     t0 = pidx
-                    movi @t1, st.ProcObj.SIZE
-                    t0 *= t1
-                    addr @t1, procs_pool
-                    t0 += t1
+                    invoke proc_slot
                     t1:32 = mem32[t0 + st.ProcObj.state]
                     if t1:32 == st.PROC_UNUSED then
                         goto .got_proc
@@ -2655,9 +3023,7 @@ end
                     end
                     // Drop loader's transient VMO ref (VMA now holds the sole ref!)
                     t0 = mem64[stack + frame.vmo_i]
-                    t0 <<= 6
-                    addr @t1, vmobjs_pool
-                    t0 += t1
+                    invoke vmo_slot
                     t1:32 = mem32[t0 + st.VmObjRec.ref_count]
                     if t1:32 ~= 0 then
                         t1:32 -= 1
@@ -2695,9 +3061,7 @@ end
                 end
                 // Drop loader's transient stack VMO ref (stack VMA now holds the sole ref!)
                 t0 = mem64[stack + frame.vmo_i]
-                t0 <<= 6
-                addr @t1, vmobjs_pool
-                t0 += t1
+                invoke vmo_slot
                 t1:32 = mem32[t0 + st.VmObjRec.ref_count]
                 if t1:32 ~= 0 then
                     t1:32 -= 1
@@ -2706,10 +3070,7 @@ end
 
                 // 6. Populate ProcObj + default self handles (slot 0=Proc, slot 1=VmSpace, slot 2=Job)
                 t0 = pidx
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 mem64[t0 + st.ProcObj.id] = pidx
                 mem32[t0 + st.ProcObj.job_idx] = jidx:32
                 mem32[t0 + st.ProcObj.vmspace_idx] = sidx:32
@@ -2730,18 +3091,13 @@ end
 
                 // Account self-handle refs for Slot 1 (VmSpace +1) and ProcObj + Slot 2 (Job +2)!
                 t0 = sidx
-                t0 <<= 6
-                addr @t1, vmspaces_pool
-                t0 += t1
+                invoke space_slot
                 a1:32 = mem32[t0 + st.VmSpaceRec.ref_count]
                 a1:32 += 1
                 mem32[t0 + st.VmSpaceRec.ref_count] = a1:32
 
                 t0 = jidx
-                movi @t1, st.JobObj.SIZE
-                t0 *= t1
-                addr @t1, jobs_pool
-                t0 += t1
+                invoke job_slot
                 a1:32 = mem32[t0 + st.JobObj.ref_count]
                 a1:32 += 2
                 mem32[t0 + st.JobObj.ref_count] = a1:32
@@ -2752,12 +3108,8 @@ end
                 a0 <<= 4
                 addr @a1, handles_pool
                 a0 += a1
-                a1 = 0
-                t1 = 0
-                while a1 <u st.MAX_HANDLES_PER_PROC * st.HandleEntry.SIZE do
-                    mem64[a0 + a1] = t1
-                    a1 += 8
-                end
+                movi @a1, st.MAX_HANDLES_PER_PROC * st.HandleEntry.SIZE
+                invoke smem.zero
 
                 a0 := pidx
                 a1 = 0
@@ -2800,10 +3152,7 @@ end
                     goto .unlock_ret
                 end
                 t0 = pidx
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 mem32[t0 + st.ProcObj.main_tid] = r0:32
 
                 r0 := pidx
@@ -2813,10 +3162,8 @@ end
                 // Save return tuple across unlock & optional global TLB shootdown
                 pidx := r0
                 sidx := r1
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
 
                 t0 = mem64[stack + frame.need_tlb]
                 if t0 ~= 0 then
@@ -2845,16 +3192,14 @@ end
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(iva: u64, ilen: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(iva: u64, ilen: u64, pass: u64), align 16
                 gva = in_va
                 glen = in_len
                 mem64[stack + frame.iva] = in_iva
                 mem64[stack + frame.ilen] = in_ilen
                 res = err.OK
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 // Slot 4: Full-Duplex Console ByteStream handle (OBJ_BYTE_STREAM, CONSOLE_STREAM_IDX)
@@ -2865,88 +3210,70 @@ end
                 movi @a4, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_WAIT | typ.RIGHT_DUP | typ.RIGHT_TRANSFER | typ.RIGHT_INSPECT
                 invoke core_handle_alloc_at_locked
 
-                // Slot 3: Sealed VmObj holding child GEX binary (if provided)
-                if gva ~= 0 then
-                    if glen ~= 0 then
-                        a1 = glen
-                        t0 = typ.PAGE_OFFSET_MASK
-                        a1 += t0
-                        movi @t0, typ.PAGE_MASK
-                        a1 &= t0
-                        a0 = 0                          // charge to Root Job
-                        a2 = 0
-                        invoke core_vmo_create_locked
-                        if r1 ~= err.OK then
-                            res := r1
-                            goto .rel
-                        end
-                        vidx := r0
-                        a0 := vidx
-                        a1 = 0
-                        a2 := gva
-                        a3 := glen
-                        invoke core_vmo_write_bytes_locked
-
-                        // Store exact logical file length in VmObjRec.size_bytes? No, keep size_bytes page-aligned;
-                        // gex_validate reads header.file_bytes directly! Wait: let's store exact length?
-                        // std/gex.asm checks `file_bytes == len`! So let's pass header.file_bytes when spawning from VMO!
-                        a0 := vidx
-                        invoke core_vmo_seal_exec_locked
-                        if r0 ~= err.OK then
-                            res := r0
-                            goto .rel
-                        end
-
-                        a0 = 1
-                        a1 = 3
-                        a2 = typ.OBJ_VMOBJ
-                        a3 := vidx
-                        movi @a4, typ.RIGHT_READ | typ.RIGHT_EXEC | typ.RIGHT_MAP | typ.RIGHT_DUP | typ.RIGHT_TRANSFER | typ.RIGHT_INSPECT
-                        invoke core_handle_alloc_at_locked
+                // Pass 0 -> Slot 3 (sealed exec child GEX); Pass 1 -> Slot 5 (VMO_KIND_FILE_RO GRD1 initrd)
+                t0 = 0
+                mem64[stack + frame.pass] = t0
+                while t0 <u 2 do
+                    if t0 == 1 then
+                        gva = mem64[stack + frame.iva]
+                        glen = mem64[stack + frame.ilen]
                     end
-                end
-
-                // Slot 5: Read-Only VMO_KIND_FILE_RO holding full GRD1 initrd archive (for overseer catalog!)
-                gva = mem64[stack + frame.iva]
-                glen = mem64[stack + frame.ilen]
-                if gva ~= 0 then
-                    if glen ~= 0 then
-                        a1 = glen
-                        t0 = typ.PAGE_OFFSET_MASK
-                        a1 += t0
-                        movi @t0, typ.PAGE_MASK
-                        a1 &= t0
-                        a0 = 0
-                        a2 = 0
-                        invoke core_vmo_create_locked
-                        if r1 == err.OK then
-                            vidx := r0
-                            a0 := vidx
-                            a1 = 0
-                            a2 := gva
-                            a3 := glen
-                            invoke core_vmo_write_bytes_locked
-                            t0 = vidx
-                            t0 <<= 6
-                            addr @a0, vmobjs_pool
-                            t0 += a0
-                            a0 = mm.VMO_KIND_FILE_RO
-                            mem16[t0 + st.VmObjRec.kind] = a0
-                            a0 = 1
-                            a1 = 5
-                            a2 = typ.OBJ_VMOBJ
-                            a3 := vidx
-                            movi @a4, typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT | typ.RIGHT_DUP | typ.RIGHT_TRANSFER
-                            invoke core_handle_alloc_at_locked
+                    if gva ~= 0 then
+                        if glen ~= 0 then
+                            a1 = glen
+                            t0 = typ.PAGE_OFFSET_MASK
+                            a1 += t0
+                            movi @t0, typ.PAGE_MASK
+                            a1 &= t0
+                            a0 = 0                      // charge to Root Job
+                            a2 = 0
+                            invoke core_vmo_create_locked
+                            if r1 ~= err.OK then
+                                t0 = mem64[stack + frame.pass]
+                                if t0 == 0 then
+                                    res := r1
+                                    goto .rel
+                                end
+                            else
+                                vidx := r0
+                                a0 := vidx
+                                a1 = 0
+                                a2 := gva
+                                a3 := glen
+                                invoke core_vmo_write_bytes_locked
+                                t0 = mem64[stack + frame.pass]
+                                if t0 == 0 then
+                                    a0 := vidx
+                                    invoke core_vmo_seal_exec_locked
+                                    if r0 ~= err.OK then
+                                        res := r0
+                                        goto .rel
+                                    end
+                                    a1 = 3
+                                    movi @a4, typ.RIGHT_READ | typ.RIGHT_EXEC | typ.RIGHT_MAP | typ.RIGHT_DUP | typ.RIGHT_TRANSFER | typ.RIGHT_INSPECT
+                                else
+                                    t0 = vidx
+                                    invoke vmo_slot
+                                    a0 = mm.VMO_KIND_FILE_RO
+                                    mem16[t0 + st.VmObjRec.kind] = a0
+                                    a1 = 5
+                                    movi @a4, typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT | typ.RIGHT_DUP | typ.RIGHT_TRANSFER
+                                end
+                                a0 = 1
+                                a2 = typ.OBJ_VMOBJ
+                                a3 := vidx
+                                invoke core_handle_alloc_at_locked
+                            end
                         end
                     end
+                    t0 = mem64[stack + frame.pass]
+                    t0 += 1
+                    mem64[stack + frame.pass] = t0
                 end
 
             .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
                 invoke core_tlb_shootdown_all
                 r0 := res
             end
@@ -2960,61 +3287,42 @@ end
     contract core_sys_handle_close
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 384
         stack_net 0
     end
     core_sys_handle_close:
         do
             let in_h @ abi.arg0
-            let h @ abi.s0, pidx @ abi.s1, saved @ abi.s2, res @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            let h @ abi.s0, pidx @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            frame save abi.lr, abi.s0, abi.s1, locals(saved: u64), align 16
                 h = in_h
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := h
+                a1 = 0
                 a2 = 0
-                a3 = 0
-                invoke core_handle_resolve_locked
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    res := r1
-                    goto .rel
+                    goto .done
                 end
-                t0 = h
-                t0 &= 0xffff
+                pidx := t0
+                a1 = h
+                a1 &= 0xffff
                 a0 := pidx
-                a1 := t0
                 invoke handle_slot_ptr
-                a2 := r0                                // save *HandleEntry out of r0 (arm64 x0 alias!)
-                a0 = mem16[a2 + st.HandleEntry.obj_kind]
-                a1 = mem16[a2 + st.HandleEntry.obj_idx]
-                t0 = 0
-                mem16[a2 + st.HandleEntry.obj_kind] = t0
-                t0:32 = mem32[a2 + st.HandleEntry.gen]
-                movi @t1, 0xffffffff
-                if t0:32 <u t1:32 then
-                    t0:32 += 1
-                    mem32[a2 + st.HandleEntry.gen] = t0:32
-                end
+                a0 := r0                                // *HandleEntry
+                a3 = mem16[a0 + st.HandleEntry.obj_kind]
+                a1 = mem16[a0 + st.HandleEntry.obj_idx]
+                invoke handle_invalidate_entry
+                a0 := a3
                 a2 = 0                                  // normal close
                 invoke core_obj_ref_dec_locked
-                res = err.OK
-            .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
                 r0 = 0
-                r1 := res
+                r1 = err.OK
+            .done:
             end
             ret
         end
@@ -3024,41 +3332,32 @@ end
     contract core_sys_handle_dup
         inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 192
         stack_net 0
     end
     core_sys_handle_dup:
         do
             let in_h @ abi.arg0, in_rm @ abi.arg1
-            let h @ abi.s0, rmask @ abi.s1, pidx @ abi.s2, saved @ abi.s3, out_h @ abi.s4
+            let h @ abi.s0, rmask @ abi.s1, pidx @ abi.s2, out_h @ abi.s3
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(saved: u64), align 16
                 h = in_h
                 rmask = in_rm
                 out_h = 0
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := h
-                a2 = 0
-                a3 = typ.RIGHT_DUP
-                invoke core_handle_resolve_locked
+                a1 = 0
+                a2 = typ.RIGHT_DUP
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    goto .rel
+                    goto .done
                 end
-                t0 = h
-                t0 &= 0xffff
+                pidx := t0
+                a1 = h
+                a1 &= 0xffff
                 a0 := pidx
-                a1 := t0
                 invoke handle_slot_ptr
                 // Reject rights escalation (rmask must be subset of old rights -> ERR_INVAL per M5 error matrix!)
                 t0:32 = mem32[r0 + st.HandleEntry.rights]
@@ -3075,10 +3374,9 @@ end
                 invoke core_handle_alloc_locked
                 out_h := r0
                 if r1 == err.OK then
-                    t0 = h
-                    t0 &= 0xffff
+                    a1 = h
+                    a1 &= 0xffff
                     a0 := pidx
-                    a1 := t0
                     invoke handle_slot_ptr
                     a2 := r0
                     a0 = mem16[a2 + st.HandleEntry.obj_kind]
@@ -3088,12 +3386,11 @@ end
                 end
             .rel:
                 h := r1
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
                 r0 := out_h
                 r1 := h
+            .done:
             end
             ret
         end
@@ -3103,55 +3400,40 @@ end
     contract core_sys_handle_inspect
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 128
+        clobbers  abi.volatile_gp, flags
+        stack_max 192
         stack_net 0
     end
     core_sys_handle_inspect:
         do
             let in_h @ abi.arg0
-            let h @ abi.s0, pidx @ abi.s1, saved @ abi.s2, out_v @ abi.s3, res @ abi.s4
+            let h @ abi.s0, out_v @ abi.s1
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            frame save abi.lr, abi.s0, abi.s1, locals(saved: u64), align 16
                 h = in_h
-                out_v = 0
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := h
-                a2 = 0
-                a3 = typ.RIGHT_INSPECT
-                invoke core_handle_resolve_locked
+                a1 = 0
+                a2 = typ.RIGHT_INSPECT
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    res := r1
-                    goto .rel
+                    goto .done
                 end
-                t0 = h
-                t0 &= 0xffff
-                a0 := pidx
-                a1 := t0
+                a0 := t0
+                a1 = h
+                a1 &= 0xffff
                 invoke handle_slot_ptr
                 t0 = mem16[r0 + st.HandleEntry.obj_kind]
                 t1:32 = mem32[r0 + st.HandleEntry.rights]
                 t1 <<= 16
                 out_v = t0
                 out_v |= t1
-                res = err.OK
-            .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
                 r0 := out_v
-                r1 := res
+                r1 = err.OK
+            .done:
             end
             ret
         end
@@ -3161,7 +3443,7 @@ end
     contract core_sys_job_create
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 544
         stack_net 0
     end
@@ -3172,37 +3454,26 @@ end
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(saved: u64), align 16
                 ph = in_ph
                 out_h = 0
                 invoke core_drain_dev_teardowns
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := ph
-                a2 = typ.OBJ_JOB
-                a3 = typ.RIGHT_CONTROL
-                invoke core_handle_resolve_locked
+                a0 := ph
+                a1 = typ.OBJ_JOB
+                a2 = typ.RIGHT_CONTROL
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    res := r1
-                    goto .rel
+                    goto .done
                 end
+                pidx := t0
                 a1 := r0                                // parent_job_idx
 
                 // Find free JobObj slot
                 a2 = 1
                 while a2 <u st.MAX_JOBS do
                     t0 = a2
-                    movi @t1, st.JobObj.SIZE
-                    t0 *= t1
-                    addr @t1, jobs_pool
-                    t0 += t1
+                    invoke job_slot
                     t1:32 = mem32[t0 + st.JobObj.in_use]
                     if t1:32 == 0 then
                         goto .got_j
@@ -3214,11 +3485,11 @@ end
 
             .got_j:
                 // Copy limits from parent job and initialize vruntime to parent's vruntime (no burst credit)
-                a3 = a1
-                movi @t1, st.JobObj.SIZE
-                a3 *= t1
-                addr @t1, jobs_pool
-                a3 += t1                                // parent ptr
+                a0 := t0                                // child ptr
+                t0 := a1
+                invoke job_slot
+                a3 := t0                                // parent ptr
+                t0 := a0                                // child ptr
 
                 addr @t1, core_next_id
                 r0 = mem64[t1]
@@ -3256,12 +3527,11 @@ end
                 res := r1
 
             .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
                 r0 := out_h
                 r1 := res
+            .done:
             end
             ret
         end
@@ -3278,14 +3548,12 @@ end
     core_sys_job_set_quota:
         do
             let in_jh @ abi.arg0, in_uva @ abi.arg1
-            let jh @ abi.s0, pidx @ abi.s1, saved @ abi.s2, res @ abi.s3
+            let jh @ abi.s0, res @ abi.s1
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(qbuf: u8[st.JobQuotaDesc.SIZE]), align 16
+            frame save abi.lr, abi.s0, abi.s1, locals(saved: u64, qbuf: u8[st.JobQuotaDesc.SIZE]), align 16
                 jh = in_jh
-                invoke core_cur_proc_idx
-                pidx := r0
 
                 // Copy JobQuotaDesc from user safely
                 addr_stack @a0, frame.qbuf
@@ -3298,26 +3566,17 @@ end
                     goto .done
                 end
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := jh
-                a2 = typ.OBJ_JOB
-                a3 = typ.RIGHT_CONTROL
-                invoke core_handle_resolve_locked
+                a0 := jh
+                a1 = typ.OBJ_JOB
+                a2 = typ.RIGHT_CONTROL
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    res := r1
-                    goto .rel
+                    goto .done
                 end
 
                 t0 = r0
-                movi @t1, st.JobObj.SIZE
-                t0 *= t1
-                addr @t1, jobs_pool
-                t0 += t1
+                invoke job_slot
 
                 // Monotonic tightening against parent Job (if parent >= 0)
                 addr_stack @a0, frame.qbuf
@@ -3331,11 +3590,11 @@ end
                 if a1 ~= 0 then
                     a2:32 = mem32[t0 + st.JobObj.parent_idx]
                     if a2 <u st.MAX_JOBS then
-                        movi @t1, st.JobObj.SIZE
-                        a2 *= t1
-                        addr @t1, jobs_pool
-                        a2 += t1
-                        t1 = mem64[a2 + st.JobObj.mem_limit]
+                        a3 := t0
+                        t0 := a2
+                        invoke job_slot
+                        t1 = mem64[t0 + st.JobObj.mem_limit]
+                        t0 := a3
                         if a1 >u t1 then
                             res = err.ERR_ACCESS
                             goto .rel
@@ -3360,10 +3619,8 @@ end
                 end
                 res = err.OK
             .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
                 r0 = 0
                 r1 := res
             .done:
@@ -3376,44 +3633,30 @@ end
     contract core_sys_job_kill
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 576
         stack_net 0
     end
     core_sys_job_kill:
         do
             let in_jh @ abi.arg0
-            let jh @ abi.s0, pidx @ abi.s1, saved @ abi.s2, jidx @ abi.s3, res @ abi.s4
+            let jidx @ abi.s0, res @ abi.s1
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
-                jh = in_jh
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := jh
-                a2 = typ.OBJ_JOB
-                a3 = typ.RIGHT_CONTROL
-                invoke core_handle_resolve_locked
+            frame save abi.lr, abi.s0, abi.s1, locals(saved: u64), align 16
+                a1 = typ.OBJ_JOB
+                a2 = typ.RIGHT_CONTROL
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    res := r1
-                    goto .rel
+                    goto .done
                 end
                 jidx := r0
 
                 // Mark target Job & recursive subtree as killed (in_use=2, fixed-point over MAX_JOBS, zero 64-bit cap!)
                 t0 = jidx
-                movi @t1, st.JobObj.SIZE
-                t0 *= t1
-                addr @t1, jobs_pool
-                t0 += t1
+                invoke job_slot
                 t1 = 2
                 mem32[t0 + st.JobObj.in_use] = t1:32
 
@@ -3423,23 +3666,18 @@ end
                     a0 = 1
                     while a0 <u st.MAX_JOBS do
                         t0 = a0
-                        movi @t1, st.JobObj.SIZE
-                        t0 *= t1
-                        addr @t1, jobs_pool
-                        t0 += t1
+                        invoke job_slot
                         t1:32 = mem32[t0 + st.JobObj.in_use]
                         if t1:32 == 1 then
                             a1:32 = mem32[t0 + st.JobObj.parent_idx]
                             if a1:32 <u st.MAX_JOBS then
-                                a2 = a1
-                                movi @t1, st.JobObj.SIZE
-                                a2 *= t1
-                                addr @t1, jobs_pool
-                                a2 += t1
-                                t1:32 = mem32[a2 + st.JobObj.in_use]
+                                a2 := t0
+                                t0 := a1
+                                invoke job_slot
+                                t1:32 = mem32[t0 + st.JobObj.in_use]
                                 if t1:32 == 2 then
                                     t1 = 2
-                                    mem32[t0 + st.JobObj.in_use] = t1:32
+                                    mem32[a2 + st.JobObj.in_use] = t1:32
                                     a4 = 1
                                 end
                             end
@@ -3452,23 +3690,18 @@ end
                 a0 = 1
                 while a0 <u st.MAX_PROCS do
                     t0 = a0
-                    movi @t1, st.ProcObj.SIZE
-                    t0 *= t1
-                    addr @t1, procs_pool
-                    t0 += t1
+                    invoke proc_slot
                     t1:32 = mem32[t0 + st.ProcObj.state]
                     if t1:32 == st.PROC_ALIVE then
                         a1:32 = mem32[t0 + st.ProcObj.job_idx]
                         if a1:32 <u st.MAX_JOBS then
-                            a2 = a1
-                            movi @t1, st.JobObj.SIZE
-                            a2 *= t1
-                            addr @t1, jobs_pool
-                            a2 += t1
-                            t1:32 = mem32[a2 + st.JobObj.in_use]
+                            a2 := t0
+                            t0 := a1
+                            invoke job_slot
+                            t1:32 = mem32[t0 + st.JobObj.in_use]
                             if t1:32 == 2 then
                                 t1 = st.PROC_FAULTED
-                                mem32[t0 + st.ProcObj.state] = t1:32
+                                mem32[a2 + st.ProcObj.state] = t1:32
                                 addr @t0, dev_teardown_pending
                                 t1 = 1
                                 mem8[t0 + a0] = t1
@@ -3490,23 +3723,18 @@ end
                 a0 = 0
                 while a0 <u st.MAX_THREADS do
                     t0 = a0
-                    movi @t1, st.ThreadObj.SIZE
-                    t0 *= t1
-                    addr @t1, threads_pool
-                    t0 += t1
+                    invoke thread_slot
                     t1:32 = mem32[t0 + st.ThreadObj.in_use]
                     if t1:32 ~= 0 then
                         a1:32 = mem32[t0 + st.ThreadObj.job_idx]
                         if a1:32 <u st.MAX_JOBS then
-                            a2 = a1
-                            movi @t1, st.JobObj.SIZE
-                            a2 *= t1
-                            addr @t1, jobs_pool
-                            a2 += t1
-                            t1:32 = mem32[a2 + st.JobObj.in_use]
+                            a2 := t0
+                            t0 := a1
+                            invoke job_slot
+                            t1:32 = mem32[t0 + st.JobObj.in_use]
                             if t1:32 == 2 then
                                 t1 = st.THREAD_DEAD
-                                mem32[t0 + st.ThreadObj.state] = t1:32
+                                mem32[a2 + st.ThreadObj.state] = t1:32
                             end
                         end
                     end
@@ -3514,10 +3742,8 @@ end
                 end
                 res = err.OK
             .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
                 if res == err.OK then
                     invoke core_drain_dev_teardowns
                 end
@@ -3525,6 +3751,7 @@ end
                 invoke timer.timer_send_ipi_all_others
                 r0 = 0
                 r1 := res
+            .done:
             end
             ret
         end
@@ -3534,42 +3761,33 @@ end
     contract core_sys_vmo_create
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 352
         stack_net 0
     end
     core_sys_vmo_create:
         do
             let in_jh @ abi.arg0, in_sz @ abi.arg1, in_flg @ abi.arg2
-            let jh @ abi.s0, sz @ abi.s1, pidx @ abi.s2, saved @ abi.s3, out_h @ abi.s4
+            let sz @ abi.s0, pidx @ abi.s1, out_h @ abi.s2
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-            let r0 @ abi.ret0, r1 @ abi.ret1
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
 
             if in_flg ~= 0 then
                 r0 = 0
                 r1 = err.ERR_INVAL
                 ret
             end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
-                jh = in_jh
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(saved: u64), align 16
                 sz = in_sz
                 out_h = 0
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := jh
-                a2 = typ.OBJ_JOB
-                a3 = 0
-                invoke core_handle_resolve_locked
+                a1 = typ.OBJ_JOB
+                a2 = 0
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    goto .rel
+                    goto .done
                 end
+                pidx := t0
 
                 a0 := r0
                 a1 := sz
@@ -3587,12 +3805,11 @@ end
                 out_h := r0
             .rel:
                 sz := r1
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
                 r0 := out_h
                 r1 := sz
+            .done:
             end
             ret
         end
@@ -3602,49 +3819,35 @@ end
     contract core_sys_vmo_seal_exec
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 384
         stack_net 0
     end
     core_sys_vmo_seal_exec:
         do
-            let in_vh @ abi.arg0
-            let vh @ abi.s0, pidx @ abi.s1, saved @ abi.s2, res @ abi.s3
+            let res @ abi.s0
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
-                vh = in_vh
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := vh
-                a2 = typ.OBJ_VMOBJ
-                a3 = typ.RIGHT_WRITE
-                invoke core_handle_resolve_locked
+            frame save abi.lr, abi.s0, locals(saved: u64), align 16
+                a1 = typ.OBJ_VMOBJ
+                a2 = typ.RIGHT_WRITE
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    res := r1
-                    goto .rel
+                    goto .done
                 end
                 a0 := r0
                 invoke core_vmo_seal_exec_locked
                 res := r0
-            .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
                 if res == err.OK then
                     invoke core_tlb_shootdown_all
                 end
                 r0 = 0
                 r1 := res
+            .done:
             end
             ret
         end
@@ -3654,38 +3857,27 @@ end
     contract core_sys_vm_reserve
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 448
+        clobbers  abi.volatile_gp, flags
+        stack_max 528
         stack_net 0
     end
     core_sys_vm_reserve:
         do
             let in_sh @ abi.arg0, in_hint @ abi.arg1, in_len @ abi.arg2, in_flg @ abi.arg3
-            let sh @ abi.s0, hint @ abi.s1, ulen @ abi.s2, flg @ abi.s3, saved @ abi.s4
+            let hint @ abi.s0, ulen @ abi.s1, flg @ abi.s2
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
-                sh = in_sh
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(saved: u64), align 16
                 hint = in_hint
                 ulen = in_len
                 flg = in_flg
-                invoke core_cur_proc_idx
-                a5 := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := a5
-                a1 := sh
-                a2 = typ.OBJ_VMSPACE
-                a3 = typ.RIGHT_MAP
-                invoke core_handle_resolve_locked
+                a1 = typ.OBJ_VMSPACE
+                a2 = typ.RIGHT_MAP
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    r0 = 0
-                    goto .rel
+                    goto .done
                 end
 
                 a0 := r0
@@ -3696,15 +3888,13 @@ end
                 a5 = flg
                 a5 <<= 32
                 invoke core_vm_map_locked
-            .rel:
                 hint := r0
                 ulen := r1
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
                 r0 := hint
                 r1 := ulen
+            .done:
             end
             ret
         end
@@ -3715,18 +3905,18 @@ end
     contract core_sys_vm_commit
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 448
+        clobbers  abi.volatile_gp, flags
+        stack_max 480
         stack_net 0
     end
     core_sys_vm_commit:
         do
             let in_sh @ abi.arg0, in_va @ abi.arg1, in_len @ abi.arg2, in_prot @ abi.arg3
             let sidx @ abi.s0, uva @ abi.s1, ulen @ abi.s2, prot @ abi.s3, saved @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(sh_s: u64, vma_ptr: u64, vmo_i: u64, root_pa: u64, res_s: u64, map_i: u64, pidx_s: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(sh_s: u64, vma_p: u64, vmo_i: u64, root_pa: u64, res_s: u64, pidx_s: u64), align 16
                 mem64[stack + frame.sh_s] = in_sh
                 uva = in_va
                 ulen = in_len
@@ -3738,61 +3928,46 @@ end
                 t0 = prot
                 t0 &= mm.VM_PROT_WRITE | mm.VM_PROT_EXEC
                 if t0 == mm.VM_PROT_WRITE | mm.VM_PROT_EXEC then
-                    r0 = 0
-                    r1 = err.ERR_INVAL
-                    goto .done
+                    goto .err_inval
                 end
                 if ulen == 0 then
-                    r0 = 0
-                    r1 = err.ERR_INVAL
-                    goto .done
+                    goto .err_inval
                 end
                 t0 = uva
                 t0 |= ulen
                 t0 &= typ.PAGE_OFFSET_MASK
                 if t0 ~= 0 then
+                .err_inval:
                     r0 = 0
                     r1 = err.ERR_INVAL
                     goto .done
                 end
 
-                invoke core_cur_proc_idx
-                mem64[stack + frame.pidx_s] = r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 = mem64[stack + frame.pidx_s]
-                a1 = mem64[stack + frame.sh_s]
-                a2 = typ.OBJ_VMSPACE
-                a3 = typ.RIGHT_MAP
-                invoke core_handle_resolve_locked
+                a0 = mem64[stack + frame.sh_s]
+                a1 = typ.OBJ_VMSPACE
+                a2 = typ.RIGHT_MAP
+                addr_stack @a3, frame.pidx_s
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    mem64[stack + frame.res_s] = r1
-                    goto .rel
+                    goto .done
                 end
+                saved = mem64[stack + frame.pidx_s]
                 sidx := r0
 
                 t0 = sidx
-                t0 <<= 6
-                addr @t1, vmspaces_pool
-                t0 += t1
+                invoke space_slot
                 a0 = mem64[t0 + st.VmSpaceRec.root_pa]
                 mem64[stack + frame.root_pa] = a0
+                a0 := sidx
+                a1 = 0
+                invoke vma_ptr
+                a2 := r0
+                t0 = sidx
+                invoke space_slot
                 a1:32 = mem32[t0 + st.VmSpaceRec.vma_count]
-                a2 = sidx
-                movi @t1, st.MAX_VMAS_PER_SPACE * st.VmaNode.SIZE
-                a2 *= t1
-                addr @t1, vmas_pool
-                a2 += t1
+                t0 := a2
                 a3 = 0
                 while a3 <u a1 do
-                    t0 = a3
-                    movi @t1, st.VmaNode.SIZE
-                    t0 *= t1
-                    t0 += a2
                     t1 = mem64[t0 + st.VmaNode.usable_start]
                     if t1 == uva then
                         t1 = mem64[t0 + st.VmaNode.usable_end]
@@ -3801,20 +3976,19 @@ end
                             a0:32 = mem32[t0 + st.VmaNode.vmo_idx]
                             movi @t1, 0xffffffff
                             if a0:32 == t1:32 then
-                                mem64[stack + frame.vma_ptr] = t0
+                                mem64[stack + frame.vma_p] = t0
                                 goto .do_commit
                             end
                         end
                     end
+                    t0 += st.VmaNode.SIZE
                     a3 += 1
                 end
                 goto .rel
 
             .do_commit:
                 t0 = sidx
-                t0 <<= 6
-                addr @t1, vmspaces_pool
-                t0 += t1
+                invoke space_slot
                 a0:32 = mem32[t0 + st.VmSpaceRec.owner_job_idx]
                 a1 := ulen
                 a2 = 0
@@ -3825,57 +3999,27 @@ end
                 end
                 mem64[stack + frame.vmo_i] = r0
 
-                a0 = ulen
-                a0 >>= 20
-                a0 += 16
-                a1 = 0
-                invoke core_ensure_pt_pages
+                a2 := r0
+                a0 = mem64[stack + frame.root_pa]
+                a1 := uva
+                a3 = 0
+                a4 := ulen
+                a5 := prot
+                invoke core_vm_map_vmo_pages_locked
                 if r0 ~= err.OK then
-                    t0 = err.ERR_OOM
-                    mem64[stack + frame.res_s] = t0
+                    mem64[stack + frame.res_s] = r0
                     goto .rel
                 end
 
-                t0 = 0
-                mem64[stack + frame.map_i] = t0
-                t1 = ulen
-                t1 >>= typ.PAGE_SHIFT
-                while t0 <u t1 do
-                    a0 = mem64[stack + frame.vmo_i]
-                    a0 <<= 6
-                    addr @a1, vmobjs_pool
-                    a0 += a1
-                    a0 = mem64[a0 + st.VmObjRec.pages_pa_va]
-                    a2 = mem64[a0 + t0 * 8]
-                    a0 = mem64[stack + frame.root_pa]
-                    a1 = t0
-                    a1 <<= typ.PAGE_SHIFT
-                    a1 += uva
-                    a3 := prot
-                    invoke vmm.vmm_map_user_page
-                    if r0 ~= err.OK then
-                        t0 = err.ERR_OOM
-                        mem64[stack + frame.res_s] = t0
-                        goto .rel
-                    end
-                    t0 = mem64[stack + frame.map_i]
-                    t0 += 1
-                    mem64[stack + frame.map_i] = t0
-                    t1 = ulen
-                    t1 >>= typ.PAGE_SHIFT
-                end
-
-                t0 = mem64[stack + frame.vma_ptr]
+                t0 = mem64[stack + frame.vma_p]
                 a0 = mem64[stack + frame.vmo_i]
                 mem32[t0 + st.VmaNode.vmo_idx] = a0:32
                 mem32[t0 + st.VmaNode.prot] = prot:32
                 t0 = err.OK
                 mem64[stack + frame.res_s] = t0
             .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
                 r0 = 0
                 r1 = mem64[stack + frame.res_s]
             .done:
@@ -3888,8 +4032,8 @@ end
     contract core_sys_vm_map
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 512
+        clobbers  abi.volatile_gp, flags
+        stack_max 576
         stack_net 0
     end
     core_sys_vm_map:
@@ -3897,7 +4041,7 @@ end
             let in_sh @ abi.arg0, in_hint @ abi.arg1, in_vh @ abi.arg2, in_off @ abi.arg3, in_len @ abi.arg4, in_pf @ abi.arg5
             let pidx @ abi.s0, sidx @ abi.s1, vidx @ abi.s2, saved @ abi.s3, out_va @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, r1 @ abi.ret1
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(sh_s: u64, hint_s: u64, vh_s: u64, off_s: u64, len_s: u64, pf_s: u64), align 16
                 mem64[stack + frame.sh_s] = in_sh
@@ -3911,9 +4055,7 @@ end
                 invoke core_cur_proc_idx
                 pidx := r0
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 a0 := pidx
@@ -3944,11 +4086,9 @@ end
                 a4 = mem64[stack + frame.pf_s]
                 a4 &= mm.VM_PROT_WRITE
                 if a4 ~= 0 then
-                    a4 = vidx
-                    a4 <<= 6
-                    addr @a5, vmobjs_pool
-                    a4 += a5
-                    a5 = mem16[a4 + st.VmObjRec.kind]
+                    t0 = vidx
+                    invoke vmo_slot
+                    a5 = mem16[t0 + st.VmObjRec.kind]
                     if a5 == mm.VMO_KIND_FILE_RO then
                         r1 = err.ERR_ACCESS
                         goto .rel
@@ -3965,10 +4105,8 @@ end
                 out_va := r0
             .rel:
                 sidx := r1
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
                 r0 := out_va
                 r1 := sidx
             end
@@ -3981,7 +4119,7 @@ end
     contract core_sys_vm_unmap
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 320
         stack_net 0
     end
@@ -3997,88 +4135,52 @@ end
                 uva = in_va
                 ulen = in_len
                 res = err.ERR_NOT_FOUND
-                invoke core_cur_proc_idx
-                mem64[stack + frame.pidx_s] = r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 = mem64[stack + frame.pidx_s]
-                a1 := sh
-                a2 = typ.OBJ_VMSPACE
-                a3 = typ.RIGHT_MAP
-                invoke core_handle_resolve_locked
+                a0 := sh
+                a1 = typ.OBJ_VMSPACE
+                a2 = typ.RIGHT_MAP
+                addr_stack @a3, frame.pidx_s
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    res := r1
-                    goto .rel
+                    goto .done
                 end
+                saved = mem64[stack + frame.pidx_s]
                 mem64[stack + frame.sidx] = r0
 
                 t0 = r0
-                t0 <<= 6
-                addr @t1, vmspaces_pool
-                t0 += t1
+                invoke space_slot
                 a0 = mem64[t0 + st.VmSpaceRec.root_pa]
                 mem64[stack + frame.root_pa] = a0
                 a0 = mem64[t0 + st.VmSpaceRec.id]
                 mem64[stack + frame.sp_id] = a0
 
                 // Find VMA starting at uva
+                a0 = mem64[stack + frame.sidx]
+                a1 = 0
+                invoke vma_ptr
+                a2 := r0
+                t0 = mem64[stack + frame.sidx]
+                invoke space_slot
                 a1:32 = mem32[t0 + st.VmSpaceRec.vma_count]
-                a2 = mem64[stack + frame.sidx]
-                movi @t1, st.MAX_VMAS_PER_SPACE * st.VmaNode.SIZE
-                a2 *= t1
-                addr @t1, vmas_pool
-                a2 += t1
+                t0 := a2
                 a3 = 0
                 while a3 <u a1 do
-                    t0 = a3
-                    movi @t1, st.VmaNode.SIZE
-                    t0 *= t1
-                    t0 += a2
                     t1 = mem64[t0 + st.VmaNode.usable_start]
                     if t1 == uva then
                         goto .found_vma
                     end
+                    t0 += st.VmaNode.SIZE
                     a3 += 1
                 end
                 goto .rel
 
             .found_vma:
-                // Save VmObj ID & decrement map_count / write_maps
-                a1 = 0
-                mem64[stack + frame.vmo_id] = a1
+                // Save VmObj ID & decrement map_count / write_maps / ref_count
+                a2 := t0                                // preserve *VmaNode across core_vmo_unmap_ref_locked
                 a0:32 = mem32[t0 + st.VmaNode.vmo_idx]
-                movi @t1, 0xffffffff
-                if a0:32 ~= t1:32 then
-                    t1 = a0
-                    t1 <<= 6
-                    addr @a2, vmobjs_pool
-                    t1 += a2
-                    a2 = mem64[t1 + st.VmObjRec.id]
-                    mem64[stack + frame.vmo_id] = a2
-                    a2:32 = mem32[t1 + st.VmObjRec.map_count]
-                    if a2:32 ~= 0 then
-                        a2:32 -= 1
-                        mem32[t1 + st.VmObjRec.map_count] = a2:32
-                    end
-                    a2:32 = mem32[t1 + st.VmObjRec.ref_count]
-                    if a2:32 ~= 0 then
-                        a2:32 -= 1
-                        mem32[t1 + st.VmObjRec.ref_count] = a2:32
-                    end
-                    a2:32 = mem32[t0 + st.VmaNode.prot]
-                    a2 &= mm.VM_PROT_WRITE
-                    if a2 ~= 0 then
-                        a2:32 = mem32[t1 + st.VmObjRec.write_maps]
-                        if a2:32 ~= 0 then
-                            a2:32 -= 1
-                            mem32[t1 + st.VmObjRec.write_maps] = a2:32
-                        end
-                    end
-                end
+                a1:32 = mem32[t0 + st.VmaNode.prot]
+                invoke core_vmo_unmap_ref_locked
+                mem64[stack + frame.vmo_id] = r0
+                t0 := a2
 
                 // Unmap every page in [usable_start, usable_end) using callee-saved uva/ulen
                 uva = mem64[t0 + st.VmaNode.usable_start]
@@ -4094,9 +4196,7 @@ end
 
                 // Remove VMA by swapping last entry into slot `sh` & bump map_gen
                 t0 = mem64[stack + frame.sidx]
-                t0 <<= 6
-                addr @t1, vmspaces_pool
-                t0 += t1
+                invoke space_slot
                 a1:32 = mem32[t0 + st.VmSpaceRec.vma_count]
                 a1:32 -= 1
                 mem32[t0 + st.VmSpaceRec.vma_count] = a1:32
@@ -4105,25 +4205,16 @@ end
                 mem64[t0 + st.VmSpaceRec.map_gen] = a2
 
                 if sh <u a1 then
-                    a2 = mem64[stack + frame.sidx]
-                    movi @t1, st.MAX_VMAS_PER_SPACE * st.VmaNode.SIZE
-                    a2 *= t1
-                    addr @t1, vmas_pool
-                    a2 += t1
-                    t0 = sh
-                    movi @t1, st.VmaNode.SIZE
-                    t0 *= t1
-                    t0 += a2                            // dst
-                    t1 = a1
-                    movi @a0, st.VmaNode.SIZE
-                    t1 *= a0
-                    t1 += a2                            // src
-                    a0 = 0
-                    while a0 <u st.VmaNode.SIZE do
-                        a3 = mem64[t1 + a0]
-                        mem64[t0 + a0] = a3
-                        a0 += 8
-                    end
+                    a0 = mem64[stack + frame.sidx]
+                    invoke vma_ptr
+                    a2 := r0                            // src = &vmas[last]
+                    a0 = mem64[stack + frame.sidx]
+                    a1 := sh
+                    invoke vma_ptr                      // dst = &vmas[sh]
+                    a0 := r0
+                    a1 := a2
+                    a2 = st.VmaNode.SIZE
+                    invoke smem.copy
                 end
 
                 // Cancel any futex waiters parked in this VmSpace on this VmObj with ERR_FAULT!
@@ -4136,10 +4227,7 @@ end
                     a0 = 0
                     while a0 <u st.MAX_THREADS do
                         t0 = a0
-                        movi @t1, st.ThreadObj.SIZE
-                        t0 *= t1
-                        addr @t1, threads_pool
-                        t0 += t1
+                        invoke thread_slot
                         t1:32 = mem32[t0 + st.ThreadObj.state]
                         if t1:32 == st.THREAD_BLOCKED then
                             t1 = mem64[t0 + st.ThreadObj.futex_space_id]
@@ -4168,10 +4256,8 @@ end
 
                 res = err.OK
             .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
                 if res == err.OK then
                     invoke core_tlb_shootdown_all
                     a0 = CORE_RESCHED_VEC
@@ -4179,6 +4265,7 @@ end
                 end
                 r0 = 0
                 r1 := res
+            .done:
             end
             ret
         end
@@ -4188,7 +4275,7 @@ end
     contract core_sys_proc_spawn
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 1408
         stack_net 0
     end
@@ -4246,9 +4333,7 @@ end
                 end
 
                 // Resolve Job + sealed image VmObj & assemble contiguous kernel view for std/gex.asm
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 a0 := caller_p
@@ -4275,9 +4360,7 @@ end
 
                 // Verify VmObj is sealed for execution!
                 t0 = vidx
-                t0 <<= 6
-                addr @t1, vmobjs_pool
-                t0 += t1
+                invoke vmo_slot
                 t1 = mem16[t0 + st.VmObjRec.flags]
                 t1 &= mm.VMO_F_SEALED_EXEC
                 if t1 == 0 then
@@ -4312,13 +4395,10 @@ end
                 mem64[stack + frame.gbuf_len] = a2
 
                 // Pick smallest buddy order holding size_bytes (order 0..10 -> 4 KiB..4 MiB; never dip into recovery reserve!)
-                a0 = 0
-                a1 = typ.PAGE_SIZE
-                while a1 <u a2 do
-                    a0 += 1
-                    a1 <<= 1
-                end
-                mem64[stack + frame.gbuf_ord] = a0
+                a0 := a2
+                invoke bytes_to_buddy_order
+                mem64[stack + frame.gbuf_ord] = r0
+                a0 := r0
                 a1 = 0
                 invoke pmm.pmm_alloc_order
                 if r1 ~= err.OK then
@@ -4331,9 +4411,7 @@ end
 
                 // Copy VmObj pages into contiguous gbuf_va (8-byte words -> 8x faster under core_lock!)
                 t0 = vidx
-                t0 <<= 6
-                addr @t1, vmobjs_pool
-                t0 += t1
+                invoke vmo_slot
                 a2 = mem64[t0 + st.VmObjRec.pages_pa_va]
                 a3 = mem64[stack + frame.gbuf_len]
                 a4 = 0
@@ -4356,10 +4434,8 @@ end
                 end
 
                 // Release core_lock before core_spawn_from_gex_buf (which acquires core_lock & runs TLB shootdown!)
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
 
                 addr @t0, spawn_desc_buf
                 a0 := jidx
@@ -4387,9 +4463,7 @@ end
                 end
 
                 // Apply HandleGrant[] and grant caller a Handle to the new child Proc
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 a5 = 0
@@ -4427,14 +4501,8 @@ end
                         t1 &= st.GRANT_MOVE
                         a2 = mem64[stack + frame.gbuf_len]
                         if t1 ~= 0 then
-                            t1 = 0
-                            mem16[a2 + st.HandleEntry.obj_kind] = t1
-                            t1:32 = mem32[a2 + st.HandleEntry.gen]
-                            movi @a0, 0xffffffff
-                            if t1:32 <u a0:32 then
-                                t1:32 += 1
-                                mem32[a2 + st.HandleEntry.gen] = t1:32
-                            end
+                            a0 := a2
+                            invoke handle_invalidate_entry
                         else
                             a0 = mem16[a2 + st.HandleEntry.obj_kind]
                             a1 = mem16[a2 + st.HandleEntry.obj_idx]
@@ -4455,10 +4523,7 @@ end
                 if r1 == err.OK then
                     // Caller's new OBJ_PROC handle holds +1 reference on child_p!
                     t0 = child_p
-                    movi @t1, st.ProcObj.SIZE
-                    t0 *= t1
-                    addr @t1, procs_pool
-                    t0 += t1
+                    invoke proc_slot
                     t1:32 = mem32[t0 + st.ProcObj.ref_count]
                     t1:32 += 1
                     mem32[t0 + st.ProcObj.ref_count] = t1:32
@@ -4470,25 +4535,17 @@ end
                 t1 &= st.SPAWN_SUSPENDED
                 if t1 == 0 then
                     t0 = child_p
-                    movi @t1, st.ProcObj.SIZE
-                    t0 *= t1
-                    addr @t1, procs_pool
-                    t0 += t1
+                    invoke proc_slot
                     t1 = st.PROC_ALIVE
                     mem32[t0 + st.ProcObj.state] = t1:32
-                    t1:32 = mem32[t0 + st.ProcObj.main_tid]
-                    movi @t0, st.ThreadObj.SIZE
-                    t1 *= t0
-                    addr @t0, threads_pool
-                    t1 += t0
-                    t0 = st.THREAD_RUNNABLE
-                    mem32[t1 + st.ThreadObj.state] = t0:32
+                    t0:32 = mem32[t0 + st.ProcObj.main_tid]
+                    invoke thread_slot
+                    t1 = st.THREAD_RUNNABLE
+                    mem32[t0 + st.ThreadObj.state] = t1:32
                 end
 
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
 
                 a0 = CORE_RESCHED_VEC
                 invoke timer.timer_send_ipi_all_others
@@ -4498,10 +4555,8 @@ end
                 goto .done
 
             .unlock_fail:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
                 r0 = 0
                 r1 = mem64[stack + frame.err_s]
             .done:
@@ -4514,74 +4569,54 @@ end
     contract core_sys_proc_start
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 128
+        clobbers  abi.volatile_gp, flags
+        stack_max 192
         stack_net 0
     end
     core_sys_proc_start:
         do
-            let in_ph @ abi.arg0
-            let ph @ abi.s0, pidx @ abi.s1, saved @ abi.s2, res @ abi.s3
+            let res @ abi.s0
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
-                ph = in_ph
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := ph
-                a2 = typ.OBJ_PROC
-                a3 = typ.RIGHT_CONTROL
-                invoke core_handle_resolve_locked
+            frame save abi.lr, abi.s0, locals(saved: u64), align 16
+                a1 = typ.OBJ_PROC
+                a2 = typ.RIGHT_CONTROL
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    res := r1
-                    goto .rel
+                    goto .done
                 end
                 t0 = r0
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 t1:32 = mem32[t0 + st.ProcObj.state]
                 if t1:32 ~= st.PROC_SUSPENDED then
                     res = err.ERR_INVAL
-                    goto .rel
-                end
-                t1 = st.PROC_ALIVE
-                mem32[t0 + st.ProcObj.state] = t1:32
-                t1:32 = mem32[t0 + st.ProcObj.main_tid]
-                movi @a1, st.ThreadObj.SIZE
-                t1 *= a1
-                addr @a1, threads_pool
-                t1 += a1
-                // Guard against stale/dead main_tid before marking RUNNABLE
-                a1:32 = mem32[t1 + st.ThreadObj.in_use]
-                if a1:32 ~= 0 then
-                    a1:32 = mem32[t1 + st.ThreadObj.state]
-                    if a1:32 == st.THREAD_BLOCKED then
-                        a1 = st.THREAD_RUNNABLE
-                        mem32[t1 + st.ThreadObj.state] = a1:32
+                else
+                    t1 = st.PROC_ALIVE
+                    mem32[t0 + st.ProcObj.state] = t1:32
+                    t0:32 = mem32[t0 + st.ProcObj.main_tid]
+                    invoke thread_slot
+                    // Guard against stale/dead main_tid before marking RUNNABLE
+                    a1:32 = mem32[t0 + st.ThreadObj.in_use]
+                    if a1:32 ~= 0 then
+                        a1:32 = mem32[t0 + st.ThreadObj.state]
+                        if a1:32 == st.THREAD_BLOCKED then
+                            a1 = st.THREAD_RUNNABLE
+                            mem32[t0 + st.ThreadObj.state] = a1:32
+                        end
                     end
+                    res = err.OK
                 end
-                res = err.OK
-            .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
                 if res == err.OK then
                     a0 = CORE_RESCHED_VEC
                     invoke timer.timer_send_ipi_all_others
                 end
                 r0 = 0
                 r1 := res
+            .done:
             end
             ret
         end
@@ -4591,66 +4626,47 @@ end
     contract core_sys_proc_get_vmspace
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 128
+        clobbers  abi.volatile_gp, flags
+        stack_max 192
         stack_net 0
     end
     core_sys_proc_get_vmspace:
         do
-            let in_ph @ abi.arg0
-            let ph @ abi.s0, pidx @ abi.s1, saved @ abi.s2, out_h @ abi.s3, res @ abi.s4
+            let sidx @ abi.s0, out_h @ abi.s1, res @ abi.s2
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
-                ph = in_ph
-                out_h = 0
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := ph
-                a2 = typ.OBJ_PROC
-                a3 = typ.RIGHT_CONTROL
-                invoke core_handle_resolve_locked
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(saved: u64), align 16
+                a1 = typ.OBJ_PROC
+                a2 = typ.RIGHT_CONTROL
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    res := r1
-                    goto .rel
+                    goto .done
                 end
+                a1 := t0                                // caller pidx
                 t0 = r0
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
+                a0 := a1
                 a2:32 = mem32[t0 + st.ProcObj.vmspace_idx]
-                ph := a2                                // preserve vmspace_idx across core_handle_alloc_locked!
-                a0 := pidx
+                sidx := a2
                 a1 = typ.OBJ_VMSPACE
                 movi @a3, typ.RIGHT_ALL
                 invoke core_handle_alloc_locked
                 out_h := r0
                 res := r1
                 if res == err.OK then
-                    t0 = ph
-                    t0 <<= 6
-                    addr @t1, vmspaces_pool
-                    t0 += t1
+                    t0 = sidx
+                    invoke space_slot
                     t1:32 = mem32[t0 + st.VmSpaceRec.ref_count]
                     t1:32 += 1
                     mem32[t0 + st.VmSpaceRec.ref_count] = t1:32
                 end
-            .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
                 r0 := out_h
                 r1 := res
+            .done:
             end
             ret
         end
@@ -4661,7 +4677,7 @@ if_arch aarch64
     contract core_sys_proc_exit
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        clobbers  abi.volatile_gp, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
         stack_max 448
         stack_net 0
     end
@@ -4669,7 +4685,7 @@ elseif_arch x86
     contract core_sys_proc_exit
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 448
         stack_net 0
     end
@@ -4685,9 +4701,7 @@ end
                 invoke core_cur_proc_idx
                 pidx := r0
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 if pidx == 1 then
@@ -4696,10 +4710,7 @@ end
                 end
 
                 t0 = pidx
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 // Latch immutable clean-exit FaultRecord (FAULT_NONE + exit_status) if not already latched
                 t1:32 = mem32[t0 + st.ProcObj.fault_latched]
                 if t1:32 == 0 then
@@ -4707,51 +4718,21 @@ end
                     mem32[t0 + st.ProcObj.fault_latched] = t1:32
                     a0 = t0
                     a0 += st.ProcObj.fault_rec
-                    a1 = 0
-                    t1 = 0
-                    while a1 <u 64 do
-                        mem64[a0 + a1] = t1
-                        a1 += 8
-                    end
+                    a1 = 64
+                    invoke smem.zero
                     t1 = tt.FAULT_NONE
-                    mem32[a0 + tt.FaultRecord.reason] = t1:32
-                    mem32[a0 + tt.FaultRecord.exit_status] = code:32
+                    mem32[r0 + tt.FaultRecord.reason] = t1:32
+                    mem32[r0 + tt.FaultRecord.exit_status] = code:32
                 end
                 t1 = st.PROC_EXITED
                 mem32[t0 + st.ProcObj.state] = t1:32
 
-                // Mark all threads of this process DEAD
-                a0 = 0
-                while a0 <u st.MAX_THREADS do
-                    t0 = a0
-                    movi @t1, st.ThreadObj.SIZE
-                    t0 *= t1
-                    addr @t1, threads_pool
-                    t0 += t1
-                    t1:32 = mem32[t0 + st.ThreadObj.in_use]
-                    if t1:32 ~= 0 then
-                        t1:32 = mem32[t0 + st.ThreadObj.proc_idx]
-                        if t1:32 == pidx:32 then
-                            t1 = st.THREAD_DEAD
-                            mem32[t0 + st.ThreadObj.state] = t1:32
-                        end
-                    end
-                    a0 += 1
-                end
-
-                // Close all open handles (notifying IPC peers!) & notify Ports bound to this Proc!
                 a0 := pidx
                 a1 = 0                                  // clean exit
-                invoke core_proc_close_all_handles_locked
-                a0 = typ.OBJ_PROC
-                a1 := pidx
-                a2 = ipc.SIG_PROC_TERMINATED
-                invoke core_ipc_notify_locked
+                invoke core_proc_terminate_locked
 
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
 
                 a0 := pidx
                 invoke core_call_dev_teardown
@@ -4770,43 +4751,28 @@ end
     contract core_sys_proc_kill
         inputs    abi.arg0, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 512
         stack_net 0
     end
     core_sys_proc_kill:
         do
-            let in_ph @ abi.arg0
-            let ph @ abi.s0, pidx @ abi.s1, saved @ abi.s2, target @ abi.s3, res @ abi.s4
+            let target @ abi.s0
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
-                ph = in_ph
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := ph
-                a2 = typ.OBJ_PROC
-                a3 = typ.RIGHT_CONTROL
-                invoke core_handle_resolve_locked
+            frame save abi.lr, abi.s0, locals(saved: u64), align 16
+                a1 = typ.OBJ_PROC
+                a2 = typ.RIGHT_CONTROL
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    res := r1
-                    goto .rel
+                    goto .done
                 end
                 target := r0
 
                 t0 = target
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 t1:32 = mem32[t0 + st.ProcObj.fault_latched]
                 if t1:32 == 0 then
                     t1 = 1
@@ -4819,44 +4785,18 @@ end
                 t1 = st.PROC_FAULTED
                 mem32[t0 + st.ProcObj.state] = t1:32
 
-                a0 = 0
-                while a0 <u st.MAX_THREADS do
-                    t0 = a0
-                    movi @t1, st.ThreadObj.SIZE
-                    t0 *= t1
-                    addr @t1, threads_pool
-                    t0 += t1
-                    t1:32 = mem32[t0 + st.ThreadObj.in_use]
-                    if t1:32 ~= 0 then
-                        t1:32 = mem32[t0 + st.ThreadObj.proc_idx]
-                        if t1:32 == target:32 then
-                            t1 = st.THREAD_DEAD
-                            mem32[t0 + st.ThreadObj.state] = t1:32
-                        end
-                    end
-                    a0 += 1
-                end
                 a0 := target
                 a1 = 1                                  // abrupt proc_kill -> STREAM_ABORT!
-                invoke core_proc_close_all_handles_locked
-                a0 = typ.OBJ_PROC
-                a1 := target
-                a2 = ipc.SIG_PROC_TERMINATED
-                invoke core_ipc_notify_locked
-                res = err.OK
-            .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
-                if res == err.OK then
-                    a0 := target
-                    invoke core_call_dev_teardown
-                    a0 = CORE_PROCHALT_VEC
-                    invoke timer.timer_send_ipi_all_others
-                end
+                invoke core_proc_terminate_locked
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
+                a0 := target
+                invoke core_call_dev_teardown
+                a0 = CORE_PROCHALT_VEC
+                invoke timer.timer_send_ipi_all_others
                 r0 = 0
-                r1 := res
+                r1 = err.OK
+            .done:
             end
             ret
         end
@@ -4867,68 +4807,44 @@ end
     contract core_sys_proc_fault_info
         inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 192
+        clobbers  abi.volatile_gp, flags
+        stack_max 256
         stack_net 0
     end
     core_sys_proc_fault_info:
         do
             let in_ph @ abi.arg0, in_uva @ abi.arg1
-            let ph @ abi.s0, uva @ abi.s1, pidx @ abi.s2, saved @ abi.s3, res @ abi.s4
+            let uva @ abi.s0, res @ abi.s1
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fbuf: u8[64]), align 16
-                ph = in_ph
+            frame save abi.lr, abi.s0, abi.s1, locals(saved: u64, fbuf: u8[64]), align 16
                 uva = in_uva
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := ph
-                a2 = typ.OBJ_PROC
-                a3 = typ.RIGHT_INSPECT
-                invoke core_handle_resolve_locked
+                a1 = typ.OBJ_PROC
+                a2 = typ.RIGHT_INSPECT
+                addr_stack @a3, frame.saved
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    res := r1
-                    goto .rel
+                    goto .done
                 end
 
                 t0 = r0
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 t1:32 = mem32[t0 + st.ProcObj.state]
-                if t1:32 == st.PROC_ALIVE then
+                match t1
+                when st.PROC_ALIVE, st.PROC_SUSPENDED then
                     res = err.ERR_AGAIN
-                    goto .rel
+                else
+                    // Snapshot immutable 64B FaultRecord (both clean PROC_EXITED w/ exit_status & PROC_FAULTED!)
+                    addr_stack @a0, frame.fbuf
+                    a1 = t0
+                    a1 += st.ProcObj.fault_rec
+                    a2 = 64
+                    invoke smem.copy
+                    res = err.OK
                 end
-                if t1:32 == st.PROC_SUSPENDED then
-                    res = err.ERR_AGAIN
-                    goto .rel
-                end
-
-                // Snapshot immutable 64B FaultRecord (both clean PROC_EXITED w/ exit_status & PROC_FAULTED!)
-                addr_stack @a0, frame.fbuf
-                a1 = 0
-                t0 += st.ProcObj.fault_rec
-                while a1 <u 64 do
-                    t1 = mem64[t0 + a1]
-                    mem64[a0 + a1] = t1
-                    a1 += 8
-                end
-                res = err.OK
-            .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
 
                 if res ~= err.OK then
                     r0 = 0
@@ -4956,7 +4872,7 @@ end
     contract core_sys_thread_create
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 640
         stack_net 0
     end
@@ -4978,9 +4894,7 @@ end
                 invoke core_cur_proc_idx
                 pidx := r0
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 a0 := pidx
@@ -5003,10 +4917,8 @@ end
                 out_tid := r0
                 res := r1
             .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
                 if res == err.OK then
                     a0 = CORE_RESCHED_VEC
                     invoke timer.timer_send_ipi_all_others
@@ -5023,7 +4935,7 @@ if_arch aarch64
     contract core_sys_thread_exit
         inputs    cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        clobbers  abi.volatile_gp, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
         stack_max 448
         stack_net 0
     end
@@ -5031,7 +4943,7 @@ elseif_arch x86
     contract core_sys_thread_exit
         inputs    cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 448
         stack_net 0
     end
@@ -5043,10 +4955,7 @@ end
                 t0:32 = mem32[cpu + tt.CpuLocal.cpu_id]
                 addr @t1, cpu_cur_tid
                 t0:32 = mem32[t1 + t0 * 4]
-                movi @t1, st.ThreadObj.SIZE
-                t0 *= t1
-                addr @t1, threads_pool
-                t0 += t1
+                invoke thread_slot
                 t1 = st.THREAD_DEAD
                 mem32[t0 + st.ThreadObj.state] = t1:32
                 invoke core_sched_resched
@@ -5062,7 +4971,7 @@ if_arch aarch64
     contract core_sys_futex_wait
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        clobbers  abi.volatile_gp, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
         stack_max 512
         stack_net 0
     end
@@ -5070,7 +4979,7 @@ elseif_arch x86
     contract core_sys_futex_wait
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 512
         stack_net 0
     end
@@ -5099,21 +5008,14 @@ end
                 invoke core_cur_proc_idx
                 mem64[stack + frame.pidx_s] = r0
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 mem64[stack + frame.saved] = r0
 
                 t0 = mem64[stack + frame.pidx_s]
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 a0:32 = mem32[t0 + st.ProcObj.vmspace_idx]
                 t0 = a0
-                t0 <<= 6
-                addr @t1, vmspaces_pool
-                t0 += t1
+                invoke space_slot
                 t1 = mem64[t0 + st.VmSpaceRec.id]
                 mem64[stack + frame.sp_id] = t1
 
@@ -5122,10 +5024,8 @@ end
                 vmo_id := r0
                 obj_off := r1
 
-                addr @a0, core_lock
-                a1 = mem64[stack + frame.saved]
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
 
                 if vmo_id == 0 then
                     r0 = 0
@@ -5175,10 +5075,7 @@ end
                 addr @t1, cpu_cur_tid
                 t0:32 = mem32[t1 + t0 * 4]
                 mem64[stack + frame.tid_s] = t0
-                movi @t1, st.ThreadObj.SIZE
-                t0 *= t1
-                addr @t1, threads_pool
-                t0 += t1
+                invoke thread_slot
                 mem64[t0 + st.ThreadObj.futex_vmo_id] = vmo_id
                 mem64[t0 + st.ThreadObj.futex_off] = obj_off
                 t1 = mem64[stack + frame.sp_id]
@@ -5199,16 +5096,9 @@ end
 
                 // Return wake result (sign-extended i32)
                 t0 = mem64[stack + frame.tid_s]
-                movi @t1, st.ThreadObj.SIZE
-                t0 *= t1
-                addr @t1, threads_pool
-                t0 += t1
+                invoke thread_slot
                 r1:32 = mem32[t0 + st.ThreadObj.futex_result]
-                if_arch x86
-                    movsxd @r1, @r1:32
-                elseif_arch aarch64
-                    sxtw @r1, @r1:32
-                end
+                r1 = sext32(r1)
                 r0 = 0
             .done:
             end
@@ -5220,7 +5110,7 @@ end
     contract core_sys_futex_wake
         inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 192
         stack_net 0
     end
@@ -5247,26 +5137,19 @@ end
                 invoke core_cur_proc_idx
                 mem64[stack + frame.pidx_s] = r0
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 mem64[stack + frame.saved] = r0
 
                 t0 = mem64[stack + frame.pidx_s]
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 a0:32 = mem32[t0 + st.ProcObj.vmspace_idx]
                 a1 := uva
                 invoke core_vm_resolve_futex_locked
                 vmo_id := r0
                 obj_off := r1
 
-                addr @a0, core_lock
-                a1 = mem64[stack + frame.saved]
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke core_lock_release
 
                 if vmo_id == 0 then
                     r0 = 0
@@ -5285,10 +5168,7 @@ end
                         goto .wake_done
                     end
                     t0 = a0
-                    movi @t1, st.ThreadObj.SIZE
-                    t0 *= t1
-                    addr @t1, threads_pool
-                    t0 += t1
+                    invoke thread_slot
                     t1:32 = mem32[t0 + st.ThreadObj.state]
                     if t1:32 == st.THREAD_BLOCKED then
                         t1 = mem64[t0 + st.ThreadObj.futex_vmo_id]
@@ -5357,10 +5237,7 @@ end
                 a0 = 0
                 while a0 <u st.MAX_THREADS do
                     t0 = a0
-                    movi @t1, st.ThreadObj.SIZE
-                    t0 *= t1
-                    addr @t1, threads_pool
-                    t0 += t1
+                    invoke thread_slot
                     t1:32 = mem32[t0 + st.ThreadObj.state]
                     if t1:32 == st.THREAD_BLOCKED then
                         t1:32 = mem32[t0 + st.ThreadObj.port_wait_idx]
@@ -5390,101 +5267,80 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 0
+        stack_max 48
         stack_net 0
     end
     core_port_push_ev_ipc_locked:
         do
-            let pidx @ abi.arg0, src @ abi.arg1, cresv @ abi.arg2
-            let p @ abi.arg3, dst @ abi.arg4, sv_cr @ abi.arg5, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let in_pidx @ abi.arg0, in_src @ abi.arg1, in_cr @ abi.arg2
+            let pidx @ abi.s0, src @ abi.s1, cresv @ abi.s2, slot @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
-            sv_cr := cresv                              // preserve consume_resv across x86 div rdx clobber!
-            p = pidx
-            p <<= 6
-            addr @t0, port_rings_pool
-            dst = p
-            dst += t0                                   // dst = &port_rings_pool[pidx]
-            t0:32 = mem32[dst + PortRingState.attached]
-            if t0:32 ~= 0 then
-                // Mapped SPSC CQ ring mode: write 64B event at cq_page0_va + 128 + ((cq_head & mask) << 6)!
-                t0:32 = mem32[dst + PortRingState.cq_head]
-                t1 = mem16[dst + PortRingState.cq_mask]
-                r0 = t0
-                r0 &= t1
-                r0 <<= 6
-                r0 += ipc.PortRingHeader.SIZE
-                t1 = mem64[dst + PortRingState.cq_page0_va]
-                t1 += r0                                // target slot VA
-                r0 = 0
-                while r0 <u ipc.PortEvent.SIZE do
-                    p = mem64[src + r0]
-                    mem64[t1 + r0] = p
-                    r0 += 8
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                pidx = in_pidx
+                src = in_src
+                cresv = in_cr
+
+                t0 = pidx
+                invoke port_ring_slot
+                t1:32 = mem32[t0 + PortRingState.attached]
+                if t1:32 ~= 0 then
+                    // Mapped SPSC CQ ring mode: write 64B event at cq_page0_va + 128 + ((cq_head & mask) << 6)!
+                    slot:32 = mem32[t0 + PortRingState.cq_head]
+                    t1 = mem16[t0 + PortRingState.cq_mask]
+                    a0 = slot
+                    a0 &= t1
+                    a0 <<= 6
+                    a0 += ipc.PortRingHeader.SIZE
+                    t1 = mem64[t0 + PortRingState.cq_page0_va]
+                    a0 += t1
+                    a1 := src
+                    a2 = ipc.PortEvent.SIZE
+                    invoke smem.copy
+
+                    slot:32 += 1
+                    t0 = pidx
+                    invoke port_ring_slot
+                    mem32[t0 + PortRingState.cq_head] = slot:32
+                    invoke mmio.wmb
+                    t1 = mem64[t0 + PortRingState.cq_page0_va]
+                    mem32[t1 + ipc.PortRingHeader.head] = slot:32
+                    t0 = pidx
+                    invoke port_slot
+                else
+                    t0 = pidx
+                    invoke port_slot
+                    a0:32 = mem32[t0 + ipc.PortObj.cq_head]
+                    a1:32 = mem32[t0 + ipc.PortObj.cq_cap]
+                    invoke mod_u32
+                    slot := r0
+
+                    t0 = pidx
+                    invoke port_slot
+                    t1 = mem64[t0 + ipc.PortObj.cq_va]
+                    a0 = slot
+                    a0 <<= 6
+                    a0 += t1
+                    a1 := src
+                    a2 = ipc.PortEvent.SIZE
+                    invoke smem.copy
+
+                    t0 = pidx
+                    invoke port_slot
+                    t1:32 = mem32[t0 + ipc.PortObj.cq_head]
+                    t1:32 += 1
+                    mem32[t0 + ipc.PortObj.cq_head] = t1:32
                 end
-                t0:32 += 1
-                mem32[dst + PortRingState.cq_head] = t0:32
-                if_arch aarch64
-                    dmb ish
-                elseif_arch x86
-                    sfence
-                end
-                t1 = mem64[dst + PortRingState.cq_page0_va]
-                mem32[t1 + ipc.PortRingHeader.head] = t0:32
-                p = pidx
-                p <<= 6
-                addr @t1, ports_pool
-                p += t1
-                if sv_cr ~= 0 then
-                    t1:32 = mem32[p + ipc.PortObj.cq_reserved]
+
+                if cresv ~= 0 then
+                    t1:32 = mem32[t0 + ipc.PortObj.cq_reserved]
                     if t1:32 ~= 0 then
                         t1:32 -= 1
-                        mem32[p + ipc.PortObj.cq_reserved] = t1:32
+                        mem32[t0 + ipc.PortObj.cq_reserved] = t1:32
                     end
                 end
-                r0 := t0
-                ret
+                r0 := slot
             end
-
-            addr @t0, ports_pool
-            p += t0
-
-            t0:32 = mem32[p + ipc.PortObj.cq_head]
-            t1:32 = mem32[p + ipc.PortObj.cq_cap]
-            // slot = cq_head % cq_cap
-            if_arch x86
-                mov eax, @t0:32
-                mov r9d, @t1:32
-                xor edx, edx
-                div r9d
-                mov @t0:32, edx
-            elseif_arch aarch64
-                udiv w0, @t0:32, @t1:32
-                msub @t0:32, w0, @t1:32, @t0:32
-            end
-            // Copy 64B PortEvent into cq_va + slot*64
-            dst = t0
-            dst <<= 6
-            t1 = mem64[p + ipc.PortObj.cq_va]
-            dst += t1
-            r0 = 0
-            while r0 <u ipc.PortEvent.SIZE do
-                t1 = mem64[src + r0]
-                mem64[dst + r0] = t1
-                r0 += 8
-            end
-
-            t1:32 = mem32[p + ipc.PortObj.cq_head]
-            t1:32 += 1
-            mem32[p + ipc.PortObj.cq_head] = t1:32
-
-            if sv_cr ~= 0 then
-                t1:32 = mem32[p + ipc.PortObj.cq_reserved]
-                if t1:32 ~= 0 then
-                    t1:32 -= 1
-                    mem32[p + ipc.PortObj.cq_reserved] = t1:32
-                end
-            end
-            r0 := t0
             ret
         end
 
@@ -5504,23 +5360,18 @@ end
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
                 need = a1
-                p = a0
-                p <<= 6
-                pr = p
-                addr @t0, ports_pool
-                p += t0
-                addr @t0, port_rings_pool
-                pr += t0
+                t0 = a0
+                invoke port_slot
+                p := t0
+                t0 = a0
+                invoke port_ring_slot
+                pr := t0
 
                 t0:32 = mem32[pr + PortRingState.attached]
                 if t0:32 ~= 0 then
                     t1 = mem64[pr + PortRingState.cq_page0_va]
                     ut:32 = mem32[t1 + ipc.PortRingHeader.tail]
-                    if_arch aarch64
-                        dmb ishld
-                    elseif_arch x86
-                        lfence
-                    end
+                    invoke mmio.rmb
                     a0 := ut
                     a1:32 = mem32[pr + PortRingState.seen_cq_tail]
                     a2:32 = mem32[pr + PortRingState.cq_head]
@@ -5620,11 +5471,9 @@ end
                 sig = in_sig
                 bi = 0
                 while bi <u ipc.MAX_PORT_BINDS do
-                    bptr = bi
-                    movi @t0, ipc.PortBindRec.SIZE
-                    bptr *= t0
-                    addr @t0, binds_pool
-                    bptr += t0
+                    t0 = bi
+                    invoke bind_slot
+                    bptr := t0
 
                     t0:32 = mem32[bptr + ipc.PortBindRec.in_use]
                     if t0:32 == 0 then
@@ -5647,11 +5496,11 @@ end
                     // Matched binding! Coalesce if already enqueued, else convert pre-reserved credit into PORT_EV_READY!
                     t1:32 = mem32[bptr + ipc.PortBindRec.enqueued]
                     if t1:32 ~= 0 then
-                        a0:32 = mem32[bptr + ipc.PortBindRec.port_idx]
-                        a0 <<= 6
-                        addr @a1, ports_pool
-                        a0 += a1
-                        a0 = mem64[a0 + ipc.PortObj.cq_va]
+                        a1 := t0                        // preserve matched signals across port_slot
+                        t0:32 = mem32[bptr + ipc.PortBindRec.port_idx]
+                        invoke port_slot
+                        a0 = mem64[t0 + ipc.PortObj.cq_va]
+                        t0 := a1
                         a1:32 = mem32[bptr + ipc.PortBindRec.cq_slot_idx]
                         a1 <<= 6
                         a0 += a1
@@ -5668,13 +5517,10 @@ end
                         mem16[a0 + ipc.PortEvent.flags] = t1
                     else
                         // Build 64B PORT_EV_READY on stack
-                        addr_stack @a1, frame.ev
-                        a2 = 0
-                        t1 = 0
-                        while a2 <u 64 do
-                            mem64[a1 + a2] = t1
-                            a2 += 8
-                        end
+                        addr_stack @a0, frame.ev
+                        a1 = ipc.PortEvent.SIZE
+                        invoke smem.zero
+                        a1 := r0
                         t1 = mem64[bptr + ipc.PortBindRec.user_key]
                         mem64[a1 + ipc.PortEvent.user_key] = t1
                         t1 = ipc.PORT_EV_READY
@@ -5726,9 +5572,7 @@ end
                 tidx = in_idx
                 sig = in_sig
 
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
                 a0 := tk
@@ -5736,10 +5580,53 @@ end
                 a2 := sig
                 invoke core_port_notify_ipc_locked
 
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
+            end
+            ret
+        end
+
+    // core_port_post_timer_ev_ipc_locked(arg0=port_idx, arg1=user_key, arg2=req_id, arg3=status, arg4=result0, arg5=consume_resv, cpu)
+    // Caller holds ipc_lock(5). Zeroes a 64B PortEvent, fills PORT_EV_TIMER fields, pushes to CQ & wakes waiters.
+    align 4
+    contract core_port_post_timer_ev_ipc_locked
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 224
+        stack_net 0
+    end
+    core_port_post_timer_ev_ipc_locked:
+        do
+            let in_pt @ abi.arg0, in_key @ abi.arg1, in_req @ abi.arg2, in_st @ abi.arg3, in_res0 @ abi.arg4, in_cr @ abi.arg5
+            let pt @ abi.s0, key @ abi.s1, req @ abi.s2, st_v @ abi.s3, res0 @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(cr: u64, ev: u8[64]), align 16
+                pt = in_pt
+                key = in_key
+                req = in_req
+                st_v = in_st
+                res0 = in_res0
+                mem64[stack + frame.cr] = in_cr
+
+                addr_stack @a0, frame.ev
+                a1 = ipc.PortEvent.SIZE
+                invoke smem.zero
+
+                addr_stack @a1, frame.ev
+                mem64[a1 + ipc.PortEvent.user_key] = key
+                mem64[a1 + ipc.PortEvent.req_id] = req
+                t0 = ipc.PORT_EV_TIMER
+                mem16[a1 + ipc.PortEvent.kind] = t0
+                mem32[a1 + ipc.PortEvent.status] = st_v:32
+                mem64[a1 + ipc.PortEvent.result0] = res0
+
+                a0 := pt
+                a2 = mem64[stack + frame.cr]
+                invoke core_port_push_ev_ipc_locked
+                a0 := pt
+                invoke core_port_wake_waiters_ipc_locked
             end
             ret
         end
@@ -5750,21 +5637,20 @@ end
         inputs    abi.arg0, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 256
+        stack_max 288
         stack_net 0
     end
     core_ipc_poll_timers:
         do
             let in_now @ abi.arg0
             let now @ abi.s0, saved @ abi.s1, ti @ abi.s2, tptr @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(ev: u8[64]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
                 now = in_now
 
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
                 ti = 0
@@ -5782,36 +5668,131 @@ end
                             // Atomically claim timer (wins race vs port_cancel -> emits exactly 1 OK event!)
                             t1 = 0
                             mem32[tptr + ipc.PortTimerRec.in_use] = t1:32
-
-                            addr_stack @a1, frame.ev
-                            a2 = 0
-                            while a2 <u 64 do
-                                mem64[a1 + a2] = t1
-                                a2 += 8
-                            end
-                            t1 = mem64[tptr + ipc.PortTimerRec.user_key]
-                            mem64[a1 + ipc.PortEvent.user_key] = t1
-                            t1 = mem64[tptr + ipc.PortTimerRec.req_id]
-                            mem64[a1 + ipc.PortEvent.req_id] = t1
-                            t1 = ipc.PORT_EV_TIMER
-                            mem16[a1 + ipc.PortEvent.kind] = t1
-                            mem64[a1 + ipc.PortEvent.result0] = now
-
                             a0:32 = mem32[tptr + ipc.PortTimerRec.port_idx]
-                            a2 = 1                      // consume timer's pre-reserved CQ credit!
-                            invoke core_port_push_ev_ipc_locked
-
-                            a0:32 = mem32[tptr + ipc.PortTimerRec.port_idx]
-                            invoke core_port_wake_waiters_ipc_locked
+                            a1 = mem64[tptr + ipc.PortTimerRec.user_key]
+                            a2 = mem64[tptr + ipc.PortTimerRec.req_id]
+                            a3 = err.OK
+                            a4 := now
+                            a5 = 1                      // consume timer's pre-reserved CQ credit!
+                            invoke core_port_post_timer_ev_ipc_locked
                         end
                     end
                     ti += 1
                 end
 
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
+            end
+            ret
+        end
+
+    // ipc_clear_binds_for_obj_locked(arg0=target_kind, arg1=target_idx) — caller holds ipc_lock(5)
+    // Clears all PortBindRec targeting (target_kind, target_idx) and refunds idle CQ credits.
+    align 4
+    contract ipc_clear_binds_for_obj_locked
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 32
+        stack_net 0
+    end
+    ipc_clear_binds_for_obj_locked:
+        do
+            let in_k @ abi.arg0, in_idx @ abi.arg1
+            let tk @ abi.s0, tidx @ abi.s1, bi @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                tk = in_k
+                tidx = in_idx
+                bi = 0
+                while bi <u ipc.MAX_PORT_BINDS do
+                    t0 = bi
+                    invoke bind_slot
+                    a1 := t0
+                    a2:32 = mem32[a1 + ipc.PortBindRec.in_use]
+                    if a2:32 ~= 0 then
+                        a2 = mem16[a1 + ipc.PortBindRec.target_kind]
+                        if a2 == tk then
+                            a2 = mem16[a1 + ipc.PortBindRec.target_idx]
+                            if a2 == tidx then
+                                t0 = 0
+                                mem32[a1 + ipc.PortBindRec.in_use] = t0:32
+                                a2:32 = mem32[a1 + ipc.PortBindRec.enqueued]
+                                if a2:32 == 0 then
+                                    t0:32 = mem32[a1 + ipc.PortBindRec.port_idx]
+                                    invoke port_slot
+                                    t1:32 = mem32[t0 + ipc.PortObj.cq_reserved]
+                                    if t1:32 ~= 0 then
+                                        t1:32 -= 1
+                                        mem32[t0 + ipc.PortObj.cq_reserved] = t1:32
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    bi += 1
+                end
+            end
+            ret
+        end
+
+    // core_obj_ref_ptr(arg0=obj_kind, arg1=obj_idx) -> (ret0=&ref_count or 0, ret1=needs_ipc_lock)
+    align 4
+    contract core_obj_ref_ptr
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 16
+        stack_net 0
+    end
+    core_obj_ref_ptr:
+        do
+            let in_k @ abi.arg0, in_idx @ abi.arg1
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+
+            frame save abi.lr, align 16
+                t0 := in_idx
+                r1 = 0
+                match in_k
+                when typ.OBJ_PROC then
+                    invoke proc_slot
+                    r0 := t0
+                    r0 += st.ProcObj.ref_count
+                when typ.OBJ_JOB then
+                    invoke job_slot
+                    r0 := t0
+                    r0 += st.JobObj.ref_count
+                when typ.OBJ_VMSPACE then
+                    invoke space_slot
+                    r0 := t0
+                    r0 += st.VmSpaceRec.ref_count
+                when typ.OBJ_VMOBJ then
+                    invoke vmo_slot
+                    r0 := t0
+                    r0 += st.VmObjRec.ref_count
+                when typ.OBJ_PORT then
+                    invoke port_slot
+                    r0 := t0
+                    r0 += ipc.PortObj.ref_count
+                    r1 = 1
+                when typ.OBJ_CHANNEL_END then
+                    invoke chan_slot
+                    r0 := t0
+                    r0 += ipc.ChanEndRec.ref_count
+                    r1 = 1
+                when typ.OBJ_BYTE_STREAM then
+                    if t0 >=u 2 then
+                        invoke stream_slot
+                        r0 := t0
+                        r0 += ipc.StreamEndRec.ref_count
+                        r1 = 1
+                    else
+                        r0 = 0
+                    end
+                else
+                    r0 = 0
+                end
             end
             ret
         end
@@ -5821,105 +5802,33 @@ end
     contract core_obj_ref_inc_locked
         inputs    abi.arg0, abi.arg1, cpu
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 96
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 112
         stack_net 0
     end
     core_obj_ref_inc_locked:
         do
-            let in_k @ abi.arg0, in_idx @ abi.arg1
-            let ok @ abi.s0, oidx @ abi.s1, saved @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let rptr @ abi.s0, saved @ abi.s1
+            let a0 @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
 
-            // Fast path: core_lock-owned objects (Proc, Job, VmSpace, VmObj)
-            if in_k == typ.OBJ_PROC then
-                t0 = in_idx
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
-                t1:32 = mem32[t0 + st.ProcObj.ref_count]
-                t1:32 += 1
-                mem32[t0 + st.ProcObj.ref_count] = t1:32
-                ret
-            elseif in_k == typ.OBJ_JOB then
-                t0 = in_idx
-                movi @t1, st.JobObj.SIZE
-                t0 *= t1
-                addr @t1, jobs_pool
-                t0 += t1
-                t1:32 = mem32[t0 + st.JobObj.ref_count]
-                t1:32 += 1
-                mem32[t0 + st.JobObj.ref_count] = t1:32
-                ret
-            elseif in_k == typ.OBJ_VMSPACE then
-                t0 = in_idx
-                t0 <<= 6
-                addr @t1, vmspaces_pool
-                t0 += t1
-                t1:32 = mem32[t0 + st.VmSpaceRec.ref_count]
-                t1:32 += 1
-                mem32[t0 + st.VmSpaceRec.ref_count] = t1:32
-                ret
-            elseif in_k == typ.OBJ_VMOBJ then
-                t0 = in_idx
-                t0 <<= 6
-                addr @t1, vmobjs_pool
-                t0 += t1
-                t1:32 = mem32[t0 + st.VmObjRec.ref_count]
-                t1:32 += 1
-                mem32[t0 + st.VmObjRec.ref_count] = t1:32
-                ret
-            end
-
-            if in_k ~= typ.OBJ_CHANNEL_END then
-                if in_k ~= typ.OBJ_BYTE_STREAM then
-                    if in_k ~= typ.OBJ_PORT then
-                        ret
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                invoke core_obj_ref_ptr
+                if r0 ~= 0 then
+                    rptr := r0
+                    if r1 == 0 then
+                        t0:32 = mem32[rptr]
+                        t0:32 += 1
+                        mem32[rptr] = t0:32
+                    else
+                        invoke ipc_lock_take
+                        saved := r0
+                        t0:32 = mem32[rptr]
+                        t0:32 += 1
+                        mem32[rptr] = t0:32
+                        a0 := saved
+                        invoke ipc_lock_release
                     end
                 end
-            end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
-                ok = in_k
-                oidx = in_idx
-
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
-                saved := r0
-
-                if ok == typ.OBJ_CHANNEL_END then
-                    t0 = oidx
-                    movi @t1, ipc.ChanEndRec.SIZE
-                    t0 *= t1
-                    addr @t1, chans_pool
-                    t0 += t1
-                    t1:32 = mem32[t0 + ipc.ChanEndRec.ref_count]
-                    t1:32 += 1
-                    mem32[t0 + ipc.ChanEndRec.ref_count] = t1:32
-                elseif ok == typ.OBJ_PORT then
-                    t0 = oidx
-                    t0 <<= 6
-                    addr @t1, ports_pool
-                    t0 += t1
-                    t1:32 = mem32[t0 + ipc.PortObj.ref_count]
-                    t1:32 += 1
-                    mem32[t0 + ipc.PortObj.ref_count] = t1:32
-                elseif oidx >=u 2 then
-                    t0 = oidx
-                    movi @t1, ipc.StreamEndRec.SIZE
-                    t0 *= t1
-                    addr @t1, streams_pool
-                    t0 += t1
-                    t1:32 = mem32[t0 + ipc.StreamEndRec.ref_count]
-                    t1:32 += 1
-                    mem32[t0 + ipc.StreamEndRec.ref_count] = t1:32
-                end
-
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
             end
             ret
         end
@@ -5930,7 +5839,7 @@ end
     contract core_obj_ref_dec_locked
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 320
         stack_net 0
     end
@@ -5938,83 +5847,39 @@ end
         do
             let in_k @ abi.arg0, in_idx @ abi.arg1, in_ab @ abi.arg2
             let ok @ abi.s0, oidx @ abi.s1, saved @ abi.s2, ab @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            // Fast path: core_lock-owned objects (Proc, Job, VmSpace, VmObj); actual destruction deferred to reaper!
-            if in_k == typ.OBJ_PROC then
-                t0 = in_idx
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
-                t1:32 = mem32[t0 + st.ProcObj.ref_count]
-                if t1:32 ~= 0 then
-                    t1:32 -= 1
-                    mem32[t0 + st.ProcObj.ref_count] = t1:32
-                end
-                ret
-            elseif in_k == typ.OBJ_JOB then
-                t0 = in_idx
-                movi @t1, st.JobObj.SIZE
-                t0 *= t1
-                addr @t1, jobs_pool
-                t0 += t1
-                t1:32 = mem32[t0 + st.JobObj.ref_count]
-                if t1:32 ~= 0 then
-                    t1:32 -= 1
-                    mem32[t0 + st.JobObj.ref_count] = t1:32
-                end
-                ret
-            elseif in_k == typ.OBJ_VMSPACE then
-                t0 = in_idx
-                t0 <<= 6
-                addr @t1, vmspaces_pool
-                t0 += t1
-                t1:32 = mem32[t0 + st.VmSpaceRec.ref_count]
-                if t1:32 ~= 0 then
-                    t1:32 -= 1
-                    mem32[t0 + st.VmSpaceRec.ref_count] = t1:32
-                end
-                ret
-            elseif in_k == typ.OBJ_VMOBJ then
-                t0 = in_idx
-                t0 <<= 6
-                addr @t1, vmobjs_pool
-                t0 += t1
-                t1:32 = mem32[t0 + st.VmObjRec.ref_count]
-                if t1:32 ~= 0 then
-                    t1:32 -= 1
-                    mem32[t0 + st.VmObjRec.ref_count] = t1:32
-                end
-                ret
-            end
-
-            if in_k ~= typ.OBJ_CHANNEL_END then
-                if in_k ~= typ.OBJ_BYTE_STREAM then
-                    if in_k ~= typ.OBJ_PORT then
-                        ret
-                    end
-                end
-            end
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(p_free: u64, cq_pa: u64, j_i: u64, sv_i: u64, cv_i: u64), align 16
                 ok = in_k
                 oidx = in_idx
                 ab = in_ab
+
+                invoke core_obj_ref_ptr
+                if r0 == 0 then
+                    goto .done
+                end
+                if r1 == 0 then
+                    // Fast path: core_lock-owned objects (Proc, Job, VmSpace, VmObj); actual destruction deferred to reaper!
+                    t1:32 = mem32[r0]
+                    if t1:32 ~= 0 then
+                        t1:32 -= 1
+                        mem32[r0] = t1:32
+                    end
+                    goto .done
+                end
+
                 t0 = 0
                 mem64[stack + frame.p_free] = t0
                 mem64[stack + frame.sv_i] = t0
                 mem64[stack + frame.cv_i] = t0
 
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
-                if ok == typ.OBJ_PORT then
+                match ok
+                when typ.OBJ_PORT then
                     t0 = oidx
-                    t0 <<= 6
-                    addr @t1, ports_pool
-                    t0 += t1
+                    invoke port_slot
                     t1:32 = mem32[t0 + ipc.PortObj.ref_count]
                     if t1:32 ~= 0 then
                         t1:32 -= 1
@@ -6032,23 +5897,21 @@ end
                             mem64[stack + frame.p_free] = t1
                             // Clear any PortBindRec & PortTimerRec belonging to this dying Port!
                             a0 = 0
-                            t1 = 0
                             while a0 <u ipc.MAX_PORT_BINDS do
-                                a1 = a0
-                                movi @a2, ipc.PortBindRec.SIZE
-                                a1 *= a2
-                                addr @a2, binds_pool
-                                a1 += a2
-                                a2:32 = mem32[a1 + ipc.PortBindRec.in_use]
+                                t0 = a0
+                                invoke bind_slot
+                                a2:32 = mem32[t0 + ipc.PortBindRec.in_use]
                                 if a2:32 ~= 0 then
-                                    a2:32 = mem32[a1 + ipc.PortBindRec.port_idx]
+                                    a2:32 = mem32[t0 + ipc.PortBindRec.port_idx]
                                     if a2:32 == oidx:32 then
-                                        mem32[a1 + ipc.PortBindRec.in_use] = t1:32
+                                        t1 = 0
+                                        mem32[t0 + ipc.PortBindRec.in_use] = t1:32
                                     end
                                 end
                                 a0 += 1
                             end
                             a0 = 0
+                            t1 = 0
                             while a0 <u ipc.MAX_PORT_TIMERS do
                                 a1 = a0
                                 movi @a2, ipc.PortTimerRec.SIZE
@@ -6066,153 +5929,71 @@ end
                             end
                             // Detach attached rings if present
                             t0 = oidx
-                            t0 <<= 6
-                            addr @t1, port_rings_pool
-                            t0 += t1
+                            invoke port_ring_slot
                             t1:32 = mem32[t0 + PortRingState.attached]
                             if t1:32 ~= 0 then
                                 a0:32 = mem32[t0 + PortRingState.sq_vmo_idx]
                                 mem64[stack + frame.sv_i] = a0
                                 a0:32 = mem32[t0 + PortRingState.cq_vmo_idx]
                                 mem64[stack + frame.cv_i] = a0
-                                a0 = 0
-                                t1 = 0
-                                while a0 <u PortRingState.SIZE do
-                                    mem64[t0 + a0] = t1
-                                    a0 += 8
-                                end
+                                a0 := t0
+                                a1 = PortRingState.SIZE
+                                invoke smem.zero
                             end
                         end
                     end
-                elseif ok == typ.OBJ_CHANNEL_END then
+                when typ.OBJ_CHANNEL_END, typ.OBJ_BYTE_STREAM then
                     t0 = oidx
-                    movi @t1, ipc.ChanEndRec.SIZE
-                    t0 *= t1
-                    addr @t1, chans_pool
-                    t0 += t1
+                    if ok == typ.OBJ_CHANNEL_END then
+                        invoke chan_slot
+                    else
+                        invoke stream_slot
+                    end
                     t1:32 = mem32[t0 + ipc.ChanEndRec.ref_count]
                     if t1:32 ~= 0 then
                         t1:32 -= 1
                         mem32[t0 + ipc.ChanEndRec.ref_count] = t1:32
                         if t1:32 == 0 then
+                            a2 := t0                    // self *EndRec
                             a1 = oidx
-                            if_arch x86
-                                xor @a1, 1
-                            elseif_arch aarch64
-                                eor @a1, @a1, 1
+                            a1 ^= 1
+                            t0 := a1
+                            if ok == typ.OBJ_CHANNEL_END then
+                                invoke chan_slot
+                            else
+                                invoke stream_slot
                             end
-                            t0 = a1
-                            movi @t1, ipc.ChanEndRec.SIZE
-                            t0 *= t1
-                            addr @t1, chans_pool
-                            t0 += t1
                             t1:32 = mem32[t0 + ipc.ChanEndRec.ref_count]
                             if t1:32 == 0 then
                                 t1 = 0
                                 mem32[t0 + ipc.ChanEndRec.in_use] = t1:32
-                                t0 = oidx
-                                movi @t1, ipc.ChanEndRec.SIZE
-                                t0 *= t1
-                                addr @t1, chans_pool
-                                t0 += t1
-                                t1 = 0
-                                mem32[t0 + ipc.ChanEndRec.in_use] = t1:32
+                                mem32[a2 + ipc.ChanEndRec.in_use] = t1:32
                             else
                                 t1 = 1
-                                mem32[t0 + ipc.ChanEndRec.peer_closed] = t1:32
-                                a0 = typ.OBJ_CHANNEL_END
-                                a2 = ipc.SIG_PEER_CLOSED | ipc.SIG_READABLE
-                                invoke core_port_notify_ipc_locked
-                            end
-                            goto .clear_obj_binds
-                        end
-                    end
-                elseif oidx >=u 2 then
-                    t0 = oidx
-                    movi @t1, ipc.StreamEndRec.SIZE
-                    t0 *= t1
-                    addr @t1, streams_pool
-                    t0 += t1
-                    t1:32 = mem32[t0 + ipc.StreamEndRec.ref_count]
-                    if t1:32 ~= 0 then
-                        t1:32 -= 1
-                        mem32[t0 + ipc.StreamEndRec.ref_count] = t1:32
-                        if t1:32 == 0 then
-                            a1 = oidx
-                            if_arch x86
-                                xor @a1, 1
-                            elseif_arch aarch64
-                                eor @a1, @a1, 1
-                            end
-                            t0 = a1
-                            movi @t1, ipc.StreamEndRec.SIZE
-                            t0 *= t1
-                            addr @t1, streams_pool
-                            t0 += t1
-                            t1:32 = mem32[t0 + ipc.StreamEndRec.ref_count]
-                            if t1:32 == 0 then
-                                t1 = 0
-                                mem32[t0 + ipc.StreamEndRec.in_use] = t1:32
-                                t0 = oidx
-                                movi @t1, ipc.StreamEndRec.SIZE
-                                t0 *= t1
-                                addr @t1, streams_pool
-                                t0 += t1
-                                t1 = 0
-                                mem32[t0 + ipc.StreamEndRec.in_use] = t1:32
-                            else
-                                t1 = 1
-                                mem32[t0 + ipc.StreamEndRec.peer_closed] = t1:32
-                                if ab ~= 0 then
-                                    t1:32 = mem32[t0 + ipc.StreamEndRec.shut_flags]
-                                    t1:32 |= ipc.STREAM_ABORT
-                                    mem32[t0 + ipc.StreamEndRec.shut_flags] = t1:32
-                                end
-                                a0 = typ.OBJ_BYTE_STREAM
-                                a2 = ipc.SIG_PEER_CLOSED | ipc.SIG_READABLE | ipc.SIG_WRITABLE
-                                invoke core_port_notify_ipc_locked
-                            end
-                        .clear_obj_binds:
-                            a0 = 0
-                            t1 = 0
-                            while a0 <u ipc.MAX_PORT_BINDS do
-                                a1 = a0
-                                movi @a2, ipc.PortBindRec.SIZE
-                                a1 *= a2
-                                addr @a2, binds_pool
-                                a1 += a2
-                                a2:32 = mem32[a1 + ipc.PortBindRec.in_use]
-                                if a2:32 ~= 0 then
-                                    a2 = mem16[a1 + ipc.PortBindRec.target_kind]
-                                    if a2 == ok then
-                                        a2 = mem16[a1 + ipc.PortBindRec.target_idx]
-                                        if a2 == oidx then
-                                            mem32[a1 + ipc.PortBindRec.in_use] = t1:32
-                                            a2:32 = mem32[a1 + ipc.PortBindRec.enqueued]
-                                            if a2:32 == 0 then
-                                                a2:32 = mem32[a1 + ipc.PortBindRec.port_idx]
-                                                a2 <<= 6
-                                                addr @t0, ports_pool
-                                                a2 += t0
-                                                t0:32 = mem32[a2 + ipc.PortObj.cq_reserved]
-                                                if t0:32 >u 0 then
-                                                    t0:32 -= 1
-                                                    mem32[a2 + ipc.PortObj.cq_reserved] = t0:32
-                                                end
-                                            end
-                                        end
+                                if ok == typ.OBJ_CHANNEL_END then
+                                    mem32[t0 + ipc.ChanEndRec.peer_closed] = t1:32
+                                    a2 = ipc.SIG_PEER_CLOSED | ipc.SIG_READABLE
+                                else
+                                    mem32[t0 + ipc.StreamEndRec.peer_closed] = t1:32
+                                    if ab ~= 0 then
+                                        t1:32 = mem32[t0 + ipc.StreamEndRec.shut_flags]
+                                        t1:32 |= ipc.STREAM_ABORT
+                                        mem32[t0 + ipc.StreamEndRec.shut_flags] = t1:32
                                     end
+                                    a2 = ipc.SIG_PEER_CLOSED | ipc.SIG_READABLE | ipc.SIG_WRITABLE
                                 end
-                                a0 += 1
+                                a0 := ok
+                                invoke core_port_notify_ipc_locked
                             end
+                            a0 := ok
+                            a1 := oidx
+                            invoke ipc_clear_binds_for_obj_locked
                         end
                     end
                 end
 
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
 
                 // Complete Port teardown outside ipc_lock (still under core_lock(1)!): unpin ring VmObjs & free CQ page!
                 t0 = mem64[stack + frame.p_free]
@@ -6225,9 +6006,7 @@ end
                             t0 = mem64[stack + frame.cv_i]
                         end
                         if t0 ~= 0 then
-                            t0 <<= 6
-                            addr @t1, vmobjs_pool
-                            t0 += t1
+                            invoke vmo_slot
                             a0 = mem16[t0 + st.VmObjRec.flags]
                             a0 &= ~mm.VMO_F_RING_PINNED
                             mem16[t0 + st.VmObjRec.flags] = a0
@@ -6251,6 +6030,7 @@ end
                     a1 = typ.PAGE_SIZE
                     invoke core_job_uncharge_locked
                 end
+            .done:
             end
             ret
         end
@@ -6300,7 +6080,7 @@ end
     contract core_sys_port_create
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 320
         stack_net 0
     end
@@ -6327,27 +6107,20 @@ end
                 ret
             end
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(jidx: u64, pt_i: u64, cq_pa: u64, res: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(jidx: u64, pt_i: u64, cq_pa: u64, res: u64, ipc_sv: u64), align 16
                 jh = in_jh
                 cap = in_cap
                 out_h = 0
-                invoke core_cur_proc_idx
-                pidx := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := jh
-                a2 = typ.OBJ_JOB
-                a3 = 0
-                invoke core_handle_resolve_locked
+                a0 := jh
+                a1 = typ.OBJ_JOB
+                a2 = 0
+                addr_stack @a3, frame.ipc_sv
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    mem64[stack + frame.res] = r1
-                    goto .rel
+                    goto .done
                 end
+                pidx := t0
+                saved = mem64[stack + frame.ipc_sv]
                 mem64[stack + frame.jidx] = r0
 
                 // Charge 4 KiB CQ page to Job & allocate zeroed PMM page (allow_reserve = 0!)
@@ -6371,17 +6144,13 @@ end
                 mem64[stack + frame.cq_pa] = r0
 
                 // Find free PortObj slot under ipc_lock(5)
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
-                t1 := r0
+                invoke ipc_lock_take
+                mem64[stack + frame.ipc_sv] = r0
 
                 a0 = 0
                 while a0 <u ipc.MAX_PORTS do
                     t0 = a0
-                    t0 <<= 6
-                    addr @a1, ports_pool
-                    t0 += a1
+                    invoke port_slot
                     a2:32 = mem32[t0 + ipc.PortObj.in_use]
                     if a2:32 == 0 then
                         goto .got_pt
@@ -6389,10 +6158,8 @@ end
                     a0 += 1
                 end
                 // Pool exhausted -> unlock ipc_lock, rollback PMM + Job charge!
-                addr @a0, ipc_lock
-                a1 := t1
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.ipc_sv]
+                invoke ipc_lock_release
                 a0 = mem64[stack + frame.cq_pa]
                 a1 = 0
                 invoke pmm.pmm_free_order
@@ -6423,21 +6190,14 @@ end
                 mem64[t0 + ipc.PortObj.next_req_id] = a2
                 mem32[t0 + ipc.PortObj.ref_count] = a2:32
                 // Zero parallel PortRingState[pt_i]
-                a2 = mem64[stack + frame.pt_i]
-                a2 <<= 6
-                addr @a3, port_rings_pool
-                a2 += a3
-                a3 = 0
-                t0 = 0
-                while a3 <u PortRingState.SIZE do
-                    mem64[a2 + a3] = t0
-                    a3 += 8
-                end
+                t0 = mem64[stack + frame.pt_i]
+                invoke port_ring_slot
+                a0 := t0
+                a1 = PortRingState.SIZE
+                invoke smem.zero
 
-                addr @a0, ipc_lock
-                a1 := t1
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.ipc_sv]
+                invoke ipc_lock_release
 
                 a0 := pidx
                 a1 = typ.OBJ_PORT
@@ -6448,12 +6208,11 @@ end
                 mem64[stack + frame.res] = r1
 
             .rel:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
                 r0 := out_h
                 r1 = mem64[stack + frame.res]
+            .done:
             end
             ret
         end
@@ -6464,7 +6223,7 @@ end
     contract core_sys_port_bind
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 448
         stack_net 0
     end
@@ -6495,9 +6254,7 @@ end
                 invoke core_cur_proc_idx
                 pidx := r0
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 a0 := pidx
@@ -6529,9 +6286,7 @@ end
                 tk = mem16[r0 + st.HandleEntry.obj_kind]
 
                 // Acquire ipc_lock(5) while STILL holding core_lock(1) for atomic bind + level sample!
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 mem64[stack + frame.ipc_s] = r0
 
                 // Reserve 1 CQ credit upfront (B4 #3: zero-drop admission; ring-aware!)
@@ -6543,18 +6298,16 @@ end
                     goto .rel_ipc
                 end
                 t0 = pt_i
-                t0 <<= 6
-                addr @t1, ports_pool
-                t0 += t1
+                invoke port_slot
 
                 // Find free PortBindRec slot
                 a2 = 0
                 while a2 <u ipc.MAX_PORT_BINDS do
-                    a0 = a2
-                    movi @a1, ipc.PortBindRec.SIZE
-                    a0 *= a1
-                    addr @a1, binds_pool
-                    a0 += a1
+                    a3 := t0
+                    t0 = a2
+                    invoke bind_slot
+                    a0 := t0
+                    t0 := a3
                     a1:32 = mem32[a0 + ipc.PortBindRec.in_use]
                     if a1:32 == 0 then
                         goto .got_b
@@ -6586,24 +6339,18 @@ end
 
                 // Atomic live level-check under core_lock(1) + ipc_lock(5)!
                 a2 = 0                                  // live_sig_mask
-                if tk == typ.OBJ_PROC then
+                match tk
+                when typ.OBJ_PROC then
                     t0 = tidx
-                    movi @t1, st.ProcObj.SIZE
-                    t0 *= t1
-                    addr @t1, procs_pool
-                    t0 += t1
+                    invoke proc_slot
                     t1:32 = mem32[t0 + st.ProcObj.state]
-                    if t1:32 == st.PROC_EXITED then
-                        a2 |= ipc.SIG_PROC_TERMINATED
-                    elseif t1:32 == st.PROC_FAULTED then
+                    match t1
+                    when st.PROC_EXITED, st.PROC_FAULTED then
                         a2 |= ipc.SIG_PROC_TERMINATED
                     end
-                elseif tk == typ.OBJ_CHANNEL_END then
+                when typ.OBJ_CHANNEL_END then
                     t0 = tidx
-                    movi @t1, ipc.ChanEndRec.SIZE
-                    t0 *= t1
-                    addr @t1, chans_pool
-                    t0 += t1
+                    invoke chan_slot
                     a0:32 = mem32[t0 + ipc.ChanEndRec.head]
                     a1:32 = mem32[t0 + ipc.ChanEndRec.tail]
                     if a0:32 ~= a1:32 then
@@ -6615,15 +6362,8 @@ end
                     else
                         // Check peer writable room
                         t0 = tidx
-                        if_arch x86
-                            xor @t0, 1
-                        elseif_arch aarch64
-                            eor @t0, @t0, 1
-                        end
-                        movi @t1, ipc.ChanEndRec.SIZE
-                        t0 *= t1
-                        addr @t1, chans_pool
-                        t0 += t1
+                        t0 ^= 1
+                        invoke chan_slot
                         a0:32 = mem32[t0 + ipc.ChanEndRec.head]
                         a1:32 = mem32[t0 + ipc.ChanEndRec.tail]
                         a0 -= a1
@@ -6632,7 +6372,7 @@ end
                             a2 |= ipc.SIG_WRITABLE
                         end
                     end
-                elseif tk == typ.OBJ_BYTE_STREAM then
+                when typ.OBJ_BYTE_STREAM then
                     if tidx == CONSOLE_STREAM_IDX then
                         invoke core_console_poll_rx_ipc_locked
                         a2 = ipc.SIG_WRITABLE
@@ -6645,10 +6385,7 @@ end
                         end
                     elseif tidx >=u 2 then
                         t0 = tidx
-                        movi @t1, ipc.StreamEndRec.SIZE
-                        t0 *= t1
-                        addr @t1, streams_pool
-                        t0 += t1
+                        invoke stream_slot
                         a0:32 = mem32[t0 + ipc.StreamEndRec.head]
                         a1:32 = mem32[t0 + ipc.StreamEndRec.tail]
                         if a0:32 ~= a1:32 then
@@ -6660,15 +6397,8 @@ end
                             a2 |= t1
                         else
                             t0 = tidx
-                            if_arch x86
-                                xor @t0, 1
-                            elseif_arch aarch64
-                                eor @t0, @t0, 1
-                            end
-                            movi @t1, ipc.StreamEndRec.SIZE
-                            t0 *= t1
-                            addr @t1, streams_pool
-                            t0 += t1
+                            t0 ^= 1
+                            invoke stream_slot
                             a0:32 = mem32[t0 + ipc.StreamEndRec.head]
                             a1:32 = mem32[t0 + ipc.StreamEndRec.tail]
                             a0 -= a1
@@ -6697,15 +6427,11 @@ end
                 mem64[stack + frame.res] = t0
 
             .rel_ipc:
-                addr @a0, ipc_lock
-                a1 = mem64[stack + frame.ipc_s]
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.ipc_s]
+                invoke ipc_lock_release
             .rel_core:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
                 r0 = 0
                 r1 = mem64[stack + frame.res]
             end
@@ -6718,7 +6444,7 @@ end
     contract core_sys_port_timer
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 448
         stack_net 0
     end
@@ -6726,8 +6452,8 @@ end
         do
             let in_ph @ abi.arg0, in_dl @ abi.arg1, in_key @ abi.arg2, in_flg @ abi.arg3
             let ph @ abi.s0, dline @ abi.s1, key @ abi.s2, pt_i @ abi.s3, saved @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
 
             if in_flg ~= 0 then
                 r0 = 0
@@ -6735,7 +6461,7 @@ end
                 ret
             end
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(req_s: u64, res: u64, now_s: u64, ev: u8[64]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(req_s: u64, res: u64, now_s: u64), align 16
                 ph = in_ph
                 dline = in_dl
                 key = in_key
@@ -6745,40 +6471,18 @@ end
                 invoke timer.timer_now_ns
                 mem64[stack + frame.now_s] = r0
 
-                invoke core_cur_proc_idx
-                a3 := r0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                // Reload caller proc idx cleanly
-                invoke core_cur_proc_idx
-                a0 := r0
-                a1 := ph
-                a2 = typ.OBJ_PORT
-                a3 = typ.RIGHT_WRITE
-                invoke core_handle_resolve_locked
-                pt_i := r0
-                mem64[stack + frame.res] = r1
-
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
-
-                t0 = mem64[stack + frame.res]
-                if t0 ~= err.OK then
+                a0 := ph
+                a1 = typ.OBJ_PORT
+                a2 = typ.RIGHT_WRITE
+                invoke core_handle_resolve_cur
+                if r1 ~= err.OK then
                     r0 = 0
-                    r1 := t0
                     goto .done
                 end
+                pt_i := r0
 
                 // Acquire ipc_lock(5): check CQ headroom (queued + reserved < cap) & arm or immediately fire!
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
                 a0 := pt_i
@@ -6789,9 +6493,7 @@ end
                     goto .rel_ipc
                 end
                 t0 = pt_i
-                t0 <<= 6
-                addr @t1, ports_pool
-                t0 += t1
+                invoke port_slot
 
                 // Allocate unique nonzero req_id on this Port
                 a2 = mem64[t0 + ipc.PortObj.next_req_id]
@@ -6804,25 +6506,13 @@ end
                 mem64[stack + frame.req_s] = a2
 
                 // If deadline already elapsed, emit PORT_EV_TIMER immediately (no timer slot needed)!
-                a3 = mem64[stack + frame.now_s]
-                if a3 >=u dline then
-                    addr_stack @a1, frame.ev
-                    a0 = 0
-                    t1 = 0
-                    while a0 <u 64 do
-                        mem64[a1 + a0] = t1
-                        a0 += 8
-                    end
-                    mem64[a1 + ipc.PortEvent.user_key] = key
-                    mem64[a1 + ipc.PortEvent.req_id] = a2
-                    t1 = ipc.PORT_EV_TIMER
-                    mem16[a1 + ipc.PortEvent.kind] = t1
-                    mem64[a1 + ipc.PortEvent.result0] = a3
+                a4 = mem64[stack + frame.now_s]
+                if a4 >=u dline then
                     a0 := pt_i
-                    a2 = 0                              // direct push (didn't increment cq_reserved)
-                    invoke core_port_push_ev_ipc_locked
-                    a0 := pt_i
-                    invoke core_port_wake_waiters_ipc_locked
+                    a1 := key
+                    a3 = err.OK
+                    a5 = 0                              // direct push (didn't increment cq_reserved)
+                    invoke core_port_post_timer_ev_ipc_locked
                     t0 = err.OK
                     mem64[stack + frame.res] = t0
                     goto .rel_ipc
@@ -6863,10 +6553,8 @@ end
                 mem64[stack + frame.res] = t0
 
             .rel_ipc:
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
                 r0 = mem64[stack + frame.req_s]
                 r1 = mem64[stack + frame.res]
             .done:
@@ -6880,7 +6568,7 @@ end
     contract core_sys_port_cancel
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 352
         stack_net 0
     end
@@ -6888,7 +6576,7 @@ end
         do
             let in_ph @ abi.arg0, in_req @ abi.arg1, in_flg @ abi.arg2
             let ph @ abi.s0, req @ abi.s1, pt_i @ abi.s2, saved @ abi.s3, res @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
             if in_flg ~= 0 then
@@ -6902,38 +6590,21 @@ end
                 ret
             end
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ev: u8[64]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
                 ph = in_ph
                 req = in_req
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                invoke core_cur_proc_idx
-                a0 := r0
-                a1 := ph
-                a2 = typ.OBJ_PORT
-                a3 = typ.RIGHT_WRITE
-                invoke core_handle_resolve_locked
-                pt_i := r0
-                res := r1
-
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
-
-                if res ~= err.OK then
+                a0 := ph
+                a1 = typ.OBJ_PORT
+                a2 = typ.RIGHT_WRITE
+                invoke core_handle_resolve_cur
+                if r1 ~= err.OK then
                     r0 = 0
-                    r1 := res
                     goto .done
                 end
+                pt_i := r0
 
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
                 res = err.ERR_NOT_FOUND
@@ -6953,26 +6624,13 @@ end
                                 // Cancel won! Claim timer & push single ERR_CANCELED PortEvent consuming its credit!
                                 t1 = 0
                                 mem32[t0 + ipc.PortTimerRec.in_use] = t1:32
-
-                                addr_stack @a1, frame.ev
-                                a2 = 0
-                                while a2 <u 64 do
-                                    mem64[a1 + a2] = t1
-                                    a2 += 8
-                                end
-                                t1 = mem64[t0 + ipc.PortTimerRec.user_key]
-                                mem64[a1 + ipc.PortEvent.user_key] = t1
-                                mem64[a1 + ipc.PortEvent.req_id] = req
-                                t1 = ipc.PORT_EV_TIMER
-                                mem16[a1 + ipc.PortEvent.kind] = t1
-                                t1 = err.ERR_CANCELED
-                                mem32[a1 + ipc.PortEvent.status] = t1:32
-
                                 a0 := pt_i
-                                a2 = 1                  // consume pre-reserved credit!
-                                invoke core_port_push_ev_ipc_locked
-                                a0 := pt_i
-                                invoke core_port_wake_waiters_ipc_locked
+                                a1 = mem64[t0 + ipc.PortTimerRec.user_key]
+                                a2 := req
+                                a3 = err.ERR_CANCELED
+                                a4 = 0
+                                a5 = 1                  // consume pre-reserved credit!
+                                invoke core_port_post_timer_ev_ipc_locked
                                 res = err.OK
                                 goto .rel_ipc
                             end
@@ -6982,10 +6640,8 @@ end
                 end
 
             .rel_ipc:
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
 
                 if res == err.OK then
                     a0 = CORE_RESCHED_VEC
@@ -7004,7 +6660,7 @@ end
     contract core_sys_port_ring_attach
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 320
         stack_net 0
     end
@@ -7012,7 +6668,7 @@ end
         do
             let in_ph @ abi.arg0, in_sqh @ abi.arg1, in_cqh @ abi.arg2, in_flg @ abi.arg3
             let pidx @ abi.s0, pt_i @ abi.s1, sq_i @ abi.s2, cq_i @ abi.s3, res @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
             if in_flg ~= 0 then
@@ -7025,9 +6681,7 @@ end
                 mem64[stack + frame.sqh] = in_sqh
                 mem64[stack + frame.cqh] = in_cqh
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 mem64[stack + frame.c_irq] = r0
 
                 invoke core_cur_proc_idx
@@ -7077,25 +6731,20 @@ end
                     else
                         t0 = cq_i
                     end
-                    t0 <<= 6
-                    addr @t1, vmobjs_pool
-                    t0 += t1
+                    invoke vmo_slot
                     a1 = mem16[t0 + st.VmObjRec.kind]
                     if a1 ~= mm.VMO_KIND_ANON then
-                        res = err.ERR_INVAL
-                        goto .rel_core
+                        goto .err_inval_core
                     end
                     a1 = mem64[t0 + st.VmObjRec.page_count]
                     if a1 == 0 then
-                        res = err.ERR_INVAL
-                        goto .rel_core
+                        goto .err_inval_core
                     end
                     a1 = mem16[t0 + st.VmObjRec.flags]
                     a2 = a1
                     a2 &= mm.VMO_F_SEALED_EXEC
                     if a2 ~= 0 then
-                        res = err.ERR_INVAL
-                        goto .rel_core
+                        goto .err_inval_core
                     end
                     a2 = a1
                     a2 &= mm.VMO_F_RING_PINNED
@@ -7116,23 +6765,18 @@ end
                 end
 
                 // 3. Acquire ipc_lock(5): check Port clean (unattached, cap==32, empty CQ, 0 reserved, 0 binds, 0 waiters)
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 mem64[stack + frame.i_irq] = r0
 
                 t0 = pt_i
-                t0 <<= 6
-                addr @t1, port_rings_pool
-                a3 = t0
-                a3 += t1                                // a3 = &port_rings_pool[pt_i]
-                addr @t1, ports_pool
-                t0 += t1                                // t0 = &ports_pool[pt_i]
+                invoke port_ring_slot
+                a3 := t0                                // a3 = &port_rings_pool[pt_i]
+                t0 = pt_i
+                invoke port_slot                        // t0 = &ports_pool[pt_i]
 
                 a0:32 = mem32[a3 + PortRingState.attached]
                 if a0:32 ~= 0 then
-                    res = err.ERR_BUSY
-                    goto .rel_ipc
+                    goto .err_busy_ipc
                 end
                 a0:32 = mem32[t0 + ipc.PortObj.cq_cap]
                 if a0:32 ~= ipc.PORT_RING_CAP then
@@ -7142,28 +6786,22 @@ end
                 a0:32 = mem32[t0 + ipc.PortObj.cq_head]
                 a1:32 = mem32[t0 + ipc.PortObj.cq_tail]
                 if a0:32 ~= a1:32 then
-                    res = err.ERR_BUSY
-                    goto .rel_ipc
+                    goto .err_busy_ipc
                 end
                 a0:32 = mem32[t0 + ipc.PortObj.cq_reserved]
                 if a0:32 ~= 0 then
-                    res = err.ERR_BUSY
-                    goto .rel_ipc
+                    goto .err_busy_ipc
                 end
                 // Reject if any active PortBindRec targets this Port
                 a0 = 0
                 while a0 <u ipc.MAX_PORT_BINDS do
-                    a1 = a0
-                    movi @a2, ipc.PortBindRec.SIZE
-                    a1 *= a2
-                    addr @a2, binds_pool
-                    a1 += a2
-                    a2:32 = mem32[a1 + ipc.PortBindRec.in_use]
+                    t0 = a0
+                    invoke bind_slot
+                    a2:32 = mem32[t0 + ipc.PortBindRec.in_use]
                     if a2:32 ~= 0 then
-                        a2:32 = mem32[a1 + ipc.PortBindRec.port_idx]
+                        a2:32 = mem32[t0 + ipc.PortBindRec.port_idx]
                         if a2:32 == pt_i:32 then
-                            res = err.ERR_BUSY
-                            goto .rel_ipc
+                            goto .err_busy_ipc
                         end
                     end
                     a0 += 1
@@ -7173,32 +6811,26 @@ end
                 a2 = pt_i
                 a2 += 1
                 while a0 <u st.MAX_THREADS do
-                    a1 = a0
-                    movi @t1, st.ThreadObj.SIZE
-                    a1 *= t1
-                    addr @t1, threads_pool
-                    a1 += t1
-                    t1:32 = mem32[a1 + st.ThreadObj.port_wait_idx]
+                    t0 = a0
+                    invoke thread_slot
+                    t1:32 = mem32[t0 + st.ThreadObj.port_wait_idx]
                     if t1:32 == a2:32 then
-                        res = err.ERR_BUSY
-                        goto .rel_ipc
+                        goto .err_busy_ipc
                     end
                     a0 += 1
                 end
 
                 // 4. Commit: pin both VmObjs (kernel-writer lease blocks vmobj_seal_exec & double-attach!)
-                a0 = 0
-                while a0 <u 2 do
-                    if a0 == 0 then
+                a5 = 0
+                while a5 <u 2 do
+                    if a5 == 0 then
                         t0 = sq_i
-                        a1 = mem64[stack + frame.sq_va]
+                        a0 = mem64[stack + frame.sq_va]
                     else
                         t0 = cq_i
-                        a1 = mem64[stack + frame.cq_va]
+                        a0 = mem64[stack + frame.cq_va]
                     end
-                    t0 <<= 6
-                    addr @t1, vmobjs_pool
-                    t0 += t1
+                    invoke vmo_slot
                     a2 = mem16[t0 + st.VmObjRec.flags]
                     a2 |= mm.VMO_F_RING_PINNED
                     mem16[t0 + st.VmObjRec.flags] = a2
@@ -7210,37 +6842,30 @@ end
                     mem32[t0 + st.VmObjRec.ref_count] = a2:32
 
                     // Zero & initialize 128-byte PortRingHeader in page 0
-                    a2 = 0
-                    t1 = 0
-                    while a2 <u ipc.PortRingHeader.SIZE do
-                        mem64[a1 + a2] = t1
-                        a2 += 8
-                    end
+                    a1 = ipc.PortRingHeader.SIZE
+                    invoke smem.zero
                     t1 = ipc.PORT_RING_MASK
-                    mem32[a1 + ipc.PortRingHeader.ring_mask] = t1:32
+                    mem32[r0 + ipc.PortRingHeader.ring_mask] = t1:32
                     t1 = 64
-                    mem32[a1 + ipc.PortRingHeader.entry_size] = t1:32
+                    mem32[r0 + ipc.PortRingHeader.entry_size] = t1:32
                     movi @t1, ipc.PORT_RING_MAGIC
-                    mem32[a1 + ipc.PortRingHeader.magic] = t1:32
+                    mem32[r0 + ipc.PortRingHeader.magic] = t1:32
                     t1 = ipc.PORT_RING_VERSION
-                    mem32[a1 + ipc.PortRingHeader.version] = t1:32
-                    a0 += 1
+                    mem32[r0 + ipc.PortRingHeader.version] = t1:32
+                    a5 += 1
                 end
 
                 // Snapshot immutable geometry & monotonic ProcObj.id into kernel-private PortRingState!
-                a0 = 0
-                t1 = 0
-                while a0 <u PortRingState.SIZE do
-                    mem64[a3 + a0] = t1
-                    a0 += 8
-                end
+                t0 = pt_i
+                invoke port_ring_slot
+                a0 := t0
+                a1 = PortRingState.SIZE
+                invoke smem.zero
+                a3 := r0
                 t1 = 1
                 mem32[a3 + PortRingState.attached] = t1:32
                 t0 = pidx
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 t1 = mem64[t0 + st.ProcObj.id]
                 mem64[a3 + PortRingState.sq_owner_proc_id] = t1
                 t1 = ipc.PORT_RING_CAP
@@ -7256,18 +6881,20 @@ end
                 t1 = mem64[stack + frame.cq_va]
                 mem64[a3 + PortRingState.cq_page0_va] = t1
                 res = err.OK
+                goto .rel_ipc
 
+            .err_busy_ipc:
+                res = err.ERR_BUSY
             .rel_ipc:
-                addr @a0, ipc_lock
-                a1 = mem64[stack + frame.i_irq]
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.i_irq]
+                invoke ipc_lock_release
+                goto .rel_core
 
+            .err_inval_core:
+                res = err.ERR_INVAL
             .rel_core:
-                addr @a0, core_lock
-                a1 = mem64[stack + frame.c_irq]
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.c_irq]
+                invoke core_lock_release
                 r0 = 0
                 r1 := res
             end
@@ -7281,7 +6908,7 @@ if_arch aarch64
     contract core_sys_port_wait
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
+        clobbers  abi.volatile_gp, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
         stack_max 768
         stack_net 0
     end
@@ -7289,7 +6916,7 @@ elseif_arch x86
     contract core_sys_port_wait
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 768
         stack_net 0
     end
@@ -7311,31 +6938,15 @@ end
                 dline = in_dl
                 drained = 0
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                mem64[stack + frame.saved] = r0
-
-                invoke core_cur_proc_idx
-                a0 := r0
-                a1 = mem64[stack + frame.ph_s]
-                a2 = typ.OBJ_PORT
-                a3 = typ.RIGHT_WAIT
-                invoke core_handle_resolve_locked
-                pt_i := r0
-                mem64[stack + frame.res] = r1
-
-                addr @a0, core_lock
-                a1 = mem64[stack + frame.saved]
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
-
-                t0 = mem64[stack + frame.res]
-                if t0 ~= err.OK then
+                a0 = mem64[stack + frame.ph_s]
+                a1 = typ.OBJ_PORT
+                a2 = typ.RIGHT_WAIT
+                invoke core_handle_resolve_cur
+                if r1 ~= err.OK then
                     r0 = 0
-                    r1 := t0
                     goto .done
                 end
+                pt_i := r0
 
             .pw_loop:
                 // Poll any elapsed timers & device RX queues before checking CQ!
@@ -7344,16 +6955,12 @@ end
                 invoke core_ipc_poll_timers
                 invoke core_call_dev_poll
 
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 mem64[stack + frame.saved] = r0
 
                 // Single Active Drain Mode check (Spec 05 §5.2): attached CQ ring vs copy-mode!
                 t0 = pt_i
-                t0 <<= 6
-                addr @t1, port_rings_pool
-                t0 += t1
+                invoke port_ring_slot
                 a0:32 = mem32[t0 + PortRingState.attached]
                 if a0:32 ~= 0 then
                     if out_va ~= 0 then
@@ -7366,11 +6973,7 @@ end
                     end
                     t1 = mem64[t0 + PortRingState.cq_page0_va]
                     a0:32 = mem32[t1 + ipc.PortRingHeader.tail]
-                    if_arch aarch64
-                        dmb ishld
-                    elseif_arch x86
-                        lfence
-                    end
+                    invoke mmio.rmb
                     mem64[stack + frame.slot_s] = a0    // save user_cq_tail
                     a1:32 = mem32[t0 + PortRingState.seen_cq_tail]
                     a2:32 = mem32[t0 + PortRingState.cq_head]
@@ -7381,17 +6984,13 @@ end
                     end
                     mem64[stack + frame.res] = r0       // save avail BEFORE overwriting a0 (x0 on arm64!)
                     t0 = pt_i
-                    t0 <<= 6
-                    addr @t1, port_rings_pool
-                    t0 += t1
+                    invoke port_ring_slot
                     a0 = mem64[stack + frame.slot_s]
                     mem32[t0 + PortRingState.seen_cq_tail] = a0:32
                     t0 = mem64[stack + frame.res]
                     if t0 ~= 0 then
-                        addr @a0, ipc_lock
-                        a1 = mem64[stack + frame.saved]
-                        a2 = lt.LOCK_RANK_PORT
-                        invoke lck.lock_release
+                        a0 = mem64[stack + frame.saved]
+                        invoke ipc_lock_release
                         r0 = mem64[stack + frame.res]
                         r1 = err.OK
                         goto .done
@@ -7406,51 +7005,36 @@ end
                     t0 = err.ERR_INVAL
                 .pw_err_rel:
                     mem64[stack + frame.res] = t0
-                    addr @a0, ipc_lock
-                    a1 = mem64[stack + frame.saved]
-                    a2 = lt.LOCK_RANK_PORT
-                    invoke lck.lock_release
+                    a0 = mem64[stack + frame.saved]
+                    invoke ipc_lock_release
                     r0 = 0
                     r1 = mem64[stack + frame.res]
                     goto .done
                 end
 
                 t0 = pt_i
-                t0 <<= 6
-                addr @t1, ports_pool
-                t0 += t1
+                invoke port_slot
                 a0:32 = mem32[t0 + ipc.PortObj.cq_head]
                 a1:32 = mem32[t0 + ipc.PortObj.cq_tail]
                 if a0:32 ~= a1:32 then
                     // Snapshot head event into 64B stack local, copy to user BEFORE consuming!
-                    a2:32 = mem32[t0 + ipc.PortObj.cq_cap]
-                    if_arch x86
-                        mov eax, @a1:32
-                        mov r9d, @a2:32
-                        xor edx, edx
-                        div r9d
-                        mov @a1:32, edx
-                    elseif_arch aarch64
-                        udiv @t1:32, @a1:32, @a2:32
-                        msub @a1:32, @t1:32, @a2:32, @a1:32
-                    end
-                    mem64[stack + frame.slot_s] = a1
+                    a0 := a1
+                    a1:32 = mem32[t0 + ipc.PortObj.cq_cap]
+                    invoke mod_u32
+                    mem64[stack + frame.slot_s] = r0
+                    t0 = pt_i
+                    invoke port_slot
+                    a1 = mem64[stack + frame.slot_s]
                     a1 <<= 6
-                    a2 = mem64[t0 + ipc.PortObj.cq_va]
-                    a2 += a1                            // src = &cq[slot]
+                    t0 = mem64[t0 + ipc.PortObj.cq_va]
+                    a1 += t0                            // src = &cq[slot]
                     addr_stack @a0, frame.ev
-                    a3 = 0
-                    while a3 <u 64 do
-                        t1 = mem64[a2 + a3]
-                        mem64[a0 + a3] = t1
-                        a3 += 8
-                    end
+                    a2 = ipc.PortEvent.SIZE
+                    invoke smem.copy
 
                     // Release ipc_lock while copying to user (copy_to_user can fault!)
-                    addr @a0, ipc_lock
-                    a1 = mem64[stack + frame.saved]
-                    a2 = lt.LOCK_RANK_PORT
-                    invoke lck.lock_release
+                    a0 = mem64[stack + frame.saved]
+                    invoke ipc_lock_release
 
                     a0 = drained
                     a0 <<= 6
@@ -7471,15 +7055,11 @@ end
                     end
 
                     // Copyout succeeded -> commit pop & restore persistent binding reservation if PORT_EV_READY!
-                    addr @a0, ipc_lock
-                    a1 = lt.LOCK_RANK_PORT
-                    invoke lck.lock_take
+                    invoke ipc_lock_take
                     mem64[stack + frame.saved] = r0
 
                     t0 = pt_i
-                    t0 <<= 6
-                    addr @t1, ports_pool
-                    t0 += t1
+                    invoke port_slot
                     a0:32 = mem32[t0 + ipc.PortObj.cq_head]
                     a1:32 = mem32[t0 + ipc.PortObj.cq_tail]
                     if a0:32 ~= a1:32 then
@@ -7500,11 +7080,11 @@ end
                             mem32[t0 + ipc.PortObj.cq_tail] = a1:32
                             a0 = 0
                             while a0 <u ipc.MAX_PORT_BINDS do
-                                a2 = a0
-                                movi @a3, ipc.PortBindRec.SIZE
-                                a2 *= a3
-                                addr @a3, binds_pool
-                                a2 += a3
+                                a1 := t0
+                                t0 = a0
+                                invoke bind_slot
+                                a2 := t0
+                                t0 := a1
                                 a3:32 = mem32[a2 + ipc.PortBindRec.in_use]
                                 if a3:32 ~= 0 then
                                     a3:32 = mem32[a2 + ipc.PortBindRec.enqueued]
@@ -7532,10 +7112,8 @@ end
                         end
                     end
                 .ev_popped:
-                    addr @a0, ipc_lock
-                    a1 = mem64[stack + frame.saved]
-                    a2 = lt.LOCK_RANK_PORT
-                    invoke lck.lock_release
+                    a0 = mem64[stack + frame.saved]
+                    invoke ipc_lock_release
 
                     drained += 1
                     if drained <u max_ev then
@@ -7549,10 +7127,8 @@ end
                 // CQ empty: if we already drained >= 1 event, return immediately!
             .pw_empty_check:
                 if drained ~= 0 then
-                    addr @a0, ipc_lock
-                    a1 = mem64[stack + frame.saved]
-                    a2 = lt.LOCK_RANK_PORT
-                    invoke lck.lock_release
+                    a0 = mem64[stack + frame.saved]
+                    invoke ipc_lock_release
                     r0 := drained
                     r1 = err.OK
                     goto .done
@@ -7562,10 +7138,8 @@ end
                 if dline ~= 0 then
                     invoke timer.timer_now_ns
                     if r0 >=u dline then
-                        addr @a0, ipc_lock
-                        a1 = mem64[stack + frame.saved]
-                        a2 = lt.LOCK_RANK_PORT
-                        invoke lck.lock_release
+                        a0 = mem64[stack + frame.saved]
+                        invoke ipc_lock_release
                         r0 = 0
                         r1 = err.ERR_TIMED_OUT
                         goto .done
@@ -7581,10 +7155,7 @@ end
                 t0:32 = mem32[cpu + tt.CpuLocal.cpu_id]
                 addr @t1, cpu_cur_tid
                 t0:32 = mem32[t1 + t0 * 4]
-                movi @t1, st.ThreadObj.SIZE
-                t0 *= t1
-                addr @t1, threads_pool
-                t0 += t1
+                invoke thread_slot
                 t1 = pt_i
                 t1 += 1
                 mem32[t0 + st.ThreadObj.port_wait_idx] = t1:32
@@ -7597,10 +7168,8 @@ end
                 a2 = lt.LOCK_RANK_RUNQUEUE
                 invoke lck.lock_release
 
-                addr @a0, ipc_lock
-                a1 = mem64[stack + frame.saved]
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.saved]
+                invoke ipc_lock_release
 
                 invoke core_sched_resched
                 goto .pw_loop
@@ -7612,82 +7181,49 @@ end
     // ---- ChannelEnd Syscalls (0x40..0x42): Atomic Move-on-Enqueue & ERR_RANGE Preserve ----
 
     // core_sys_chan_create(arg0=job_h, arg1=max_msgs, arg2=flags, arg3=out_ends_ptr, cpu) -> (ret0=0, ret1=err)
+    // core_ipc_pair_create(arg0=job_h, arg1=ring_bytes, arg2=cap_or_max, arg3=out_va, arg4=obj_kind, cpu) -> (ret0=0, ret1=err)
+    // Shared buddy-order sizing, Job quota charge, dual PMM ring alloc+rollback, IPC pair init, dual handle install & copyout.
     align 4
-    contract core_sys_chan_create
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
+    contract core_ipc_pair_create
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 384
         stack_net 0
     end
-    core_sys_chan_create:
+    core_ipc_pair_create:
         do
-            let in_jh @ abi.arg0, in_max @ abi.arg1, in_flg @ abi.arg2, in_out @ abi.arg3
-            let jh @ abi.s0, maxm @ abi.s1, out_va @ abi.s2, pidx @ abi.s3, saved @ abi.s4
+            let in_jh @ abi.arg0, in_rbytes @ abi.arg1, in_cap @ abi.arg2, in_out @ abi.arg3, in_kind @ abi.arg4
+            let jh @ abi.s0, cap @ abi.s1, out_va @ abi.s2, pidx @ abi.s3, saved @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            if in_flg ~= 0 then
-                r0 = 0
-                r1 = err.ERR_INVAL
-                ret
-            end
-            if in_max == 0 then
-                r0 = 0
-                r1 = err.ERR_INVAL
-                ret
-            end
-            if in_max >u ipc.CHAN_MAX_DEPTH then
-                r0 = 0
-                r1 = err.ERR_RANGE
-                ret
-            end
-
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(jidx: u64, ord: u64, pa0: u64, pa1: u64, e0: u64, h0: u64, h1: u64, res: u64, pair_h: u8[16]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(kind: u64, jidx: u64, ord: u64, alloc_b: u64, pa0: u64, pa1: u64, e0: u64, ipc_sv: u64, res: u64, pair_h: u8[16]), align 16
                 jh = in_jh
-                maxm = in_max
+                cap = in_cap
                 out_va = in_out
-                invoke core_cur_proc_idx
-                pidx := r0
+                mem64[stack + frame.kind] = in_kind
 
-                // Compute smallest buddy order holding max_msgs * ChanMsgSlot.SIZE (96B)
-                a0 = maxm
-                movi @t0, ipc.ChanMsgSlot.SIZE
-                a0 *= t0
-                a1 = 0
-                t0 = typ.PAGE_SIZE
-                while t0 <u a0 do
-                    a1 += 1
-                    t0 <<= 1
-                end
-                mem64[stack + frame.ord] = a1
+                a0 := in_rbytes
+                invoke bytes_to_buddy_order
+                mem64[stack + frame.ord] = r0
+                mem64[stack + frame.alloc_b] = r1
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := jh
-                a2 = typ.OBJ_JOB
-                a3 = 0
-                invoke core_handle_resolve_locked
+                a0 := jh
+                a1 = typ.OBJ_JOB
+                a2 = 0
+                addr_stack @a3, frame.ipc_sv
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    mem64[stack + frame.res] = r1
-                    goto .rel_core
+                    goto .done
                 end
+                pidx := t0
+                saved = mem64[stack + frame.ipc_sv]
                 mem64[stack + frame.jidx] = r0
 
-                // Charge 2 * (4 KiB << ord) bytes to Job & allocate both slot rings (allow_reserve = 0!)
+                // Charge 2 * alloc_bytes to Job & allocate both rings (allow_reserve = 0!)
                 a0 := r0
-                a1 = typ.PAGE_SIZE
-                t0 = mem64[stack + frame.ord]
-                if_arch x86
-                    mov rcx, @t0
-                    shl @a1, cl
-                elseif_arch aarch64
-                    lsl @a1, @a1, @t0
-                end
+                a1 = mem64[stack + frame.alloc_b]
                 a1 <<= 1
                 invoke core_job_charge_locked
                 if r0 ~= err.OK then
@@ -7714,30 +7250,42 @@ end
                 end
                 mem64[stack + frame.pa1] = r0
 
-                // Allocate ChannelEnd pair under ipc_lock(5)
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
-                t1 := r0
+                // Allocate ChannelEnd or ByteStream pair under ipc_lock(5)
+                invoke ipc_lock_take
+                mem64[stack + frame.ipc_sv] = r0
 
-                a0 = 0
-                while a0 <u ipc.MAX_CHAN_PAIRS do
-                    t0 = a0
-                    t0 <<= 1                            // end0 = pair * 2
-                    movi @a1, ipc.ChanEndRec.SIZE
-                    t0 *= a1
-                    addr @a1, chans_pool
-                    t0 += a1
-                    a2:32 = mem32[t0 + ipc.ChanEndRec.in_use]
-                    if a2:32 == 0 then
-                        goto .got_cp
+                t1 = mem64[stack + frame.kind]
+                if t1 == typ.OBJ_CHANNEL_END then
+                    a2 = 0
+                    while a2 <u ipc.MAX_CHAN_PAIRS do
+                        t0 = a2
+                        t0 <<= 1
+                        invoke chan_slot
+                        a3:32 = mem32[t0 + ipc.ChanEndRec.in_use]
+                        if a3:32 == 0 then
+                            r0 := t0
+                            goto .got_pair
+                        end
+                        a2 += 1
                     end
-                    a0 += 1
+                else
+                    // pair 0 reserved for early console!
+                    a2 = 1
+                    while a2 <u ipc.MAX_STREAM_PAIRS do
+                        t0 = a2
+                        t0 <<= 1
+                        invoke stream_slot
+                        a3:32 = mem32[t0 + ipc.StreamEndRec.in_use]
+                        if a3:32 == 0 then
+                            r0 := t0
+                            goto .got_pair
+                        end
+                        a2 += 1
+                    end
                 end
-                addr @a0, ipc_lock
-                a1 := t1
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+
+                a0 = mem64[stack + frame.ipc_sv]
+                invoke ipc_lock_release
                 a0 = mem64[stack + frame.pa0]
                 a1 = mem64[stack + frame.ord]
                 invoke pmm.pmm_free_order
@@ -7748,52 +7296,53 @@ end
                 mem64[stack + frame.res] = t0
                 goto .err_uncharge_keep
 
-            .got_cp:
-                a0 <<= 1
-                mem64[stack + frame.e0] = a0
-                // Init end0 at t0, end1 at t0 + ChanEndRec.SIZE
-                a2 = mem64[stack + frame.jidx]
-                a3 = 1
-                mem32[t0 + ipc.ChanEndRec.owner_job_idx] = a2:32
-                mem32[t0 + ipc.ChanEndRec.in_use] = a3:32
-                mem32[t0 + ipc.ChanEndRec.ref_count] = a3:32
-                mem32[t0 + ipc.ChanEndRec.max_msgs] = maxm:32
-                a3 = 0
-                mem32[t0 + ipc.ChanEndRec.head] = a3:32
-                mem32[t0 + ipc.ChanEndRec.tail] = a3:32
-                mem32[t0 + ipc.ChanEndRec.peer_closed] = a3:32
-                a3 = mem64[stack + frame.ord]
-                mem32[t0 + ipc.ChanEndRec.slots_order] = a3:32
-                movi @a3, typ.GROUDON_HHDM_BASE
-                a1 = mem64[stack + frame.pa0]
-                a3 += a1
-                mem64[t0 + ipc.ChanEndRec.slots_va] = a3
+            .got_pair:
+                a2 <<= 1
+                mem64[stack + frame.e0] = a2
+                a2 = 0
+                while a2 <u 2 do
+                    if a2 == 0 then
+                        a1 = mem64[stack + frame.pa0]
+                    else
+                        a1 = mem64[stack + frame.pa1]
+                    end
+                    movi @a3, typ.GROUDON_HHDM_BASE
+                    a1 += a3                            // ring/slots HHDM VA
+                    // Common ChanEndRec/StreamEndRec header (+0x00..+0x17 & +0x20)
+                    t0 = mem64[stack + frame.jidx]
+                    mem32[r0 + ipc.ChanEndRec.owner_job_idx] = t0:32
+                    a3 = 1
+                    mem32[r0 + ipc.ChanEndRec.in_use] = a3:32
+                    mem32[r0 + ipc.ChanEndRec.ref_count] = a3:32
+                    mem32[r0 + ipc.ChanEndRec.max_msgs] = cap:32
+                    a3 = 0
+                    mem32[r0 + ipc.ChanEndRec.head] = a3:32
+                    mem32[r0 + ipc.ChanEndRec.tail] = a3:32
+                    mem64[r0 + ipc.ChanEndRec.slots_va] = a1
+                    t1 = mem64[stack + frame.kind]
+                    if t1 == typ.OBJ_CHANNEL_END then
+                        mem32[r0 + ipc.ChanEndRec.peer_closed] = a3:32
+                        a3 = mem64[stack + frame.ord]
+                        mem32[r0 + ipc.ChanEndRec.slots_order] = a3:32
+                    else
+                        mem32[r0 + ipc.StreamEndRec.shut_flags] = a3:32
+                        mem32[r0 + ipc.StreamEndRec.peer_closed] = a3:32
+                        a3 = mem64[stack + frame.ord]
+                        mem32[r0 + ipc.StreamEndRec.ring_order] = a3:32
+                        a3 = mem64[stack + frame.alloc_b]
+                        a3 -= 1
+                        mem32[r0 + ipc.StreamEndRec.ring_mask] = a3:32
+                    end
+                    r0 += ipc.ChanEndRec.SIZE
+                    a2 += 1
+                end
 
-                t0 += ipc.ChanEndRec.SIZE
-                a3 = 1
-                mem32[t0 + ipc.ChanEndRec.owner_job_idx] = a2:32
-                mem32[t0 + ipc.ChanEndRec.in_use] = a3:32
-                mem32[t0 + ipc.ChanEndRec.ref_count] = a3:32
-                mem32[t0 + ipc.ChanEndRec.max_msgs] = maxm:32
-                a3 = 0
-                mem32[t0 + ipc.ChanEndRec.head] = a3:32
-                mem32[t0 + ipc.ChanEndRec.tail] = a3:32
-                mem32[t0 + ipc.ChanEndRec.peer_closed] = a3:32
-                a3 = mem64[stack + frame.ord]
-                mem32[t0 + ipc.ChanEndRec.slots_order] = a3:32
-                movi @a3, typ.GROUDON_HHDM_BASE
-                a1 = mem64[stack + frame.pa1]
-                a3 += a1
-                mem64[t0 + ipc.ChanEndRec.slots_va] = a3
-
-                addr @a0, ipc_lock
-                a1 := t1
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.ipc_sv]
+                invoke ipc_lock_release
 
                 // Allocate 2 handles in caller's Proc
                 a0 := pidx
-                a1 = typ.OBJ_CHANNEL_END
+                a1 = mem64[stack + frame.kind]
                 a2 = mem64[stack + frame.e0]
                 movi @a3, typ.RIGHT_ALL
                 invoke core_handle_alloc_locked
@@ -7801,10 +7350,11 @@ end
                     mem64[stack + frame.res] = r1
                     goto .rel_core
                 end
-                mem64[stack + frame.h0] = r0
+                addr_stack @t0, frame.pair_h
+                mem64[t0 + 0] = r0
 
                 a0 := pidx
-                a1 = typ.OBJ_CHANNEL_END
+                a1 = mem64[stack + frame.kind]
                 a2 = mem64[stack + frame.e0]
                 a2 += 1
                 movi @a3, typ.RIGHT_ALL
@@ -7813,13 +7363,8 @@ end
                     mem64[stack + frame.res] = r1
                     goto .rel_core
                 end
-                mem64[stack + frame.h1] = r0
-
-                addr_stack @a1, frame.pair_h
-                t0 = mem64[stack + frame.h0]
-                mem64[a1 + 0] = t0
-                t0 = mem64[stack + frame.h1]
-                mem64[a1 + 8] = t0
+                addr_stack @t0, frame.pair_h
+                mem64[t0 + 8] = r0
                 t0 = err.OK
                 mem64[stack + frame.res] = t0
                 goto .rel_core
@@ -7829,22 +7374,13 @@ end
                 mem64[stack + frame.res] = t0
             .err_uncharge_keep:
                 a0 = mem64[stack + frame.jidx]
-                a1 = typ.PAGE_SIZE
-                t0 = mem64[stack + frame.ord]
-                if_arch x86
-                    mov rcx, @t0
-                    shl @a1, cl
-                elseif_arch aarch64
-                    lsl @a1, @a1, @t0
-                end
+                a1 = mem64[stack + frame.alloc_b]
                 a1 <<= 1
                 invoke core_job_uncharge_locked
 
             .rel_core:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
 
                 t0 = mem64[stack + frame.res]
                 if t0 ~= err.OK then
@@ -7868,6 +7404,41 @@ end
             ret
         end
 
+    align 4
+    contract core_sys_chan_create
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.volatile_gp, flags
+        stack_max 384
+        stack_net 0
+    end
+    core_sys_chan_create:
+        do
+            let in_jh @ abi.arg0, in_max @ abi.arg1, in_flg @ abi.arg2, in_out @ abi.arg3
+            let a1 @ abi.arg1, a2 @ abi.arg2, a4 @ abi.arg4, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+
+            if in_flg ~= 0 then
+                r0 = 0
+                r1 = err.ERR_INVAL
+                ret
+            end
+            if in_max == 0 then
+                r0 = 0
+                r1 = err.ERR_INVAL
+                ret
+            end
+            if in_max >u ipc.CHAN_MAX_DEPTH then
+                r0 = 0
+                r1 = err.ERR_RANGE
+                ret
+            end
+            a2 := in_max
+            movi @t0, ipc.ChanMsgSlot.SIZE
+            a1 *= t0
+            a4 = typ.OBJ_CHANNEL_END
+            tail_invoke core_ipc_pair_create
+        end
+
     // core_sys_chan_send(arg0=chan_h, arg1=msg_desc_ptr, cpu) -> (ret0=0, ret1=err)
     // Atomic move-on-enqueue: requires GRANT_MOVE, unique source slots, RIGHT_TRANSFER, no rights amplification.
     // ERR_AGAIN / ERR_FAULT / ERR_INVAL / ERR_PEER_CLOSED leaves EVERY sender handle intact!
@@ -7875,7 +7446,7 @@ end
     contract core_sys_chan_send
         inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 768
         stack_net 0
     end
@@ -7969,9 +7540,7 @@ end
                 end
 
                 // Acquire core_lock(1) -> ipc_lock(5) for atomic validate + move + enqueue!
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 a0 := pidx
@@ -7980,15 +7549,11 @@ end
                 a3 = typ.RIGHT_WRITE
                 invoke core_handle_resolve_locked
                 if r1 ~= err.OK then
-                    mem64[stack + frame.res] = r1
-                    goto .rel_core_err
+                    t0 := r1
+                    goto .rel_core_set
                 end
                 peer_i = r0
-                if_arch x86
-                    xor @peer_i, 1
-                elseif_arch aarch64
-                    eor @peer_i, @peer_i, 1
-                end
+                peer_i ^= 1
 
                 // Pass 1: Validate EVERY HandleGrant (GRANT_MOVE required, unique slots, RIGHT_TRANSFER, no amplification!)
                 a0 = 0
@@ -8001,9 +7566,7 @@ end
                     a2 += a3
                     t0:32 = mem32[a2 + st.HandleGrant.flags]
                     if t0:32 ~= st.GRANT_MOVE then
-                        t0 = err.ERR_INVAL
-                        mem64[stack + frame.res] = t0
-                        goto .rel_core_err
+                        goto .err_inval_core
                     end
                     // Check duplicate src_handle against earlier entries 0..a0-1
                     mem64[stack + frame.res] = a0
@@ -8019,9 +7582,7 @@ end
                         t0 &= 0xffff
                         t1 &= 0xffff
                         if t0 == t1 then
-                            t0 = err.ERR_INVAL
-                            mem64[stack + frame.res] = t0
-                            goto .rel_core_err
+                            goto .err_inval_core
                         end
                         a3 += 1
                     end
@@ -8031,10 +7592,10 @@ end
                     a3 = typ.RIGHT_TRANSFER
                     invoke core_handle_resolve_locked
                     if r1 ~= err.OK then
-                        mem64[stack + frame.res] = r1
-                        goto .rel_core_err
+                        t0 := r1
+                        goto .rel_core_set
                     end
-                    // Inspect slot for kind/idx/rights & check no amplification
+                    // Inspect slot for kind/idx/rights & check no amplification (a2 preserved across handle_slot_ptr!)
                     a0 = mem64[stack + frame.res]
                     addr_stack @a2, frame.grants
                     a3 = a0
@@ -8045,24 +7606,16 @@ end
                     a1 &= 0xffff
                     a0 := pidx
                     invoke handle_slot_ptr
-                    a1 := r0                            // save *HandleEntry out of r0 (arm64 x0 alias!)
-                    // Recompute grant ptr
-                    a0 = mem64[stack + frame.res]
-                    addr_stack @a2, frame.grants
-                    a3 = a0
-                    movi @t0, st.HandleGrant.SIZE
-                    a3 *= t0
-                    a2 += a3
+                    a1 := r0                            // *HandleEntry
                     t0:32 = mem32[a1 + st.HandleEntry.rights]
                     t1:32 = mem32[a2 + st.HandleGrant.rights_mask]
                     a3 = t1
                     a3 &= t0
                     if a3 ~= t1 then
-                        t0 = err.ERR_INVAL
-                        mem64[stack + frame.res] = t0
-                        goto .rel_core_err
+                        goto .err_inval_core
                     end
                     // Pack h_meta[a0] = obj_kind | (obj_idx << 16) | (rights_mask << 32)
+                    a0 = mem64[stack + frame.res]
                     a3 = mem16[a1 + st.HandleEntry.obj_kind]
                     t0 = mem16[a1 + st.HandleEntry.obj_idx]
                     t0 <<= 16
@@ -8077,22 +7630,16 @@ end
                 end
 
                 // Acquire ipc_lock(5) and verify peer is open & queue has space!
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 mem64[stack + frame.ipc_s] = r0
 
                 t0 = peer_i
-                movi @t1, ipc.ChanEndRec.SIZE
-                t0 *= t1
-                addr @t1, chans_pool
-                t0 += t1
+                invoke chan_slot
 
                 a0:32 = mem32[t0 + ipc.ChanEndRec.ref_count]
                 if a0:32 == 0 then
                     t0 = err.ERR_PEER_CLOSED
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc_err
+                    goto .rel_ipc_set
                 end
                 a0:32 = mem32[t0 + ipc.ChanEndRec.head]
                 a1:32 = mem32[t0 + ipc.ChanEndRec.tail]
@@ -8100,22 +7647,16 @@ end
                 a2:32 = mem32[t0 + ipc.ChanEndRec.max_msgs]
                 if a0 >=u a2 then
                     t0 = err.ERR_AGAIN
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc_err
+                    goto .rel_ipc_set
                 end
 
                 // Commit! Write ChanMsgSlot into peer.slots_va[(head % max_msgs) * 96]
+                a3 := t0                                // preserve &chans_pool[peer_i] across mod_u32
                 a0:32 = mem32[t0 + ipc.ChanEndRec.head]
-                if_arch x86
-                    mov eax, @a0:32
-                    mov r9d, @a2:32
-                    xor edx, edx
-                    div r9d
-                    mov @a0:32, edx
-                elseif_arch aarch64
-                    udiv @t1:32, @a0:32, @a2:32
-                    msub @a0:32, @t1:32, @a2:32, @a0:32
-                end
+                a1 := a2
+                invoke mod_u32
+                t0 := a3
+                a0 := r0
                 movi @t1, ipc.ChanMsgSlot.SIZE
                 a0 *= t1
                 a1 = mem64[t0 + ipc.ChanEndRec.slots_va]
@@ -8152,14 +7693,8 @@ end
                     mem64[stack + frame.res] = a0
                     a0 := pidx
                     invoke handle_slot_ptr
-                    t0 = 0
-                    mem16[r0 + st.HandleEntry.obj_kind] = t0
-                    t0:32 = mem32[r0 + st.HandleEntry.gen]
-                    movi @t1, 0xffffffff
-                    if t0:32 <u t1:32 then
-                        t0:32 += 1
-                        mem32[r0 + st.HandleEntry.gen] = t0:32
-                    end
+                    a0 := r0
+                    invoke handle_invalidate_entry
                     a0 = mem64[stack + frame.res]
                     a0 += 1
                     t1 = mem64[stack + frame.hlen]
@@ -8171,18 +7706,20 @@ end
                 a2 = ipc.SIG_READABLE
                 invoke core_port_notify_ipc_locked
                 t0 = err.OK
-                mem64[stack + frame.res] = t0
 
-            .rel_ipc_err:
-                addr @a0, ipc_lock
-                a1 = mem64[stack + frame.ipc_s]
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+            .rel_ipc_set:
+                mem64[stack + frame.res] = t0
+                a0 = mem64[stack + frame.ipc_s]
+                invoke ipc_lock_release
+                goto .rel_core_err
+
+            .err_inval_core:
+                t0 = err.ERR_INVAL
+            .rel_core_set:
+                mem64[stack + frame.res] = t0
             .rel_core_err:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
 
                 if data_pa ~= 0 then
                     a0 := data_pa
@@ -8207,7 +7744,7 @@ end
     contract core_sys_chan_recv
         inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 640
         stack_net 0
     end
@@ -8236,32 +7773,23 @@ end
                     goto .done
                 end
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := ch_h
-                a2 = typ.OBJ_CHANNEL_END
-                a3 = typ.RIGHT_READ
-                invoke core_handle_resolve_locked
+                a0 := ch_h
+                a1 = typ.OBJ_CHANNEL_END
+                a2 = typ.RIGHT_READ
+                addr_stack @a3, frame.ipc_s
+                invoke core_lock_resolve_cur
                 if r1 ~= err.OK then
-                    mem64[stack + frame.res] = r1
-                    goto .rel_core
+                    goto .done
                 end
+                pidx := t0
+                saved = mem64[stack + frame.ipc_s]
                 end_i := r0
 
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 mem64[stack + frame.ipc_s] = r0
 
                 t0 = end_i
-                movi @t1, ipc.ChanEndRec.SIZE
-                t0 *= t1
-                addr @t1, chans_pool
-                t0 += t1
+                invoke chan_slot
 
                 a0:32 = mem32[t0 + ipc.ChanEndRec.head]
                 a1:32 = mem32[t0 + ipc.ChanEndRec.tail]
@@ -8277,19 +7805,14 @@ end
                 end
 
                 // Inspect head ChanMsgSlot without dequeuing yet!
-                a2:32 = mem32[t0 + ipc.ChanEndRec.max_msgs]
-                if_arch x86
-                    mov eax, @a1:32
-                    mov r9d, @a2:32
-                    xor edx, edx
-                    div r9d
-                    mov @a1:32, edx
-                elseif_arch aarch64
-                    udiv @t1:32, @a1:32, @a2:32
-                    msub @a1:32, @t1:32, @a2:32, @a1:32
-                end
+                slot_p := t0                            // preserve &chans_pool[self_i] across mod_u32
+                a0 := a1
+                a1:32 = mem32[t0 + ipc.ChanEndRec.max_msgs]
+                invoke mod_u32
+                a1 := r0
                 movi @t1, ipc.ChanMsgSlot.SIZE
                 a1 *= t1
+                t0 := slot_p
                 slot_p = mem64[t0 + ipc.ChanEndRec.slots_va]
                 slot_p += a1
 
@@ -8378,36 +7901,25 @@ end
                 mem64[stack + frame.out_v] = a0
 
                 t0 = end_i
-                movi @t1, ipc.ChanEndRec.SIZE
-                t0 *= t1
-                addr @t1, chans_pool
-                t0 += t1
+                invoke chan_slot
                 a1:32 = mem32[t0 + ipc.ChanEndRec.tail]
                 a1:32 += 1
                 mem32[t0 + ipc.ChanEndRec.tail] = a1:32
 
                 a0 = typ.OBJ_CHANNEL_END
                 a1 = end_i
-                if_arch x86
-                    xor @a1, 1
-                elseif_arch aarch64
-                    eor @a1, @a1, 1
-                end
+                a1 ^= 1
                 a2 = ipc.SIG_WRITABLE
                 invoke core_port_notify_ipc_locked
                 t0 = err.OK
                 mem64[stack + frame.res] = t0
 
             .rel_ipc:
-                addr @a0, ipc_lock
-                a1 = mem64[stack + frame.ipc_s]
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.ipc_s]
+                invoke ipc_lock_release
             .rel_core:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
 
                 a0 = mem64[stack + frame.data_pa]
                 if a0 ~= 0 then
@@ -8433,16 +7945,14 @@ end
     contract core_sys_stream_create
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 384
         stack_net 0
     end
     core_sys_stream_create:
         do
             let in_jh @ abi.arg0, in_cap @ abi.arg1, in_flg @ abi.arg2, in_out @ abi.arg3
-            let jh @ abi.s0, cap @ abi.s1, out_va @ abi.s2, pidx @ abi.s3, saved @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            let a2 @ abi.arg2, a4 @ abi.arg4, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
 
             if in_flg ~= 0 then
                 r0 = 0
@@ -8464,218 +7974,95 @@ end
                 r1 = err.ERR_RANGE
                 ret
             end
+            a2 := in_cap
+            a4 = typ.OBJ_BYTE_STREAM
+            tail_invoke core_ipc_pair_create
+        end
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(jidx: u64, ord: u64, rmask: u64, pa0: u64, pa1: u64, e0: u64, h0: u64, h1: u64, res: u64, pair_h: u8[16]), align 16
-                jh = in_jh
-                cap = in_cap
-                out_va = in_out
-                invoke core_cur_proc_idx
-                pidx := r0
+    // core_stream_ring_xfer(arg0=rec_ptr, arg1=user_buf, arg2=len, arg3=is_write) -> ret0=OK or ERR_FAULT
+    // Performs 1- or 2-chunk wrap-around user copy on StreamEndRec ring and commits head (write) or tail (read).
+    align 4
+    contract core_stream_ring_xfer
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 160
+        stack_net 0
+    end
+    core_stream_ring_xfer:
+        do
+            let in_rec @ abi.arg0, in_buf @ abi.arg1, in_len @ abi.arg2, in_wr @ abi.arg3
+            let rec @ abi.s0, ubuf @ abi.s1, ulen @ abi.s2, is_wr @ abi.s3, c1 @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
-                // Find power-of-two buddy order >= cap (order 0..8 -> 4 KiB..1 MiB)
-                a1 = 0
-                t0 = typ.PAGE_SIZE
-                while t0 <u cap do
-                    a1 += 1
-                    t0 <<= 1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                rec = in_rec
+                ubuf = in_buf
+                ulen = in_len
+                is_wr = in_wr
+
+                if is_wr ~= 0 then
+                    t0:32 = mem32[rec + ipc.StreamEndRec.head]
+                else
+                    t0:32 = mem32[rec + ipc.StreamEndRec.tail]
                 end
-                mem64[stack + frame.ord] = a1
-                t0 -= 1
-                mem64[stack + frame.rmask] = t0
-
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                a0 := pidx
-                a1 := jh
-                a2 = typ.OBJ_JOB
-                a3 = 0
-                invoke core_handle_resolve_locked
-                if r1 ~= err.OK then
-                    mem64[stack + frame.res] = r1
-                    goto .rel_core
+                t1:32 = mem32[rec + ipc.StreamEndRec.ring_mask]
+                t0 &= t1                                // ring offset
+                c1 = t1
+                c1 += 1
+                c1 -= t0                                // contig bytes until wrap
+                if c1 >u ulen then
+                    c1 := ulen
                 end
-                mem64[stack + frame.jidx] = r0
 
-                // Charge 2 * phys_ring_size to Job & allocate both rings (allow_reserve = 0!)
-                a0 := r0
-                a1 = mem64[stack + frame.rmask]
-                a1 += 1
-                a1 <<= 1
-                invoke core_job_charge_locked
+                // Chunk 1: [ring_va + t0, c1) <-> [ubuf, c1)
+                t1 = mem64[rec + ipc.StreamEndRec.ring_va]
+                t1 += t0
+                a2 := c1
+                if is_wr ~= 0 then
+                    a0 := t1
+                    a1 := ubuf
+                    invoke uacc.copy_from_user
+                else
+                    a0 := ubuf
+                    a1 := t1
+                    invoke uacc.copy_to_user
+                end
                 if r0 ~= err.OK then
-                    mem64[stack + frame.res] = r0
-                    goto .rel_core
+                    goto .done
                 end
 
-                a0 = mem64[stack + frame.ord]
-                a1 = 0
-                invoke pmm.pmm_alloc_order
-                if r1 ~= err.OK then
-                    goto .err_uncharge
-                end
-                mem64[stack + frame.pa0] = r0
-
-                a0 = mem64[stack + frame.ord]
-                a1 = 0
-                invoke pmm.pmm_alloc_order
-                if r1 ~= err.OK then
-                    a0 = mem64[stack + frame.pa0]
-                    a1 = mem64[stack + frame.ord]
-                    invoke pmm.pmm_free_order
-                    goto .err_uncharge
-                end
-                mem64[stack + frame.pa1] = r0
-
-                // Allocate StreamEndRec pair (pair 1..MAX_STREAM_PAIRS-1; pair 0 reserved for early console!)
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
-                t1 := r0
-
-                a0 = 1
-                while a0 <u ipc.MAX_STREAM_PAIRS do
-                    t0 = a0
-                    t0 <<= 1
-                    movi @a1, ipc.StreamEndRec.SIZE
-                    t0 *= a1
-                    addr @a1, streams_pool
-                    t0 += a1
-                    a2:32 = mem32[t0 + ipc.StreamEndRec.in_use]
-                    if a2:32 == 0 then
-                        goto .got_sp
+                // Chunk 2 (if wrapped): [ring_va, ulen - c1) <-> [ubuf + c1, ulen - c1)
+                a2 = ulen
+                a2 -= c1
+                if a2 ~= 0 then
+                    t0 = mem64[rec + ipc.StreamEndRec.ring_va]
+                    t1 = ubuf
+                    t1 += c1
+                    if is_wr ~= 0 then
+                        a0 := t0
+                        a1 := t1
+                        invoke uacc.copy_from_user
+                    else
+                        a0 := t1
+                        a1 := t0
+                        invoke uacc.copy_to_user
                     end
-                    a0 += 1
+                    if r0 ~= err.OK then
+                        goto .done
+                    end
                 end
-                addr @a0, ipc_lock
-                a1 := t1
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
-                a0 = mem64[stack + frame.pa0]
-                a1 = mem64[stack + frame.ord]
-                invoke pmm.pmm_free_order
-                a0 = mem64[stack + frame.pa1]
-                a1 = mem64[stack + frame.ord]
-                invoke pmm.pmm_free_order
-                t0 = err.ERR_QUOTA
-                mem64[stack + frame.res] = t0
-                goto .err_uncharge_keep
 
-            .got_sp:
-                a0 <<= 1
-                mem64[stack + frame.e0] = a0
-                a2 = mem64[stack + frame.jidx]
-                a3 = 1
-                mem32[t0 + ipc.StreamEndRec.owner_job_idx] = a2:32
-                mem32[t0 + ipc.StreamEndRec.in_use] = a3:32
-                mem32[t0 + ipc.StreamEndRec.ref_count] = a3:32
-                mem32[t0 + ipc.StreamEndRec.cap_bytes] = cap:32
-                a3 = 0
-                mem32[t0 + ipc.StreamEndRec.head] = a3:32
-                mem32[t0 + ipc.StreamEndRec.tail] = a3:32
-                mem32[t0 + ipc.StreamEndRec.shut_flags] = a3:32
-                mem32[t0 + ipc.StreamEndRec.peer_closed] = a3:32
-                movi @a3, typ.GROUDON_HHDM_BASE
-                a1 = mem64[stack + frame.pa0]
-                a3 += a1
-                mem64[t0 + ipc.StreamEndRec.ring_va] = a3
-                a3 = mem64[stack + frame.ord]
-                mem32[t0 + ipc.StreamEndRec.ring_order] = a3:32
-                a3 = mem64[stack + frame.rmask]
-                mem32[t0 + ipc.StreamEndRec.ring_mask] = a3:32
-
-                t0 += ipc.StreamEndRec.SIZE
-                a3 = 1
-                mem32[t0 + ipc.StreamEndRec.owner_job_idx] = a2:32
-                mem32[t0 + ipc.StreamEndRec.in_use] = a3:32
-                mem32[t0 + ipc.StreamEndRec.ref_count] = a3:32
-                mem32[t0 + ipc.StreamEndRec.cap_bytes] = cap:32
-                a3 = 0
-                mem32[t0 + ipc.StreamEndRec.head] = a3:32
-                mem32[t0 + ipc.StreamEndRec.tail] = a3:32
-                mem32[t0 + ipc.StreamEndRec.shut_flags] = a3:32
-                mem32[t0 + ipc.StreamEndRec.peer_closed] = a3:32
-                movi @a3, typ.GROUDON_HHDM_BASE
-                a1 = mem64[stack + frame.pa1]
-                a3 += a1
-                mem64[t0 + ipc.StreamEndRec.ring_va] = a3
-                a3 = mem64[stack + frame.ord]
-                mem32[t0 + ipc.StreamEndRec.ring_order] = a3:32
-                a3 = mem64[stack + frame.rmask]
-                mem32[t0 + ipc.StreamEndRec.ring_mask] = a3:32
-
-                addr @a0, ipc_lock
-                a1 := t1
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
-
-                a0 := pidx
-                a1 = typ.OBJ_BYTE_STREAM
-                a2 = mem64[stack + frame.e0]
-                movi @a3, typ.RIGHT_ALL
-                invoke core_handle_alloc_locked
-                if r1 ~= err.OK then
-                    mem64[stack + frame.res] = r1
-                    goto .rel_core
+                if is_wr ~= 0 then
+                    t0:32 = mem32[rec + ipc.StreamEndRec.head]
+                    t0:32 += ulen:32
+                    mem32[rec + ipc.StreamEndRec.head] = t0:32
+                else
+                    t0:32 = mem32[rec + ipc.StreamEndRec.tail]
+                    t0:32 += ulen:32
+                    mem32[rec + ipc.StreamEndRec.tail] = t0:32
                 end
-                mem64[stack + frame.h0] = r0
-
-                a0 := pidx
-                a1 = typ.OBJ_BYTE_STREAM
-                a2 = mem64[stack + frame.e0]
-                a2 += 1
-                movi @a3, typ.RIGHT_ALL
-                invoke core_handle_alloc_locked
-                if r1 ~= err.OK then
-                    mem64[stack + frame.res] = r1
-                    goto .rel_core
-                end
-                mem64[stack + frame.h1] = r0
-
-                addr_stack @a1, frame.pair_h
-                t0 = mem64[stack + frame.h0]
-                mem64[a1 + 0] = t0
-                t0 = mem64[stack + frame.h1]
-                mem64[a1 + 8] = t0
-                t0 = err.OK
-                mem64[stack + frame.res] = t0
-                goto .rel_core
-
-            .err_uncharge:
-                t0 = err.ERR_OOM
-                mem64[stack + frame.res] = t0
-            .err_uncharge_keep:
-                a0 = mem64[stack + frame.jidx]
-                a1 = mem64[stack + frame.rmask]
-                a1 += 1
-                a1 <<= 1
-                invoke core_job_uncharge_locked
-
-            .rel_core:
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
-
-                t0 = mem64[stack + frame.res]
-                if t0 ~= err.OK then
-                    r0 = 0
-                    r1 := t0
-                    goto .done
-                end
-                a0 := out_va
-                addr_stack @a1, frame.pair_h
-                a2 = 16
-                invoke uacc.copy_to_user
-                if r0 ~= err.OK then
-                    r1 := r0
-                    r0 = 0
-                    goto .done
-                end
-                r0 = 0
-                r1 = err.OK
+                r0 = err.OK
             .done:
             end
             ret
@@ -8687,7 +8074,7 @@ end
     contract core_sys_stream_write
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 576
         stack_net 0
     end
@@ -8698,37 +8085,21 @@ end
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(sh_s: u64, res: u64, peer_p: u64, c1: u64, sbuf: u8[256]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(sh_s: u64, res: u64, sbuf: u8[256]), align 16
                 mem64[stack + frame.sh_s] = in_sh
                 ubuf = in_buf
                 ulen = in_len
                 wr = 0
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                invoke core_cur_proc_idx
-                a0 := r0
-                a1 = mem64[stack + frame.sh_s]
-                a2 = typ.OBJ_BYTE_STREAM
-                a3 = typ.RIGHT_WRITE
-                invoke core_handle_resolve_locked
-                idx := r0
-                mem64[stack + frame.res] = r1
-
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
-
-                t0 = mem64[stack + frame.res]
-                if t0 ~= err.OK then
+                a0 = mem64[stack + frame.sh_s]
+                a1 = typ.OBJ_BYTE_STREAM
+                a2 = typ.RIGHT_WRITE
+                invoke core_handle_resolve_cur
+                if r1 ~= err.OK then
                     r0 = 0
-                    r1 := t0
                     goto .done
                 end
+                idx := r0
 
                 // Early Serial Console Stream (idx == 1)
                 if idx == CONSOLE_STREAM_IDX then
@@ -8752,71 +8123,48 @@ end
                     addr_stack @a0, frame.sbuf
                     t0 = 0
                     mem8[a0 + ulen] = t0
-                    addr @a0, ipc_lock
-                    a1 = lt.LOCK_RANK_PORT
-                    invoke lck.lock_take
+                    invoke ipc_lock_take
                     saved := r0
                     addr_stack @a0, frame.sbuf
                     invoke serial.write_cstr
-                    addr @a0, ipc_lock
-                    a1 := saved
-                    a2 = lt.LOCK_RANK_PORT
-                    invoke lck.lock_release
+                    a0 := saved
+                    invoke ipc_lock_release
                     r0 := ulen
                     r1 = err.OK
                     goto .done
                 end
 
                 // Bidirectional ByteStream ring write into peer (idx ^ 1)
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
                 t0 = idx
-                movi @t1, ipc.StreamEndRec.SIZE
-                t0 *= t1
-                addr @t1, streams_pool
-                t0 += t1                                // self end
+                invoke stream_slot
 
                 a0:32 = mem32[t0 + ipc.StreamEndRec.shut_flags]
                 t1 = ipc.STREAM_SHUT_WR | ipc.STREAM_ABORT
                 a0 &= t1
                 if a0 ~= 0 then
-                    t0 = err.ERR_PEER_CLOSED
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc
+                    goto .err_peer
                 end
                 a0:32 = mem32[t0 + ipc.StreamEndRec.peer_closed]
                 if a0:32 ~= 0 then
-                    t0 = err.ERR_PEER_CLOSED
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc
+                    goto .err_peer
                 end
 
-                a1 = idx
-                if_arch x86
-                    xor @a1, 1
-                elseif_arch aarch64
-                    eor @a1, @a1, 1
-                end
-                movi @t1, ipc.StreamEndRec.SIZE
-                a1 *= t1
-                addr @t1, streams_pool
-                a1 += t1                                // peer end
-                mem64[stack + frame.peer_p] = a1
+                t0 = idx
+                t0 ^= 1
+                invoke stream_slot
+                a1 := t0                                // peer end
 
                 a0:32 = mem32[a1 + ipc.StreamEndRec.shut_flags]
                 a0 &= ipc.STREAM_SHUT_RD | ipc.STREAM_ABORT
                 if a0 ~= 0 then
-                    t0 = err.ERR_PEER_CLOSED
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc
+                    goto .err_peer
                 end
                 if ulen == 0 then
                     t0 = err.OK
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc
+                    goto .rel_ipc_set
                 end
 
                 // Compute available space in peer's incoming ring
@@ -8826,75 +8174,39 @@ end
                 a3:32 = mem32[a1 + ipc.StreamEndRec.cap_bytes]
                 if a0 >=u a3 then
                     t0 = err.ERR_AGAIN
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc
+                    goto .rel_ipc_set
                 end
                 a3 -= a0                                // avail
                 if ulen >u a3 then
                     ulen := a3
                 end
 
-                // Copy up to 2 contiguous chunks straight from user into peer.ring_va!
-                a0:32 = mem32[a1 + ipc.StreamEndRec.head]
-                t0:32 = mem32[a1 + ipc.StreamEndRec.ring_mask]
-                a0 &= t0                                // start offset in ring
-                t1 = t0
-                t1 += 1                                 // phys_ring_size
-                t1 -= a0                                // contig room until wrap
-                if t1 >u ulen then
-                    t1 := ulen
-                end
-                mem64[stack + frame.c1] = t1
-
-                a2 := t1                                // len1
-                a3 = mem64[a1 + ipc.StreamEndRec.ring_va]
-                a0 += a3                                // dst1
-                a1 := ubuf                              // src1
-                invoke uacc.copy_from_user
+                a0 := a1
+                a1 := ubuf
+                a2 := ulen
+                a3 = 1                                  // write into peer ring
+                invoke core_stream_ring_xfer
                 if r0 ~= err.OK then
-                    mem64[stack + frame.res] = r0
-                    goto .rel_ipc
+                    t0 := r0
+                    goto .rel_ipc_set
                 end
-
-                a2 = ulen
-                a3 = mem64[stack + frame.c1]
-                a2 -= a3                                // len2
-                if a2 ~= 0 then
-                    a0 = mem64[stack + frame.peer_p]
-                    a0 = mem64[a0 + ipc.StreamEndRec.ring_va] // dst2 = ring start
-                    a1 = ubuf
-                    a1 += a3                            // src2
-                    invoke uacc.copy_from_user
-                    if r0 ~= err.OK then
-                        mem64[stack + frame.res] = r0
-                        goto .rel_ipc
-                    end
-                end
-
-                // Commit peer.head += ulen & notify peer with SIG_READABLE!
-                a1 = mem64[stack + frame.peer_p]
-                a0:32 = mem32[a1 + ipc.StreamEndRec.head]
-                a0:32 += ulen:32
-                mem32[a1 + ipc.StreamEndRec.head] = a0:32
                 wr := ulen
 
                 a0 = typ.OBJ_BYTE_STREAM
                 a1 = idx
-                if_arch x86
-                    xor @a1, 1
-                elseif_arch aarch64
-                    eor @a1, @a1, 1
-                end
+                a1 ^= 1
                 a2 = ipc.SIG_READABLE
                 invoke core_port_notify_ipc_locked
                 t0 = err.OK
-                mem64[stack + frame.res] = t0
+                goto .rel_ipc_set
 
+            .err_peer:
+                t0 = err.ERR_PEER_CLOSED
+            .rel_ipc_set:
+                mem64[stack + frame.res] = t0
             .rel_ipc:
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
                 if wr ~= 0 then
                     a0 = CORE_RESCHED_VEC
                     invoke timer.timer_send_ipi_all_others
@@ -8912,7 +8224,7 @@ end
     contract core_sys_stream_read
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 448
         stack_net 0
     end
@@ -8923,37 +8235,21 @@ end
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(sh_s: u64, res: u64, self_p: u64, c1: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(sh_s: u64, res: u64), align 16
                 mem64[stack + frame.sh_s] = in_sh
                 ubuf = in_buf
                 ulen = in_len
                 rd = 0
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                invoke core_cur_proc_idx
-                a0 := r0
-                a1 = mem64[stack + frame.sh_s]
-                a2 = typ.OBJ_BYTE_STREAM
-                a3 = typ.RIGHT_READ
-                invoke core_handle_resolve_locked
-                idx := r0
-                mem64[stack + frame.res] = r1
-
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
-
-                t0 = mem64[stack + frame.res]
-                if t0 ~= err.OK then
+                a0 = mem64[stack + frame.sh_s]
+                a1 = typ.OBJ_BYTE_STREAM
+                a2 = typ.RIGHT_READ
+                invoke core_handle_resolve_cur
+                if r1 ~= err.OK then
                     r0 = 0
-                    r1 := t0
                     goto .done
                 end
+                idx := r0
                 if idx == CONSOLE_STREAM_IDX then
                     if ulen == 0 then
                         r0 = 0
@@ -8963,9 +8259,7 @@ end
                     if ulen >u 256 then
                         ulen = 256
                     end
-                    addr @a0, ipc_lock
-                    a1 = lt.LOCK_RANK_PORT
-                    invoke lck.lock_take
+                    invoke ipc_lock_take
                     saved := r0
                     invoke core_console_poll_rx_ipc_locked
                     addr @t0, console_rx_head
@@ -8987,10 +8281,8 @@ end
                         rd += 1
                     end
                     mem32[t0] = a1:32
-                    addr @a0, ipc_lock
-                    a1 := saved
-                    a2 = lt.LOCK_RANK_PORT
-                    invoke lck.lock_release
+                    a0 := saved
+                    invoke ipc_lock_release
                     if rd == 0 then
                         r0 = 0
                         r1 = err.ERR_AGAIN
@@ -9015,28 +8307,17 @@ end
                     goto .done
                 end
 
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
                 t0 = idx
-                movi @t1, ipc.StreamEndRec.SIZE
-                t0 *= t1
-                addr @t1, streams_pool
-                t0 += t1
-                mem64[stack + frame.self_p] = t0
-
-                a1 = idx
-                if_arch x86
-                    xor @a1, 1
-                elseif_arch aarch64
-                    eor @a1, @a1, 1
-                end
-                movi @t1, ipc.StreamEndRec.SIZE
-                a1 *= t1
-                addr @t1, streams_pool
-                a1 += t1                                // peer end
+                invoke stream_slot
+                a3 := t0                                // self end
+                t0 = idx
+                t0 ^= 1
+                invoke stream_slot
+                a1 := t0                                // peer end
+                t0 := a3                                // self end
 
                 // STREAM_ABORT takes precedence over unread bytes & clean EOF!
                 a0:32 = mem32[t0 + ipc.StreamEndRec.shut_flags]
@@ -9045,15 +8326,13 @@ end
                 a0 &= ipc.STREAM_ABORT
                 if a0 ~= 0 then
                     t0 = err.ERR_PEER_CLOSED
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc
+                    goto .rel_ipc_set
                 end
                 a0:32 = mem32[t0 + ipc.StreamEndRec.shut_flags]
                 a0 &= ipc.STREAM_SHUT_RD
                 if a0 ~= 0 then
                     t0 = err.OK
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc
+                    goto .rel_ipc_set
                 end
 
                 // Check buffered bytes in self incoming ring
@@ -9073,79 +8352,39 @@ end
                             t0 = err.ERR_AGAIN
                         end
                     end
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc
+                    goto .rel_ipc_set
                 end
                 if ulen == 0 then
                     t0 = err.OK
-                    mem64[stack + frame.res] = t0
-                    goto .rel_ipc
+                    goto .rel_ipc_set
                 end
                 if ulen >u a0 then
                     ulen := a0
                 end
 
-                // Copy up to 2 contiguous chunks straight to user!
-                a1:32 = mem32[t0 + ipc.StreamEndRec.tail]
-                a2:32 = mem32[t0 + ipc.StreamEndRec.ring_mask]
-                a1 &= a2
-                t1 = a2
-                t1 += 1
-                t1 -= a1                                // contig bytes until wrap
-                if t1 >u ulen then
-                    t1 := ulen
-                end
-                mem64[stack + frame.c1] = t1
-
-                a2 := t1                                // len1
-                a3 = mem64[t0 + ipc.StreamEndRec.ring_va]
-                a1 += a3                                // src1
-                a0 := ubuf                              // dst1
-                invoke uacc.copy_to_user
+                a0 := t0
+                a1 := ubuf
+                a2 := ulen
+                a3 = 0                                  // read from self ring
+                invoke core_stream_ring_xfer
                 if r0 ~= err.OK then
-                    mem64[stack + frame.res] = r0
-                    goto .rel_ipc
+                    t0 := r0
+                    goto .rel_ipc_set
                 end
-
-                a2 = ulen
-                a3 = mem64[stack + frame.c1]
-                a2 -= a3                                // len2
-                if a2 ~= 0 then
-                    a1 = mem64[stack + frame.self_p]
-                    a1 = mem64[a1 + ipc.StreamEndRec.ring_va]
-                    a0 = ubuf
-                    a0 += a3
-                    invoke uacc.copy_to_user
-                    if r0 ~= err.OK then
-                        mem64[stack + frame.res] = r0
-                        goto .rel_ipc
-                    end
-                end
-
-                // Commit self.tail += ulen & notify peer with SIG_WRITABLE!
-                t0 = mem64[stack + frame.self_p]
-                a0:32 = mem32[t0 + ipc.StreamEndRec.tail]
-                a0:32 += ulen:32
-                mem32[t0 + ipc.StreamEndRec.tail] = a0:32
                 rd := ulen
 
                 a0 = typ.OBJ_BYTE_STREAM
                 a1 = idx
-                if_arch x86
-                    xor @a1, 1
-                elseif_arch aarch64
-                    eor @a1, @a1, 1
-                end
+                a1 ^= 1
                 a2 = ipc.SIG_WRITABLE
                 invoke core_port_notify_ipc_locked
                 t0 = err.OK
-                mem64[stack + frame.res] = t0
 
+            .rel_ipc_set:
+                mem64[stack + frame.res] = t0
             .rel_ipc:
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
                 if rd ~= 0 then
                     a0 = CORE_RESCHED_VEC
                     invoke timer.timer_send_ipi_all_others
@@ -9162,7 +8401,7 @@ end
     contract core_sys_stream_half_close
         inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_max 352
         stack_net 0
     end
@@ -9190,46 +8429,26 @@ end
                 sh = in_sh
                 flg = in_flg
 
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
-                saved := r0
-
-                invoke core_cur_proc_idx
-                a0 := r0
-                a1 := sh
-                a2 = typ.OBJ_BYTE_STREAM
-                a3 = 0
-                invoke core_handle_resolve_locked
-                idx := r0
-                res := r1
-
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
-
-                if res ~= err.OK then
+                a0 := sh
+                a1 = typ.OBJ_BYTE_STREAM
+                a2 = 0
+                invoke core_handle_resolve_cur
+                if r1 ~= err.OK then
                     r0 = 0
-                    r1 := res
                     goto .done
                 end
+                idx := r0
                 if idx <u 2 then
                     r0 = 0
                     r1 = err.ERR_UNSUPPORTED
                     goto .done
                 end
 
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
                 t0 = idx
-                movi @t1, ipc.StreamEndRec.SIZE
-                t0 *= t1
-                addr @t1, streams_pool
-                t0 += t1
+                invoke stream_slot
                 t1:32 = mem32[t0 + ipc.StreamEndRec.shut_flags]
                 t1 |= flg
                 mem32[t0 + ipc.StreamEndRec.shut_flags] = t1:32
@@ -9237,18 +8456,12 @@ end
                 // Notify peer Port bindings!
                 a0 = typ.OBJ_BYTE_STREAM
                 a1 = idx
-                if_arch x86
-                    xor @a1, 1
-                elseif_arch aarch64
-                    eor @a1, @a1, 1
-                end
+                a1 ^= 1
                 a2 = ipc.SIG_PEER_CLOSED | ipc.SIG_READABLE | ipc.SIG_WRITABLE
                 invoke core_port_notify_ipc_locked
 
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
 
                 a0 = CORE_RESCHED_VEC
                 invoke timer.timer_send_ipi_all_others
@@ -9317,11 +8530,7 @@ end
                 if t1 ~= 0 then
                     t0 = mem64[t1 + 0]
                     if t0 ~= 0 then
-                        if_arch x86
-                            call @t0            // advise:contract lt.cb_dev_teardown_fn
-                        elseif_arch aarch64
-                            blr @t0             // advise:contract lt.cb_dev_teardown_fn
-                        end
+                        invoke_ind @t0 // advise:contract lt.cb_dev_teardown_fn
                     end
                 end
             end
@@ -9415,6 +8624,54 @@ end
     // Safely recycles ThreadObj (keeping bound kstacks), ProcObj (preserving FaultRecord while ref_count>0),
     // VmSpace (after idle root detach & ASID flush), VmObj (HHDM unseal + batched global TLB shootdown + PMM free),
     // and JobObj (iterative parent cascade once ref_count==0 && mem_committed==0 && runnable_cnt==0).
+    // reap_jobs_cascade_locked() — leaf-first iterative JobObj cascade (never Root Job 0); caller holds core_lock(1)
+    align 4
+    contract reap_jobs_cascade_locked
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 32
+        stack_net 0
+    end
+    reap_jobs_cascade_locked:
+        do
+            let i @ abi.s0, j @ abi.s1, p @ abi.s2
+            let a0 @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                j = 0
+                while j <u 4 do
+                    i = 1
+                    while i <u st.MAX_JOBS do
+                        t0 = i
+                        invoke job_slot
+                        p := t0
+                        t0:32 = mem32[p + st.JobObj.in_use]
+                        if t0:32 ~= 0 then
+                            t0:32 = mem32[p + st.JobObj.ref_count]
+                            if t0:32 == 0 then
+                                t0 = mem64[p + st.JobObj.mem_committed]
+                                if t0 == 0 then
+                                    t0:32 = mem32[p + st.JobObj.runnable_cnt]
+                                    if t0:32 == 0 then
+                                        a0:32 = mem32[p + st.JobObj.parent_idx]
+                                        invoke job_ref_dec_locked
+                                        t0 = 0
+                                        mem32[p + st.JobObj.in_use] = t0:32
+                                        mem64[p + st.JobObj.id] = t0
+                                        mem32[p + st.JobObj.parent_idx] = t0:32
+                                    end
+                                end
+                            end
+                        end
+                        i += 1
+                    end
+                    j += 1
+                end
+            end
+            ret
+        end
+
     align 4
     contract core_reap_step
         inputs    cpu
@@ -9442,9 +8699,7 @@ end
                 mem64[stack + frame.need_sd] = t0
 
                 // ==== PHASE 1: Scan & detach under core_lock(1) ====
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 // 1A. Reap THREAD_DEAD threads under sched_lock (proves core_sched_finish_switch completed!)
@@ -9457,10 +8712,7 @@ end
                 i = mem64[t0]                           // skip idle slots 0..online_cpus-1
                 while i <u st.MAX_THREADS do
                     t0 = i
-                    movi @t1, st.ThreadObj.SIZE
-                    t0 *= t1
-                    addr @t1, threads_pool
-                    t0 += t1
+                    invoke thread_slot
                     a0:32 = mem32[t0 + st.ThreadObj.in_use]
                     if a0:32 ~= 0 then
                         a0:32 = mem32[t0 + st.ThreadObj.state]
@@ -9482,12 +8734,11 @@ end
                                     a1 += 1
                                 end
                                 if a2 == 0 then
-                                    a1:32 = mem32[t0 + st.ThreadObj.proc_idx]
-                                    j = a1
-                                    movi @t1, st.ProcObj.SIZE
-                                    j *= t1
-                                    addr @t1, procs_pool
-                                    j += t1
+                                    mem64[stack + frame.p_ptr] = t0
+                                    t0:32 = mem32[t0 + st.ThreadObj.proc_idx]
+                                    invoke proc_slot
+                                    j := t0
+                                    t0 = mem64[stack + frame.p_ptr]
                                     a2:32 = mem32[j + st.ProcObj.state]
                                     if a2:32 ~= st.PROC_SUSPENDED then
                                         a2:32 = mem32[j + st.ProcObj.live_threads]
@@ -9522,20 +8773,15 @@ end
                 i = 2
                 while i <u st.MAX_PROCS do
                     t0 = i
-                    movi @t1, st.ProcObj.SIZE
-                    t0 *= t1
-                    addr @t1, procs_pool
-                    t0 += t1
+                    invoke proc_slot
                     mem64[stack + frame.p_ptr] = t0
                     a0:32 = mem32[t0 + st.ProcObj.state]
-                    if a0:32 == st.PROC_EXITED then
-                        goto .chk_proc
-                    elseif a0:32 == st.PROC_FAULTED then
-                        goto .chk_proc
+                    match a0
+                    when st.PROC_EXITED, st.PROC_FAULTED then
+                    else
+                        goto .next_proc
                     end
-                    goto .next_proc
 
-                .chk_proc:
                     // Ensure no pending or in-progress L4 device teardown for pidx `i`!
                     addr @t1, dev_teardown_pending
                     a0 = mem8[t1 + i]
@@ -9549,14 +8795,11 @@ end
                         j = 0
                         a2 = 0
                         while j <u st.MAX_THREADS do
-                            t1 = j
-                            movi @a3, st.ThreadObj.SIZE
-                            t1 *= a3
-                            addr @a3, threads_pool
-                            t1 += a3
-                            a3:32 = mem32[t1 + st.ThreadObj.in_use]
+                            t0 = j
+                            invoke thread_slot
+                            a3:32 = mem32[t0 + st.ThreadObj.in_use]
                             if a3:32 ~= 0 then
-                                a3:32 = mem32[t1 + st.ThreadObj.proc_idx]
+                                a3:32 = mem32[t0 + st.ThreadObj.proc_idx]
                                 if a3:32 == i:32 then
                                     a2 = 1
                                     break
@@ -9575,15 +8818,14 @@ end
                         a0 = 0
                         mem32[t0 + st.ProcObj.vmspace_idx] = a0:32
                         if a1:32 <u st.MAX_VMSPACES then
-                            t1 = a1
-                            t1 <<= 6
-                            addr @a2, vmspaces_pool
-                            t1 += a2
-                            a2:32 = mem32[t1 + st.VmSpaceRec.ref_count]
+                            t0 := a1
+                            invoke space_slot
+                            a2:32 = mem32[t0 + st.VmSpaceRec.ref_count]
                             if a2:32 ~= 0 then
                                 a2:32 -= 1
-                                mem32[t1 + st.VmSpaceRec.ref_count] = a2:32
+                                mem32[t0 + st.VmSpaceRec.ref_count] = a2:32
                             end
+                            t0 = mem64[stack + frame.p_ptr]
                         end
                         // Drop ProcObj's alive execution ref (if overseer holds k_proc_h, FaultRecord stays readable!)
                         a2:32 = mem32[t0 + st.ProcObj.ref_count]
@@ -9598,63 +8840,19 @@ end
                     a0:32 = mem32[t0 + st.ProcObj.ref_count]
                     if a0:32 == 0 then
                         // Clear any PortBindRec targeting (OBJ_PROC, i) under ipc_lock(5)!
-                        addr @a0, ipc_lock
-                        a1 = lt.LOCK_RANK_PORT
-                        invoke lck.lock_take
+                        invoke ipc_lock_take
                         mem64[stack + frame.sub_sv] = r0
-                        j = 0
-                        while j <u ipc.MAX_PORT_BINDS do
-                            t1 = j
-                            movi @a2, ipc.PortBindRec.SIZE
-                            t1 *= a2
-                            addr @a2, binds_pool
-                            t1 += a2
-                            a2:32 = mem32[t1 + ipc.PortBindRec.in_use]
-                            if a2:32 ~= 0 then
-                                a2 = mem16[t1 + ipc.PortBindRec.target_kind]
-                                if a2 == typ.OBJ_PROC then
-                                    a2 = mem16[t1 + ipc.PortBindRec.target_idx]
-                                    if a2 == i then
-                                        a3:32 = mem32[t1 + ipc.PortBindRec.enqueued]
-                                        if a3:32 == 0 then
-                                            // Refund idle bind's reserved CQ credit!
-                                            a2:32 = mem32[t1 + ipc.PortBindRec.port_idx]
-                                            a2 <<= 6
-                                            addr @a3, ports_pool
-                                            a2 += a3
-                                            a3:32 = mem32[a2 + ipc.PortObj.cq_reserved]
-                                            if a3:32 ~= 0 then
-                                                a3:32 -= 1
-                                                mem32[a2 + ipc.PortObj.cq_reserved] = a3:32
-                                            end
-                                        end
-                                        a2 = 0
-                                        mem32[t1 + ipc.PortBindRec.in_use] = a2:32
-                                    end
-                                end
-                            end
-                            j += 1
-                        end
-                        addr @a0, ipc_lock
-                        a1 = mem64[stack + frame.sub_sv]
-                        a2 = lt.LOCK_RANK_PORT
-                        invoke lck.lock_release
+                        a0 = typ.OBJ_PROC
+                        a1 := i
+                        invoke ipc_clear_binds_for_obj_locked
+                        a0 = mem64[stack + frame.sub_sv]
+                        invoke ipc_lock_release
 
                         // Drop ProcObj's Job ref and mark ProcObj slot PROC_UNUSED!
                         t0 = mem64[stack + frame.p_ptr]
-                        a1:32 = mem32[t0 + st.ProcObj.job_idx]
-                        if a1:32 <u st.MAX_JOBS then
-                            t1 = a1
-                            movi @a2, st.JobObj.SIZE
-                            t1 *= a2
-                            addr @a2, jobs_pool
-                            t1 += a2
-                            a2:32 = mem32[t1 + st.JobObj.ref_count]
-                            if a2:32 ~= 0 then
-                                a2:32 -= 1
-                                mem32[t1 + st.JobObj.ref_count] = a2:32
-                            end
-                        end
+                        a0:32 = mem32[t0 + st.ProcObj.job_idx]
+                        invoke job_ref_dec_locked
+                        t0 = mem64[stack + frame.p_ptr]
                         a0 = 0
                         mem32[t0 + st.ProcObj.state] = a0:32
                         mem64[t0 + st.ProcObj.id] = a0
@@ -9674,9 +8872,7 @@ end
                         break
                     end
                     t0 = i
-                    t0 <<= 6
-                    addr @t1, vmspaces_pool
-                    t0 += t1
+                    invoke space_slot
                     a0:32 = mem32[t0 + st.VmSpaceRec.in_use]
                     if a0:32 == 1 then
                         a0:32 = mem32[t0 + st.VmSpaceRec.ref_count]
@@ -9687,48 +8883,19 @@ end
                             a0 = 0
                             mem32[t0 + st.VmSpaceRec.vma_count] = a0:32
                             mem64[stack + frame.p_ptr] = t0
+                            mem64[stack + frame.sub_sv] = a1
 
                             // Drop every VMA's VmObj map_count, write_maps & ref_count!
                             j = 0
                             while j <u a1 do
-                                t0 = i
-                                movi @t1, st.MAX_VMAS_PER_SPACE * st.VmaNode.SIZE
-                                t0 *= t1
-                                addr @t1, vmas_pool
-                                t0 += t1
-                                a2 = j
-                                movi @t1, st.VmaNode.SIZE
-                                a2 *= t1
-                                t0 += a2
-                                a2:32 = mem32[t0 + st.VmaNode.vmo_idx]
-                                movi @t1, 0xffffffff
-                                if a2:32 ~= t1:32 then
-                                    if a2:32 <u st.MAX_VMOBJS then
-                                        t1 = a2
-                                        t1 <<= 6
-                                        addr @a3, vmobjs_pool
-                                        t1 += a3
-                                        a3:32 = mem32[t1 + st.VmObjRec.map_count]
-                                        if a3:32 ~= 0 then
-                                            a3:32 -= 1
-                                            mem32[t1 + st.VmObjRec.map_count] = a3:32
-                                        end
-                                        a3:32 = mem32[t0 + st.VmaNode.prot]
-                                        a3 &= mm.VM_PROT_WRITE
-                                        if a3 ~= 0 then
-                                            a3:32 = mem32[t1 + st.VmObjRec.write_maps]
-                                            if a3:32 ~= 0 then
-                                                a3:32 -= 1
-                                                mem32[t1 + st.VmObjRec.write_maps] = a3:32
-                                            end
-                                        end
-                                        a3:32 = mem32[t1 + st.VmObjRec.ref_count]
-                                        if a3:32 ~= 0 then
-                                            a3:32 -= 1
-                                            mem32[t1 + st.VmObjRec.ref_count] = a3:32
-                                        end
-                                    end
-                                end
+                                a0 := i
+                                a1 := j
+                                invoke vma_ptr
+                                a2 := r0
+                                a0:32 = mem32[a2 + st.VmaNode.vmo_idx]
+                                a1:32 = mem32[a2 + st.VmaNode.prot]
+                                invoke core_vmo_unmap_ref_locked
+                                a1 = mem64[stack + frame.sub_sv]
                                 j += 1
                             end
 
@@ -9755,9 +8922,7 @@ end
                         break
                     end
                     t0 = i
-                    t0 <<= 6
-                    addr @t1, vmobjs_pool
-                    t0 += t1
+                    invoke vmo_slot
                     a0:32 = mem32[t0 + st.VmObjRec.in_use]
                     if a0:32 == 1 then
                         a0:32 = mem32[t0 + st.VmObjRec.ref_count]
@@ -9801,53 +8966,10 @@ end
                 end
 
                 // 1F. Reap dead JobObjs (leaf-first iterative cascade, never Root Job 0!)
-                j = 0
-                while j <u 4 do
-                    i = 1
-                    while i <u st.MAX_JOBS do
-                        t0 = i
-                        movi @t1, st.JobObj.SIZE
-                        t0 *= t1
-                        addr @t1, jobs_pool
-                        t0 += t1
-                        a0:32 = mem32[t0 + st.JobObj.in_use]
-                        if a0:32 ~= 0 then
-                            a0:32 = mem32[t0 + st.JobObj.ref_count]
-                            if a0:32 == 0 then
-                                a0 = mem64[t0 + st.JobObj.mem_committed]
-                                if a0 == 0 then
-                                    a0:32 = mem32[t0 + st.JobObj.runnable_cnt]
-                                    if a0:32 == 0 then
-                                        a1:32 = mem32[t0 + st.JobObj.parent_idx]
-                                        if a1:32 <u st.MAX_JOBS then
-                                            t1 = a1
-                                            movi @a2, st.JobObj.SIZE
-                                            t1 *= a2
-                                            addr @a2, jobs_pool
-                                            t1 += a2
-                                            a2:32 = mem32[t1 + st.JobObj.ref_count]
-                                            if a2:32 ~= 0 then
-                                                a2:32 -= 1
-                                                mem32[t1 + st.JobObj.ref_count] = a2:32
-                                            end
-                                        end
-                                        a0 = 0
-                                        mem32[t0 + st.JobObj.in_use] = a0:32
-                                        mem64[t0 + st.JobObj.id] = a0
-                                        mem32[t0 + st.JobObj.parent_idx] = a0:32
-                                    end
-                                end
-                            end
-                        end
-                        i += 1
-                    end
-                    j += 1
-                end
+                invoke reap_jobs_cascade_locked
 
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
 
                 // ==== PHASE 2: Off-lock batched TLB shootdown + PT & PMM page freeing ====
                 t0 = mem64[stack + frame.need_sd]
@@ -9870,9 +8992,7 @@ end
                 while i <u vm_n do
                     addr @t0, reap_vm_idx
                     t0:32 = mem32[t0 + i * 4]
-                    t0 <<= 6
-                    addr @t1, vmobjs_pool
-                    t0 += t1
+                    invoke vmo_slot
                     mem64[stack + frame.p_ptr] = t0
                     a2 = mem64[t0 + st.VmObjRec.page_count]
                     j = 0
@@ -9888,7 +9008,8 @@ end
                     end
                     t0 = mem64[stack + frame.p_ptr]
                     a0 = mem64[t0 + st.VmObjRec.page_count]
-                    invoke core_vmo_pa_order
+                    a0 <<= 3
+                    invoke bytes_to_buddy_order
                     a1 := r0
                     t0 = mem64[stack + frame.p_ptr]
                     a0 = mem64[t0 + st.VmObjRec.pages_pa_va]
@@ -9902,31 +9023,18 @@ end
                 t0 = sp_n
                 t0 |= vm_n
                 if t0 ~= 0 then
-                    addr @a0, core_lock
-                    a1 = lt.LOCK_RANK_JOB
-                    invoke lck.lock_take
+                    invoke core_lock_take
                     saved := r0
 
                     i = 0
                     while i <u sp_n do
                         addr @t0, reap_sp_idx
                         t0:32 = mem32[t0 + i * 4]
-                        t0 <<= 6
-                        addr @t1, vmspaces_pool
-                        t0 += t1
-                        a1:32 = mem32[t0 + st.VmSpaceRec.owner_job_idx]
-                        if a1:32 <u st.MAX_JOBS then
-                            t1 = a1
-                            movi @a2, st.JobObj.SIZE
-                            t1 *= a2
-                            addr @a2, jobs_pool
-                            t1 += a2
-                            a2:32 = mem32[t1 + st.JobObj.ref_count]
-                            if a2:32 ~= 0 then
-                                a2:32 -= 1
-                                mem32[t1 + st.JobObj.ref_count] = a2:32
-                            end
-                        end
+                        invoke space_slot
+                        mem64[stack + frame.p_ptr] = t0
+                        a0:32 = mem32[t0 + st.VmSpaceRec.owner_job_idx]
+                        invoke job_ref_dec_locked
+                        t0 = mem64[stack + frame.p_ptr]
                         a0 = 0
                         mem32[t0 + st.VmSpaceRec.in_use] = a0:32
                         mem64[t0 + st.VmSpaceRec.root_pa] = a0
@@ -9938,27 +9046,15 @@ end
                     while i <u vm_n do
                         addr @t0, reap_vm_idx
                         t0:32 = mem32[t0 + i * 4]
-                        t0 <<= 6
-                        addr @t1, vmobjs_pool
-                        t0 += t1
+                        invoke vmo_slot
                         mem64[stack + frame.p_ptr] = t0
                         a0:32 = mem32[t0 + st.VmObjRec.owner_job_idx]
                         a1 = mem64[t0 + st.VmObjRec.size_bytes]
                         invoke core_job_uncharge_locked
                         t0 = mem64[stack + frame.p_ptr]
-                        a1:32 = mem32[t0 + st.VmObjRec.owner_job_idx]
-                        if a1:32 <u st.MAX_JOBS then
-                            t1 = a1
-                            movi @a2, st.JobObj.SIZE
-                            t1 *= a2
-                            addr @a2, jobs_pool
-                            t1 += a2
-                            a2:32 = mem32[t1 + st.JobObj.ref_count]
-                            if a2:32 ~= 0 then
-                                a2:32 -= 1
-                                mem32[t1 + st.JobObj.ref_count] = a2:32
-                            end
-                        end
+                        a0:32 = mem32[t0 + st.VmObjRec.owner_job_idx]
+                        invoke job_ref_dec_locked
+                        t0 = mem64[stack + frame.p_ptr]
                         a0 = 0
                         mem32[t0 + st.VmObjRec.in_use] = a0:32
                         mem64[t0 + st.VmObjRec.id] = a0
@@ -9968,53 +9064,10 @@ end
                     end
 
                     // Final Job cascade now that VmSpaces/VmObjs have uncharged & dropped Job refs!
-                    j = 0
-                    while j <u 4 do
-                        i = 1
-                        while i <u st.MAX_JOBS do
-                            t0 = i
-                            movi @t1, st.JobObj.SIZE
-                            t0 *= t1
-                            addr @t1, jobs_pool
-                            t0 += t1
-                            a0:32 = mem32[t0 + st.JobObj.in_use]
-                            if a0:32 ~= 0 then
-                                a0:32 = mem32[t0 + st.JobObj.ref_count]
-                                if a0:32 == 0 then
-                                    a0 = mem64[t0 + st.JobObj.mem_committed]
-                                    if a0 == 0 then
-                                        a0:32 = mem32[t0 + st.JobObj.runnable_cnt]
-                                        if a0:32 == 0 then
-                                            a1:32 = mem32[t0 + st.JobObj.parent_idx]
-                                            if a1:32 <u st.MAX_JOBS then
-                                                t1 = a1
-                                                movi @a2, st.JobObj.SIZE
-                                                t1 *= a2
-                                                addr @a2, jobs_pool
-                                                t1 += a2
-                                                a2:32 = mem32[t1 + st.JobObj.ref_count]
-                                                if a2:32 ~= 0 then
-                                                    a2:32 -= 1
-                                                    mem32[t1 + st.JobObj.ref_count] = a2:32
-                                                end
-                                            end
-                                            a0 = 0
-                                            mem32[t0 + st.JobObj.in_use] = a0:32
-                                            mem64[t0 + st.JobObj.id] = a0
-                                            mem32[t0 + st.JobObj.parent_idx] = a0:32
-                                        end
-                                    end
-                                end
-                            end
-                            i += 1
-                        end
-                        j += 1
-                    end
+                    invoke reap_jobs_cascade_locked
 
-                    addr @a0, core_lock
-                    a1 := saved
-                    a2 = lt.LOCK_RANK_JOB
-                    invoke lck.lock_release
+                    a0 := saved
+                    invoke core_lock_release
                 end
 
                 addr @a0, core_reap_busy
@@ -10043,9 +9096,7 @@ end
                 a1 = mem64[a0]
                 if a1 ~= 0 then
                 .drain_next:
-                    addr @a0, core_lock
-                    a1 = lt.LOCK_RANK_JOB
-                    invoke lck.lock_take
+                    invoke core_lock_take
                     saved := r0
 
                     addr @t0, dev_teardown_pending
@@ -10062,32 +9113,24 @@ end
                     addr @t0, dev_teardown_any
                     t1 = 0
                     mem64[t0] = t1
-                    addr @a0, core_lock
-                    a1 := saved
-                    a2 = lt.LOCK_RANK_JOB
-                    invoke lck.lock_release
+                    a0 := saved
+                    invoke core_lock_release
                     goto .reap
 
                 .got_one:
-                    addr @a0, core_lock
-                    a1 := saved
-                    a2 = lt.LOCK_RANK_JOB
-                    invoke lck.lock_release
+                    a0 := saved
+                    invoke core_lock_release
 
                     a0 := i
                     invoke core_call_dev_teardown
 
-                    addr @a0, core_lock
-                    a1 = lt.LOCK_RANK_JOB
-                    invoke lck.lock_take
+                    invoke core_lock_take
                     saved := r0
                     addr @t0, dev_teardown_pending
                     t1 = 0
                     mem8[t0 + i] = t1
-                    addr @a0, core_lock
-                    a1 := saved
-                    a2 = lt.LOCK_RANK_JOB
-                    invoke lck.lock_release
+                    a0 := saved
+                    invoke core_lock_release
                     goto .drain_next
                 end
             .reap:
@@ -10111,25 +9154,17 @@ end
             frame save abi.lr, locals(sv: u64), align 16
                 invoke core_drain_dev_teardowns
                 // Poll hardware UART RX under ipc_lock(5) so Port waiters on H_CONSOLE wake promptly!
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 mem64[stack + frame.sv] = r0
                 invoke core_console_poll_rx_ipc_locked
-                addr @a0, ipc_lock
-                a1 = mem64[stack + frame.sv]
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 = mem64[stack + frame.sv]
+                invoke ipc_lock_release
                 addr @t0, dev_cb_ptr
                 t1 = mem64[t0]
                 if t1 ~= 0 then
                     t0 = mem64[t1 + 8]
                     if t0 ~= 0 then
-                        if_arch x86
-                            call @t0            // advise:contract lt.cb_dev_poll_fn
-                        elseif_arch aarch64
-                            blr @t0             // advise:contract lt.cb_dev_poll_fn
-                        end
+                        invoke_ind @t0 // advise:contract lt.cb_dev_poll_fn
                     end
                 end
             end
@@ -10151,10 +9186,7 @@ end
             frame save abi.lr, align 16
                 invoke core_cur_proc_idx
                 t0 = r0
-                movi @t1, st.ProcObj.SIZE
-                t0 *= t1
-                addr @t1, procs_pool
-                t0 += t1
+                invoke proc_slot
                 r1:32 = mem32[t0 + st.ProcObj.job_idx]
             end
             ret
@@ -10178,9 +9210,7 @@ end
                 h = in_h
                 rk = in_k
                 rr = in_r
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 invoke core_cur_proc_idx
@@ -10192,10 +9222,8 @@ end
                 oidx := r0
                 mem64[stack + frame.err_s] = r1
 
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
                 r0 := oidx
                 r1 = mem64[stack + frame.err_s]
             end
@@ -10220,9 +9248,7 @@ end
                 ok = in_k
                 oi = in_i
                 rt = in_r
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 invoke core_cur_proc_idx
@@ -10234,10 +9260,8 @@ end
                 out_h := r0
                 mem64[stack + frame.err_s] = r1
 
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
                 r0 := out_h
                 r1 = mem64[stack + frame.err_s]
             end
@@ -10289,15 +9313,11 @@ end
             end
             frame save abi.lr, abi.s0, abi.s1, align 16
                 vidx = in_v
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 t0 = vidx
-                t0 <<= 6
-                addr @t1, vmobjs_pool
-                t0 += t1
+                invoke vmo_slot
                 t1:32 = mem32[t0 + st.VmObjRec.in_use]
                 if t1:32 == 1 then
                     t1:32 = mem32[t0 + st.VmObjRec.ref_count]
@@ -10305,10 +9325,8 @@ end
                     mem32[t0 + st.VmObjRec.ref_count] = t1:32
                 end
 
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
             end
             ret
         end
@@ -10332,25 +9350,19 @@ end
             end
             frame save abi.lr, abi.s0, abi.s1, align 16
                 vidx = in_v
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 t0 = vidx
-                t0 <<= 6
-                addr @t1, vmobjs_pool
-                t0 += t1
+                invoke vmo_slot
                 t1:32 = mem32[t0 + st.VmObjRec.ref_count]
                 if t1:32 ~= 0 then
                     t1:32 -= 1
                     mem32[t0 + st.VmObjRec.ref_count] = t1:32
                 end
 
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
             end
             ret
         end
@@ -10374,9 +9386,7 @@ end
                 jidx = in_j
                 src = in_src
                 np = in_np
-                addr @a0, core_lock
-                a1 = lt.LOCK_RANK_JOB
-                invoke lck.lock_take
+                invoke core_lock_take
                 saved := r0
 
                 a0 := jidx
@@ -10397,17 +9407,13 @@ end
                         invoke core_vmo_write_bytes_locked
                     end
                     t0 = vidx
-                    t0 <<= 6
-                    addr @t1, vmobjs_pool
-                    t0 += t1
+                    invoke vmo_slot
                     t1 = mm.VMO_KIND_FILE_RO
                     mem16[t0 + st.VmObjRec.kind] = t1
                 end
 
-                addr @a0, core_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_JOB
-                invoke lck.lock_release
+                a0 := saved
+                invoke core_lock_release
                 r0 := vidx
                 r1 = mem64[stack + frame.err_s]
             end
@@ -10434,9 +9440,7 @@ end
                 cr = in_cr
                 rid = in_rid
 
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
                 a0 := pidx
@@ -10447,9 +9451,7 @@ end
                     rid = 0
                 else
                     t0 = pidx
-                    t0 <<= 6
-                    addr @t1, ports_pool
-                    t0 += t1
+                    invoke port_slot
                     a1:32 = mem32[t0 + ipc.PortObj.cq_reserved]
                     a1:32 += cr:32
                     mem32[t0 + ipc.PortObj.cq_reserved] = a1:32
@@ -10460,10 +9462,8 @@ end
                     end
                 end
 
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
                 r0 := rid
                 r1 := res
             end
@@ -10490,22 +9490,16 @@ end
                 outp = a1
                 pend = 0
                 invoke core_cur_proc_idx
-                movi @t1, st.ProcObj.SIZE
-                r0 *= t1
-                addr @t1, procs_pool
-                r0 += t1
-                t0 = mem64[r0 + st.ProcObj.id]
+                t0 := r0
+                invoke proc_slot
+                t0 = mem64[t0 + st.ProcObj.id]
                 mem64[stack + frame.cur_pid] = t0
 
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
                 t0 = pidx
-                t0 <<= 6
-                addr @t1, port_rings_pool
-                t0 += t1
+                invoke port_ring_slot
                 a0:32 = mem32[t0 + PortRingState.attached]
                 if a0:32 == 0 then
                     res = err.ERR_INVAL
@@ -10524,11 +9518,7 @@ end
                 end
                 t1 = mem64[t0 + PortRingState.sq_page0_va]
                 a0:32 = mem32[t1 + ipc.PortRingHeader.head]
-                if_arch aarch64
-                    dmb ishld
-                elseif_arch x86
-                    lfence
-                end
+                invoke mmio.rmb
                 mem64[stack + frame.uhead] = a0
                 a1:32 = mem32[t0 + PortRingState.seen_sq_head]
                 a2:32 = mem32[t0 + PortRingState.sq_tail]
@@ -10538,9 +9528,7 @@ end
                 res := r1
                 if res == err.OK then
                     t0 = pidx
-                    t0 <<= 6
-                    addr @t1, port_rings_pool
-                    t0 += t1
+                    invoke port_ring_slot
                     t1 = mem64[stack + frame.uhead]
                     mem32[t0 + PortRingState.seen_sq_head] = t1:32
                     if pend ~= 0 then
@@ -10555,10 +9543,8 @@ end
                     end
                 end
             .rel:
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
                 r0 := pend
                 r1 := res
             end
@@ -10582,30 +9568,20 @@ end
             frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 pidx = a0
                 ntail = a1
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
                 t0 = pidx
-                t0 <<= 6
-                addr @t1, port_rings_pool
-                t0 += t1
+                invoke port_ring_slot
                 mem32[t0 + PortRingState.sq_tail] = ntail:32
-                if_arch aarch64
-                    dmb ish                             // Load(entry) -> Store(sq.tail) release!
-                elseif_arch x86
-                    sfence
-                end
+                invoke mmio.mb
                 t1 = mem64[t0 + PortRingState.sq_page0_va]
                 mem32[t1 + ipc.PortRingHeader.tail] = ntail:32
                 t1 = 0
                 mem32[t0 + PortRingState.sq_busy] = t1:32
 
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
             end
             ret
         end
@@ -10630,9 +9606,7 @@ end
                 evp = in_ev
                 cr = in_cr
 
-                addr @a0, ipc_lock
-                a1 = lt.LOCK_RANK_PORT
-                invoke lck.lock_take
+                invoke ipc_lock_take
                 saved := r0
 
                 a0 := pidx
@@ -10642,10 +9616,8 @@ end
                 a0 := pidx
                 invoke core_port_wake_waiters_ipc_locked
 
-                addr @a0, ipc_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PORT
-                invoke lck.lock_release
+                a0 := saved
+                invoke ipc_lock_release
             end
             ret
         end

@@ -5,10 +5,6 @@ import "l0/errors.asm" as err
 import "l0/types.asm" as typ
 import "l0/sys_types.asm" as st
 
-if_arch x86
-    bits 64
-end
-
 region bss, nobits, align=16
     initrd_base_va: reserve u64
     initrd_size:    reserve u64
@@ -37,8 +33,7 @@ region text
                 ret
             end
             if len <u st.Grd1Header.SIZE then
-                r0 = err.ERR_INVAL
-                ret
+                goto .inval
             end
 
             movi @va, typ.GROUDON_HHDM_BASE
@@ -47,23 +42,19 @@ region text
             t0:32 = mem32[va + st.Grd1Header.magic]
             movi @t1, st.GRD1_MAGIC
             if t0:32 ~= t1:32 then
-                r0 = err.ERR_INVAL
-                ret
+                goto .inval
             end
             t0:32 = mem32[va + st.Grd1Header.version]
             if t0:32 ~= 1 then
-                r0 = err.ERR_INVAL
-                ret
+                goto .inval
             end
             t0 = mem64[va + st.Grd1Header.total_bytes]
             if t0 >u len then
-                r0 = err.ERR_INVAL
-                ret
+                goto .inval
             end
             cnt:32 = mem32[va + st.Grd1Header.entry_count]
             if cnt == 0 then
-                r0 = err.ERR_INVAL
-                ret
+                goto .inval
             end
             // Ensure entry table fits inside archive (guards cnt * Grd1Entry.SIZE)
             t0 = cnt
@@ -71,35 +62,29 @@ region text
             t0 *= t1
             t0 += st.Grd1Header.SIZE
             if t0 >u len then
-                r0 = err.ERR_INVAL
-                ret
+                goto .inval
             end
 
             // Validate every entry's offset & size bounds
+            t0 = va
+            t0 += st.Grd1Header.SIZE
             i = 0
             while i <u cnt do
-                t0 = i
-                movi @t1, st.Grd1Entry.SIZE
-                t0 *= t1
-                t0 += st.Grd1Header.SIZE
-                t0 += va
                 t1 = mem64[t0 + st.Grd1Entry.data_off]
                 r0 = t1
                 r0 &= typ.PAGE_OFFSET_MASK
                 if r0 ~= 0 then
-                    r0 = err.ERR_INVAL
-                    ret
+                    goto .inval
                 end
                 r0 = mem64[t0 + st.Grd1Entry.data_size]
                 if t1 >u len then
-                    r0 = err.ERR_INVAL
-                    ret
+                    goto .inval
                 end
                 t1 += r0
                 if t1 >u len then
-                    r0 = err.ERR_INVAL
-                    ret
+                    goto .inval
                 end
+                t0 += st.Grd1Entry.SIZE
                 i += 1
             end
 
@@ -110,6 +95,9 @@ region text
             addr @t0, initrd_count
             mem64[t0] = cnt
             r0 = err.OK
+            ret
+        .inval:
+            r0 = err.ERR_INVAL
             ret
         end
 
@@ -133,19 +121,13 @@ region text
             addr @t0, initrd_count
             cnt = mem64[t0]
             if base == 0 then
-                r0 = 0
-                r1 = 0
-                ret
+                goto .miss
             end
 
+            ent = base
+            ent += st.Grd1Header.SIZE
             i = 0
             while i <u cnt do
-                ent = i
-                movi @t1, st.Grd1Entry.SIZE
-                ent *= t1
-                ent += st.Grd1Header.SIZE
-                ent += base
-
                 j = 0
                 while j <u 32 do
                     t0 = mem8[ent + j]
@@ -162,9 +144,11 @@ region text
                     j += 1
                 end
             .next:
+                ent += st.Grd1Entry.SIZE
                 i += 1
             end
 
+        .miss:
             r0 = 0
             r1 = 0
             ret
