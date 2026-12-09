@@ -891,6 +891,30 @@ region text
         elseif hid == 0x2C then
             copy_bytes(out_buf, "space", 5)
             return 5
+        elseif hid == 0x2D then
+            out_buf[0] = '-'
+            return 1
+        elseif hid == 0x2E then
+            out_buf[0] = '='
+            return 1
+        elseif hid == 0x37 or hid == 0x63 then
+            out_buf[0] = '.'
+            return 1
+        elseif hid == 0x38 or hid == 0x54 then
+            out_buf[0] = '/'
+            return 1
+        elseif hid == 0x55 then
+            out_buf[0] = '*'
+            return 1
+        elseif hid == 0x56 then
+            out_buf[0] = '-'
+            return 1
+        elseif hid == 0x57 then
+            out_buf[0] = '+'
+            return 1
+        elseif hid == 0x58 then
+            copy_bytes(out_buf, "enter", 5)
+            return 5
         elseif hid >= 0x3A and hid <= 0x45 then
             // F1..F12
             local n: u32 = (hid - 0x3A) + 1

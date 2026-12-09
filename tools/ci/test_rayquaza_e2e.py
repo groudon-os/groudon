@@ -403,7 +403,7 @@ def run_virtio_gpu_suite(save_dir: str | None) -> None:
             # 4. Launch Files.app (GFS storage_folder) & Code.app (native Hydro editor) via Pelipper Dock
             pos = len(out)
             qmp.click(421, dock_y, w, h)
-            ok, out = read_since(fd, pos, "[porygon] opened Files", out, timeout=15.0)
+            ok, out = read_since(fd, pos, "Files\n", out, timeout=15.0)
             if not ok:
                 raise RuntimeError(f"Files.app did not open\n--- serial tail ---\n{out[pos:]}")
             time.sleep(0.4)
@@ -453,17 +453,23 @@ def run_virtio_gpu_suite(save_dir: str | None) -> None:
             qmp.click(985, 14, w, h)
             time.sleep(0.25)
 
-            # 6. Open Wingull Applications Launcher (top-left "Applications")
+            # 6. Open Wingull Applications Launcher (top-left "Applications"), search & launch Calculator.app!
             qmp.click(54, 14, w, h)
             time.sleep(0.35)
             ppm_app = os.path.join(td, "07_applications.ppm")
             qmp.screendump(ppm_app)
             if save_dir:
                 save_ppm_as_png(ppm_app, os.path.join(save_dir, "07_applications.png"))
-            # Close launcher
-            qmp.click(54, 14, w, h)
-            time.sleep(0.2)
-            print("  [PASS 6/8] Wingull Applications Launcher rendered cleanly")
+            pos = len(out)
+            for k in ["c", "a", "l", "c"]:
+                qmp.send_keys([k], hold_ms=25)
+                time.sleep(0.05)
+            qmp.send_keys(["ret"], hold_ms=30)
+            ok, out = read_since(fd, pos, "[porygon] opened Calculator", out, timeout=12.0)
+            if not ok:
+                raise RuntimeError(f"Calculator.app did not launch via Wingull search\n--- serial tail ---\n{out[pos:]}")
+            time.sleep(0.3)
+            print("  [PASS 6/8] Wingull Applications Launcher rendered cleanly & launched Calculator.app via live search")
 
             # 7. Super+S Multitasking View overview
             qmp.send_keys(["meta_l", "s"], hold_ms=40)

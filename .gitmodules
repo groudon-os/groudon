@@ -40,3 +40,12 @@
 [submodule "user/apps/onboarding"]
 	path = user/apps/onboarding
 	url = https://github.com/groudon-os/onboarding.git
+[submodule "user/apps/calculator"]
+	path = user/apps/calculator
+	url = https://github.com/groudon-os/calculator.git
+[submodule "user/apps/monitor"]
+	path = user/apps/monitor
+	url = https://github.com/groudon-os/monitor.git
+[submodule "user/apps/viewer"]
+	path = user/apps/viewer
+	url = https://github.com/groudon-os/viewer.git

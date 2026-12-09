@@ -98,8 +98,10 @@ struct RuntimeState, layout=c
     fs_port_h:       u64        // +0xE0  dedicated Port for synchronous GFS CoW tx commits
     last_cursor:     u32        // +0xE8  last sent proto.CURSOR_* (avoid redundant IPC)
     _pad1:           u32        // +0xEC
+    settings_h:      u64        // +0xF0  optional system_settings ChannelEnd (Slot 7)
+    storage_h:       u64        // +0xF8  optional storage_folder Dir (Slot 7 or Slot 8)
 end
-assert RuntimeState.SIZE == 0xF0
+assert RuntimeState.SIZE == 0x100
 
 // ============================================================================
 // Read-Only Data (1:1 elementary system.css embedded ONCE — zero duplication!)
@@ -504,10 +506,10 @@ region text, exec, align=16
                 own_dir = 0
                 cnt = 0
 
-                // Require granted storage_folder Dir handle in Slot 7
+                // Require granted storage_folder Dir handle (Slot 7 or Slot 8)
                 addr @t0, rt
-                t1:32 = mem32[t0 + RuntimeState.extra_kind]
-                if t1:32 ~= rcore.EXTRA_STORAGE then
+                t1 = mem64[t0 + RuntimeState.storage_h]
+                if t1 == 0 then
                     r0 = 0
                     goto .done
                 end
@@ -535,10 +537,12 @@ region text, exec, align=16
             .trail_done:
 
                 if plen == 0 then
-                    movi @dir_h, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    dir_h = mem64[t0 + RuntimeState.storage_h]
                 else
                     a0 = sc.SYS_DIR_OPEN
-                    movi @a1, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    a1 = mem64[t0 + RuntimeState.storage_h]
                     a2 := pptr
                     a3 := plen
                     movi @a4, typ.RIGHT_READ | typ.RIGHT_ENUMERATE | typ.RIGHT_INSPECT
@@ -808,8 +812,8 @@ region text, exec, align=16
                 ok = 0
 
                 addr @t0, rt
-                t1:32 = mem32[t0 + RuntimeState.extra_kind]
-                if t1:32 ~= rcore.EXTRA_STORAGE then
+                t1 = mem64[t0 + RuntimeState.storage_h]
+                if t1 == 0 then
                     goto .done
                 end
 
@@ -834,7 +838,8 @@ region text, exec, align=16
                     mem64[stack + frame.leaf_l] = t1
 
                     a0 = sc.SYS_DIR_OPEN
-                    movi @a1, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    a1 = mem64[t0 + RuntimeState.storage_h]
                     a2 := pptr
                     movi @a4, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_FLUSH
                     a5 = 0
@@ -847,7 +852,8 @@ region text, exec, align=16
                 else
                     mem64[stack + frame.leaf_p] = pptr
                     mem64[stack + frame.leaf_l] = plen
-                    movi @dir_h, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    dir_h = mem64[t0 + RuntimeState.storage_h]
                 end
 
                 a0 = sc.SYS_FS_TX_BEGIN
@@ -920,8 +926,8 @@ region text, exec, align=16
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
                 ok = 0
                 addr @t0, rt
-                t1:32 = mem32[t0 + RuntimeState.extra_kind]
-                if t1:32 ~= rcore.EXTRA_STORAGE then
+                t1 = mem64[t0 + RuntimeState.storage_h]
+                if t1 == 0 then
                     goto .done
                 end
 
@@ -933,7 +939,8 @@ region text, exec, align=16
                 end
 
                 a0 = sc.SYS_FS_TX_BEGIN
-                movi @a1, rcore.HANDLE_EXTRA
+                addr @t0, rt
+                a1 = mem64[t0 + RuntimeState.storage_h]
                 a2 = 0
                 a3 = 0
                 a4 = 0
@@ -952,7 +959,8 @@ region text, exec, align=16
                 mem32[t0 + devt.FsTxOp.path_len] = plen:32
 
                 a0 = sc.SYS_FS_TX_STAGE
-                movi @a1, rcore.HANDLE_EXTRA
+                addr @t0, rt
+                a1 = mem64[t0 + RuntimeState.storage_h]
                 a2 := tx_id
                 addr @a3, fs_tx_op
                 a4 = 0
@@ -960,7 +968,8 @@ region text, exec, align=16
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then
                     a0 = sc.SYS_FS_TX_ABORT
-                    movi @a1, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    a1 = mem64[t0 + RuntimeState.storage_h]
                     a2 := tx_id
                     a3 = 0
                     a4 = 0
@@ -969,7 +978,8 @@ region text, exec, align=16
                     goto .done
                 end
 
-                movi @a0, rcore.HANDLE_EXTRA
+                addr @t0, rt
+                a0 = mem64[t0 + RuntimeState.storage_h]
                 a1 := tx_id
                 invoke fs_tx_commit_wait
                 ok := r0
@@ -991,8 +1001,8 @@ region text, exec, align=16
                 np := a2
                 nl := a3
                 addr @t0, rt
-                t1:32 = mem32[t0 + RuntimeState.extra_kind]
-                if t1:32 ~= rcore.EXTRA_STORAGE then
+                t1 = mem64[t0 + RuntimeState.storage_h]
+                if t1 == 0 then
                     goto .done
                 end
 
@@ -1024,7 +1034,8 @@ region text, exec, align=16
                 end
 
                 a0 = sc.SYS_FS_TX_BEGIN
-                movi @a1, rcore.HANDLE_EXTRA
+                addr @t0, rt
+                a1 = mem64[t0 + RuntimeState.storage_h]
                 a2 = 0
                 a3 = 0
                 a4 = 0
@@ -1045,7 +1056,8 @@ region text, exec, align=16
                 mem32[t0 + devt.FsTxOp.dst_len] = nl:32
 
                 a0 = sc.SYS_FS_TX_STAGE
-                movi @a1, rcore.HANDLE_EXTRA
+                addr @t0, rt
+                a1 = mem64[t0 + RuntimeState.storage_h]
                 a2 := tx_id
                 addr @a3, fs_tx_op
                 a4 = 0
@@ -1053,7 +1065,8 @@ region text, exec, align=16
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then
                     a0 = sc.SYS_FS_TX_ABORT
-                    movi @a1, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    a1 = mem64[t0 + RuntimeState.storage_h]
                     a2 := tx_id
                     a3 = 0
                     a4 = 0
@@ -1062,7 +1075,8 @@ region text, exec, align=16
                     goto .done
                 end
 
-                movi @a0, rcore.HANDLE_EXTRA
+                addr @t0, rt
+                a0 = mem64[t0 + RuntimeState.storage_h]
                 a1 := tx_id
                 invoke fs_tx_commit_wait
                 ok := r0
@@ -1095,8 +1109,8 @@ region text, exec, align=16
                 dst_l := a3
 
                 addr @t0, rt
-                t1:32 = mem32[t0 + RuntimeState.extra_kind]
-                if t1:32 ~= rcore.EXTRA_STORAGE then
+                t1 = mem64[t0 + RuntimeState.storage_h]
+                if t1 == 0 then
                     goto .done
                 end
 
@@ -1117,7 +1131,8 @@ region text, exec, align=16
 
                 // 1. Open and stat source file
                 a0 = sc.SYS_FILE_OPEN
-                movi @a1, rcore.HANDLE_EXTRA
+                addr @t0, rt
+                a1 = mem64[t0 + RuntimeState.storage_h]
                 a2 := src_p
                 a3 := src_l
                 movi @a4, typ.RIGHT_READ | typ.RIGHT_INSPECT | typ.RIGHT_MAP
@@ -1194,7 +1209,8 @@ region text, exec, align=16
                     mem64[stack + frame.leaf_l] = t1
 
                     a0 = sc.SYS_DIR_OPEN
-                    movi @a1, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    a1 = mem64[t0 + RuntimeState.storage_h]
                     a2 := dst_p
                     movi @a4, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_FLUSH
                     a5 = 0
@@ -1208,7 +1224,8 @@ region text, exec, align=16
                 else
                     mem64[stack + frame.leaf_p] = dst_p
                     mem64[stack + frame.leaf_l] = dst_l
-                    movi @t0, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    t0 = mem64[t0 + RuntimeState.storage_h]
                     mem64[stack + frame.dir_h] = t0
                 end
 
@@ -1396,10 +1413,10 @@ region text, exec, align=16
                     invoke window.clipboard_get
                 end
 
-                // Remaining shell-control messages require Slot 7 ChannelEnd (EXTRA_SETTINGS)
+                // Remaining shell-control messages require granted system_settings ChannelEnd
                 addr @t0, rt
-                t1:32 = mem32[t0 + RuntimeState.extra_kind]
-                if t1:32 ~= rcore.EXTRA_SETTINGS then
+                t1 = mem64[t0 + RuntimeState.settings_h]
+                if t1 == 0 then
                     addr @t0, runner
                     t1 = 0
                     mem32[t0 + rcore.RunnerState.appear_pending] = t1:32
@@ -1432,7 +1449,8 @@ region text, exec, align=16
                     mem32[t0 + proto.AppearanceRequest.accent] = t1:32
                     t1:32 = mem32[a0 + rcore.RunnerState.appear_scale]
                     mem32[t0 + proto.AppearanceRequest.scale_q16] = t1:32
-                    movi @a0, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    a0 = mem64[t0 + RuntimeState.settings_h]
                     addr_stack @a1, frame.areq
                     a2 = proto.AppearanceRequest.SIZE
                     a3 = 0
@@ -1471,7 +1489,8 @@ region text, exec, align=16
                         mem8[a1 + a3] = t1
                         a3 += 1
                     end
-                    movi @a0, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    a0 = mem64[t0 + RuntimeState.settings_h]
                     addr_stack @a1, frame.lreq
                     a2 = proto.LaunchRequest.SIZE
                     a3 = 0
@@ -1548,7 +1567,8 @@ region text, exec, align=16
                         a3 += 1
                     end
 
-                    movi @a0, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    a0 = mem64[t0 + RuntimeState.settings_h]
                     addr_stack @a1, frame.nreq
                     a2 = proto.NotifyMessage.SIZE
                     a3 = 0
@@ -1586,7 +1606,8 @@ region text, exec, align=16
                     t1:32 = mem32[a0 + rcore.RunnerState.prefs_dnd]
                     mem32[t0 + proto.PrefsRequest.dnd_enabled] = t1:32
 
-                    movi @a0, rcore.HANDLE_EXTRA
+                    addr @t0, rt
+                    a0 = mem64[t0 + RuntimeState.settings_h]
                     addr_stack @a1, frame.preq
                     a2 = proto.PrefsRequest.SIZE
                     a3 = 0
@@ -2634,7 +2655,14 @@ region text, exec, align=16
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            // 1. Inspect optional Slot 7 (HANDLE_EXTRA): system_settings ChannelEnd OR storage_folder Dir
+            // 1. Inspect optional Slot 7 (HANDLE_EXTRA) & Slot 8 (HANDLE_EXTRA + 1):
+            //    supports system_settings (ChannelEnd) AND storage_folder (Dir) simultaneously!
+            addr @t0, rt
+            t1 = 0
+            mem32[t0 + RuntimeState.extra_kind] = t1:32
+            mem64[t0 + RuntimeState.settings_h] = t1
+            mem64[t0 + RuntimeState.storage_h] = t1
+
             a0 = sc.SYS_HANDLE_INSPECT
             movi @a1, rcore.HANDLE_EXTRA
             a2 = 0
@@ -2642,17 +2670,48 @@ region text, exec, align=16
             a4 = 0
             a5 = 0
             invoke usys.u_syscall5
-            t1 = rcore.EXTRA_NONE
             if r1 == err.OK then
                 r0 &= 0xFFFF
+                addr @t0, rt
                 if r0 == typ.OBJ_CHANNEL_END then
-                    t1 = rcore.EXTRA_SETTINGS
+                    movi @t1, rcore.HANDLE_EXTRA
+                    mem64[t0 + RuntimeState.settings_h] = t1
+                    t1:32 = mem32[t0 + RuntimeState.extra_kind]
+                    t1 |= rcore.EXTRA_SETTINGS
+                    mem32[t0 + RuntimeState.extra_kind] = t1:32
                 elseif r0 == typ.OBJ_DIR then
-                    t1 = rcore.EXTRA_STORAGE
+                    movi @t1, rcore.HANDLE_EXTRA
+                    mem64[t0 + RuntimeState.storage_h] = t1
+                    t1:32 = mem32[t0 + RuntimeState.extra_kind]
+                    t1 |= rcore.EXTRA_STORAGE
+                    mem32[t0 + RuntimeState.extra_kind] = t1:32
                 end
             end
-            addr @t0, rt
-            mem32[t0 + RuntimeState.extra_kind] = t1:32
+
+            a0 = sc.SYS_HANDLE_INSPECT
+            movi @a1, rcore.HANDLE_EXTRA + 1
+            a2 = 0
+            a3 = 0
+            a4 = 0
+            a5 = 0
+            invoke usys.u_syscall5
+            if r1 == err.OK then
+                r0 &= 0xFFFF
+                addr @t0, rt
+                if r0 == typ.OBJ_CHANNEL_END then
+                    movi @t1, rcore.HANDLE_EXTRA + 1
+                    mem64[t0 + RuntimeState.settings_h] = t1
+                    t1:32 = mem32[t0 + RuntimeState.extra_kind]
+                    t1 |= rcore.EXTRA_SETTINGS
+                    mem32[t0 + RuntimeState.extra_kind] = t1:32
+                elseif r0 == typ.OBJ_DIR then
+                    movi @t1, rcore.HANDLE_EXTRA + 1
+                    mem64[t0 + RuntimeState.storage_h] = t1
+                    t1:32 = mem32[t0 + RuntimeState.extra_kind]
+                    t1 |= rcore.EXTRA_STORAGE
+                    mem32[t0 + RuntimeState.extra_kind] = t1:32
+                end
+            end
 
             // 2. Allocate private 2.5 MiB RW VmObj for Milotic arenas
             movi @a0, rcore.ARENA_TOTAL_BYTES
