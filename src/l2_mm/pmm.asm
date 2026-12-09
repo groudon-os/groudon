@@ -1,6 +1,7 @@
 // src/l2_mm/pmm.asm — L2 MM: Order 0..10 binary buddy PMM over sparse PageFrame[]
 // Spec: docs/spec/03-memory-and-vmm.md §2, §4
 
+import "std/mem.asm" as mem
 import "l0/errors.asm" as err
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
@@ -10,7 +11,6 @@ import "l0/lock_types.asm" as lt
 import "l1/lock.asm" as lck
 
 if_arch x86
-    bits 64
     PMM_SKIP_TRAMP_PFN = 8                  // Reserve PA 0x8000 for x86_64 real-mode AP SIPI trampoline
 elseif_arch aarch64
     PMM_SKIP_TRAMP_PFN = 0
@@ -35,6 +35,29 @@ region bss, nobits, align=64
 end
 
 region text
+    // pmm_order_pages(arg0=order) -> ret0 = (1 << order)
+    align 4
+    contract pmm_order_pages
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.arg3, abi.ret0, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    pmm_order_pages:
+        do
+            let ord @ abi.arg0, res @ abi.ret0
+            if_arch x86
+                mov ecx, @ord:32
+                mov eax, 1
+                shl rax, cl
+            elseif_arch aarch64
+                mov x9, 1
+                lsl @res, x9, @ord
+            end
+            ret
+        end
+
     // pmm_find_bump_window(arg0=boot_va) -> (ret0=base_pa, ret1=end_pa)
     // Picks the largest USABLE span (< 64 TiB) for pre-buddy canonical PT & PageFrame[] bump allocation.
     align 4
@@ -155,7 +178,7 @@ region text
     contract pmm_seed_span
         inputs    abi.arg0, abi.arg1
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.t0, abi.t1, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, abi.t1, flags
         stack_max 64
         stack_net 0
     end
@@ -163,7 +186,7 @@ region text
         do
             let in_s @ abi.arg0, in_e @ abi.arg1
             let pfn @ abi.s0, end_pfn @ abi.s1, ord @ abi.s2, blk @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
                 pfn = in_s
@@ -184,13 +207,9 @@ region text
                     // Find largest order 0..10 aligned to pfn and fitting within end_pfn - pfn (never crossing PFN 8)
                     ord = mm.PMM_MAX_ORDER
                     while ord ~= 0 do
-                        blk = 1
-                        if_arch x86
-                            mov ecx, @ord:32
-                            shl @blk, cl
-                        elseif_arch aarch64
-                            lsl @blk, @blk, @ord
-                        end
+                        a0 := ord
+                        invoke pmm_order_pages
+                        blk := r0
                         t0 = blk
                         t0 -= 1
                         t0 &= pfn
@@ -214,13 +233,9 @@ region text
                         end
                         ord -= 1
                     end
-                    blk = 1
-                    if_arch x86
-                        mov ecx, @ord:32
-                        shl @blk, cl
-                    elseif_arch aarch64
-                        lsl @blk, @blk, @ord
-                    end
+                    a0 := ord
+                    invoke pmm_order_pages
+                    blk := r0
 
                     a0 := pfn
                     a1 := ord
@@ -272,13 +287,10 @@ region text
                 invoke lck.lock_init
 
                 // Zero buddy free lists & counters
-                addr @t0, pmm_free_heads
-                a0 = 0
+                addr @a0, pmm_free_heads
+                a1 = mm.PMM_NUM_ORDERS * 8
+                invoke mem.zero
                 t1 = 0
-                while a0 <u mm.PMM_NUM_ORDERS do
-                    mem64[t0 + a0 * 8] = t1
-                    a0 += 1
-                end
                 addr @t0, pmm_total_pages
                 mem64[t0] = t1
                 addr @t0, pmm_free_pages
@@ -295,40 +307,31 @@ region text
 
                 while cnt ~= 0 do
                     kind:32 = mem32[cur + bi.GroudonMemRegion.kind]
-                    if kind:32 == bi.MEM_REGION_USABLE then
-                        goto .mark_span
-                    elseif kind:32 == bi.MEM_REGION_ACPI_RECLAIM then
-                        goto .mark_span
-                    elseif kind:32 == bi.MEM_REGION_BOOT_RECLAIM then
-                        goto .mark_span
-                    elseif kind:32 == bi.MEM_REGION_KERNEL_IMAGE then
-                        goto .mark_span
+                    match kind
+                    when bi.MEM_REGION_USABLE, bi.MEM_REGION_ACPI_RECLAIM, bi.MEM_REGION_BOOT_RECLAIM, bi.MEM_REGION_KERNEL_IMAGE then
+                        base_v = mem64[cur + bi.GroudonMemRegion.base]
+                        end_v = mem64[cur + bi.GroudonMemRegion.len]
+                        end_v += base_v
+                        // Align outward to 4 KiB PFNs
+                        base_v >>= typ.PAGE_SHIFT
+                        end_v += typ.PAGE_OFFSET_MASK
+                        end_v >>= typ.PAGE_SHIFT
+                        addr @t0, pmm_max_pfn
+                        t1 = mem64[t0]
+                        if end_v >u t1 then
+                            mem64[t0] = end_v
+                        end
+                        movi @pf, typ.GROUDON_PAGEFRAME_BASE
+                        t0 = base_v
+                        t0 <<= 5
+                        pf += t0
+                        t1 = mm.PF_STATE_RESERVED
+                        while base_v <u end_v do
+                            mem8[pf + mm.PageFrame.state] = t1
+                            pf += mm.PageFrame.SIZE
+                            base_v += 1
+                        end
                     end
-                    goto .next_p1
-                .mark_span:
-                    base_v = mem64[cur + bi.GroudonMemRegion.base]
-                    end_v = mem64[cur + bi.GroudonMemRegion.len]
-                    end_v += base_v
-                    // Align outward to 4 KiB PFNs
-                    base_v >>= typ.PAGE_SHIFT
-                    end_v += typ.PAGE_OFFSET_MASK
-                    end_v >>= typ.PAGE_SHIFT
-                    addr @t0, pmm_max_pfn
-                    t1 = mem64[t0]
-                    if end_v >u t1 then
-                        mem64[t0] = end_v
-                    end
-                    movi @pf, typ.GROUDON_PAGEFRAME_BASE
-                    t0 = base_v
-                    t0 <<= 5
-                    pf += t0
-                    t1 = mm.PF_STATE_RESERVED
-                    while base_v <u end_v do
-                        mem8[pf + mm.PageFrame.state] = t1
-                        pf += mm.PageFrame.SIZE
-                        base_v += 1
-                    end
-                .next_p1:
                     cur += bi.GroudonMemRegion.SIZE
                     cnt -= 1
                 end
@@ -452,13 +455,9 @@ region text
                     goto .done
                 end
 
-                pages = 1
-                if_arch x86
-                    mov ecx, @ord:32
-                    shl @pages, cl
-                elseif_arch aarch64
-                    lsl @pages, @pages, @ord
-                end
+                a0 := ord
+                invoke pmm_order_pages
+                pages := r0
 
                 // Gate against admissible_free (user/normal) or free_pages (kernel recovery reserve)
                 if resv == 0 then
@@ -482,6 +481,7 @@ region text
                 // Find smallest non-empty buddy list cur_ord >= ord
                 addr @heads, pmm_free_heads
                 cur_ord = ord
+                pf = 0
                 while cur_ord <=u mm.PMM_MAX_ORDER do
                     pf = mem64[heads + cur_ord * 8]
                     if pf ~= 0 then
@@ -509,15 +509,10 @@ region text
                 // Split upper halves top-down until cur_ord == ord
                 while cur_ord >u ord do
                     cur_ord -= 1
-                    t0 = 1
-                    if_arch x86
-                        mov ecx, @cur_ord:32
-                        shl @t0, cl
-                    elseif_arch aarch64
-                        lsl @t0, @t0, @cur_ord
-                    end
-                    a0 = pfn
-                    a0 += t0
+                    a0 := cur_ord
+                    invoke pmm_order_pages
+                    a0 := r0
+                    a0 += pfn
                     a1 := cur_ord
                     invoke pmm_list_push
                 end
@@ -568,7 +563,7 @@ region text
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 96
+        stack_max 64
         stack_net 0
     end
     pmm_free_order_locked:
@@ -594,13 +589,9 @@ region text
                 ord = in_ord
 
                 // Check alignment to 2^order pages and bounds < pmm_max_pfn
-                pages = 1
-                if_arch x86
-                    mov ecx, @ord:32
-                    shl @pages, cl
-                elseif_arch aarch64
-                    lsl @pages, @pages, @ord
-                end
+                a0 := ord
+                invoke pmm_order_pages
+                pages := r0
                 t0 = pages
                 t0 -= 1
                 t0 &= pfn
@@ -648,13 +639,9 @@ region text
 
                 // Iteratively coalesce with XOR buddy while free & matching order
                 while ord <u mm.PMM_MAX_ORDER do
-                    t0 = 1
-                    if_arch x86
-                        mov ecx, @ord:32
-                        shl @t0, cl
-                    elseif_arch aarch64
-                        lsl @t0, @t0, @ord
-                    end
+                    a0 := ord
+                    invoke pmm_order_pages
+                    t0 := r0
                     buddy_pfn = pfn
                     buddy_pfn ~= t0
                     t1 = buddy_pfn
@@ -971,29 +958,8 @@ region text
                         invoke lck.lock_take
                         saved := r0
 
-                        batch = PMM_MAG_BATCH
-                        while batch ~= 0 do
-                            t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
-                            if t0:32 == 0 then
-                                break
-                            end
-                            pf = mem64[cpu + tt.CpuLocal.page_mag_head]
-                            t1 = mem64[pf + mm.PageFrame.link_next_or_owner]
-                            mem64[cpu + tt.CpuLocal.page_mag_head] = t1
-                            t0:32 -= 1
-                            mem32[cpu + tt.CpuLocal.page_mag_count] = t0:32
-                            t1 = 0
-                            mem64[pf + mm.PageFrame.link_next_or_owner] = t1
-                            mem32[pf + mm.PageFrame.flags] = t1:32
-                            movi @t0, typ.GROUDON_PAGEFRAME_BASE
-                            a0 = pf
-                            a0 -= t0
-                            a0 >>= 5
-                            a0 <<= typ.PAGE_SHIFT
-                            a1 = 0
-                            invoke pmm_free_order_locked
-                            batch -= 1
-                        end
+                        a0 = PMM_MAG_BATCH
+                        invoke pmm_drain_locked
 
                         a0 := pa
                         a1 = 0
@@ -1101,23 +1067,62 @@ region text
     end
     pmm_alloc_zero_page:
         do
-            let in_resv @ abi.arg0
-            let a0 @ abi.arg0, a1 @ abi.arg1, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, align 16
+            let in_resv @ abi.arg0, pa @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, align 16
                 a1 := in_resv
                 a0 = 0
                 invoke pmm_alloc_order
                 if r1 == err.OK then
+                    pa := r0
                     movi @t0, typ.GROUDON_HHDM_BASE
-                    t0 += r0
-                    a3 = t0
-                    t1 = typ.PAGE_SIZE
-                    a3 += t1
-                    t1 = 0
-                    while t0 <u a3 do
-                        mem64[t0] = t1
-                        t0 += 8
+                    a0 := pa
+                    a0 += t0
+                    a1 = typ.PAGE_SIZE
+                    invoke mem.zero
+                    r0 := pa
+                    r1 = err.OK
+                end
+            end
+            ret
+        end
+
+    // pmm_drain_locked(arg0=max_pages, cpu) — drain up to max_pages from local magazine (caller holds pmm_lock)
+    align 4
+    contract pmm_drain_locked
+        inputs    abi.arg0, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    pmm_drain_locked:
+        do
+            let in_max @ abi.arg0, rem @ abi.s0, pf @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                rem = in_max
+                while rem ~= 0 do
+                    t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                    if t0:32 == 0 then
+                        break
                     end
+                    pf = mem64[cpu + tt.CpuLocal.page_mag_head]
+                    t1 = mem64[pf + mm.PageFrame.link_next_or_owner]
+                    mem64[cpu + tt.CpuLocal.page_mag_head] = t1
+                    t0:32 -= 1
+                    mem32[cpu + tt.CpuLocal.page_mag_count] = t0:32
+                    t1 = 0
+                    mem64[pf + mm.PageFrame.link_next_or_owner] = t1
+                    mem32[pf + mm.PageFrame.flags] = t1:32
+                    movi @t0, typ.GROUDON_PAGEFRAME_BASE
+                    a0 = pf
+                    a0 -= t0
+                    a0 >>= 5
+                    a0 <<= typ.PAGE_SHIFT
+                    a1 = 0
+                    invoke pmm_free_order_locked
+                    rem -= 1
                 end
             end
             ret
@@ -1134,38 +1139,95 @@ region text
     end
     pmm_drain_local_mag:
         do
-            let saved @ abi.s0, pf @ abi.s1, pfn @ abi.s2
+            let saved @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0
+            frame save abi.lr, abi.s0, align 16
+                addr @a0, pmm_lock
+                a1 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_take
+                saved := r0
+                a0 = PMM_MAG_CAP
+                invoke pmm_drain_locked
+                addr @a0, pmm_lock
+                a1 := saved
+                a2 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_release
+            end
+            ret
+        end
+
+    // pmm_frame_ctl(arg0=pa, arg1=op [0=pin, 1=unpin, 2=quarantine], cpu) -> ret0=err
+    align 4
+    contract pmm_frame_ctl
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    pmm_frame_ctl:
+        do
+            let in_pa @ abi.arg0, in_op @ abi.arg1
+            let pa @ abi.s0, op @ abi.s1, saved @ abi.s2, res @ abi.s3
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                pa = in_pa
+                op = in_op
+                res = err.OK
                 addr @a0, pmm_lock
                 a1 = lt.LOCK_RANK_PHYS_ALLOC
                 invoke lck.lock_take
                 saved := r0
 
-                t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
-                while t0:32 ~= 0 do
-                    pf = mem64[cpu + tt.CpuLocal.page_mag_head]
-                    t1 = mem64[pf + mm.PageFrame.link_next_or_owner]
-                    mem64[cpu + tt.CpuLocal.page_mag_head] = t1
-                    t0:32 -= 1
-                    mem32[cpu + tt.CpuLocal.page_mag_count] = t0:32
-                    t1 = 0
-                    mem32[pf + mm.PageFrame.flags] = t1:32
+                t0 = pa
+                t0 >>= typ.PAGE_SHIFT
+                addr @t1, pmm_max_pfn
+                t1 = mem64[t1]
+                if t0 >=u t1 then
+                    res = err.ERR_RANGE
+                else
+                    t0 <<= 5
                     movi @t1, typ.GROUDON_PAGEFRAME_BASE
-                    pfn = pf
-                    pfn -= t1
-                    pfn >>= 5
-                    a0 = pfn
-                    a0 <<= typ.PAGE_SHIFT
-                    a1 = 0
-                    invoke pmm_free_order_locked
-                    t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                    t0 += t1
+                    match op
+                    when 0 then
+                        t1 = mem8[t0 + mm.PageFrame.state]
+                        if t1 == mm.PF_STATE_QUARANTINED then
+                            res = err.ERR_DEVICE_LOST
+                        elseif t1 ~= mm.PF_STATE_ALLOC_KERN then
+                            res = err.ERR_INVAL
+                        else
+                            t1:32 = mem32[t0 + mm.PageFrame.pin_count]
+                            t1:32 += 1
+                            mem32[t0 + mm.PageFrame.pin_count] = t1:32
+                        end
+                    when 1 then
+                        t1:32 = mem32[t0 + mm.PageFrame.pin_count]
+                        if t1:32 ~= 0 then
+                            t1:32 -= 1
+                            mem32[t0 + mm.PageFrame.pin_count] = t1:32
+                        end
+                    when 2 then
+                        t1 = mem8[t0 + mm.PageFrame.state]
+                        if t1 ~= mm.PF_STATE_QUARANTINED then
+                            t1 = mm.PF_STATE_QUARANTINED
+                            mem8[t0 + mm.PageFrame.state] = t1
+                            t1:32 = mem32[t0 + mm.PageFrame.flags]
+                            t1:32 |= mm.PF_F_QUARANTINED
+                            mem32[t0 + mm.PageFrame.flags] = t1:32
+                            addr @t0, pmm_quarantined_pages
+                            t1 = mem64[t0]
+                            t1 += 1
+                            mem64[t0] = t1
+                        end
+                    end
                 end
 
                 addr @a0, pmm_lock
                 a1 := saved
                 a2 = lt.LOCK_RANK_PHYS_ALLOC
                 invoke lck.lock_release
+                r0 := res
             end
             ret
         end
@@ -1181,44 +1243,10 @@ region text
     end
     pmm_pin_frame:
         do
-            let in_pa @ abi.arg0
-            let pa @ abi.s0, saved @ abi.s1, res @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
-                pa = in_pa
-                res = err.OK
-                addr @a0, pmm_lock
-                a1 = lt.LOCK_RANK_PHYS_ALLOC
-                invoke lck.lock_take
-                saved := r0
-
-                t0 = pa
-                t0 >>= typ.PAGE_SHIFT
-                addr @t1, pmm_max_pfn
-                t1 = mem64[t1]
-                if t0 >=u t1 then
-                    res = err.ERR_RANGE
-                else
-                    t0 <<= 5
-                    movi @t1, typ.GROUDON_PAGEFRAME_BASE
-                    t0 += t1
-                    t1 = mem8[t0 + mm.PageFrame.state]
-                    if t1 == mm.PF_STATE_QUARANTINED then
-                        res = err.ERR_DEVICE_LOST
-                    elseif t1 ~= mm.PF_STATE_ALLOC_KERN then
-                        res = err.ERR_INVAL
-                    else
-                        t1:32 = mem32[t0 + mm.PageFrame.pin_count]
-                        t1:32 += 1
-                        mem32[t0 + mm.PageFrame.pin_count] = t1:32
-                    end
-                end
-
-                addr @a0, pmm_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PHYS_ALLOC
-                invoke lck.lock_release
-                r0 := res
+            let op @ abi.arg1
+            frame save abi.lr, align 16
+                op = 0
+                invoke pmm_frame_ctl
             end
             ret
         end
@@ -1234,39 +1262,10 @@ region text
     end
     pmm_unpin_frame:
         do
-            let in_pa @ abi.arg0
-            let pa @ abi.s0, saved @ abi.s1, res @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
-                pa = in_pa
-                res = err.OK
-                addr @a0, pmm_lock
-                a1 = lt.LOCK_RANK_PHYS_ALLOC
-                invoke lck.lock_take
-                saved := r0
-
-                t0 = pa
-                t0 >>= typ.PAGE_SHIFT
-                addr @t1, pmm_max_pfn
-                t1 = mem64[t1]
-                if t0 >=u t1 then
-                    res = err.ERR_RANGE
-                else
-                    t0 <<= 5
-                    movi @t1, typ.GROUDON_PAGEFRAME_BASE
-                    t0 += t1
-                    t1:32 = mem32[t0 + mm.PageFrame.pin_count]
-                    if t1:32 ~= 0 then
-                        t1:32 -= 1
-                        mem32[t0 + mm.PageFrame.pin_count] = t1:32
-                    end
-                end
-
-                addr @a0, pmm_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PHYS_ALLOC
-                invoke lck.lock_release
-                r0 := res
+            let op @ abi.arg1
+            frame save abi.lr, align 16
+                op = 1
+                invoke pmm_frame_ctl
             end
             ret
         end
@@ -1282,46 +1281,10 @@ region text
     end
     pmm_quarantine_frame:
         do
-            let in_pa @ abi.arg0
-            let pa @ abi.s0, saved @ abi.s1, res @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
-                pa = in_pa
-                res = err.OK
-                addr @a0, pmm_lock
-                a1 = lt.LOCK_RANK_PHYS_ALLOC
-                invoke lck.lock_take
-                saved := r0
-
-                t0 = pa
-                t0 >>= typ.PAGE_SHIFT
-                addr @t1, pmm_max_pfn
-                t1 = mem64[t1]
-                if t0 >=u t1 then
-                    res = err.ERR_RANGE
-                else
-                    t0 <<= 5
-                    movi @t1, typ.GROUDON_PAGEFRAME_BASE
-                    t0 += t1
-                    t1 = mem8[t0 + mm.PageFrame.state]
-                    if t1 ~= mm.PF_STATE_QUARANTINED then
-                        t1 = mm.PF_STATE_QUARANTINED
-                        mem8[t0 + mm.PageFrame.state] = t1
-                        t1:32 = mem32[t0 + mm.PageFrame.flags]
-                        t1:32 |= mm.PF_F_QUARANTINED
-                        mem32[t0 + mm.PageFrame.flags] = t1:32
-                        addr @t0, pmm_quarantined_pages
-                        t1 = mem64[t0]
-                        t1 += 1
-                        mem64[t0] = t1
-                    end
-                end
-
-                addr @a0, pmm_lock
-                a1 := saved
-                a2 = lt.LOCK_RANK_PHYS_ALLOC
-                invoke lck.lock_release
-                r0 := res
+            let op @ abi.arg1
+            frame save abi.lr, align 16
+                op = 2
+                invoke pmm_frame_ctl
             end
             ret
         end

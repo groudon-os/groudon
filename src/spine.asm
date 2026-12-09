@@ -2,16 +2,10 @@
 // Emits strict W^X higher-half GEX1 kernel image at 0xFFFF_FFFF_8000_0000 via --emit gex.
 // Spec: docs/spec/08-kyogre-toolchain-and-gaps.md §1, 11-gex-executable-format.md
 
-if_arch x86
-    bits 64
-elseif_arch aarch64
-else
-    assert 0
-end
-
 // Image-wide CpuLocal register pin (statically enforced across whole image & native arms)
 pin cpu @ sysv_x64:r15, aapcs64:x28
 
+import "std/mem.asm" as std_mem
 import "std/arena.asm" as std_arena
 import "std/atomic.asm" as std_atom
 import "std/slab.asm" as std_slab
@@ -73,41 +67,29 @@ elseif_arch x86
     end
 end
 _start:
-if_arch x86
-    mov rbx, rdi                            // preserve boot_va
-    lea rsi, [rel kernel_ro_start]
-    lea rdx, [rel kernel_rx_start]
-    sub rsi, rdx                            // arg1 = rx_bytes
-    lea rdx, [rel kernel_rw_start]
-    lea rcx, [rel kernel_ro_start]
-    sub rdx, rcx                            // arg2 = ro_bytes
-    call kmain_mod.kmain_init               // -> rax = boot_flags, rdx = bsp_kstack_top (0xfffff00000005000)
-    mov rsp, rdx // advise:stack-reset
-    mov r12, rax                            // preserve boot_flags
-    call sys_mod.syscall_install_callbacks
-    mov rdi, rbx                            // arg0 = boot_va
-    mov rsi, r12                            // arg1 = boot_flags
-    call ktest_mod.ktest_main
-elseif_arch aarch64
-    mov x19, x0                             // preserve boot_va
-    adrp x1, kernel_ro_start
-    add x1, x1, (kernel_ro_start & 0xfff)
-    adrp x2, kernel_rx_start
-    add x2, x2, (kernel_rx_start & 0xfff)
-    sub x1, x1, x2                          // arg1 = rx_bytes
-    adrp x2, kernel_rw_start
-    add x2, x2, (kernel_rw_start & 0xfff)
-    adrp x3, kernel_ro_start
-    add x3, x3, (kernel_ro_start & 0xfff)
-    sub x2, x2, x3                          // arg2 = ro_bytes
-    bl kmain_mod.kmain_init                 // -> x0 = boot_flags, x1 = bsp_kstack_top
-    mov sp, x1 // advise:stack-reset
-    mov x20, x0                             // preserve boot_flags
-    bl sys_mod.syscall_install_callbacks
-    mov x1, x20                             // arg1 = boot_flags
-    mov x0, x19                             // arg0 = boot_va
-    bl ktest_mod.ktest_main
-end
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+        let boot_va @ abi.s0, bflags @ abi.s1, r0 @ abi.ret0, r1 @ abi.ret1
+
+        boot_va = a0
+        addr @a1, kernel_ro_start
+        addr @a2, kernel_rx_start
+        a1 -= a2                            // arg1 = rx_bytes
+        addr @a2, kernel_rw_start
+        addr @a3, kernel_ro_start
+        a2 -= a3                            // arg2 = ro_bytes
+        invoke kmain_mod.kmain_init         // -> (ret0=boot_flags, ret1=bsp_kstack_top)
+        if_arch x86
+            mov rsp, @r1 // advise:stack-reset
+        elseif_arch aarch64
+            mov sp, @r1 // advise:stack-reset
+        end
+        bflags = r0
+        invoke sys_mod.syscall_install_callbacks
+        a0 := boot_va
+        a1 := bflags
+        invoke ktest_mod.ktest_main
+    end
 
 emit kmain_mod.text
 emit ktest_mod.text
@@ -121,6 +103,7 @@ emit vmm.text
 emit heap.text
 emit sysp.text
 emit rmath.text
+emit std_mem.text
 emit std_arena.text
 emit std_atom.text
 emit std_slab.text

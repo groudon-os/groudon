@@ -7,10 +7,6 @@ import "l0/errors.asm" as err
 import "l0/trap_types.asm" as tt
 import "l0/lock_types.asm" as lt
 
-if_arch x86
-    bits 64
-end
-
 region bss, nobits, align=64
     // Per-CPU debug lock-order stack (outside frozen CpuLocal offsets)
     lock_depth:          reserve u32[tt.MAX_CPUS]

@@ -2,14 +2,11 @@
 // Spec: docs/spec/02-boot-and-platform.md §4, 04-arch-hal-traps-and-scheduling.md §1–§2
 // Pure L1 leaf: imports only L0 + std/atomic.asm (strict acyclic DAG).
 
+import "std/mem.asm" as mem
 import "l0/errors.asm" as err
 import "l0/types.asm" as typ
 import "l0/trap_types.asm" as tt
 import "l0/lock_types.asm" as lt
-
-if_arch x86
-    bits 64
-end
 
 AP_TRAMP_PA_X64 = 0x8000
 AP_MBOX_PA_X64  = 0x8200
@@ -29,7 +26,7 @@ region text
     contract smp_copy_x64_trampoline
         inputs    abi.arg0
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.t0, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
         stack_max 0
         stack_net 0
     end
@@ -38,18 +35,34 @@ region text
             if_arch x86
                 lea rsi, [rel ap_tramp16_blob]
                 mov rdx, ap_tramp16_blob_end - ap_tramp16_blob
-            .cp_tr:
-                test rdx, rdx
-                jz .cp_done
-                mov r10b, byte [rsi]
-                mov byte [rdi], r10b
-                inc rsi
-                inc rdi
-                dec rdx
-                jmp .cp_tr
-            .cp_done:
+                jmp mem.copy
             elseif_arch aarch64
+                ret
             end
+        end
+
+    // smp_acpi_cksum(arg0=ptr, arg1=len) -> ret0=byte_sum & 0xff (0 if valid)
+    align 4
+    contract smp_acpi_cksum
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    smp_acpi_cksum:
+        do
+            let ptr @ abi.arg0, len @ abi.arg1, i @ abi.arg2
+            let sum @ abi.t1, b @ abi.t0, r0 @ abi.ret0
+            i = 0
+            sum = 0
+            while i <u len do
+                b = mem8[ptr + i]
+                sum += b
+                i += 1
+            end
+            sum &= 0xff
+            r0 := sum
             ret
         end
 
@@ -60,59 +73,53 @@ region text
         inputs    abi.arg0
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 0
+        stack_max 32
         stack_net 0
     end
     smp_parse_rsdp:
         do
-            let rsdp @ abi.arg0, i @ abi.arg1, sum @ abi.arg2, rev @ abi.arg3
+            let in_rsdp @ abi.arg0, rsdp @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, rev @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            // Check 8-byte signature "RSD PTR " (0x2052545020445352 LE)
-            t0 = mem64[rsdp]
-            movi @t1, 0x2052545020445352
-            if t0 ~= t1 then
-                r0 = 0
-                r1 = 0
-                ret
-            end
-            // v1 checksum over bytes 0..19
-            i = 0
-            sum = 0
-            while i <u 20 do
-                t0 = mem8[rsdp + i]
-                sum += t0
-                i += 1
-            end
-            sum &= 0xff
-            if sum ~= 0 then
-                r0 = 0
-                r1 = 0
-                ret
-            end
+            frame save abi.lr, abi.s0, align 16
+                rsdp = in_rsdp
+                // Check 8-byte signature "RSD PTR " (0x2052545020445352 LE)
+                t0 = mem64[rsdp]
+                movi @t1, 0x2052545020445352
+                if t0 ~= t1 then
+                    goto .bad
+                end
+                a0 := rsdp
+                a1 = 20
+                invoke smp_acpi_cksum
+                if r0 ~= 0 then
+                    goto .bad
+                end
 
-            rev = mem8[rsdp + 15]
-            if rev >=u 2 then
-                t1 = mem64[rsdp + 24]               // xsdt_address
-                if t1 ~= 0 then
-                    i = 0
-                    sum = 0
-                    while i <u 36 do
-                        t0 = mem8[rsdp + i]
-                        sum += t0
-                        i += 1
-                    end
-                    sum &= 0xff
-                    if sum == 0 then
-                        r0 := t1
-                        r1 = 1
-                        ret
+                rev = mem8[rsdp + 15]
+                if rev >=u 2 then
+                    t1 = mem64[rsdp + 24]               // xsdt_address
+                    if t1 ~= 0 then
+                        a0 := rsdp
+                        a1 = 36
+                        invoke smp_acpi_cksum
+                        if r0 == 0 then
+                            r0 = mem64[rsdp + 24]
+                            r1 = 1
+                            goto .done
+                        end
                     end
                 end
+                // Fallback: 32-bit RSDT at +16
+                r0:32 = mem32[rsdp + 16]
+                r1 = 0
+                goto .done
+            .bad:
+                r0 = 0
+                r1 = 0
+            .done:
             end
-            // Fallback: 32-bit RSDT at +16
-            r0:32 = mem32[rsdp + 16]
-            r1 = 0
             ret
         end
 
@@ -122,43 +129,42 @@ region text
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 0
+        stack_max 32
         stack_net 0
     end
     smp_sdt_entry_count:
         do
-            let sdt @ abi.arg0, is_x @ abi.arg1, len @ abi.arg2, i @ abi.arg3
-            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let in_sdt @ abi.arg0, in_x @ abi.arg1
+            let len @ abi.s0, is_x @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0
 
-            len:32 = mem32[sdt + 4]
-            if len <u 36 then
-                r0 = 0
-                ret
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                is_x = in_x
+                len:32 = mem32[in_sdt + 4]
+                movi @t0, 65536
+                if len <u 36 then
+                    r0 = 0
+                    goto .done
+                end
+                if len >u t0 then
+                    r0 = 0
+                    goto .done
+                end
+                a1 := len
+                invoke smp_acpi_cksum
+                if r0 ~= 0 then
+                    r0 = 0
+                    goto .done
+                end
+                len -= 36
+                if is_x ~= 0 then
+                    len >>= 3
+                else
+                    len >>= 2
+                end
+                r0 := len
+            .done:
             end
-            movi @t0, 65536
-            if len >u t0 then
-                r0 = 0
-                ret
-            end
-            i = 0
-            t1 = 0
-            while i <u len do
-                t0 = mem8[sdt + i]
-                t1 += t0
-                i += 1
-            end
-            t1 &= 0xff
-            if t1 ~= 0 then
-                r0 = 0
-                ret
-            end
-            len -= 36
-            if is_x ~= 0 then
-                len >>= 3
-            else
-                len >>= 2
-            end
-            r0 := len
             ret
         end
 
@@ -229,18 +235,13 @@ region text
                     goto .done
                 end
                 // Verify ACPI checksum
-                off = 0
-                t1 = 0
-                while off <u mlen do
-                    t0 = mem8[madt + off]
-                    t1 += t0
-                    off += 1
-                end
-                t1 &= 0xff
-                if t1 ~= 0 then
+                off := madt
+                invoke smp_acpi_cksum
+                if r0 ~= 0 then
                     r0 = 0
                     goto .done
                 end
+                mlen:32 = mem32[madt + 4]
 
                 cnt = 0
                 off = 44

@@ -3,10 +3,6 @@
 
 import "l0/boot_info.asm" as bi
 
-if_arch x86
-    bits 64
-end
-
 ISA_DEBUG_EXIT_PORT = 0xf4
 PSCI_SYSTEM_OFF_ID  = 0x84000008
 

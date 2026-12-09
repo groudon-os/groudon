@@ -7,10 +7,6 @@ import "std/arena.asm" as arena
 import "std/slab.asm" as slab
 import "l0/errors.asm" as err
 
-if_arch x86
-    bits 64
-end
-
 KSLAB_POOL_COUNT = 4                        // 0=64B, 1=256B, 2=1024B, 3=2048B
 
 region bss, nobits, align=16

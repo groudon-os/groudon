@@ -1,10 +1,6 @@
 // src/l1_hal/tlb.asm — L1 HAL: TLB invalidation, kernel root switch & trampoline teardown
 // Spec: docs/spec/02-boot-and-platform.md §5, 03-memory-and-vmm.md §5
 
-if_arch x86
-    bits 64
-end
-
 region text
     // tlb_flush_page(arg0=va)
     align 4

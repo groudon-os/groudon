@@ -1,11 +1,64 @@
 // src/l1_hal/mmio.asm — L1 HAL: width-exact MMIO accessors (never use std/mem on Device MMIO)
 // Spec: docs/spec/08-kyogre-toolchain-and-gaps.md §4
 
-if_arch x86
-    bits 64
-end
-
 region text
+    // wmb() — store memory barrier (sfence / dmb oshst)
+    align 4
+    contract wmb
+        inputs    none
+        outputs   none
+        clobbers  flags
+        stack_max 0
+        stack_net 0
+    end
+    wmb:
+        do
+            if_arch x86
+                sfence
+            elseif_arch aarch64
+                dmb oshst
+            end
+            ret
+        end
+
+    // rmb() — load memory barrier (lfence / dmb oshld)
+    align 4
+    contract rmb
+        inputs    none
+        outputs   none
+        clobbers  flags
+        stack_max 0
+        stack_net 0
+    end
+    rmb:
+        do
+            if_arch x86
+                lfence
+            elseif_arch aarch64
+                dmb oshld
+            end
+            ret
+        end
+
+    // mb() — full memory barrier (mfence / dmb osh)
+    align 4
+    contract mb
+        inputs    none
+        outputs   none
+        clobbers  flags
+        stack_max 0
+        stack_net 0
+    end
+    mb:
+        do
+            if_arch x86
+                mfence
+            elseif_arch aarch64
+                dmb osh
+            end
+            ret
+        end
+
     align 4
     contract mmio_read8
         inputs    abi.arg0

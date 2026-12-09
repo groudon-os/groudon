@@ -11,7 +11,6 @@ import "boot/common/boot_pt.asm" as bpt
 import "boot/uefi/uefi_common.asm" as uefi
 
 org 0
-bits 64
 
 UEFI_CHARS     = pe.IMAGE_FILE_EXECUTABLE_IMAGE | pe.IMAGE_FILE_LARGE_ADDRESS_AWARE
 UEFI_DLL_CHARS = pe.IMAGE_DLLCHAR_HIGH_ENTROPY_VA | pe.IMAGE_DLLCHAR_DYNAMIC_BASE | pe.IMAGE_DLLCHAR_NX_COMPAT

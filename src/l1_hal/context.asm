@@ -4,10 +4,6 @@
 
 import "l0/trap_types.asm" as tt
 
-if_arch x86
-    bits 64
-end
-
 region text
     // sched_switch_ctx(arg0=prev_sp_ptr, arg1=next_sp, arg2=next_kstack_top, arg3=next_tls, cpu)
     // Saves non-pinned callee-saved GPRs onto prev stack, pivots SP onto next thread's guarded kernel stack,

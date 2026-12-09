@@ -10,21 +10,23 @@ if_arch x86
     bits 64
 end
 
+contract u_syscall5
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 0
+    stack_net 0
+end
+
+contract u_sys_vm_map
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 0
+    stack_net 0
+end
+
 if_arch x86
-    contract u_syscall5
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
-        outputs   abi.ret0, abi.ret1
-        clobbers  rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, flags
-        stack_max 0
-        stack_net 0
-    end
-    contract u_sys_vm_map
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
-        outputs   abi.ret0, abi.ret1
-        clobbers  rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, flags
-        stack_max 0
-        stack_net 0
-    end
     contract u_clock_monotonic
         outputs   abi.ret0, abi.ret1
         clobbers  rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, flags
@@ -32,30 +34,16 @@ if_arch x86
         stack_net 0
     end
 elseif_arch aarch64
-    contract u_syscall5
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
-        outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 16
-        stack_net 0
-    end
-    contract u_sys_vm_map
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
-        outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 16
-        stack_net 0
-    end
     contract u_clock_monotonic
         outputs   abi.ret0, abi.ret1
         clobbers  x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, flags
-        stack_max 16
+        stack_max 0
         stack_net 0
     end
 end
 
-region text, exec, align=16
-    // u_syscall6(arg0=sys_num, arg1=a0, arg2=a1, arg3=a2, arg4=a3, arg5=a4) -> (ret0=val, ret1=err)
+region text, align=16
+    // u_syscall5(arg0=sys_num, arg1=a0, arg2=a1, arg3=a2, arg4=a3, arg5=a4) -> (ret0=val, ret1=err)
     // Note: for 6-arg SYS_VM_MAP, see u_sys_vm_map below.
     align 4
     u_syscall5:
@@ -70,8 +58,7 @@ if_arch x86
         syscall
         ret
 elseif_arch aarch64
-        stp x8, xzr, [sp, -16]!
-        mov x8, x0                              // sys_num
+        mov x8, x0                              // sys_num (x8 is caller-saved in AAPCS64)
         mov x0, x1                              // a0
         mov x1, x2                              // a1
         mov x2, x3                              // a2
@@ -79,7 +66,6 @@ elseif_arch aarch64
         mov x4, x5                              // a4
         mov x5, 0                               // a5 = 0
         svc 0
-        ldp x8, xzr, [sp], 16
         ret
 end
 
@@ -88,16 +74,9 @@ end
     u_sys_vm_map:
 if_arch x86
         mov r10, rcx                            // a3 = off (wire ABI: r10!)
-        mov eax, sc.SYS_VM_MAP
-        syscall
-        ret
-elseif_arch aarch64
-        stp x8, xzr, [sp, -16]!
-        mov x8, sc.SYS_VM_MAP
-        svc 0
-        ldp x8, xzr, [sp], 16
-        ret
 end
+        sys_trap sc.SYS_VM_MAP
+        ret
 
     // u_clock_monotonic() -> (ret0=ns, ret1=used_syspage_fastpath)
     // Reads GroudonSysPage SeqLock clock at SYSPAGE_VA (0x0000_7FFF_FFFF_0000); falls back to SYS_CLOCK_MONOTONIC.
@@ -139,8 +118,7 @@ if_arch x86
         ret
     .x64_fallback:
         pop rbx
-        mov eax, sc.SYS_CLOCK_MONOTONIC
-        syscall
+        sys_trap sc.SYS_CLOCK_MONOTONIC
         xor edx, edx
         ret
 elseif_arch aarch64
@@ -154,10 +132,8 @@ elseif_arch aarch64
         ldar w11, [x10]
         tst w11, 1
         b.ne .a64_seq_retry
-        ldr x2, [x9, spg.GroudonSysPage.tsc_or_cnt_base]
-        ldr x3, [x9, spg.GroudonSysPage.mono_base_ns]
-        ldr w4, [x9, spg.GroudonSysPage.clock_mult]
-        ldr w5, [x9, spg.GroudonSysPage.clock_shift]
+        ldp x2, x3, [x9, spg.GroudonSysPage.tsc_or_cnt_base]
+        ldp w4, w5, [x9, spg.GroudonSysPage.clock_mult]
         isb
         mrs x0, cntvct_el0
         dmb ishld
@@ -177,8 +153,7 @@ elseif_arch aarch64
         mov x1, 1
         ret
     .a64_fallback:
-        mov x8, sc.SYS_CLOCK_MONOTONIC
-        svc 0
+        sys_trap sc.SYS_CLOCK_MONOTONIC
         mov x1, 0
         ret
 end

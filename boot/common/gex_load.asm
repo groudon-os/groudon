@@ -4,11 +4,11 @@
 
 import "std/abi/gex.asm" as gex
 import "std/gex.asm" as sgex
+import "std/mem.asm" as mem
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
 
 if_arch x86
-    bits 64
     GEX_HOST_ARCH = gex.GEX_ARCH_X64
 elseif_arch aarch64
     GEX_HOST_ARCH = gex.GEX_ARCH_ARM64
@@ -19,6 +19,7 @@ BOOT_MMAP_CAP = 1024
 DIRECT_RAM_MASK = (1 << 1) | (1 << 3) | (1 << 6) | (1 << 7)
 
 region text
+    emit mem.text
     // mmap_normalize(arg0=entries_ptr, arg1=count) -> ret0=new_count
     // Clips Direct-Mappable RAM at 64 TiB, trims USABLE inward to 4 KiB, sorts ascending, coalesces adjacent identical kinds.
     align 4
@@ -55,35 +56,24 @@ region text
                     if end_v ~= 0 then
                         end_v += base_v
                         if end_v >u base_v then
-                            if kind:32 <u 16 then
-                                // Test if Direct-Mappable RAM (kinds 1,3,6,7)
-                                if kind:32 == bi.MEM_REGION_USABLE then
-                                    goto .clip_ram
-                                elseif kind:32 == bi.MEM_REGION_ACPI_RECLAIM then
-                                    goto .clip_ram
-                                elseif kind:32 == bi.MEM_REGION_BOOT_RECLAIM then
-                                    goto .clip_ram
-                                elseif kind:32 == bi.MEM_REGION_KERNEL_IMAGE then
-                                    goto .clip_ram
-                                end
-                            end
-                            goto .keep_entry
-                        .clip_ram:
-                            if base_v >=u limit then
-                                goto .skip_entry
-                            end
-                            if end_v >u limit then
-                                end_v = limit
-                            end
-                            if kind:32 == bi.MEM_REGION_USABLE then
-                                base_v += typ.PAGE_OFFSET_MASK
-                                base_v &= pmask
-                                end_v &= pmask
-                                if end_v <=u base_v then
+                            // Clip Direct-Mappable RAM (kinds 1,3,6,7)
+                            match kind
+                            when bi.MEM_REGION_USABLE, bi.MEM_REGION_ACPI_RECLAIM, bi.MEM_REGION_BOOT_RECLAIM, bi.MEM_REGION_KERNEL_IMAGE then
+                                if base_v >=u limit then
                                     goto .skip_entry
                                 end
+                                if end_v >u limit then
+                                    end_v = limit
+                                end
+                                if kind:32 == bi.MEM_REGION_USABLE then
+                                    base_v += typ.PAGE_OFFSET_MASK
+                                    base_v &= pmask
+                                    end_v &= pmask
+                                    if end_v <=u base_v then
+                                        goto .skip_entry
+                                    end
+                                end
                             end
-                        .keep_entry:
                             end_v -= base_v
                             mem64[dst + bi.GroudonMemRegion.base] = base_v
                             mem64[dst + bi.GroudonMemRegion.len] = end_v
@@ -392,44 +382,43 @@ region text
     contract gex_copy_segments
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.t0, abi.t1, flags
-        stack_max 0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 64
         stack_net 0
     end
     gex_copy_segments:
         do
-            let gptr @ abi.arg0, info @ abi.arg1, kphys @ abi.arg2
-            let dst @ abi.arg3, src @ abi.arg4, rem @ abi.arg5, seg @ abi.t0, n @ abi.t1
+            let in_gptr @ abi.arg0, in_info @ abi.arg1, in_kphys @ abi.arg2
+            let gptr @ abi.s0, kphys @ abi.s1, seg @ abi.s2, n @ abi.s3, dst @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0
 
-            n = mem8[info + sgex.GexInfo.seg_count]
-            seg = gptr
-            seg += gex.GexHeader.SIZE
-            while n ~= 0 do
-                dst = mem64[seg + gex.GexSegment.vaddr_rva]
-                dst += kphys
-                rem:32 = mem32[seg + gex.GexSegment.file_size]
-                if rem ~= 0 then
-                    src = mem64[seg + gex.GexSegment.file_off]
-                    src += gptr
-                    while rem ~= 0 do
-                        info = mem8[src]
-                        mem8[dst] = info
-                        src += 1
-                        dst += 1
-                        rem -= 1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                gptr = in_gptr
+                kphys = in_kphys
+                n = mem8[in_info + sgex.GexInfo.seg_count]
+                seg = gptr
+                seg += gex.GexHeader.SIZE
+                while n ~= 0 do
+                    dst = mem64[seg + gex.GexSegment.vaddr_rva]
+                    dst += kphys
+                    a2:32 = mem32[seg + gex.GexSegment.file_size]
+                    if a2 ~= 0 then
+                        a1 = mem64[seg + gex.GexSegment.file_off]
+                        a1 += gptr
+                        a0 := dst
+                        invoke mem.copy
                     end
+                    t0:32 = mem32[seg + gex.GexSegment.file_size]
+                    a1 = mem64[seg + gex.GexSegment.mem_size]
+                    a1 -= t0
+                    if a1 ~= 0 then
+                        a0 = dst
+                        a0 += t0
+                        invoke mem.zero
+                    end
+                    seg += gex.GexSegment.SIZE
+                    n -= 1
                 end
-                rem:32 = mem32[seg + gex.GexSegment.file_size]
-                src = mem64[seg + gex.GexSegment.mem_size]
-                src -= rem
-                info = 0
-                while src ~= 0 do
-                    mem8[dst] = info
-                    dst += 1
-                    src -= 1
-                end
-                seg += gex.GexSegment.SIZE
-                n -= 1
             end
             ret
         end

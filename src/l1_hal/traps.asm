@@ -6,10 +6,6 @@ import "l0/trap_types.asm" as tt
 import "l0/lock_types.asm" as lt
 import "l0/sys_types.asm" as st
 
-if_arch x86
-    bits 64
-end
-
 region rodata, align=8
 if_arch x86
     kpanic_s_hdr: byte "\n[KPANIC] vec=", 0
@@ -18,6 +14,46 @@ if_arch x86
     kpanic_s_cr2: byte " cr2=", 0
     kpanic_s_cpu: byte " cpu=", 0
     kpanic_s_nl:  byte "\n", 0
+    align 8
+    // Table of (handler: qword, vec: dword, ist: dword) wired by traps_init_bsp
+    x64_idt_gates:
+        qword x64_exc_db
+        dword 1, 0
+        qword x64_exc_nmi
+        dword 2, 2
+        qword x64_exc_ud
+        dword 6, 0
+        qword x64_exc_df
+        dword 8, 1
+        qword x64_exc_ts
+        dword 10, 0
+        qword x64_exc_np
+        dword 11, 0
+        qword x64_exc_ss
+        dword 12, 0
+        qword x64_exc_gp
+        dword 13, 0
+        qword x64_exc_pf
+        dword 14, 0
+        qword x64_exc_ac
+        dword 17, 0
+        qword x64_exc_mc
+        dword 18, 3
+        qword x64_exc_xf
+        dword 19, 0
+        qword x64_irq_timer
+        dword tt.VEC_TIMER_X64, 0
+        qword x64_irq_tlb
+        dword tt.VEC_TLB_SHOOTDOWN_X64, 0
+        qword x64_irq_resched
+        dword tt.VEC_RESCHED_X64, 0
+        qword x64_irq_proc_halt
+        dword tt.VEC_PROC_HALT_X64, 0
+        qword x64_irq_panic_halt
+        dword tt.VEC_PANIC_HALT_X64, 0
+        qword x64_irq_spurious
+        dword tt.VEC_SPURIOUS_X64, 0
+    x64_idt_gates_end:
 end
 end
 
@@ -540,28 +576,22 @@ end
             if_arch x86
                 cli
                 mov r9, @tf
-                // Print "[KPANIC] V="
-                mov rsi, r9
+                // Print "[KPANIC] vec=... err=... rip=... cr2=... cpu=..."
                 lea rsi, [rel kpanic_s_hdr]
-                call x64_panic_cstr
                 mov r8, qword [r9 + tt.TrapFrameX64.vector]
-                call x64_panic_hex64
+                call x64_panic_kv
                 lea rsi, [rel kpanic_s_err]
-                call x64_panic_cstr
                 mov r8, qword [r9 + tt.TrapFrameX64.err_code]
-                call x64_panic_hex64
+                call x64_panic_kv
                 lea rsi, [rel kpanic_s_rip]
-                call x64_panic_cstr
                 mov r8, qword [r9 + tt.TrapFrameX64.rip]
-                call x64_panic_hex64
+                call x64_panic_kv
                 lea rsi, [rel kpanic_s_cr2]
-                call x64_panic_cstr
                 mov r8, qword [r9 + tt.TrapFrameX64.cr2]
-                call x64_panic_hex64
+                call x64_panic_kv
                 lea rsi, [rel kpanic_s_cpu]
-                call x64_panic_cstr
                 mov r8d, dword [r15 + tt.CpuLocal.cpu_id]
-                call x64_panic_hex64
+                call x64_panic_kv
                 lea rsi, [rel kpanic_s_nl]
                 call x64_panic_cstr
                 mov al, typ.KTEST_EXIT_PANIC
@@ -608,25 +638,24 @@ if_arch x86
         ret
 
     align 4
-    contract x64_panic_hex64
-        inputs    abi.arg4
+    contract x64_panic_kv
+        inputs    abi.arg1, abi.arg4
         outputs   none
-        clobbers  abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, flags
-        stack_max 0
+        clobbers  abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, flags
+        stack_max 16
         stack_net 0
     end
-    x64_panic_hex64:
+    x64_panic_kv:
+        call x64_panic_cstr
         mov ecx, 16
     .ph_loop:
         rol r8, 4
         mov r10, r8
         and r10, 0x0f
-        cmp r10b, 10
-        jb .ph_dig
-        add r10b, 55
-        jmp .ph_out
-    .ph_dig:
         add r10b, 48
+        cmp r10b, 58
+        jb .ph_out
+        add r10b, 7
     .ph_out:
         mov dx, 0x3fd
     .ph_wait:
@@ -1087,7 +1116,6 @@ elseif_arch aarch64
     assert ($ - a64_vbar_table) == 2048
 
     align 4
-if_arch aarch64
     contract a64_vec_spx_sync
         inputs    none
         outputs   none
@@ -1096,16 +1124,6 @@ if_arch aarch64
         stack_net 0
         naked
     end
-elseif_arch x86
-    contract a64_vec_spx_sync
-        inputs    none
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, flags
-        stack_max 2304
-        stack_net 0
-        naked
-    end
-end
     a64_vec_spx_sync:
         sub sp, sp, tt.TrapFrameArm64.SIZE
         stp x0, x1, [sp, 0]
@@ -1192,7 +1210,6 @@ end
         b a64_trap_ret
 
     align 4
-if_arch aarch64
     contract a64_vec_spx_irq
         inputs    none
         outputs   none
@@ -1201,16 +1218,6 @@ if_arch aarch64
         stack_net 0
         naked
     end
-elseif_arch x86
-    contract a64_vec_spx_irq
-        inputs    none
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, flags
-        stack_max 1152
-        stack_net 0
-        naked
-    end
-end
     a64_vec_spx_irq:
         sub sp, sp, tt.TrapFrameArm64.SIZE
         stp x0, x1, [sp, 0]
@@ -1319,97 +1326,19 @@ end
                     cmp rbx, 256
                     jb .fill_idt
 
-                    // Wire architectural exceptions with distinct emergency IST1(#DF), IST2(NMI), IST3(#MC)
-                    mov edi, 1
-                    lea rsi, [rel x64_exc_db]
-                    xor edx, edx
+                    // Wire architectural exceptions (IST1=#DF, IST2=NMI, IST3=#MC), timer, IPIs & spurious IRQ
+                    lea rbx, [rel x64_idt_gates]
+                .wire_idt:
+                    lea rax, [rel x64_idt_gates_end]
+                    cmp rbx, rax
+                    jae .wire_done
+                    mov edi, dword [rbx + 8]
+                    mov rsi, qword [rbx + 0]
+                    mov edx, dword [rbx + 12]
                     call x64_set_idt_gate
-
-                    mov edi, 2
-                    lea rsi, [rel x64_exc_nmi]
-                    mov edx, 2                          // IST2 = NMI
-                    call x64_set_idt_gate
-
-                    mov edi, 6
-                    lea rsi, [rel x64_exc_ud]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, 8
-                    lea rsi, [rel x64_exc_df]
-                    mov edx, 1                          // IST1 = #DF
-                    call x64_set_idt_gate
-
-                    mov edi, 10
-                    lea rsi, [rel x64_exc_ts]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, 11
-                    lea rsi, [rel x64_exc_np]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, 12
-                    lea rsi, [rel x64_exc_ss]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, 13
-                    lea rsi, [rel x64_exc_gp]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, 14
-                    lea rsi, [rel x64_exc_pf]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, 17
-                    lea rsi, [rel x64_exc_ac]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, 18
-                    lea rsi, [rel x64_exc_mc]
-                    mov edx, 3                          // IST3 = #MC
-                    call x64_set_idt_gate
-
-                    mov edi, 19
-                    lea rsi, [rel x64_exc_xf]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    // Wire local timer IRQ (vec 32), SMP IPIs (240..243), and spurious IRQ (255)
-                    mov edi, tt.VEC_TIMER_X64
-                    lea rsi, [rel x64_irq_timer]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, tt.VEC_TLB_SHOOTDOWN_X64
-                    lea rsi, [rel x64_irq_tlb]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, tt.VEC_RESCHED_X64
-                    lea rsi, [rel x64_irq_resched]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, tt.VEC_PROC_HALT_X64
-                    lea rsi, [rel x64_irq_proc_halt]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, tt.VEC_PANIC_HALT_X64
-                    lea rsi, [rel x64_irq_panic_halt]
-                    xor edx, edx
-                    call x64_set_idt_gate
-
-                    mov edi, tt.VEC_SPURIOUS_X64
-                    lea rsi, [rel x64_irq_spurious]
-                    xor edx, edx
-                    call x64_set_idt_gate
+                    add rbx, 16
+                    jmp .wire_idt
+                .wire_done:
 
                     // Load IDTR (256 * 16 - 1 = 4095)
                     lea rax, [rel idtr_kern]
@@ -1418,10 +1347,7 @@ end
                     mov qword [rax + 2], rcx
                     lidt [rax]
                 elseif_arch aarch64
-                    adrp x0, a64_vbar_table
-                    add x0, x0, (a64_vbar_table & 0xfff)
-                    msr vbar_el1, x0
-                    isb
+                    bl traps_load_ap
                 end
             end
             ret

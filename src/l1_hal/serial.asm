@@ -4,10 +4,6 @@
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
 
-if_arch x86
-    bits 64
-end
-
 COM1_DEFAULT_PORT = 0x3f8
 PL011_DR_OFF      = 0x00
 PL011_FR_OFF      = 0x18
@@ -81,12 +77,8 @@ region text
             end
 
             // For MMIO UART kinds, convert physical address to early fixmap VA if needed
-            if kind:32 == bi.UART_KIND_PL011 then
-                addr_v &= typ.PAGE_OFFSET_MASK
-                movi @tmp, typ.GROUDON_EARLY_UART_VA
-                addr_v |= tmp
-            end
-            if kind:32 == bi.UART_KIND_NS16550_MMIO then
+            match kind
+            when bi.UART_KIND_PL011, bi.UART_KIND_NS16550_MMIO then
                 addr_v &= typ.PAGE_OFFSET_MASK
                 movi @tmp, typ.GROUDON_EARLY_UART_VA
                 addr_v |= tmp
@@ -168,7 +160,8 @@ region text
             addr.near @ptr, uart_base_cur
             base = mem64[ptr]
 
-            if kind:32 == bi.UART_KIND_NS16550_PIO then
+            match kind
+            when bi.UART_KIND_NS16550_PIO then
                 if_arch x86
                     mov rdx, @base
                     add rdx, 5              // LSR (+5)
@@ -181,10 +174,7 @@ region text
                     out dx, al
                 elseif_arch aarch64
                 end
-                ret
-            end
-
-            if kind:32 == bi.UART_KIND_PL011 then
+            when bi.UART_KIND_PL011 then
                 repeat
                     tmp:32 = mem32[base + PL011_FR_OFF]
                     if_arch aarch64
@@ -198,10 +188,7 @@ region text
                 elseif_arch x86
                 end
                 mem32[base + PL011_DR_OFF] = cbyte:32
-                ret
-            end
-
-            if kind:32 == bi.UART_KIND_NS16550_MMIO then
+            when bi.UART_KIND_NS16550_MMIO then
                 repeat
                     tmp = mem8[base + NS16550_LSR_OFF]
                     if_arch aarch64
@@ -215,9 +202,7 @@ region text
                 elseif_arch x86
                 end
                 mem8[base] = cbyte
-                ret
             end
-
             ret
         end
 
@@ -242,7 +227,8 @@ region text
             addr.near @ptr, uart_base_cur
             ptr = mem64[ptr]
 
-            if base:32 == bi.UART_KIND_NS16550_PIO then
+            match base
+            when bi.UART_KIND_NS16550_PIO then
                 if_arch x86
                     mov rdx, @ptr
                     add rdx, 5              // LSR (+5)
@@ -263,7 +249,7 @@ region text
                     ret
                 elseif_arch aarch64
                 end
-            elseif base:32 == bi.UART_KIND_PL011 then
+            when bi.UART_KIND_PL011 then
                 r0:32 = mem32[ptr + PL011_FR_OFF]
                 if_arch aarch64
                     dmb oshld
@@ -276,7 +262,7 @@ region text
                     r1 = 1
                     ret
                 end
-            elseif base:32 == bi.UART_KIND_NS16550_MMIO then
+            when bi.UART_KIND_NS16550_MMIO then
                 r0 = mem8[ptr + NS16550_LSR_OFF]
                 if_arch aarch64
                     dmb oshld
@@ -426,7 +412,8 @@ region text
             addr.near @ptr, uart_base_cur
             base = mem64[ptr]
 
-            if kind:32 == bi.UART_KIND_NS16550_PIO then
+            match kind
+            when bi.UART_KIND_NS16550_PIO then
                 if_arch x86
                     mov rdx, @base
                     add rdx, 5
@@ -436,10 +423,7 @@ region text
                     jz .wait_temt
                 elseif_arch aarch64
                 end
-                ret
-            end
-
-            if kind:32 == bi.UART_KIND_PL011 then
+            when bi.UART_KIND_PL011 then
                 repeat
                     tmp:32 = mem32[base + PL011_FR_OFF]
                     if_arch aarch64
@@ -448,10 +432,7 @@ region text
                     end
                     tmp:32 &= PL011_FR_BUSY
                 until tmp:32 == 0
-                ret
-            end
-
-            if kind:32 == bi.UART_KIND_NS16550_MMIO then
+            when bi.UART_KIND_NS16550_MMIO then
                 repeat
                     tmp = mem8[base + NS16550_LSR_OFF]
                     if_arch aarch64
@@ -460,9 +441,7 @@ region text
                     end
                     tmp:32 &= NS16550_LSR_TEMT
                 until tmp:32 ~= 0
-                ret
             end
-
             ret
         end
 end

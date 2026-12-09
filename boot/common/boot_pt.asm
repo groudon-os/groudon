@@ -2,11 +2,11 @@
 // Shared identically across x86_64 and aarch64 boot adapters (M0 direct shims & M2 UEFI).
 
 import "std/abi/gex.asm" as gex
+import "std/mem.asm" as mem
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
 
 if_arch x86
-    bits 64
     PT_RX_LEAF      = (1 << 0) | (1 << 8)
     PT_RO_NX_LEAF   = (1 << 0) | (1 << 8) | (1 << 63)
     PT_RW_NX_LEAF   = (1 << 0) | (1 << 1) | (1 << 8) | (1 << 63)
@@ -36,13 +36,13 @@ region text
     contract pt_alloc_page
         inputs    abi.arg0
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
-        stack_max 0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, flags
+        stack_max 16
         stack_net 0
     end
     pt_alloc_page:
         do
-            let pool @ abi.arg0, cur @ abi.arg1, endp @ abi.arg2, p @ abi.ret0, z @ abi.t0, psz @ abi.arg3
+            let pool @ abi.arg0, cur @ abi.arg1, endp @ abi.arg2, p @ abi.ret0, psz @ abi.arg3
             cur = mem64[pool + PtPool.cur]
             endp = mem64[pool + PtPool.endp]
             if cur >=u endp then
@@ -53,11 +53,10 @@ region text
             endp = cur
             endp += psz
             mem64[pool + PtPool.cur] = endp
-            p := cur
-            z = 0
-            while cur <u endp do
-                mem64[cur] = z
-                cur += 8
+            frame save abi.lr, align 16
+                pool := cur
+                cur = typ.PAGE_SIZE
+                invoke mem.zero
             end
             ret
         end
@@ -67,8 +66,8 @@ region text
     contract pt_ensure_table
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
-        stack_max 48
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, flags
+        stack_max 64
         stack_net 0
     end
     pt_ensure_table:
@@ -252,33 +251,27 @@ region text
                 // 1. RAM-only HHDM (USABLE, ACPI_RECLAIM, BOOT_RECLAIM; kernel mapped below)
                 while rem ~= 0 do
                     t0:32 = mem32[cur + bi.GroudonMemRegion.kind]
-                    if t0:32 == bi.MEM_REGION_USABLE then
-                        goto .map_ram
-                    elseif t0:32 == bi.MEM_REGION_ACPI_RECLAIM then
-                        goto .map_ram
-                    elseif t0:32 ~= bi.MEM_REGION_BOOT_RECLAIM then
-                        goto .next_ram
+                    match t0
+                    when bi.MEM_REGION_USABLE, bi.MEM_REGION_ACPI_RECLAIM, bi.MEM_REGION_BOOT_RECLAIM then
+                        a0 := pool
+                        a1 := root_hi
+                        a3 = mem64[cur + bi.GroudonMemRegion.base]
+                        a4 = mem64[cur + bi.GroudonMemRegion.len]
+                        a2 = a3
+                        movi @t0, typ.PAGE_MASK
+                        a3 &= t0
+                        a4 += a2
+                        a4 += typ.PAGE_OFFSET_MASK
+                        a4 &= t0
+                        a4 -= a3
+                        a2 = a3
+                        a2 += hhdm
+                        movi @a5, PT_RW_NX_LEAF
+                        invoke pt_map_range
+                        if r0 ~= 0 then
+                            goto .oom
+                        end
                     end
-                .map_ram:
-                    a0 := pool
-                    a1 := root_hi
-                    a3 = mem64[cur + bi.GroudonMemRegion.base]
-                    a4 = mem64[cur + bi.GroudonMemRegion.len]
-                    a2 = a3
-                    movi @t0, typ.PAGE_MASK
-                    a3 &= t0
-                    a4 += a2
-                    a4 += typ.PAGE_OFFSET_MASK
-                    a4 &= t0
-                    a4 -= a3
-                    a2 = a3
-                    a2 += hhdm
-                    movi @a5, PT_RW_NX_LEAF
-                    invoke pt_map_range
-                    if r0 ~= 0 then
-                        goto .oom
-                    end
-                .next_ram:
                     cur += bi.GroudonMemRegion.SIZE
                     rem -= 1
                 end
@@ -297,10 +290,11 @@ region text
                     mem64[stack + frame.seg_pa] = a3
                     mem64[stack + frame.seg_len] = a4
                     t0 = mem8[cur + gex.GexSegment.kind]
-                    if t0 == gex.SEG_RX then
+                    match t0
+                    when gex.SEG_RX then
                         movi @a5, PT_RX_LEAF
                         movi @t1, PT_RO_NX_LEAF
-                    elseif t0 == gex.SEG_RW then
+                    when gex.SEG_RW then
                         movi @a5, PT_RW_NX_LEAF
                         movi @t1, PT_RW_NX_LEAF
                     else
@@ -397,27 +391,28 @@ region text
         do
             let info @ abi.arg0, bva @ abi.arg1, mmap @ abi.arg2, fid @ abi.arg3
             let r0 @ abi.ret0, t0 @ abi.t0
-            if fid == 1 then
+            match fid
+            when 1 then
                 movi @t0, 0xdeadbeef
                 mem64[info + bi.GroudonBootInfo.magic] = t0
-            elseif fid == 2 then
+            when 2 then
                 t0 = 99
                 mem32[info + bi.GroudonBootInfo.version] = t0:32
-            elseif fid == 3 then
+            when 3 then
                 t0 = mem64[mmap + bi.GroudonMemRegion.base]
                 mem64[mmap + bi.GroudonMemRegion.SIZE + bi.GroudonMemRegion.base] = t0
-            elseif fid == 4 then
+            when 4 then
                 movi @t0, typ.GROUDON_HHDM_LIMIT
                 mem64[mmap + bi.GroudonMemRegion.base] = t0
                 t0 = typ.PAGE_SIZE
                 mem64[mmap + bi.GroudonMemRegion.len] = t0
                 t0 = bi.MEM_REGION_USABLE
                 mem32[mmap + bi.GroudonMemRegion.kind] = t0:32
-            elseif fid == 5 then
+            when 5 then
                 t0 = 0
                 mem64[info + bi.GroudonBootInfo.rsdp_phys] = t0
                 mem64[info + bi.GroudonBootInfo.dtb_phys] = t0
-            elseif fid == 6 then
+            when 6 then
                 r0 = 0x1000
                 ret
             end

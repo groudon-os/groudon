@@ -4,22 +4,11 @@
 import "l0/errors.asm" as err
 import "l0/trap_types.asm" as tt
 
-if_arch x86
-    bits 64
-end
-
 region bss, nobits, align=64
     cpu_locals:     reserve u8[tt.MAX_CPUS * tt.CpuLocal.SIZE]
 if_arch x86
-    bsp_tss:        reserve u8[104]
-    gdt64_kern:     reserve u8[56]
-    gdtr_kern:      reserve u8[16]
-    ist1_df_stack:  reserve u8[4096]
-    ist1_df_top:    reserve u8[0]
-    ist2_nmi_stack: reserve u8[4096]
-    ist2_nmi_top:   reserve u8[0]
-    ist3_mc_stack:  reserve u8[4096]
-    ist3_mc_top:    reserve u8[0]
+    // 4-page private block matching AP layout: +0=TSS, +0x100=GDT, +0x140=GDTR, +0x1000..0x4000=IST1..3
+    bsp_priv_block: reserve u8[4 * 4096]
 end
 end
 
@@ -50,115 +39,58 @@ end
         inputs    abi.arg0, abi.arg1
         outputs   cpu
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 32
+        stack_max 64
         stack_net 0
     end
     cpu_init_bsp:
         do
             let in_hw @ abi.arg0, in_kst @ abi.arg1
-            let base @ abi.arg2, i @ abi.arg3, z @ abi.t0, tmp @ abi.t1
-            let tss @ abi.arg4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, tmp @ abi.t0
 
-            // Zero CpuLocal[0] (256 bytes)
-            addr @base, cpu_locals
-            i = 0
-            z = 0
-            while i <u tt.CpuLocal.SIZE do
-                mem64[base + i] = z
-                i += 8
-            end
-
-            // Populate CpuLocal[0]
-            mem64[base + tt.CpuLocal.self_va] = base
-            mem64[base + tt.CpuLocal.kstack_top] = in_kst
-            mem32[base + tt.CpuLocal.cpu_id] = z:32
-            mem32[base + tt.CpuLocal.hw_id] = in_hw:32
-            tmp = tt.CPU_FLAG_ONLINE
-            mem32[base + tt.CpuLocal.online_flags] = tmp:32
-
-            if_arch x86
-                // Zero 104-byte 64-bit TSS and wire rsp0 + distinct IST1(#DF)/IST2(NMI)/IST3(#MC)
-                lea @tss, [rel bsp_tss]
-                xor eax, eax
-                mov ecx, 13
-                mov rdi, @tss
-                rep stosq
-                mov qword [@tss + 4], @in_kst           // rsp0
-                lea rax, [rel ist1_df_top]
-                mov qword [@tss + 36], rax              // ist1 (#DF)
-                lea rax, [rel ist2_nmi_top]
-                mov qword [@tss + 44], rax              // ist2 (NMI)
-                lea rax, [rel ist3_mc_top]
-                mov qword [@tss + 52], rax              // ist3 (#MC)
-                mov word [@tss + 102], 104              // iopb_offset = sizeof(Tss64)
-                mov qword [@base + tt.CpuLocal.arch_tss_or_gicr], @tss
-                lea rax, [rel ist1_df_stack]
-                mov qword [@base + tt.CpuLocal.arch_ist_stack], rax
-
-                // Populate 64-bit higher-half GDT (0x00 Null, 0x08 kcode, 0x10 kdata, 0x18 udata, 0x20 ucode, 0x28 16B TSS)
-                lea rdi, [rel gdt64_kern]
-                xor eax, eax
-                mov qword [rdi + 0x00], rax
-                mov rax, 0x00af9b000000ffff             // 0x08: kcode64
-                mov qword [rdi + 0x08], rax
-                mov rax, 0x00cf93000000ffff             // 0x10: kdata64
-                mov qword [rdi + 0x10], rax
-                mov rax, 0x00cff3000000ffff             // 0x18: udata64 (sysretq order)
-                mov qword [rdi + 0x18], rax
-                mov rax, 0x00affb000000ffff             // 0x20: ucode64
-                mov qword [rdi + 0x20], rax
-
-                // Build 16-byte TSS descriptor at +0x28: limit=103, type=0x89 (present 64-bit available TSS)
-                mov rax, @tss
-                mov rcx, rax
-                and rcx, 0xffffff                       // base[23:0]
-                shl rcx, 16
-                or rcx, 103                             // limit[15:0] = 103
-                mov r10, 0x0000890000000000             // P=1, type=9
-                or rcx, r10
-                mov r10, rax
-                shr r10, 24
-                and r10, 0xff
-                shl r10, 56                             // base[31:24]
-                or rcx, r10
-                mov qword [rdi + 0x28], rcx
-                shr rax, 32                             // base[63:32]
-                mov qword [rdi + 0x30], rax
-
-                // Load higher-half GDTR, far-reload CS=0x08 via x64_reload_cs, reload DS/ES/SS=0x10, FS/GS=0, load TR=0x28
-                lea rax, [rel gdtr_kern]
-                mov word [rax], 55
-                mov qword [rax + 2], rdi
-                lgdt [rax]
-                call x64_reload_cs
-                mov ax, 0x10
-                mov ds, ax
-                mov es, ax
-                mov ss, ax
-                xor eax, eax
-                mov fs, ax
-                mov gs, ax
-                mov ax, 0x28
-                ltr ax
-
-                // Pin r15 = &CpuLocal[0], then program IA32_GS_BASE = r15 & IA32_KERNEL_GS_BASE = 0
-                mov r15, @base // advise:ignore pin-clobber
-                mov rax, r15
-                mov rdx, r15
-                shr rdx, 32
-                mov ecx, 0xc0000101                     // IA32_GS_BASE
-                wrmsr
-                xor eax, eax
-                xor edx, edx
-                mov ecx, 0xc0000102                     // IA32_KERNEL_GS_BASE
-                wrmsr
-            elseif_arch aarch64
-                msr tpidr_el1, @base
-                isb
-                mov x28, @base // advise:ignore pin-clobber
+            frame save abi.lr, align 16
+                a2 := in_kst
+                a1 := in_hw
+                a0 = 0
+                if_arch x86
+                    lea @a3, [rel bsp_priv_block]
+                elseif_arch aarch64
+                    mov @a3, 0
+                end
+                invoke cpu_init_ap
+                tmp = tt.CPU_FLAG_ONLINE
+                mem32[cpu + tt.CpuLocal.online_flags] = tmp:32
             end
             ret
         end
+
+if_arch x86
+    // x64_smep_smap_mask() -> rcx = supported CR4 SMEP|SMAP bits, r10d = CPUID(7,0).EBX
+    align 4
+    contract x64_smep_smap_mask
+        inputs    none
+        outputs   abi.arg3, abi.t0
+        clobbers  abi.ret0, abi.arg2, abi.arg3, abi.t0, flags
+        stack_max 8
+        stack_net 0
+    end
+    x64_smep_smap_mask:
+        push rbx
+        mov eax, 7
+        xor ecx, ecx
+        cpuid
+        mov r10d, ebx
+        pop rbx
+        xor ecx, ecx
+        test r10d, (1 << 7)
+        jz .no_smep
+        or rcx, (1 << 20)                               // CR4.SMEP
+    .no_smep:
+        test r10d, (1 << 20)
+        jz .no_smap
+        or rcx, (1 << 21)                               // CR4.SMAP
+    .no_smap:
+        ret
+end
 
     // cpu_enable_hardening() — enable G3 defenses: WP/NXE/SMEP/SMAP (x64) or SPAN=0/PAN/EL0VCTEN (a64)
     align 4
@@ -186,22 +118,9 @@ end
                 rdmsr
                 or eax, 0x800
                 wrmsr
-                // Probe CPUID leaf 7, subleaf 0 EBX for SMEP (bit 7) & SMAP (bit 20)
-                push rbx
-                mov eax, 7
-                xor ecx, ecx
-                cpuid
-                mov r10d, ebx
-                pop rbx
+                call x64_smep_smap_mask
                 mov rax, cr4
-                test r10d, (1 << 7)
-                jz .no_smep
-                or rax, (1 << 20)                       // CR4.SMEP
-            .no_smep:
-                test r10d, (1 << 20)
-                jz .no_smap
-                or rax, (1 << 21)                       // CR4.SMAP
-            .no_smap:
+                or rax, rcx
                 mov cr4, rax
                 cld
                 test r10d, (1 << 20)
@@ -252,21 +171,7 @@ end
                 mov rax, cr0
                 test rax, 0x10000
                 jz .audit_fail
-                push rbx
-                mov eax, 7
-                xor ecx, ecx
-                cpuid
-                mov r10d, ebx
-                pop rbx
-                xor ecx, ecx
-                test r10d, (1 << 7)
-                jz .audit_no_smep
-                or rcx, (1 << 20)                       // CR4.SMEP
-            .audit_no_smep:
-                test r10d, (1 << 20)
-                jz .audit_no_smap
-                or rcx, (1 << 21)                       // CR4.SMAP
-            .audit_no_smap:
+                call x64_smep_smap_mask
                 mov rax, cr4
                 and rax, rcx
                 cmp rax, rcx
@@ -350,7 +255,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   cpu
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 48
+        stack_max 32
         stack_net 0
     end
     cpu_init_ap:
@@ -494,18 +399,15 @@ end
                 pause
                 dec r9
                 jnz .x64_tort_loop
-                mov r15, rbx // advise:ignore pin-clobber
                 mov rax, err.ERR_TIMED_OUT
-                pop rbx
-                ret
+                jmp .x64_ret
             .x64_corrupt:
-                mov r15, rbx // advise:ignore pin-clobber
                 mov rax, err.ERR_INVAL
-                pop rbx
-                ret
+                jmp .x64_ret
             .x64_ok:
-                mov r15, rbx // advise:ignore pin-clobber
                 xor eax, eax
+            .x64_ret:
+                mov r15, rbx // advise:ignore pin-clobber
                 pop rbx
                 ret
             elseif_arch aarch64
@@ -525,18 +427,15 @@ end
                 yield
                 subs x3, x3, 1
                 b.ne .a64_tort_loop
-                mov x28, x19 // advise:ignore pin-clobber
                 mov x0, err.ERR_TIMED_OUT
-                ldp x19, x30, [sp], 16
-                ret
+                b .a64_ret
             .a64_corrupt:
-                mov x28, x19 // advise:ignore pin-clobber
                 mov x0, err.ERR_INVAL
-                ldp x19, x30, [sp], 16
-                ret
+                b .a64_ret
             .a64_ok:
-                mov x28, x19 // advise:ignore pin-clobber
                 mov x0, 0
+            .a64_ret:
+                mov x28, x19 // advise:ignore pin-clobber
                 ldp x19, x30, [sp], 16
                 ret
             end

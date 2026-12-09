@@ -4,10 +4,6 @@
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
 
-if_arch x86
-    bits 64
-end
-
 // Structured [BOOT-FAIL] validation reason codes (0 = valid)
 BF_OK                    = 0
 BF_BAD_BOOT_PTR          = 1
@@ -224,21 +220,8 @@ region text
                     end
 
                     // Direct-Mappable Normal RAM kinds: USABLE(1), ACPI_RECLAIM(3), BOOT_RECLAIM(6), KERNEL_IMAGE(7)
-                    tmp2 = 0
-                    if res:32 == bi.MEM_REGION_USABLE then
-                        tmp2 = 1
-                    end
-                    if res:32 == bi.MEM_REGION_ACPI_RECLAIM then
-                        tmp2 = 1
-                    end
-                    if res:32 == bi.MEM_REGION_BOOT_RECLAIM then
-                        tmp2 = 1
-                    end
-                    if res:32 == bi.MEM_REGION_KERNEL_IMAGE then
-                        tmp2 = 1
-                    end
-
-                    if tmp2 ~= 0 then
+                    match res
+                    when bi.MEM_REGION_USABLE, bi.MEM_REGION_ACPI_RECLAIM, bi.MEM_REGION_BOOT_RECLAIM, bi.MEM_REGION_KERNEL_IMAGE then
                         // Reject any Direct-Mappable RAM at or above 64 TiB
                         if end_pa >u limit then
                             res = BF_RAM_ABOVE_64TIB

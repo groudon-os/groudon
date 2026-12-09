@@ -7,7 +7,6 @@ import "l0/syspage.asm" as spg
 import "l1/timer.asm" as timer
 
 if_arch x86
-    bits 64
     SYSPAGE_ARCH_ID = 1
 elseif_arch aarch64
     SYSPAGE_ARCH_ID = 2

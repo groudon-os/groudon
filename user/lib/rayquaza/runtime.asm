@@ -1,0 +1,673 @@
+// user/lib/rayquaza/runtime.asm — Shared Dual-Arch Rayquaza Client Runtime Helpers (0 bytes emitted on import)
+// Dual-Arch (`sysv_x64` + `aapcs64`), 100% PIC, `--no-simd`, `contract`-proven.
+//
+// Namespace-local plain-English API (`import "user/lib/rayquaza/runtime.asm" as rt`):
+//   rt.SurfacePool (struct, 88 B)
+//   rt.free_vmo(vmo_h, vmo_va, vmo_bytes)
+//   rt.alloc_rw_vmo(size_bytes) -> (va, vmo_h)
+//   rt.map_ro_vmo_ex(handle, expected_magic_u32, min_bytes, allow_len_prefix, out_map_va, out_map_len) -> (data_ptr, data_len)
+//   rt.map_ro_asset_vmo(handle, expected_magic_u32, min_bytes, allow_len_prefix) -> (data_ptr, data_len)
+//   rt.ensure_pool_size(pool_ptr, win_channel, native_w, native_h, fallback_w, fallback_h) -> 1 ok / 0 fail
+//   rt.retire_old_pool(pool_ptr)
+//   rt.sync_cursor(pool_ptr, win_channel, desired_cursor)
+//   rt.log_bytes(stream_h, ptr, len)
+//   rt.log_cstr(stream_h, cstr_ptr)
+
+import "l0/types.asm" as typ
+import "l0/sys_types.asm" as st
+import "l0/mm_types.asm" as mm
+import "l0/syscalls.asm" as sc
+import "l0/errors.asm" as err
+import "user/lib/system_calls.asm" as usys
+import "user/lib/rayquaza/protocol.asm" as proto
+import "user/lib/rayquaza/client.asm" as window
+
+if_arch x86
+    bits 64
+end
+
+// ---- Asset Pack Magic Constants & Sanity Limits ----
+MAGIC_GFNT        = 0x544E4647                  // "GFNT" LE (total_bytes: u32 at +8)
+MAGIC_GVP2        = 0x32505647                  // "GVP2" LE (total_bytes: u32 at +24)
+MAGIC_GRD1        = st.GRD1_MAGIC               // "GRD1" LE (total_bytes: u64 at +16)
+MAX_ASSET_BYTES   = 67108864                    // 64 MiB RO asset ceiling
+MAX_SURFACE_DIM   = 16384                       // 16384x16384 px overflow ceiling
+LOG_CSTR_MAX_LEN  = 4096                        // bounded log_cstr scan limit
+
+// ---- Canonical Double-Buffered RO-VMO Surface Pool State (88 bytes) ----
+struct SurfacePool, layout=c
+    vmo_h:          u64                         // +0x00  active backing VmObj handle
+    vmo_va:         u64                         // +0x08  mapped RW VA of active 2-slot pool
+    vmo_bytes:      u64                         // +0x10  total mapped byte size of active pool
+    slot_stride:    u64                         // +0x18  4 KiB-aligned byte stride between slot 0 and slot 1
+    old_vmo_h:      u64                         // +0x20  previous pool handle deferred until EVENT_BUFFER_RELEASED
+    old_vmo_va:     u64                         // +0x28  previous pool VA
+    old_vmo_bytes:  u64                         // +0x30  previous pool byte size
+    native_w:       u32                         // +0x38  current physical backing width (px)
+    native_h:       u32                         // +0x3C  current physical backing height (px)
+    pool_gen:       u32                         // +0x40  monotonic pool generation
+    frame_seq:      u32                         // +0x44  monotonic frame serial counter
+    cur_slot:       u32                         // +0x48  active draw slot (0 or 1)
+    fresh_pool:     u32                         // +0x4C  1 after pool swap until first full-surface present
+    last_cursor:    u32                         // +0x50  last sent proto.CURSOR_* (avoids redundant IPC)
+    _pad:           u32                         // +0x54  8-byte alignment tail pad
+end
+assert SurfacePool.SIZE == 88
+
+// ---- Machine-Checked Contracts ----
+
+// hydro: function free_vmo(vmo_h: u64, vmo_va: u64, vmo_bytes: u64)
+contract free_vmo
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 64
+    stack_net 0
+end
+
+// hydro: function alloc_rw_vmo(size_bytes: u64): (u64, u64)
+contract alloc_rw_vmo
+    inputs    abi.arg0
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 128
+    stack_net 0
+end
+
+// hydro: function map_ro_vmo_ex(handle: u64, expected_magic_u32: u32, min_bytes: u64, allow_len_prefix: u32, out_map_va: *u64, out_map_len: *u64): (u64, u64)
+contract map_ro_vmo_ex
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 160
+    stack_net 0
+end
+
+// hydro: function map_ro_asset_vmo(handle: u64, expected_magic_u32: u32, min_bytes: u64, allow_len_prefix: u32): (u64, u64)
+contract map_ro_asset_vmo
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 160
+    stack_net 0
+end
+
+// hydro: function ensure_pool_size(pool: *SurfacePool, win_channel: u64, native_w: u32, native_h: u32, fallback_w: u32, fallback_h: u32): u64
+contract ensure_pool_size
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 448
+    stack_net 0
+end
+
+// hydro: function retire_old_pool(pool: *SurfacePool)
+contract retire_old_pool
+    inputs    abi.arg0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 64
+    stack_net 0
+end
+
+// hydro: function sync_cursor(pool: *SurfacePool, win_channel: u64, desired_cursor: u32)
+contract sync_cursor
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 256
+    stack_net 0
+end
+
+// hydro: function log_bytes(stream_h: u64, ptr: *const u8, len: u64)
+contract log_bytes
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 0
+    stack_net 0
+end
+
+// hydro: function log_cstr(stream_h: u64, cstr_ptr: *const u8)
+contract log_cstr
+    inputs    abi.arg0, abi.arg1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 0
+    stack_net 0
+end
+
+region text, align=16
+
+    // free_vmo(vmo_h, vmo_va, vmo_bytes)
+    // Unmaps (vmo_va, vmo_bytes) from HANDLE_SELF_SPACE if non-zero, then closes vmo_h if non-zero.
+    align 4
+    free_vmo:
+        do
+            let vh @ abi.s0, va @ abi.s1, bytes @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            if a0 == 0 then
+                if a1 == 0 then
+                    ret
+                end
+            end
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                vh := a0
+                va := a1
+                bytes := a2
+                if va ~= 0 then
+                    if bytes ~= 0 then
+                        a0 = sc.SYS_VM_UNMAP
+                        movi @a1, proto.HANDLE_SELF_SPACE
+                        a2 := va
+                        a3 := bytes
+                        a4 = 0
+                        a5 = 0
+                        invoke usys.u_syscall5
+                    end
+                end
+                if vh ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := vh
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+            end
+            ret
+        end
+
+    // alloc_rw_vmo(size_bytes) -> (ret0=va, ret1=vmo_h) or (0, 0) on failure
+    align 4
+    alloc_rw_vmo:
+        do
+            let sz @ abi.s0, vh @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1
+            if a0 == 0 then
+                r0 = 0
+                r1 = 0
+                ret
+            end
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                sz := a0
+                a0 = sc.SYS_VMOBJ_CREATE
+                movi @a1, proto.HANDLE_SELF_JOB
+                a2 := sz
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    r0 = 0
+                    r1 = 0
+                    goto .done
+                end
+                vh := r0
+
+                movi @a0, proto.HANDLE_SELF_SPACE
+                a1 = 0
+                a2 := vh
+                a3 = 0
+                a4 := sz
+                a5 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    a0 := vh
+                    a1 = 0
+                    a2 = 0
+                    invoke free_vmo
+                    r0 = 0
+                    r1 = 0
+                    goto .done
+                end
+                r1 := vh
+            .done:
+            end
+            ret
+        end
+
+    // map_ro_vmo_ex(handle, expected_magic_u32, min_bytes, allow_len_prefix, out_map_va, out_map_len)
+    //   -> (ret0=data_ptr, ret1=data_len) or (0, 0) on failure.
+    // Validates OBJ_VMOBJ, maps 1 probe page RO, verifies raw magic ("GFNT"/"GVP2"/"GRD1") at +0
+    // or optional 8-byte u64 length-prefixed payload at +8, remaps full page-aligned RO VmObj,
+    // and optionally stores raw (mapped_va, map_len) for caller unmap tracking.
+    align 4
+    map_ro_vmo_ex:
+        do
+            let vh @ abi.s0, emagic @ abi.s1, min_b @ abi.s2, allow_pfx @ abi.s3, pva @ abi.s4, dlen @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            t0 = 0
+            if a4 ~= 0 then
+                mem64[a4] = t0
+            end
+            if a5 ~= 0 then
+                mem64[a5] = t0
+            end
+            if a0 == 0 then
+                r0 = 0
+                r1 = 0
+                ret
+            end
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(out_va: u64, out_ml: u64, doff: u64, map_len: u64), align 16
+                vh := a0
+                emagic:32 := a1:32
+                min_b := a2
+                allow_pfx:32 := a3:32
+                mem64[stack + frame.out_va] = a4
+                mem64[stack + frame.out_ml] = a5
+
+                // 1. Inspect handle kind == OBJ_VMOBJ
+                a0 = sc.SYS_HANDLE_INSPECT
+                a1 := vh
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                r0 &= 0xFFFF
+                if r0 ~= typ.OBJ_VMOBJ then
+                    goto .fail
+                end
+
+                // 2. Map first 4 KiB page RO to probe header
+                movi @a0, proto.HANDLE_SELF_SPACE
+                a1 = 0
+                a2 := vh
+                a3 = 0
+                movi @a4, typ.PAGE_SIZE
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                pva := r0
+                dlen = 0
+                t0 = 0
+                mem64[stack + frame.doff] = t0
+
+                // 3a. Raw magic match at +0
+                if emagic:32 ~= 0 then
+                    t0:32 = mem32[pva + 0]
+                    if t0:32 == emagic:32 then
+                        movi @t1, MAGIC_GRD1
+                        if emagic:32 == t1:32 then
+                            dlen = mem64[pva + 16]
+                        else
+                            movi @t1, MAGIC_GFNT
+                            if emagic:32 == t1:32 then
+                                dlen:32 = mem32[pva + 8]
+                            else
+                                movi @t1, MAGIC_GVP2
+                                if emagic:32 == t1:32 then
+                                    dlen:32 = mem32[pva + 24]
+                                end
+                            end
+                        end
+                    end
+                end
+
+                // 3b. Optional 8-byte u64 length-prefixed payload (magic at +8)
+                if dlen == 0 then
+                    if allow_pfx:32 ~= 0 then
+                        a0 = 1
+                        if emagic:32 ~= 0 then
+                            t0:32 = mem32[pva + 8]
+                            if t0:32 ~= emagic:32 then
+                                a0 = 0
+                            end
+                        end
+                        if a0 ~= 0 then
+                            t0 = 8
+                            mem64[stack + frame.doff] = t0
+                            dlen = mem64[pva + 0]
+                            movi @t1, MAX_ASSET_BYTES
+                            if dlen == 0 then
+                                dlen = 0
+                            elseif dlen <u min_b then
+                                dlen = 0
+                            elseif dlen >u t1 then
+                                dlen = 0
+                            end
+                            // Fallback to embedded header length at +8 if u64 prefix is 0/out-of-range
+                            if dlen == 0 then
+                                movi @t1, MAGIC_GRD1
+                                if emagic:32 == t1:32 then
+                                    dlen = mem64[pva + 24]
+                                else
+                                    movi @t1, MAGIC_GFNT
+                                    if emagic:32 == t1:32 then
+                                        dlen:32 = mem32[pva + 16]
+                                    else
+                                        movi @t1, MAGIC_GVP2
+                                        if emagic:32 == t1:32 then
+                                            dlen:32 = mem32[pva + 32]
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+
+                // 4. Unmap 1-page probe mapping before full map or exit
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, proto.HANDLE_SELF_SPACE
+                a2 := pva
+                movi @a3, typ.PAGE_SIZE
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+
+                // 5. Validate payload bounds
+                if dlen == 0 then
+                    goto .fail
+                end
+                if dlen <u min_b then
+                    goto .fail
+                end
+                movi @t1, MAX_ASSET_BYTES
+                if dlen >u t1 then
+                    goto .fail
+                end
+
+                // 6. Map full page-aligned RO VmObj
+                a4 = mem64[stack + frame.doff]
+                a4 += dlen
+                a4 += 4095
+                movi @t0, typ.PAGE_MASK
+                a4 &= t0
+                mem64[stack + frame.map_len] = a4
+
+                movi @a0, proto.HANDLE_SELF_SPACE
+                a1 = 0
+                a2 := vh
+                a3 = 0
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+
+                t0 = mem64[stack + frame.out_va]
+                if t0 ~= 0 then
+                    mem64[t0] = r0
+                end
+                t0 = mem64[stack + frame.out_ml]
+                if t0 ~= 0 then
+                    t1 = mem64[stack + frame.map_len]
+                    mem64[t0] = t1
+                end
+
+                t0 = mem64[stack + frame.doff]
+                r0 += t0
+                r1 := dlen
+                goto .done
+
+            .fail:
+                r0 = 0
+                r1 = 0
+            .done:
+            end
+            ret
+        end
+
+    // map_ro_asset_vmo(handle, expected_magic_u32, min_bytes, allow_len_prefix) -> (data_ptr, data_len)
+    align 4
+    map_ro_asset_vmo:
+        do
+            let a4 @ abi.arg4, a5 @ abi.arg5
+            a4 = 0
+            a5 = 0
+            tail_invoke map_ro_vmo_ex
+        end
+
+    // ensure_pool_size(pool_ptr, win_channel, native_w, native_h, fallback_w, fallback_h) -> 1 ok, 0 fail
+    // Allocates a 2-slot 4 KiB-aligned backing VmObj, attaches an attenuated RO handle to Porygon,
+    // and defers freeing the previous pool into old_vmo_* until EVENT_BUFFER_RELEASED (zero flicker).
+    align 4
+    ensure_pool_size:
+        do
+            let pool @ abi.s0, win_ch @ abi.s1, nw @ abi.s2, nh @ abi.s3, sstride @ abi.s4, total_b @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            if a0 == 0 then
+                r0 = 0
+                ret
+            end
+            if a1 == 0 then
+                r0 = 0
+                ret
+            end
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(new_vmo: u64, new_va: u64, next_gen: u64, areq: u8[proto.AttachBuffersRequest.SIZE]), align 16
+                pool := a0
+                win_ch := a1
+                nw:32 := a2:32
+                nh:32 := a3:32
+                if nw == 0 then
+                    nw:32 := a4:32
+                    if nw == 0 then
+                        nw = 64
+                    end
+                end
+                if nh == 0 then
+                    nh:32 := a5:32
+                    if nh == 0 then
+                        nh = 64
+                    end
+                end
+
+                // Fast path: pool already matches requested native dimensions
+                t0 = mem64[pool + SurfacePool.vmo_va]
+                if t0 ~= 0 then
+                    a0:32 = mem32[pool + SurfacePool.native_w]
+                    a1:32 = mem32[pool + SurfacePool.native_h]
+                    if a0:32 == nw:32 then
+                        if a1:32 == nh:32 then
+                            r0 = 1
+                            goto .done
+                        end
+                    end
+                end
+
+                movi @t0, MAX_SURFACE_DIM
+                if nw >u t0 then
+                    r0 = 0
+                    goto .done
+                end
+                if nh >u t0 then
+                    r0 = 0
+                    goto .done
+                end
+
+                // 2-slot pool geometry, each slot 4 KiB-aligned
+                sstride := nw
+                sstride <<= 2
+                sstride *= nh
+                sstride += 4095
+                movi @t0, typ.PAGE_MASK
+                sstride &= t0
+                total_b := sstride
+                total_b <<= 1
+
+                a0 := total_b
+                invoke alloc_rw_vmo
+                if r0 == 0 then
+                    r0 = 0
+                    goto .done
+                end
+                mem64[stack + frame.new_va] = r0
+                mem64[stack + frame.new_vmo] = r1
+
+                t1:32 = mem32[pool + SurfacePool.pool_gen]
+                t1 += 1
+                mem64[stack + frame.next_gen] = t1
+
+                addr_stack @a2, frame.areq
+                a0 = 0
+                mem64[a2 + 0] = a0
+                mem64[a2 + 8] = a0
+                mem32[a2 + proto.AttachBuffersRequest.width] = nw:32
+                mem32[a2 + proto.AttachBuffersRequest.height] = nh:32
+                a0 := nw
+                a0 <<= 2
+                mem32[a2 + proto.AttachBuffersRequest.stride_bytes] = a0:32
+                a0 = 2
+                mem32[a2 + proto.AttachBuffersRequest.buffer_count] = a0:32
+                mem64[a2 + proto.AttachBuffersRequest.slot_stride] = sstride
+                a0 = proto.PIXEL_ARGB8888_PREMUL
+                mem32[a2 + proto.AttachBuffersRequest.pixel_format] = a0:32
+                mem32[a2 + proto.AttachBuffersRequest.pool_generation] = t1:32
+
+                a0 := win_ch
+                a1 = mem64[stack + frame.new_vmo]
+                invoke window.attach_buffers
+                if r0 ~= err.OK then
+                    a0 = mem64[stack + frame.new_vmo]
+                    a1 = mem64[stack + frame.new_va]
+                    a2 := total_b
+                    invoke free_vmo
+                    r0 = 0
+                    goto .done
+                end
+
+                // Free any earlier pending old_vmo before shifting current pool into old_vmo_*
+                a0 = mem64[pool + SurfacePool.old_vmo_h]
+                a1 = mem64[pool + SurfacePool.old_vmo_va]
+                a2 = mem64[pool + SurfacePool.old_vmo_bytes]
+                if a0 ~= 0 then
+                    invoke free_vmo
+                elseif a1 ~= 0 then
+                    invoke free_vmo
+                end
+
+                t1 = mem64[pool + SurfacePool.vmo_h]
+                mem64[pool + SurfacePool.old_vmo_h] = t1
+                t1 = mem64[pool + SurfacePool.vmo_va]
+                mem64[pool + SurfacePool.old_vmo_va] = t1
+                t1 = mem64[pool + SurfacePool.vmo_bytes]
+                mem64[pool + SurfacePool.old_vmo_bytes] = t1
+
+                t1 = mem64[stack + frame.new_vmo]
+                mem64[pool + SurfacePool.vmo_h] = t1
+                t1 = mem64[stack + frame.new_va]
+                mem64[pool + SurfacePool.vmo_va] = t1
+                mem64[pool + SurfacePool.vmo_bytes] = total_b
+                mem64[pool + SurfacePool.slot_stride] = sstride
+                mem32[pool + SurfacePool.native_w] = nw:32
+                mem32[pool + SurfacePool.native_h] = nh:32
+                t1 = mem64[stack + frame.next_gen]
+                mem32[pool + SurfacePool.pool_gen] = t1:32
+                t1 = 0
+                mem32[pool + SurfacePool.cur_slot] = t1:32
+                t1 = 1
+                mem32[pool + SurfacePool.fresh_pool] = t1:32
+                r0 = 1
+            .done:
+            end
+            ret
+        end
+
+    // retire_old_pool(pool_ptr)
+    // Releases deferred previous backing pool on EVENT_BUFFER_RELEASED.
+    align 4
+    retire_old_pool:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let t0 @ abi.t0, t1 @ abi.t1
+            if a0 == 0 then
+                ret
+            end
+            t0 := a0
+            a0 = mem64[t0 + SurfacePool.old_vmo_h]
+            a1 = mem64[t0 + SurfacePool.old_vmo_va]
+            a2 = mem64[t0 + SurfacePool.old_vmo_bytes]
+            if a0 == 0 then
+                if a1 == 0 then
+                    ret
+                end
+            end
+            t1 = 0
+            mem64[t0 + SurfacePool.old_vmo_h] = t1
+            mem64[t0 + SurfacePool.old_vmo_va] = t1
+            mem64[t0 + SurfacePool.old_vmo_bytes] = t1
+            tail_invoke free_vmo
+        end
+
+    // sync_cursor(pool_ptr, win_channel, desired_cursor)
+    // Sends window.set_cursor only when desired_cursor differs from pool.last_cursor.
+    align 4
+    sync_cursor:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let t0 @ abi.t0
+            if a0 == 0 then
+                ret
+            end
+            if a1 == 0 then
+                ret
+            end
+            t0:32 = mem32[a0 + SurfacePool.last_cursor]
+            if t0:32 == a2:32 then
+                ret
+            end
+            mem32[a0 + SurfacePool.last_cursor] = a2:32
+            a0 := a1
+            a1 := a2
+            tail_invoke window.set_cursor
+        end
+
+    // log_bytes(stream_h, ptr, len)
+    // Writes bounded byte slice to optional ByteStream handle (no-op if handle/ptr/len == 0).
+    align 4
+    log_bytes:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            if a0 == 0 then
+                ret
+            end
+            if a1 == 0 then
+                ret
+            end
+            if a2 == 0 then
+                ret
+            end
+            a3 := a2
+            a2 := a1
+            a1 := a0
+            a0 = sc.SYS_STREAM_WRITE
+            a4 = 0
+            a5 = 0
+            tail_invoke usys.u_syscall5
+        end
+
+    // log_cstr(stream_h, cstr_ptr)
+    // Computes bounded NUL-terminated length (<= 4096 B) and tail-invokes log_bytes.
+    align 4
+    log_cstr:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let t0 @ abi.t0, t1 @ abi.t1
+            if a0 == 0 then
+                ret
+            end
+            if a1 == 0 then
+                ret
+            end
+            a2 = 0
+            movi @t1, LOG_CSTR_MAX_LEN
+            while a2 <u t1 do
+                t0 = mem8[a1 + a2]
+                if t0 == 0 then
+                    break
+                end
+                a2 += 1
+            end
+            tail_invoke log_bytes
+        end
+end

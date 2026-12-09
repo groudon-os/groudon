@@ -2,10 +2,6 @@
 // Spec: docs/spec/04-arch-hal-traps-and-scheduling.md §3, 03-memory-and-vmm.md §2
 // Note: Vector/FPU instructions live exclusively inside `region fpu_simd, exec, allow_simd` (G0 --no-simd).
 
-if_arch x86
-    bits 64
-end
-
 region text
     // fpu_init_cpu() — enable user/kernel FPU/SSE (x64) or FP/AdvSIMD CPACR_EL1.FPEN=11 (arm64)
     align 4

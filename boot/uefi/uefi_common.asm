@@ -3,13 +3,13 @@
 // Strict Boot-Services-only: ZERO UEFI Runtime Services pointers read or invoked.
 
 import "std/gex.asm" as sgex
+import "std/mem.asm" as mem
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
 import "boot/common/gex_load.asm" as gl
 import "boot/common/boot_pt.asm" as bpt
 
 if_arch x86
-    bits 64
     UEFI_IS_ARM64 = 0
 elseif_arch aarch64
     UEFI_IS_ARM64 = 1
@@ -343,12 +343,7 @@ region text
                 binfo += t0
                 a0 := binfo
                 a1 = typ.PAGE_SIZE
-                t0 = 0
-                while a1 ~= 0 do
-                    mem64[a0] = t0
-                    a0 += 8
-                    a1 -= 8
-                end
+                invoke mem.zero
 
                 // Seed architecture defaults (strictly Boot-Services-only; never touch RuntimeServices)
                 a0 = UEFI_IS_ARM64
@@ -408,20 +403,12 @@ region text
                             movi @a2, 0xedfe0dd0
                             if t1:32 == a2:32 then
                                 mem64[binfo + bi.GroudonBootInfo.dtb_phys] = t0
-                                t1:32 = mem32[t0 + 4]
-                                a2 = t1
-                                a2 >>= 24
-                                a3 = t1
-                                a3 >>= 8
-                                a3 &= 0xff00
-                                a2 |= a3
-                                a3 = t1
-                                a3 <<= 8
-                                a3 &= 0xff0000
-                                a2 |= a3
-                                t1 &= 0xff
-                                t1 <<= 24
-                                a2 |= t1
+                                a2:32 = mem32[t0 + 4]
+                                if_arch x86
+                                    bswap @a2:32
+                                elseif_arch aarch64
+                                    rev @a2:32, @a2:32
+                                end
                                 mem64[binfo + bi.GroudonBootInfo.dtb_size] = a2
                                 t0 = mem64[binfo + bi.GroudonBootInfo.flags]
                                 t0 |= bi.BOOT_FLAG_DTB
@@ -473,11 +460,12 @@ region text
                                         if a4 ~= 0 then
                                             t0:32 = mem32[a2 + 12]
                                             a0 = 0
-                                            if t0:32 == 0 then
+                                            match t0
+                                            when 0 then
                                                 a0 = bi.FB_FMT_XBGR8888
-                                            elseif t0:32 == 1 then
+                                            when 1 then
                                                 a0 = bi.FB_FMT_XRGB8888
-                                            elseif t0:32 == 2 then
+                                            when 2 then
                                                 // PixelBitMask: accept standard 32-bpp XRGB8888 / XBGR8888 masks
                                                 t1:32 = mem32[a2 + 20]
                                                 movi @a1, 0x0000ff00
@@ -628,11 +616,8 @@ region text
                     a3 = 0
                     while a3 <u t1 do
                         t0 = mem8[r0 + a3]
-                        if t0 == 10 then
-                            break
-                        elseif t0 == 13 then
-                            break
-                        elseif t0 == 0 then
+                        match t0
+                        when 10, 13, 0 then
                             break
                         end
                         mem8[a2 + a3] = t0
@@ -728,7 +713,6 @@ region text
                 a4 = typ.PAGE_SIZE
                 a5 = bi.MEM_REGION_RESERVED
                 invoke gl.mmap_carve
-                mem64[stack + frame.mcnt] = r0
 
                 a1 := r0
                 movi @a0, SCRATCH_MMAP_OFF

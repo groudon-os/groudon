@@ -5,10 +5,6 @@ import "l0/errors.asm" as err
 import "l0/types.asm" as typ
 import "l0/trap_types.asm" as tt
 
-if_arch x86
-    bits 64
-end
-
 USER_READ_END = 0x0000800000000000
 
 region text

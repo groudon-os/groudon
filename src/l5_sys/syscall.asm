@@ -11,10 +11,6 @@ import "l1/timer.asm" as timer
 import "l3/core.asm" as core
 import "l4/devices.asm" as dev
 
-if_arch x86
-    bits 64
-end
-
 region rodata
     align 8
 trap_callbacks_tbl:
@@ -89,138 +85,136 @@ end
                     mov @a4, qword [@tf + tt.TrapFrameX64.r8]
                     mov @a5, qword [@tf + tt.TrapFrameX64.r9]
                 elseif_arch aarch64
-                    ldr @a0, [@tf, 0]
-                    ldr @a1, [@tf, 8]
-                    ldr @a2, [@tf, 16]
-                    ldr @a3, [@tf, 24]
-                    ldr @a4, [@tf, 32]
-                    ldr @a5, [@tf, 40]
+                    ldp @a0, @a1, [@tf, tt.TrapFrameArm64.x + 0]
+                    ldp @a2, @a3, [@tf, tt.TrapFrameArm64.x + 16]
+                    ldp @a4, @a5, [@tf, tt.TrapFrameArm64.x + 32]
                 end
 
+                match num
                 // Handles & Clock (0x00..0x0F)
-                if num == sc.SYS_HANDLE_CLOSE then
+                when sc.SYS_HANDLE_CLOSE then
                     invoke core.core_sys_handle_close
-                elseif num == sc.SYS_HANDLE_DUP then
+                when sc.SYS_HANDLE_DUP then
                     invoke core.core_sys_handle_dup
-                elseif num == sc.SYS_HANDLE_INSPECT then
+                when sc.SYS_HANDLE_INSPECT then
                     invoke core.core_sys_handle_inspect
-                elseif num == sc.SYS_CLOCK_MONOTONIC then
+                when sc.SYS_CLOCK_MONOTONIC then
                     invoke timer.timer_now_ns
                     r1 = err.OK
 
                 // Jobs, Procs & Threads (0x10..0x1F)
-                elseif num == sc.SYS_JOB_CREATE then
+                when sc.SYS_JOB_CREATE then
                     invoke core.core_sys_job_create
-                elseif num == sc.SYS_JOB_SET_QUOTA then
+                when sc.SYS_JOB_SET_QUOTA then
                     invoke core.core_sys_job_set_quota
-                elseif num == sc.SYS_JOB_KILL then
+                when sc.SYS_JOB_KILL then
                     invoke core.core_sys_job_kill
-                elseif num == sc.SYS_PROC_SPAWN then
+                when sc.SYS_PROC_SPAWN then
                     invoke core.core_sys_proc_spawn
-                elseif num == sc.SYS_PROC_EXIT then
+                when sc.SYS_PROC_EXIT then
                     invoke core.core_sys_proc_exit
-                elseif num == sc.SYS_PROC_KILL then
+                when sc.SYS_PROC_KILL then
                     invoke core.core_sys_proc_kill
-                elseif num == sc.SYS_PROC_FAULT_INFO then
+                when sc.SYS_PROC_FAULT_INFO then
                     invoke core.core_sys_proc_fault_info
-                elseif num == sc.SYS_THREAD_CREATE then
+                when sc.SYS_THREAD_CREATE then
                     invoke core.core_sys_thread_create
-                elseif num == sc.SYS_THREAD_EXIT then
+                when sc.SYS_THREAD_EXIT then
                     invoke core.core_sys_thread_exit
-                elseif num == sc.SYS_THREAD_YIELD then
+                when sc.SYS_THREAD_YIELD then
                     invoke dev.dev_poll_all
                     invoke core.core_sched_resched
                     r0 = 0
                     r1 = err.OK
-                elseif num == sc.SYS_FUTEX_WAIT then
+                when sc.SYS_FUTEX_WAIT then
                     invoke core.core_sys_futex_wait
-                elseif num == sc.SYS_FUTEX_WAKE then
+                when sc.SYS_FUTEX_WAKE then
                     invoke core.core_sys_futex_wake
-                elseif num == sc.SYS_PROC_START then
+                when sc.SYS_PROC_START then
                     invoke core.core_sys_proc_start
-                elseif num == sc.SYS_PROC_GET_VMSPACE then
+                when sc.SYS_PROC_GET_VMSPACE then
                     invoke core.core_sys_proc_get_vmspace
 
                 // Memory & DMA (0x20..0x27)
-                elseif num == sc.SYS_VMOBJ_CREATE then
+                when sc.SYS_VMOBJ_CREATE then
                     invoke core.core_sys_vmo_create
-                elseif num == sc.SYS_VMOBJ_SEAL_EXEC then
+                when sc.SYS_VMOBJ_SEAL_EXEC then
                     invoke core.core_sys_vmo_seal_exec
-                elseif num == sc.SYS_VM_RESERVE then
+                when sc.SYS_VM_RESERVE then
                     invoke core.core_sys_vm_reserve
-                elseif num == sc.SYS_VM_COMMIT then
+                when sc.SYS_VM_COMMIT then
                     invoke core.core_sys_vm_commit
-                elseif num == sc.SYS_VM_MAP then
+                when sc.SYS_VM_MAP then
                     invoke core.core_sys_vm_map
-                elseif num == sc.SYS_VM_UNMAP then
+                when sc.SYS_VM_UNMAP then
                     invoke core.core_sys_vm_unmap
-                elseif num == sc.SYS_DMABUF_CREATE then
+                when sc.SYS_DMABUF_CREATE then
                     invoke dev.dev_sys_dmabuf_create
-                elseif num == sc.SYS_DMABUF_SYNC then
+                when sc.SYS_DMABUF_SYNC then
                     invoke dev.dev_sys_dmabuf_sync
 
                 // Ports & Async I/O (0x30..0x35)
-                elseif num == sc.SYS_PORT_CREATE then
+                when sc.SYS_PORT_CREATE then
                     invoke core.core_sys_port_create
-                elseif num == sc.SYS_PORT_BIND then
+                when sc.SYS_PORT_BIND then
                     invoke core.core_sys_port_bind
-                elseif num == sc.SYS_PORT_TIMER then
+                when sc.SYS_PORT_TIMER then
                     invoke core.core_sys_port_timer
-                elseif num == sc.SYS_PORT_SUBMIT_BATCH then
+                when sc.SYS_PORT_SUBMIT_BATCH then
                     invoke dev.dev_sys_port_submit_batch
-                elseif num == sc.SYS_PORT_CANCEL then
+                when sc.SYS_PORT_CANCEL then
                     invoke core.core_sys_port_cancel
-                elseif num == sc.SYS_PORT_WAIT then
+                when sc.SYS_PORT_WAIT then
                     invoke core.core_sys_port_wait
-                elseif num == sc.SYS_PORT_RING_ATTACH then
+                when sc.SYS_PORT_RING_ATTACH then
                     invoke core.core_sys_port_ring_attach
 
                 // IPC: ChannelEnd & ByteStream (0x40..0x46)
-                elseif num == sc.SYS_CHAN_CREATE then
+                when sc.SYS_CHAN_CREATE then
                     invoke core.core_sys_chan_create
-                elseif num == sc.SYS_CHAN_SEND then
+                when sc.SYS_CHAN_SEND then
                     invoke core.core_sys_chan_send
-                elseif num == sc.SYS_CHAN_RECV then
+                when sc.SYS_CHAN_RECV then
                     invoke core.core_sys_chan_recv
-                elseif num == sc.SYS_STREAM_CREATE then
+                when sc.SYS_STREAM_CREATE then
                     invoke core.core_sys_stream_create
-                elseif num == sc.SYS_STREAM_WRITE then
+                when sc.SYS_STREAM_WRITE then
                     invoke core.core_sys_stream_write
-                elseif num == sc.SYS_STREAM_READ then
+                when sc.SYS_STREAM_READ then
                     invoke core.core_sys_stream_read
-                elseif num == sc.SYS_STREAM_HALF_CLOSE then
+                when sc.SYS_STREAM_HALF_CLOSE then
                     invoke core.core_sys_stream_half_close
 
                 // Storage & GFS (0x50..0x58)
-                elseif num == sc.SYS_DIR_OPEN then
+                when sc.SYS_DIR_OPEN then
                     invoke dev.dev_sys_dir_open
-                elseif num == sc.SYS_DIR_LIST then
+                when sc.SYS_DIR_LIST then
                     invoke dev.dev_sys_dir_list
-                elseif num == sc.SYS_FILE_OPEN then
+                when sc.SYS_FILE_OPEN then
                     invoke dev.dev_sys_file_open
-                elseif num == sc.SYS_FILE_STAT then
+                when sc.SYS_FILE_STAT then
                     invoke dev.dev_sys_file_stat
-                elseif num == sc.SYS_FS_TX_BEGIN then
+                when sc.SYS_FS_TX_BEGIN then
                     invoke dev.dev_sys_fs_tx_begin
-                elseif num == sc.SYS_FS_TX_STAGE then
+                when sc.SYS_FS_TX_STAGE then
                     invoke dev.dev_sys_fs_tx_stage
-                elseif num == sc.SYS_FS_TX_COMMIT then
+                when sc.SYS_FS_TX_COMMIT then
                     invoke dev.dev_sys_fs_tx_commit
-                elseif num == sc.SYS_FS_TX_ABORT then
+                when sc.SYS_FS_TX_ABORT then
                     invoke dev.dev_sys_fs_tx_abort
-                elseif num == sc.SYS_FILE_AS_VMO then
+                when sc.SYS_FILE_AS_VMO then
                     invoke dev.dev_sys_file_as_vmo
 
                 // Devices (0x60..0x64)
-                elseif num == sc.SYS_DEV_OPEN then
+                when sc.SYS_DEV_OPEN then
                     invoke dev.dev_sys_open
-                elseif num == sc.SYS_DEV_QUERY then
+                when sc.SYS_DEV_QUERY then
                     invoke dev.dev_sys_query
-                elseif num == sc.SYS_DEV_CONTROL then
+                when sc.SYS_DEV_CONTROL then
                     invoke dev.dev_sys_control
-                elseif num == sc.SYS_DEV_LEASE_ACQUIRE then
+                when sc.SYS_DEV_LEASE_ACQUIRE then
                     invoke dev.dev_sys_lease_acquire
-                elseif num == sc.SYS_DEV_LEASE_REVOKE then
+                when sc.SYS_DEV_LEASE_REVOKE then
                     invoke dev.dev_sys_lease_revoke
                 else
                     r0 = 0

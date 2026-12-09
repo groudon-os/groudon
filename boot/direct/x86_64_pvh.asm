@@ -204,11 +204,12 @@ pvh_main64:
                 t1 = mem64[a2 + 8]
                 a0:32 = mem32[a2 + 16]
                 a1 = bi.MEM_REGION_RESERVED
-                if a0:32 == 1 then
+                match a0
+                when 1 then
                     a1 = bi.MEM_REGION_USABLE
-                elseif a0:32 == 3 then
+                when 3 then
                     a1 = bi.MEM_REGION_ACPI_RECLAIM
-                elseif a0:32 == 4 then
+                when 4 then
                     a1 = bi.MEM_REGION_ACPI_NVS
                 end
                 mem64[a4 + bi.GroudonMemRegion.base] = t0
@@ -374,15 +375,7 @@ pvh_main64:
             a2 += hhdm
             a3 = mem64[stack + frame.entry_va]
             a0 := pml4
-
-            if_arch x86
-                mov rdi, @a0
-                mov rsi, @a1
-                mov rdx, @a2
-                mov rcx, @a3
-                jmp handoff_trampoline
-            elseif_arch aarch64
-            end
+            goto handoff_trampoline
         .fail:
         end
         ret
