@@ -95,8 +95,11 @@ struct RuntimeState, layout=c
     cur_slot:        u32        // +0xD4
     fresh_pool:      u32        // +0xD8
     extra_kind:      u32        // +0xDC
+    fs_port_h:       u64        // +0xE0  dedicated Port for synchronous GFS CoW tx commits
+    last_cursor:     u32        // +0xE8  last sent proto.CURSOR_* (avoid redundant IPC)
+    _pad1:           u32        // +0xEC
 end
-assert RuntimeState.SIZE == 0xE0
+assert RuntimeState.SIZE == 0xF0
 
 // ============================================================================
 // Read-Only Data (1:1 elementary system.css embedded ONCE — zero duplication!)
@@ -116,9 +119,26 @@ region rodata, alloc, align=16
     str_ui_set_active:     byte "ui_set_active"
     str_ui_show_toast:     byte "ui_show_toast"
     str_ui_set_appearance: byte "ui_set_appearance"
-    str_ui_sys_info:       byte "ui_sys_info"
-    str_ui_list_dir:       byte "ui_list_dir"
-    str_ui_close:          byte "ui_close"
+    str_ui_sys_info:        byte "ui_sys_info"
+    str_ui_list_dir:        byte "ui_list_dir"
+    str_ui_close:           byte "ui_close"
+    str_ui_clear:           byte "ui_clear"
+    str_ui_add:             byte "ui_add"
+    str_ui_set_icon:        byte "ui_set_icon"
+    str_ui_set_disabled:    byte "ui_set_disabled"
+    str_ui_set_tooltip:     byte "ui_set_tooltip"
+    str_ui_show_menu:       byte "ui_show_menu"
+    str_ui_show_dialog:     byte "ui_show_dialog"
+    str_ui_clipboard_copy:  byte "ui_clipboard_copy"
+    str_ui_clipboard_paste: byte "ui_clipboard_paste"
+    str_ui_launch_app:      byte "ui_launch_app"
+    str_ui_notify:          byte "ui_notify"
+    str_ui_set_prefs:       byte "ui_set_prefs"
+    str_fs_mkdir:           byte "fs_mkdir"
+    str_fs_rename:          byte "fs_rename"
+    str_fs_delete:          byte "fs_delete"
+    str_fs_copy:            byte "fs_copy"
+    str_fs_volume_info:     byte "fs_volume_info"
 
     align 8
     emit deflate.rodata
@@ -132,6 +152,7 @@ region rodata, alloc, align=16
     emit mcss.rodata
     emit mlay.rodata
     emit mren.rodata
+    emit milotic.rodata
     emit rcore.rodata
     emit klua.rodata
 end
@@ -151,10 +172,13 @@ region bss, write, nobits, align=16
     kahlua_vm:    reserve u8[klua.KAHLUA_VM_SIZE]
     kahlua_out:   reserve u8[KAHLUA_OUT_CAP]
     cb_buf:       reserve u8[CALLBACK_BUF_CAP]
-    dir_path_buf: reserve u8[256]
-    dir_entries:  reserve u8[rcore.MAX_DIR_ENTRIES * devt.DirEntry.SIZE]
-    dir_sizes:    reserve u64[rcore.MAX_DIR_ENTRIES]
-    file_stat_b:  reserve u8[devt.FileStat.SIZE]
+    dir_path_buf:  reserve u8[256]
+    dir_path_buf2: reserve u8[256]
+    dir_entries:   reserve u8[rcore.MAX_DIR_ENTRIES * devt.DirEntry.SIZE]
+    dir_sizes:     reserve u64[rcore.MAX_DIR_ENTRIES]
+    file_stat_b:   reserve u8[devt.FileStat.SIZE]
+    fs_tx_op:      reserve u8[devt.FsTxOp.SIZE]
+    fs_port_ev:    reserve u8[ipc.PortEvent.SIZE]
 end
 
 // ============================================================================
@@ -570,8 +594,8 @@ region text, exec, align=16
                         invoke usys.u_syscall5
                         if r1 == err.OK then
                             mem64[stack + frame.fh] = r0
-                            a0 = sc.SYS_FILE_STAT
                             a1 := r0
+                            a0 = sc.SYS_FILE_STAT
                             addr @a2, file_stat_b
                             a3 = 0
                             a4 = 0
@@ -613,65 +637,974 @@ region text, exec, align=16
             ret
         end
 
-    // send_appearance_if_pending() — sends SHELL_SET_APPEARANCE on Slot 7 if granted & pending
+    // ---- Scoped GFS CoW Transaction Helpers (Slot 7 == OBJ_DIR ONLY) ----
+
+    // fs_ensure_port() -> ret0 = fs_port_h (or 0 on failure)
     align 4
-    send_appearance_if_pending:
+    fs_ensure_port:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            addr @t0, rt
+            r0 = mem64[t0 + RuntimeState.fs_port_h]
+            if r0 ~= 0 then
+                ret
+            end
+            frame save abi.lr, align 16
+                a0 = sc.SYS_PORT_CREATE
+                movi @a1, proto.HANDLE_SELF_JOB
+                a2 = 4
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    r0 = 0
+                else
+                    addr @t0, rt
+                    mem64[t0 + RuntimeState.fs_port_h] = r0
+                end
+            end
+            ret
+        end
+
+    // fs_strip_slashes(ptr, len) -> (ret0=new_ptr, ret1=new_len)
+    align 4
+    fs_strip_slashes:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            r0 := a0
+            r1 := a1
+            while r1 >u 0 do
+                t0 = mem8[r0]
+                if t0 ~= '/' then
+                    goto .lead_ok
+                end
+                r0 += 1
+                r1 -= 1
+            end
+        .lead_ok:
+            while r1 >u 0 do
+                t0 := r1
+                t0 -= 1
+                t1 = mem8[r0 + t0]
+                if t1 ~= '/' then
+                    goto .trail_ok
+                end
+                r1 -= 1
+            end
+        .trail_ok:
+            ret
+        end
+
+    // fs_split_parent_leaf(ptr, len) -> (ret0=parent_len, ret1=leaf_off); (0, 0) if no '/'
+    align 4
+    fs_split_parent_leaf:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            t0 := a1
+            while t0 >u 0 do
+                t0 -= 1
+                t1 = mem8[a0 + t0]
+                if t1 == '/' then
+                    r0 := t0
+                    r1 := t0
+                    r1 += 1
+                    ret
+                end
+            end
+            r0 = 0
+            r1 = 0
+            ret
+        end
+
+    // fs_zero_txop() — zeroes fs_tx_op buffer
+    align 4
+    fs_zero_txop:
+        do
+            let t0 @ abi.t0, t1 @ abi.t1, a0 @ abi.arg0
+            addr @t0, fs_tx_op
+            t1 = 0
+            a0 = 0
+            while a0 <u devt.FsTxOp.SIZE do
+                mem64[t0 + a0] = t1
+                a0 += 8
+            end
+            ret
+        end
+
+    // fs_tx_commit_wait(dir_h, tx_id) -> ret0 = 1 if committed OK, 0 otherwise
+    align 4
+    fs_tx_commit_wait:
+        do
+            let dir_h @ abi.s0, tx_id @ abi.s1, fport @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                dir_h := a0
+                tx_id := a1
+                invoke fs_ensure_port
+                if r0 == 0 then
+                    goto .abort
+                end
+                fport := r0
+
+                a0 = sc.SYS_FS_TX_COMMIT
+                a1 := dir_h
+                a2 := tx_id
+                a3 := fport
+                a4 = 1
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .abort
+                end
+
+                a0 = sc.SYS_PORT_WAIT
+                a1 := fport
+                addr @a2, fs_port_ev
+                a3 = 1
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    r0 = 0
+                    goto .done
+                end
+                addr @t0, fs_port_ev
+                r0:32 = mem32[t0 + ipc.PortEvent.status]
+                if r0:32 == err.OK then
+                    r0 = 1
+                else
+                    r0 = 0
+                end
+                goto .done
+
+            .abort:
+                a0 = sc.SYS_FS_TX_ABORT
+                a1 := dir_h
+                a2 := tx_id
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                r0 = 0
+            .done:
+            end
+            ret
+        end
+
+    // os_fs_mkdir(path_ptr, path_len) -> ret0 = 1 ok, 0 fail
+    align 4
+    os_fs_mkdir:
+        do
+            let pptr @ abi.s0, plen @ abi.s1, dir_h @ abi.s2, own_dir @ abi.s3, tx_id @ abi.s4, ok @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(leaf_p: u64, leaf_l: u64), align 16
+                own_dir = 0
+                tx_id = 0
+                ok = 0
+
+                addr @t0, rt
+                t1:32 = mem32[t0 + RuntimeState.extra_kind]
+                if t1:32 ~= rcore.EXTRA_STORAGE then
+                    goto .done
+                end
+
+                invoke fs_strip_slashes
+                pptr := r0
+                plen := r1
+                if plen == 0 then
+                    goto .done
+                end
+
+                a0 := pptr
+                a1 := plen
+                invoke fs_split_parent_leaf
+                if r0 ~= 0 then
+                    a3 := r0
+                    t0 := r1
+                    t1 := pptr
+                    t1 += t0
+                    mem64[stack + frame.leaf_p] = t1
+                    t1 := plen
+                    t1 -= t0
+                    mem64[stack + frame.leaf_l] = t1
+
+                    a0 = sc.SYS_DIR_OPEN
+                    movi @a1, rcore.HANDLE_EXTRA
+                    a2 := pptr
+                    movi @a4, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_FLUSH
+                    a5 = 0
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        goto .done
+                    end
+                    dir_h := r0
+                    own_dir = 1
+                else
+                    mem64[stack + frame.leaf_p] = pptr
+                    mem64[stack + frame.leaf_l] = plen
+                    movi @dir_h, rcore.HANDLE_EXTRA
+                end
+
+                a0 = sc.SYS_FS_TX_BEGIN
+                a1 := dir_h
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .cleanup
+                end
+                tx_id := r0
+
+                invoke fs_zero_txop
+                addr @t0, fs_tx_op
+                t1 = devt.FS_TX_OP_CREATE_DIR
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                t1 = mem64[stack + frame.leaf_p]
+                mem64[t0 + devt.FsTxOp.path_ptr] = t1
+                t1 = mem64[stack + frame.leaf_l]
+                mem32[t0 + devt.FsTxOp.path_len] = t1:32
+
+                a0 = sc.SYS_FS_TX_STAGE
+                a1 := dir_h
+                a2 := tx_id
+                addr @a3, fs_tx_op
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = sc.SYS_FS_TX_ABORT
+                    a1 := dir_h
+                    a2 := tx_id
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                    goto .cleanup
+                end
+
+                a0 := dir_h
+                a1 := tx_id
+                invoke fs_tx_commit_wait
+                ok := r0
+
+            .cleanup:
+                if own_dir ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := dir_h
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+            .done:
+                r0 := ok
+            end
+            ret
+        end
+
+    // os_fs_delete(path_ptr, path_len) -> ret0 = 1 ok, 0 fail
+    align 4
+    os_fs_delete:
+        do
+            let pptr @ abi.s0, plen @ abi.s1, tx_id @ abi.s2, ok @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                ok = 0
+                addr @t0, rt
+                t1:32 = mem32[t0 + RuntimeState.extra_kind]
+                if t1:32 ~= rcore.EXTRA_STORAGE then
+                    goto .done
+                end
+
+                invoke fs_strip_slashes
+                pptr := r0
+                plen := r1
+                if plen == 0 then
+                    goto .done
+                end
+
+                a0 = sc.SYS_FS_TX_BEGIN
+                movi @a1, rcore.HANDLE_EXTRA
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                tx_id := r0
+
+                invoke fs_zero_txop
+                addr @t0, fs_tx_op
+                t1 = devt.FS_TX_OP_UNLINK
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                mem64[t0 + devt.FsTxOp.path_ptr] = pptr
+                mem32[t0 + devt.FsTxOp.path_len] = plen:32
+
+                a0 = sc.SYS_FS_TX_STAGE
+                movi @a1, rcore.HANDLE_EXTRA
+                a2 := tx_id
+                addr @a3, fs_tx_op
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = sc.SYS_FS_TX_ABORT
+                    movi @a1, rcore.HANDLE_EXTRA
+                    a2 := tx_id
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                    goto .done
+                end
+
+                movi @a0, rcore.HANDLE_EXTRA
+                a1 := tx_id
+                invoke fs_tx_commit_wait
+                ok := r0
+            .done:
+                r0 := ok
+            end
+            ret
+        end
+
+    // os_fs_rename(old_ptr, old_len, new_ptr, new_len) -> ret0 = 1 ok, 0 fail
+    align 4
+    os_fs_rename:
+        do
+            let op @ abi.s0, ol @ abi.s1, np @ abi.s2, nl @ abi.s3, tx_id @ abi.s4, ok @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+                ok = 0
+                np := a2
+                nl := a3
+                addr @t0, rt
+                t1:32 = mem32[t0 + RuntimeState.extra_kind]
+                if t1:32 ~= rcore.EXTRA_STORAGE then
+                    goto .done
+                end
+
+                invoke fs_strip_slashes
+                op := r0
+                ol := r1
+                a0 := np
+                a1 := nl
+                invoke fs_strip_slashes
+                np := r0
+                nl := r1
+                if ol == 0 then
+                    goto .done
+                end
+                if nl == 0 then
+                    goto .done
+                end
+
+                // GFS FS_TX_OP_RENAME takes a single leaf name for dst_path
+                a0 := np
+                a1 := nl
+                invoke fs_split_parent_leaf
+                if r0 ~= 0 then
+                    np += r1
+                    nl -= r1
+                end
+                if nl == 0 then
+                    goto .done
+                end
+
+                a0 = sc.SYS_FS_TX_BEGIN
+                movi @a1, rcore.HANDLE_EXTRA
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                tx_id := r0
+
+                invoke fs_zero_txop
+                addr @t0, fs_tx_op
+                t1 = devt.FS_TX_OP_RENAME
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                mem64[t0 + devt.FsTxOp.path_ptr] = op
+                mem32[t0 + devt.FsTxOp.path_len] = ol:32
+                mem64[t0 + devt.FsTxOp.dst_ptr] = np
+                mem32[t0 + devt.FsTxOp.dst_len] = nl:32
+
+                a0 = sc.SYS_FS_TX_STAGE
+                movi @a1, rcore.HANDLE_EXTRA
+                a2 := tx_id
+                addr @a3, fs_tx_op
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    a0 = sc.SYS_FS_TX_ABORT
+                    movi @a1, rcore.HANDLE_EXTRA
+                    a2 := tx_id
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                    goto .done
+                end
+
+                movi @a0, rcore.HANDLE_EXTRA
+                a1 := tx_id
+                invoke fs_tx_commit_wait
+                ok := r0
+            .done:
+                r0 := ok
+            end
+            ret
+        end
+
+    // os_fs_copy(src_ptr, src_len, dst_ptr, dst_len) -> ret0 = 1 ok, 0 fail
+    // Reads source file via SYS_FILE_AS_VMO and writes destination atomically in 4 KiB CoW chunks.
+    align 4
+    os_fs_copy:
+        do
+            let src_p @ abi.s0, src_l @ abi.s1, dst_p @ abi.s2, dst_l @ abi.s3, fh @ abi.s4, vmo_h @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(fsize: u64, map_va: u64, map_len: u64, dir_h: u64, own_dir: u64, leaf_p: u64, leaf_l: u64, tx_id: u64, off: u64, ch: u64, ok: u64), align 16
+                fh = 0
+                vmo_h = 0
+                t0 = 0
+                mem64[stack + frame.fsize] = t0
+                mem64[stack + frame.map_va] = t0
+                mem64[stack + frame.map_len] = t0
+                mem64[stack + frame.dir_h] = t0
+                mem64[stack + frame.own_dir] = t0
+                mem64[stack + frame.tx_id] = t0
+                mem64[stack + frame.ok] = t0
+                dst_p := a2
+                dst_l := a3
+
+                addr @t0, rt
+                t1:32 = mem32[t0 + RuntimeState.extra_kind]
+                if t1:32 ~= rcore.EXTRA_STORAGE then
+                    goto .done
+                end
+
+                invoke fs_strip_slashes
+                src_p := r0
+                src_l := r1
+                a0 := dst_p
+                a1 := dst_l
+                invoke fs_strip_slashes
+                dst_p := r0
+                dst_l := r1
+                if src_l == 0 then
+                    goto .done
+                end
+                if dst_l == 0 then
+                    goto .done
+                end
+
+                // 1. Open and stat source file
+                a0 = sc.SYS_FILE_OPEN
+                movi @a1, rcore.HANDLE_EXTRA
+                a2 := src_p
+                a3 := src_l
+                movi @a4, typ.RIGHT_READ | typ.RIGHT_INSPECT | typ.RIGHT_MAP
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .cleanup
+                end
+                fh := r0
+
+                a0 = sc.SYS_FILE_STAT
+                a1 := fh
+                addr @a2, file_stat_b
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .cleanup
+                end
+                addr @t0, file_stat_b
+                t1 = mem64[t0 + devt.FileStat.size_bytes]
+                mem64[stack + frame.fsize] = t1
+                movi @a0, devt.GFS_FILE_VMO_MAX_PAGES * typ.PAGE_SIZE
+                if t1 >u a0 then
+                    goto .cleanup
+                end
+
+                // Map RO VMO of source file when non-empty
+                if t1 >u 0 then
+                    a0 = sc.SYS_FILE_AS_VMO
+                    a1 := fh
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        goto .cleanup
+                    end
+                    vmo_h := r0
+
+                    t0 = mem64[stack + frame.fsize]
+                    t0 += 4095
+                    movi @t1, typ.PAGE_MASK
+                    t0 &= t1
+                    mem64[stack + frame.map_len] = t0
+
+                    movi @a0, proto.HANDLE_SELF_SPACE
+                    a1 = 0
+                    a2 := vmo_h
+                    a3 = 0
+                    a4 := t0
+                    a5 = mm.VM_PROT_READ
+                    invoke usys.u_sys_vm_map
+                    if r1 ~= err.OK then
+                        goto .cleanup
+                    end
+                    mem64[stack + frame.map_va] = r0
+                end
+
+                // 2. Resolve destination parent dir + leaf
+                a0 := dst_p
+                a1 := dst_l
+                invoke fs_split_parent_leaf
+                if r0 ~= 0 then
+                    a3 := r0
+                    t0 := r1
+                    t1 := dst_p
+                    t1 += t0
+                    mem64[stack + frame.leaf_p] = t1
+                    t1 := dst_l
+                    t1 -= t0
+                    mem64[stack + frame.leaf_l] = t1
+
+                    a0 = sc.SYS_DIR_OPEN
+                    movi @a1, rcore.HANDLE_EXTRA
+                    a2 := dst_p
+                    movi @a4, typ.RIGHT_READ | typ.RIGHT_WRITE | typ.RIGHT_FLUSH
+                    a5 = 0
+                    invoke usys.u_syscall5
+                    if r1 ~= err.OK then
+                        goto .cleanup
+                    end
+                    mem64[stack + frame.dir_h] = r0
+                    t0 = 1
+                    mem64[stack + frame.own_dir] = t0
+                else
+                    mem64[stack + frame.leaf_p] = dst_p
+                    mem64[stack + frame.leaf_l] = dst_l
+                    movi @t0, rcore.HANDLE_EXTRA
+                    mem64[stack + frame.dir_h] = t0
+                end
+
+                // 3. Atomic CoW create + chunked write + commit
+                a0 = sc.SYS_FS_TX_BEGIN
+                a1 = mem64[stack + frame.dir_h]
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .cleanup
+                end
+                mem64[stack + frame.tx_id] = r0
+
+                invoke fs_zero_txop
+                addr @t0, fs_tx_op
+                t1 = devt.FS_TX_OP_CREATE_FILE
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                t1 = mem64[stack + frame.leaf_p]
+                mem64[t0 + devt.FsTxOp.path_ptr] = t1
+                t1 = mem64[stack + frame.leaf_l]
+                mem32[t0 + devt.FsTxOp.path_len] = t1:32
+
+                a0 = sc.SYS_FS_TX_STAGE
+                a1 = mem64[stack + frame.dir_h]
+                a2 = mem64[stack + frame.tx_id]
+                addr @a3, fs_tx_op
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    t0 = err.ERR_EXISTS
+                    if r1 ~= t0 then
+                        goto .abort_tx
+                    end
+                end
+
+                t0 = 0
+                mem64[stack + frame.off] = t0
+            .wr_loop:
+                t0 = mem64[stack + frame.off]
+                t1 = mem64[stack + frame.fsize]
+                t1 -= t0
+                movi @a0, 4096
+                if t1 >u a0 then
+                    t1 := a0
+                end
+                mem64[stack + frame.ch] = t1
+
+                invoke fs_zero_txop
+                addr @t0, fs_tx_op
+                t1 = devt.FS_TX_OP_WRITE_EXTENT
+                mem32[t0 + devt.FsTxOp.opcode] = t1:32
+                t1 = mem64[stack + frame.leaf_p]
+                mem64[t0 + devt.FsTxOp.path_ptr] = t1
+                t1 = mem64[stack + frame.leaf_l]
+                mem32[t0 + devt.FsTxOp.path_len] = t1:32
+                t1 = mem64[stack + frame.off]
+                a0 = mem64[stack + frame.map_va]
+                a0 += t1
+                mem64[t0 + devt.FsTxOp.data_ptr] = a0
+                a1 = mem64[stack + frame.ch]
+                mem32[t0 + devt.FsTxOp.data_len] = a1:32
+                mem32[t0 + devt.FsTxOp.file_off] = t1:32
+
+                a0 = sc.SYS_FS_TX_STAGE
+                a1 = mem64[stack + frame.dir_h]
+                a2 = mem64[stack + frame.tx_id]
+                addr @a3, fs_tx_op
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .abort_tx
+                end
+
+                t0 = mem64[stack + frame.off]
+                t1 = mem64[stack + frame.ch]
+                t0 += t1
+                mem64[stack + frame.off] = t0
+                t1 = mem64[stack + frame.fsize]
+                if t0 <u t1 then
+                    goto .wr_loop
+                end
+
+                a0 = mem64[stack + frame.dir_h]
+                a1 = mem64[stack + frame.tx_id]
+                t0 = 0
+                mem64[stack + frame.tx_id] = t0
+                invoke fs_tx_commit_wait
+                mem64[stack + frame.ok] = r0
+                goto .cleanup
+
+            .abort_tx:
+                a2 = mem64[stack + frame.tx_id]
+                if a2 ~= 0 then
+                    a0 = sc.SYS_FS_TX_ABORT
+                    a1 = mem64[stack + frame.dir_h]
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+            .cleanup:
+                a0 := vmo_h
+                a1 = mem64[stack + frame.map_va]
+                a2 = mem64[stack + frame.map_len]
+                invoke free_vmo
+                if fh ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := fh
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+                t0 = mem64[stack + frame.own_dir]
+                if t0 ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 = mem64[stack + frame.dir_h]
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+            .done:
+                r0 = mem64[stack + frame.ok]
+            end
+            ret
+        end
+
+    // sync_cursor_if_changed() — sends MSG_SET_CURSOR only when tree.active_cursor changes
+    align 4
+    sync_cursor_if_changed:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
+            addr @t0, runner
+            a1 = mem8[t0 + rcore.RunnerState.tree + mtypes.Tree.active_cursor]
+            addr @t0, rt
+            t1:32 = mem32[t0 + RuntimeState.last_cursor]
+            if a1:32 == t1:32 then
+                ret
+            end
+            mem32[t0 + RuntimeState.last_cursor] = a1:32
+            frame save abi.lr, align 16
+                movi @a0, proto.HANDLE_WINDOW
+                invoke window.set_cursor
+            end
+            ret
+        end
+
+    // flush_pending_ipc() — sends pending appearance, clipboard, app launch, notify, and prefs messages
+    align 4
+    flush_pending_ipc:
         do
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let t0 @ abi.t0, t1 @ abi.t1
 
-            addr @t0, runner
-            t1:32 = mem32[t0 + rcore.RunnerState.appear_pending]
-            if t1:32 == 0 then
-                ret
-            end
-            t1 = 0
-            mem32[t0 + rcore.RunnerState.appear_pending] = t1:32
+            frame save abi.lr, locals(areq: u8[proto.AppearanceRequest.SIZE], lreq: u8[proto.LaunchRequest.SIZE], nreq: u8[proto.NotifyMessage.SIZE], preq: u8[proto.PrefsRequest.SIZE]), align 16
+                // 1. Clipboard copy (MSG_CLIPBOARD_SET on HANDLE_WINDOW)
+                addr @t0, runner
+                t1:32 = mem32[t0 + rcore.RunnerState.clip_copy_pending]
+                if t1:32 ~= 0 then
+                    t1 = 0
+                    mem32[t0 + rcore.RunnerState.clip_copy_pending] = t1:32
+                    movi @a0, proto.HANDLE_WINDOW
+                    addr @a1, runner
+                    a2:32 = mem32[a1 + rcore.RunnerState.clip_out_len]
+                    movi @t1, rcore.RunnerState.clip_out_buf
+                    a1 += t1
+                    invoke window.clipboard_set
+                end
 
-            addr @t0, rt
-            t1:32 = mem32[t0 + RuntimeState.extra_kind]
-            if t1:32 ~= rcore.EXTRA_SETTINGS then
-                ret
-            end
+                // 2. Clipboard get (MSG_CLIPBOARD_GET on HANDLE_WINDOW)
+                addr @t0, runner
+                t1:32 = mem32[t0 + rcore.RunnerState.clip_get_pending]
+                if t1:32 ~= 0 then
+                    t1 = 0
+                    mem32[t0 + rcore.RunnerState.clip_get_pending] = t1:32
+                    movi @a0, proto.HANDLE_WINDOW
+                    invoke window.clipboard_get
+                end
 
-            frame save abi.lr, locals(req: u8[proto.AppearanceRequest.SIZE]), align 16
-                addr_stack @t0, frame.req
-                t1 = proto.SHELL_SET_APPEARANCE
-                mem16[t0 + proto.Header.kind] = t1
-                t1 = 0
-                mem16[t0 + proto.Header.flags] = t1
-                t1 = proto.AppearanceRequest.SIZE
-                mem32[t0 + proto.Header.size] = t1:32
-                t1 = 0
-                mem32[t0 + proto.Header.serial] = t1:32
-                mem32[t0 + proto.Header.aux] = t1:32
+                // Remaining shell-control messages require Slot 7 ChannelEnd (EXTRA_SETTINGS)
+                addr @t0, rt
+                t1:32 = mem32[t0 + RuntimeState.extra_kind]
+                if t1:32 ~= rcore.EXTRA_SETTINGS then
+                    addr @t0, runner
+                    t1 = 0
+                    mem32[t0 + rcore.RunnerState.appear_pending] = t1:32
+                    mem32[t0 + rcore.RunnerState.launch_pending] = t1:32
+                    mem32[t0 + rcore.RunnerState.notify_pending] = t1:32
+                    mem32[t0 + rcore.RunnerState.prefs_pending] = t1:32
+                    goto .done
+                end
 
-                addr @a0, runner
-                t1:32 = mem32[a0 + rcore.RunnerState.appear_theme]
-                mem32[t0 + proto.AppearanceRequest.theme] = t1:32
-                t1:32 = mem32[a0 + rcore.RunnerState.appear_accent]
-                mem32[t0 + proto.AppearanceRequest.accent] = t1:32
-                t1:32 = mem32[a0 + rcore.RunnerState.appear_scale]
-                mem32[t0 + proto.AppearanceRequest.scale_q16] = t1:32
+                // 3. SHELL_SET_APPEARANCE
+                addr @t0, runner
+                t1:32 = mem32[t0 + rcore.RunnerState.appear_pending]
+                if t1:32 ~= 0 then
+                    t1 = 0
+                    mem32[t0 + rcore.RunnerState.appear_pending] = t1:32
+                    addr_stack @t0, frame.areq
+                    t1 = proto.SHELL_SET_APPEARANCE
+                    mem16[t0 + proto.Header.kind] = t1
+                    t1 = 0
+                    mem16[t0 + proto.Header.flags] = t1
+                    t1 = proto.AppearanceRequest.SIZE
+                    mem32[t0 + proto.Header.size] = t1:32
+                    t1 = 0
+                    mem32[t0 + proto.Header.serial] = t1:32
+                    mem32[t0 + proto.Header.aux] = t1:32
+                    addr @a0, runner
+                    t1:32 = mem32[a0 + rcore.RunnerState.appear_theme]
+                    mem32[t0 + proto.AppearanceRequest.theme] = t1:32
+                    t1:32 = mem32[a0 + rcore.RunnerState.appear_accent]
+                    mem32[t0 + proto.AppearanceRequest.accent] = t1:32
+                    t1:32 = mem32[a0 + rcore.RunnerState.appear_scale]
+                    mem32[t0 + proto.AppearanceRequest.scale_q16] = t1:32
+                    movi @a0, rcore.HANDLE_EXTRA
+                    addr_stack @a1, frame.areq
+                    a2 = proto.AppearanceRequest.SIZE
+                    a3 = 0
+                    invoke window.send_raw
+                end
 
-                movi @a0, rcore.HANDLE_EXTRA
-                addr_stack @a1, frame.req
-                a2 = proto.AppearanceRequest.SIZE
-                a3 = 0
-                invoke window.send_raw
+                // 4. SHELL_LAUNCH_APP
+                addr @t0, runner
+                t1:32 = mem32[t0 + rcore.RunnerState.launch_pending]
+                if t1:32 ~= 0 then
+                    t1 = 0
+                    mem32[t0 + rcore.RunnerState.launch_pending] = t1:32
+                    addr_stack @t0, frame.lreq
+                    a0 = 0
+                    while a0 <u proto.LaunchRequest.SIZE do
+                        mem64[t0 + a0] = t1
+                        a0 += 8
+                    end
+                    t1 = proto.SHELL_LAUNCH_APP
+                    mem16[t0 + proto.Header.kind] = t1
+                    t1 = proto.LaunchRequest.SIZE
+                    mem32[t0 + proto.Header.size] = t1:32
+                    addr @a0, runner
+                    a2:32 = mem32[a0 + rcore.RunnerState.launch_len]
+                    if a2 >u 63 then
+                        a2 = 63
+                    end
+                    mem32[t0 + proto.LaunchRequest.path_len] = a2:32
+                    movi @t1, rcore.RunnerState.launch_buf
+                    a0 += t1
+                    a1 := t0
+                    a1 += proto.LaunchRequest.path
+                    a3 = 0
+                    while a3 <u a2 do
+                        t1 = mem8[a0 + a3]
+                        mem8[a1 + a3] = t1
+                        a3 += 1
+                    end
+                    movi @a0, rcore.HANDLE_EXTRA
+                    addr_stack @a1, frame.lreq
+                    a2 = proto.LaunchRequest.SIZE
+                    a3 = 0
+                    invoke window.send_raw
+                end
+
+                // 5. SHELL_NOTIFY
+                addr @t0, runner
+                t1:32 = mem32[t0 + rcore.RunnerState.notify_pending]
+                if t1:32 ~= 0 then
+                    t1 = 0
+                    mem32[t0 + rcore.RunnerState.notify_pending] = t1:32
+                    addr_stack @t0, frame.nreq
+                    a0 = 0
+                    while a0 <u proto.NotifyMessage.SIZE do
+                        mem32[t0 + a0] = t1:32
+                        a0 += 4
+                    end
+                    t1 = proto.SHELL_NOTIFY
+                    mem16[t0 + proto.Header.kind] = t1
+                    t1 = proto.NotifyMessage.SIZE
+                    mem32[t0 + proto.Header.size] = t1:32
+                    t1 = 1
+                    mem32[t0 + proto.NotifyMessage.urgency] = t1:32
+
+                    addr @a0, runner
+                    a2:32 = mem32[a0 + rcore.RunnerState.notify_title_len]
+                    if a2 >u 47 then
+                        a2 = 47
+                    end
+                    mem16[t0 + proto.NotifyMessage.title_len] = a2
+                    a1 := t0
+                    a1 += proto.NotifyMessage.title
+                    movi @t1, rcore.RunnerState.notify_title
+                    a0 += t1
+                    a3 = 0
+                    while a3 <u a2 do
+                        t1 = mem8[a0 + a3]
+                        mem8[a1 + a3] = t1
+                        a3 += 1
+                    end
+
+                    addr @a0, runner
+                    a2:32 = mem32[a0 + rcore.RunnerState.notify_body_len]
+                    if a2 >u 95 then
+                        a2 = 95
+                    end
+                    mem16[t0 + proto.NotifyMessage.body_len] = a2
+                    a1 := t0
+                    a1 += proto.NotifyMessage.body
+                    movi @t1, rcore.RunnerState.notify_body
+                    a0 += t1
+                    a3 = 0
+                    while a3 <u a2 do
+                        t1 = mem8[a0 + a3]
+                        mem8[a1 + a3] = t1
+                        a3 += 1
+                    end
+
+                    addr @a0, runner
+                    a2:32 = mem32[a0 + rcore.RunnerState.notify_icon_len]
+                    if a2 >u 47 then
+                        a2 = 47
+                    end
+                    mem16[t0 + proto.NotifyMessage.icon_len] = a2
+                    a1 := t0
+                    a1 += proto.NotifyMessage.icon
+                    movi @t1, rcore.RunnerState.notify_icon
+                    a0 += t1
+                    a3 = 0
+                    while a3 <u a2 do
+                        t1 = mem8[a0 + a3]
+                        mem8[a1 + a3] = t1
+                        a3 += 1
+                    end
+
+                    movi @a0, rcore.HANDLE_EXTRA
+                    addr_stack @a1, frame.nreq
+                    a2 = proto.NotifyMessage.SIZE
+                    a3 = 0
+                    invoke window.send_raw
+                end
+
+                // 6. SHELL_SET_PREFS
+                addr @t0, runner
+                t1:32 = mem32[t0 + rcore.RunnerState.prefs_pending]
+                if t1:32 ~= 0 then
+                    t1 = 0
+                    mem32[t0 + rcore.RunnerState.prefs_pending] = t1:32
+                    addr_stack @t0, frame.preq
+                    t1 = proto.SHELL_SET_PREFS
+                    mem16[t0 + proto.Header.kind] = t1
+                    t1 = 0
+                    mem16[t0 + proto.Header.flags] = t1
+                    t1 = proto.PrefsRequest.SIZE
+                    mem32[t0 + proto.Header.size] = t1:32
+                    t1 = 0
+                    mem32[t0 + proto.Header.serial] = t1:32
+                    mem32[t0 + proto.Header.aux] = t1:32
+
+                    addr @a0, runner
+                    t1:32 = mem32[a0 + rcore.RunnerState.prefs_night_light]
+                    mem32[t0 + proto.PrefsRequest.night_light] = t1:32
+                    t1:32 = mem32[a0 + rcore.RunnerState.prefs_hot_corners]
+                    mem32[t0 + proto.PrefsRequest.hot_corners] = t1:32
+                    t1:32 = mem32[a0 + rcore.RunnerState.prefs_dock_intellihide]
+                    mem32[t0 + proto.PrefsRequest.dock_intellihide] = t1:32
+                    t1:32 = mem32[a0 + rcore.RunnerState.prefs_onboarding_done]
+                    mem32[t0 + proto.PrefsRequest.onboarding_done] = t1:32
+                    t1:32 = mem32[a0 + rcore.RunnerState.prefs_clock_24h]
+                    mem32[t0 + proto.PrefsRequest.clock_24h] = t1:32
+                    t1:32 = mem32[a0 + rcore.RunnerState.prefs_dnd]
+                    mem32[t0 + proto.PrefsRequest.dnd_enabled] = t1:32
+
+                    movi @a0, rcore.HANDLE_EXTRA
+                    addr_stack @a1, frame.preq
+                    a2 = proto.PrefsRequest.SIZE
+                    a3 = 0
+                    invoke window.send_raw
+                end
+            .done:
             end
             ret
         end
 
     // host_dispatch(vm_ptr=arg0, nat_id=arg1, nargs=arg2) -> nret=ret0
-    // Invoked synchronously by Kahlua VM via rt.rt_host_call for all registered `ui_*` natives.
+    // Invoked synchronously by Kahlua VM via rt.rt_host_call for all registered `ui_*` & `fs_*` natives.
     align 4
     host_dispatch:
         do
-            let vmp @ abi.s0, nid @ abi.s1, nargs @ abi.s2, nret @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
-            let r0 @ abi.ret0
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            let vmp @ abi.s0, nid @ abi.s1, nargs @ abi.s2, nret @ abi.s3, p1_l @ abi.s4, p2_l @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
                 vmp := a0
                 nid:32 := a1:32
                 nargs:32 := a2:32
@@ -694,6 +1627,125 @@ region text, exec, align=16
                     addr @a3, dir_sizes
                     invoke rcore.push_dir_list_result
                     nret := r0
+
+                elseif nid:32 == rcore.NAT_FS_MKDIR then
+                    a0 := vmp
+                    a1 := nargs
+                    a2 = 0
+                    addr @a3, dir_path_buf
+                    a4 = 255
+                    invoke rcore.extract_str_arg
+                    a1 := r0
+                    addr @a0, dir_path_buf
+                    invoke os_fs_mkdir
+                    a2 := r0
+                    a0 := vmp
+                    a1 := nargs
+                    invoke rcore.push_bool_result
+                    nret := r0
+
+                elseif nid:32 == rcore.NAT_FS_DELETE then
+                    a0 := vmp
+                    a1 := nargs
+                    a2 = 0
+                    addr @a3, dir_path_buf
+                    a4 = 255
+                    invoke rcore.extract_str_arg
+                    a1 := r0
+                    addr @a0, dir_path_buf
+                    invoke os_fs_delete
+                    a2 := r0
+                    a0 := vmp
+                    a1 := nargs
+                    invoke rcore.push_bool_result
+                    nret := r0
+
+                elseif nid:32 == rcore.NAT_FS_RENAME then
+                    a0 := vmp
+                    a1 := nargs
+                    a2 = 0
+                    addr @a3, dir_path_buf
+                    a4 = 255
+                    invoke rcore.extract_str_arg
+                    p1_l := r0
+                    a0 := vmp
+                    a1 := nargs
+                    a2 = 1
+                    addr @a3, dir_path_buf2
+                    a4 = 255
+                    invoke rcore.extract_str_arg
+                    p2_l := r0
+                    addr @a0, dir_path_buf
+                    a1 := p1_l
+                    addr @a2, dir_path_buf2
+                    a3 := p2_l
+                    invoke os_fs_rename
+                    a2 := r0
+                    a0 := vmp
+                    a1 := nargs
+                    invoke rcore.push_bool_result
+                    nret := r0
+
+                elseif nid:32 == rcore.NAT_FS_COPY then
+                    a0 := vmp
+                    a1 := nargs
+                    a2 = 0
+                    addr @a3, dir_path_buf
+                    a4 = 255
+                    invoke rcore.extract_str_arg
+                    p1_l := r0
+                    a0 := vmp
+                    a1 := nargs
+                    a2 = 1
+                    addr @a3, dir_path_buf2
+                    a4 = 255
+                    invoke rcore.extract_str_arg
+                    p2_l := r0
+                    addr @a0, dir_path_buf
+                    a1 := p1_l
+                    addr @a2, dir_path_buf2
+                    a3 := p2_l
+                    invoke os_fs_copy
+                    a2 := r0
+                    a0 := vmp
+                    a1 := nargs
+                    invoke rcore.push_bool_result
+                    nret := r0
+
+                elseif nid:32 == rcore.NAT_FS_VOLUME_INFO then
+                    // List root dir and summarize files, dirs, and total bytes
+                    addr @a0, dir_path_buf
+                    a1 = 0
+                    invoke os_list_dir
+                    p1_l := r0                  // count
+                    a2 = 0                      // files
+                    a3 = 0                      // dirs
+                    a4 = 0                      // used_bytes
+                    p2_l = 0                    // idx
+                    while p2_l <u p1_l do
+                        t0 := p2_l
+                        t0 <<= 6
+                        addr @t1, dir_entries
+                        t0 += t1
+                        t1 = mem16[t0 + devt.DirEntry.kind]
+                        if t1 == devt.GFS_INO_DIR then
+                            a3 += 1
+                        else
+                            a2 += 1
+                            t0 := p2_l
+                            t0 <<= 3
+                            addr @t1, dir_sizes
+                            t0 = mem64[t1 + t0]
+                            a4 += t0
+                        end
+                        p2_l += 1
+                    end
+                    a0 := vmp
+                    a1 := nargs
+                    movi @a5, devt.GFS_BLOCK_SIZE
+                    invoke rcore.push_volume_info_result
+                    nret := r0
+
                 else
                     addr @a0, runner
                     a1 := vmp
@@ -701,7 +1753,7 @@ region text, exec, align=16
                     a3 := nargs
                     invoke rcore.handle_native
                     nret := r0
-                    invoke send_appearance_if_pending
+                    invoke flush_pending_ipc
                 end
 
                 r0 := nret
@@ -709,7 +1761,7 @@ region text, exec, align=16
             ret
         end
 
-    // register_kahlua_bindings() — registers all 11 plain-English `ui_*` host bindings
+    // register_kahlua_bindings() — registers all 28 plain-English `ui_*` & `fs_*` host bindings
     align 4
     register_kahlua_bindings:
         do
@@ -783,6 +1835,108 @@ region text, exec, align=16
                 addr @a1, str_ui_close
                 a2 = 8
                 a3 = rcore.NAT_UI_CLOSE
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_clear
+                a2 = 8
+                a3 = rcore.NAT_UI_CLEAR
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_add
+                a2 = 6
+                a3 = rcore.NAT_UI_ADD
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_set_icon
+                a2 = 11
+                a3 = rcore.NAT_UI_SET_ICON
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_set_disabled
+                a2 = 15
+                a3 = rcore.NAT_UI_SET_DISABLED
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_set_tooltip
+                a2 = 14
+                a3 = rcore.NAT_UI_SET_TOOLTIP
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_show_menu
+                a2 = 12
+                a3 = rcore.NAT_UI_SHOW_MENU
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_show_dialog
+                a2 = 14
+                a3 = rcore.NAT_UI_SHOW_DIALOG
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_clipboard_copy
+                a2 = 17
+                a3 = rcore.NAT_UI_CLIPBOARD_COPY
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_clipboard_paste
+                a2 = 18
+                a3 = rcore.NAT_UI_CLIPBOARD_PASTE
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_launch_app
+                a2 = 13
+                a3 = rcore.NAT_UI_LAUNCH_APP
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_notify
+                a2 = 9
+                a3 = rcore.NAT_UI_NOTIFY
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_set_prefs
+                a2 = 12
+                a3 = rcore.NAT_UI_SET_PREFS
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_fs_mkdir
+                a2 = 8
+                a3 = rcore.NAT_FS_MKDIR
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_fs_rename
+                a2 = 9
+                a3 = rcore.NAT_FS_RENAME
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_fs_delete
+                a2 = 9
+                a3 = rcore.NAT_FS_DELETE
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_fs_copy
+                a2 = 7
+                a3 = rcore.NAT_FS_COPY
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_fs_volume_info
+                a2 = 14
+                a3 = rcore.NAT_FS_VOLUME_INFO
                 invoke klua.kahlua_register_native
             end
             ret
@@ -881,8 +2035,8 @@ region text, exec, align=16
                     addr @a0, runner
                     invoke rcore.get_window_title
                     if r0 ~= 0 then
-                        a1 := r0
                         a2 := r1
+                        a1 := r0
                         movi @a0, proto.HANDLE_WINDOW
                         invoke window.set_title
                     end
@@ -1155,7 +2309,7 @@ region text, exec, align=16
     handle_porygon_event:
         do
             let bufp @ abi.s0, blen @ abi.s1, kind @ abi.s2, lx @ abi.s3, ly @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
             if a1 <u proto.Header.SIZE then
@@ -1252,13 +2406,18 @@ region text, exec, align=16
                         end
                         invoke rcore.on_scroll
                     elseif t0:32 == proto.POINTER_DOWN then
+                        invoke usys.u_clock_monotonic
+                        a0 := r0
+                        movi @a1, 1000000
+                        invoke math.divide_signed_64
+                        a5 := r0
                         addr @a0, runner
                         a0 += rcore.RunnerState.tree
                         a1 := lx
                         a2 := ly
                         a3:32 = mem32[bufp + proto.PointerEvent.button]
                         a4 = 1
-                        invoke milotic.on_pointer_button
+                        invoke milotic.on_pointer_button_at
                         if r0 == mtypes.EVENT_BEGIN_MOVE then
                             movi @a0, proto.HANDLE_WINDOW
                             a1:32 = mem32[bufp + proto.PointerEvent.press_serial]
@@ -1269,17 +2428,26 @@ region text, exec, align=16
                             addr @t0, runner
                             a2:32 = mem32[t0 + rcore.RunnerState.tree + mtypes.Tree.last_event + mtypes.UiEvent.aux]
                             invoke window.begin_resize
+                        elseif r0 == mtypes.EVENT_TOGGLE_MAXIMIZE then
+                            movi @a0, proto.HANDLE_WINDOW
+                            a1 = proto.REQUEST_TOGGLE_MAX
+                            invoke window.request_state
                         elseif r0 ~= mtypes.EVENT_NONE then
                             invoke dispatch_kahlua_callback
                         end
                     elseif t0:32 == proto.POINTER_UP then
+                        invoke usys.u_clock_monotonic
+                        a0 := r0
+                        movi @a1, 1000000
+                        invoke math.divide_signed_64
+                        a5 := r0
                         addr @a0, runner
                         a0 += rcore.RunnerState.tree
                         a1 := lx
                         a2 := ly
                         a3:32 = mem32[bufp + proto.PointerEvent.button]
                         a4 = 0
-                        invoke milotic.on_pointer_button
+                        invoke milotic.on_pointer_button_at
                         if r0 == mtypes.EVENT_CLOSE_REQUESTED then
                             movi @a0, proto.HANDLE_WINDOW
                             invoke window.close
@@ -1290,10 +2458,15 @@ region text, exec, align=16
                             movi @a0, proto.HANDLE_WINDOW
                             a1 = proto.REQUEST_TOGGLE_MAX
                             invoke window.request_state
+                        elseif r0 == mtypes.EVENT_MINIMIZE_REQ then
+                            movi @a0, proto.HANDLE_WINDOW
+                            a1 = proto.REQUEST_MINIMIZE
+                            invoke window.request_state
                         elseif r0 ~= mtypes.EVENT_NONE then
                             invoke dispatch_kahlua_callback
                         end
                     end
+                    invoke sync_cursor_if_changed
                     invoke flush_ui_updates
 
                 elseif kind == proto.EVENT_KEY then
@@ -1313,8 +2486,72 @@ region text, exec, align=16
                     a3:32 = mem32[bufp + proto.KeyEvent.modifiers]
                     a4 = 1
                     invoke milotic.on_key
+                    if r0 == mtypes.EVENT_CLIPBOARD_COPY then
+                        addr @t0, runner
+                        a1 = mem64[t0 + rcore.RunnerState.tree + mtypes.Tree.strings]
+                        t1:32 = mem32[t0 + rcore.RunnerState.tree + mtypes.Tree.clip_span + mtypes.Span.off]
+                        a1 += t1
+                        a2:32 = mem32[t0 + rcore.RunnerState.tree + mtypes.Tree.clip_span + mtypes.Span.len]
+                        movi @a0, proto.HANDLE_WINDOW
+                        invoke window.clipboard_set
+                    elseif r0 == mtypes.EVENT_CLIPBOARD_PASTE then
+                        movi @a0, proto.HANDLE_WINDOW
+                        invoke window.clipboard_get
+                    elseif r0 == mtypes.EVENT_CLOSE_REQUESTED then
+                        movi @a0, proto.HANDLE_WINDOW
+                        invoke window.close
+                        addr @t0, runner
+                        t1 = 1
+                        mem32[t0 + rcore.RunnerState.should_exit] = t1:32
+                    elseif r0 == mtypes.EVENT_TOGGLE_MAXIMIZE then
+                        movi @a0, proto.HANDLE_WINDOW
+                        a1 = proto.REQUEST_TOGGLE_MAX
+                        invoke window.request_state
+                    elseif r0 == mtypes.EVENT_MINIMIZE_REQ then
+                        movi @a0, proto.HANDLE_WINDOW
+                        a1 = proto.REQUEST_MINIMIZE
+                        invoke window.request_state
+                    elseif r0 ~= mtypes.EVENT_NONE then
+                        invoke dispatch_kahlua_callback
+                    end
+                    invoke sync_cursor_if_changed
+                    invoke flush_ui_updates
+
+                elseif kind == proto.EVENT_CLIPBOARD_DATA then
+                    lx := bufp
+                    lx += proto.Header.SIZE
+                    ly := blen
+                    ly -= proto.Header.SIZE
+                    t0:32 = mem32[bufp + proto.Header.aux]
+                    if t0 <u ly then
+                        ly := t0
+                    end
+                    addr @a0, runner
+                    a1 := lx
+                    a2 := ly
+                    invoke rcore.store_clipboard_data
+
+                    addr @a0, runner
+                    a0 += rcore.RunnerState.tree
+                    a1 := lx
+                    a2 := ly
+                    invoke milotic.paste_text
                     if r0 ~= mtypes.EVENT_NONE then
                         invoke dispatch_kahlua_callback
+                    end
+
+                    addr @a0, runner
+                    addr @a1, cb_buf
+                    movi @a2, CALLBACK_BUF_CAP
+                    invoke rcore.format_clipboard_callback
+                    if r0 ~= 0 then
+                        a2 := r0
+                        addr @a0, kahlua_vm
+                        addr @a1, cb_buf
+                        movi @a3, rcore.KAHLUA_CALLBACK_FUEL
+                        addr @a4, kahlua_out
+                        movi @a5, KAHLUA_OUT_CAP
+                        invoke klua.kahlua_eval
                     end
                     invoke flush_ui_updates
 
@@ -1372,8 +2609,8 @@ region text, exec, align=16
             mem64[t0 + RuntimeState.arena_vmo_h] = r1
 
             // 3. Initialize RunnerState with SysPage VA and Extra capability kind
-            addr @a0, runner
             a1 := r0
+            addr @a0, runner
             movi @a2, typ.SYSPAGE_VA
             a3:32 = mem32[t0 + RuntimeState.extra_kind]
             invoke rcore.init
@@ -1388,9 +2625,9 @@ region text, exec, align=16
                 addr @t0, rt
                 mem64[t0 + RuntimeState.fonts_va] = r0
                 mem64[t0 + RuntimeState.fonts_map_len] = r1
-                addr @a0, font_svc
-                a1 := r0
                 a2 := r1
+                a1 := r0
+                addr @a0, font_svc
                 addr @t1, runner
                 a3 = mem64[t1 + rcore.RunnerState.font_cache_ptr]
                 movi @a4, rcore.FONT_CACHE_CAP

@@ -111,7 +111,7 @@ contract handle_event
     inputs    abi.arg0, abi.arg1
     outputs   none
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 1024
+    stack_max 1664
     stack_net 0
 end
 
@@ -120,9 +120,13 @@ end
 // ============================================================================
 
 region rodata, alloc, align=8
-    str_init_title: byte "Smoke CSD", 0
-    str_app_id:     byte "groudon.smoke", 0
-    str_pfx_smoke:  byte "Smoke ", 0
+    str_init_title:   byte "Smoke CSD", 0
+    str_app_id:       byte "groudon.smoke", 0
+    str_pfx_smoke:    byte "Smoke ", 0
+    str_clip_payload: byte "GroudonClip!", 0
+    str_clip_pfx:     byte "Clip:", 0
+    str_drag_payload: byte "DropOK!", 0
+    str_drop_pfx:     byte "Drop:", 0
 
     emit math.rodata
     emit color.rodata
@@ -701,12 +705,12 @@ region text, exec, align=16
     handle_event:
         do
             let bufp @ abi.s0, blen @ abi.s1, kind @ abi.s2, lx @ abi.s3, ly @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
             if a1 <u proto.Header.SIZE then
                 ret
             end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(dreq: u8[proto.DragRequest.SIZE]), align 16
                 bufp := a0
                 blen := a1
                 kind = mem16[bufp + proto.Header.kind]
@@ -816,6 +820,41 @@ region text, exec, align=16
                                         movi @a0, proto.HANDLE_WINDOW
                                         movi @a1, 0xDEAD
                                         invoke window.begin_move
+                                    elseif lx >=s 280 then
+                                        if lx <s 360 then
+                                            // Drag-and-Drop pad -> serial-validated MSG_BEGIN_DRAG!
+                                            addr_stack @t0, frame.dreq
+                                            a0 = 0
+                                            t1 = 0
+                                            while a0 <u proto.DragRequest.SIZE do
+                                                mem64[t0 + a0] = t1
+                                                a0 += 8
+                                            end
+                                            t1 = proto.MSG_BEGIN_DRAG
+                                            mem16[t0 + proto.Header.kind] = t1
+                                            t1 = proto.DragRequest.SIZE
+                                            mem32[t0 + proto.Header.size] = t1:32
+                                            t1:32 = mem32[bufp + proto.PointerEvent.press_serial]
+                                            mem32[t0 + proto.Header.serial] = t1:32
+                                            t1 = 3
+                                            mem32[t0 + proto.DragRequest.kind] = t1:32
+                                            t1 = 7
+                                            mem32[t0 + proto.DragRequest.payload_len] = t1:32
+                                            addr @a1, str_drag_payload
+                                            a2 := t0
+                                            a2 += proto.DragRequest.payload
+                                            a0 = 0
+                                            while a0 <u 7 do
+                                                t1 = mem8[a1 + a0]
+                                                mem8[a2 + a0] = t1
+                                                a0 += 1
+                                            end
+                                            movi @a0, proto.HANDLE_WINDOW
+                                            a1 := t0
+                                            a2 = proto.DragRequest.SIZE
+                                            a3 = 0
+                                            invoke window.send_raw
+                                        end
                                     end
                                 end
                             end
@@ -840,12 +879,95 @@ region text, exec, align=16
                         movi @a0, proto.HANDLE_WINDOW
                         movi @a1, 0xDEAD
                         invoke window.begin_move
+                    elseif t0 == 'c' then
+                        movi @a0, proto.HANDLE_WINDOW
+                        addr @a1, str_clip_payload
+                        a2 = 12
+                        invoke window.clipboard_set
+                        movi @a0, proto.HANDLE_WINDOW
+                        invoke window.clipboard_get
+                    elseif t0 == 'p' then
+                        movi @a0, proto.HANDLE_WINDOW
+                        a1 = proto.CURSOR_TEXT
+                        invoke window.set_cursor
+                    elseif t0 == 'r' then
+                        movi @a0, proto.HANDLE_WINDOW
+                        a1 = proto.CURSOR_DEFAULT
+                        invoke window.set_cursor
                     elseif t0 == 'q' then
                         movi @a0, proto.HANDLE_WINDOW
                         invoke window.close
                         addr @t0, cstate
                         t1 = 1
                         mem32[t0 + ClientState.should_exit] = t1:32
+                    end
+
+                elseif kind == proto.EVENT_CLIPBOARD_DATA then
+                    a0:32 = mem32[bufp + proto.Header.aux]
+                    a1 := blen
+                    a1 -= proto.Header.SIZE
+                    if a0 >u a1 then
+                        a0 := a1
+                    end
+                    if a0 >u 40 then
+                        a0 = 40
+                    end
+                    addr @a1, title_buf
+                    addr @a2, str_clip_pfx
+                    t0 = 0
+                    while t0 <u 5 do
+                        t1 = mem8[a2 + t0]
+                        mem8[a1 + t0] = t1
+                        t0 += 1
+                    end
+                    a2 := bufp
+                    a2 += proto.Header.SIZE
+                    a3 := a1
+                    a3 += 5
+                    t0 = 0
+                    while t0 <u a0 do
+                        t1 = mem8[a2 + t0]
+                        mem8[a3 + t0] = t1
+                        t0 += 1
+                    end
+                    a2 := a0
+                    a2 += 5
+                    movi @a0, proto.HANDLE_WINDOW
+                    invoke window.set_title
+
+                elseif kind == proto.EVENT_DROP then
+                    if blen >=u proto.DropEvent.SIZE then
+                        a0:32 = mem32[bufp + proto.DropEvent.payload_len]
+                        a1 := blen
+                        a1 -= proto.DropEvent.SIZE
+                        if a0 >u a1 then
+                            a0 := a1
+                        end
+                        if a0 >u 40 then
+                            a0 = 40
+                        end
+                        addr @a1, title_buf
+                        addr @a2, str_drop_pfx
+                        t0 = 0
+                        while t0 <u 5 do
+                            t1 = mem8[a2 + t0]
+                            mem8[a1 + t0] = t1
+                            t0 += 1
+                        end
+                        a2 := bufp
+                        a2 += proto.DropEvent.SIZE
+                        a3 := a1
+                        a3 += 5
+                        t0 = 0
+                        while t0 <u a0 do
+                            t1 = mem8[a2 + t0]
+                            mem8[a3 + t0] = t1
+                            t0 += 1
+                        end
+                        a2 := a0
+                        a2 += 5
+                        movi @a0, proto.HANDLE_WINDOW
+                        invoke window.set_title
                     end
 
                 elseif kind == proto.EVENT_CLOSE_REQUESTED then

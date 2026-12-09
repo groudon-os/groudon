@@ -46,6 +46,7 @@ SMOKE_GEX = ROOT / "build" / "x64" / "porygon_smoke_client.gex"
 WP_LIGHT = ROOT / "assets" / "rayquaza" / "wallpapers" / "default_light.png"
 WP_DARK = ROOT / "assets" / "rayquaza" / "wallpapers" / "default_dark.png"
 CORE_ICONS = ROOT / "assets" / "rayquaza" / "icons" / "core_icons.gvp"
+ICONS_GVP = ROOT / "assets" / "rayquaza" / "icons" / "icons.gvp"
 
 SCREEN_W = 1024
 SCREEN_H = 768
@@ -93,6 +94,8 @@ region rodata, alloc, align=8
     str_acc:       byte " acc=", 0
     str_scale:     byte " scale=", 0
     str_title:     byte " title=", 0
+    str_dmenu:     byte "[SHELL] desktop_menu aux=", 0
+    str_dshort:    byte "[SHELL] dock_shortcut idx=", 0
     str_nl:        byte "\n", 0
 end
 
@@ -451,6 +454,38 @@ region text, exec, align=16
         end
 
     align 4
+    send_prefs:
+        do
+            let nl @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, align 16
+                nl := a0
+                addr @t0, tx_buf
+                t1 = proto.SHELL_SET_PREFS
+                mem16[t0 + proto.Header.kind] = t1
+                t1 = 0
+                mem16[t0 + proto.Header.flags] = t1
+                t1 = proto.PrefsRequest.SIZE
+                mem32[t0 + proto.Header.size] = t1:32
+                t1 = 0
+                mem32[t0 + proto.Header.serial] = t1:32
+                mem32[t0 + proto.Header.aux] = t1:32
+                mem32[t0 + proto.PrefsRequest.night_light] = nl:32
+                movi @t1, 0xFFFFFFFF
+                mem32[t0 + proto.PrefsRequest.hot_corners] = t1:32
+                mem32[t0 + proto.PrefsRequest.dock_intellihide] = t1:32
+                mem32[t0 + proto.PrefsRequest.onboarding_done] = t1:32
+                mem32[t0 + proto.PrefsRequest.clock_24h] = t1:32
+                mem32[t0 + proto.PrefsRequest.dnd_enabled] = t1:32
+                a0 := t0
+                a1 = proto.PrefsRequest.SIZE
+                a2 = 0
+                invoke send_shell_msg
+            end
+            ret
+        end
+
+    align 4
     drain_shell_replies:
         do
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
@@ -481,12 +516,33 @@ region text, exec, align=16
                 end
                 movi @t0, 0xFFFFFFFF
                 r0 &= t0
-                if r0 <u proto.WindowListHeader.SIZE then
+                if r0 <u proto.Header.SIZE then
                     goto .lp
                 end
                 addr @t0, msg_buf
                 t1 = mem16[t0 + proto.Header.kind]
-                if t1 ~= proto.SHELL_WINDOW_LIST then
+                if t1 == proto.SHELL_DESKTOP_MENU then
+                    addr @a0, str_dmenu
+                    invoke write_cstr
+                    addr @t0, msg_buf
+                    a0:32 = mem32[t0 + proto.Header.aux]
+                    invoke write_u64
+                    addr @a0, str_nl
+                    invoke write_cstr
+                    goto .lp
+                elseif t1 == proto.SHELL_DOCK_SHORTCUT then
+                    addr @a0, str_dshort
+                    invoke write_cstr
+                    addr @t0, msg_buf
+                    a0:32 = mem32[t0 + proto.Header.aux]
+                    invoke write_u64
+                    addr @a0, str_nl
+                    invoke write_cstr
+                    goto .lp
+                elseif t1 ~= proto.SHELL_WINDOW_LIST then
+                    goto .lp
+                end
+                if r0 <u proto.WindowListHeader.SIZE then
                     goto .lp
                 end
 
@@ -1018,6 +1074,12 @@ region text, exec, align=16
                                 a1 = 1
                                 a2 = 0
                                 invoke send_shell_hdr
+                            elseif t1 == 'n' then
+                                a0 = 80
+                                invoke send_prefs
+                            elseif t1 == 'N' then
+                                a0 = 0
+                                invoke send_prefs
                             elseif t1 == 'q' then
                                 a0 = sc.SYS_PROC_EXIT
                                 a1 = 0
@@ -1258,6 +1320,7 @@ def main() -> int:
                 f"default_light.png={WP_LIGHT}",
                 f"default_dark.png={WP_DARK}",
                 f"core_icons.gvp={CORE_ICONS}",
+                f"icons.gvp={ICONS_GVP}",
             ],
             cwd=ROOT,
             check=True,
@@ -1321,7 +1384,7 @@ def main() -> int:
             if not color_close(px_rgb(w, pix1, cx, cy), (0xFA, 0xFA, 0xFA), tol=12)
         )
         assert cursor_diff >= 20, f"GVEC cursor did not render visibly at (512,384) (diff pixels={cursor_diff})"
-        print(f"  [PASS 1/9] Display 1024x768 + PNG wallpaper {wp_light_px} + GVEC cursor ({cursor_diff} px) + CSD window")
+        print(f"  [PASS 1/14] Display 1024x768 + PNG wallpaper {wp_light_px} + GVEC cursor ({cursor_diff} px) + CSD window")
 
         # --------------------------------------------------------------------
         # Check 2: Partial Inline DamageRect Update on Content Tile Click
@@ -1334,7 +1397,7 @@ def main() -> int:
         body_px2 = px_rgb(w, pix2, 600, 350)
         assert color_close(tile_px2, (0xF3, 0x73, 0x29)), f"partial damage tile expected Orange #F37329, got {tile_px2}"
         assert color_close(body_px2, (0xFA, 0xFA, 0xFA)), f"surrounding body disturbed: {body_px2}"
-        print(f"  [PASS 2/9] Partial inline DamageRect update on click ({tile_px} -> {tile_px2})")
+        print(f"  [PASS 2/14] Partial inline DamageRect update on click ({tile_px} -> {tile_px2})")
 
         # --------------------------------------------------------------------
         # Check 3: Bogus-Serial MSG_BEGIN_MOVE(0xDEAD) Rejected Cleanly
@@ -1351,7 +1414,7 @@ def main() -> int:
         serial_buf = drain_serial(fd, serial_buf, 0.25)
         w, h, pix3 = qmp.screendump(ppm_path)
         assert color_close(px_rgb(w, pix3, 290, 240), (0xED, 0x53, 0x53)), "window moved despite bogus serial!"
-        print("  [PASS 3/9] Bogus-serial MSG_BEGIN_MOVE(0xDEAD) rejected without moving window")
+        print("  [PASS 3/14] Bogus-serial MSG_BEGIN_MOVE(0xDEAD) rejected without moving window")
 
         # --------------------------------------------------------------------
         # Check 4: Serial-Validated MSG_BEGIN_MOVE Smooth HeaderBar Drag
@@ -1374,7 +1437,7 @@ def main() -> int:
         w, h, pix4 = qmp.screendump(ppm_path)
         assert color_close(px_rgb(w, pix4, 390, 280), (0xED, 0x53, 0x53)), "close button did not move to (390, 280)"
         assert not color_close(px_rgb(w, pix4, 290, 240), (0xED, 0x53, 0x53)), "old close button area was not repainted"
-        print("  [PASS 4/9] Serial-validated MSG_BEGIN_MOVE moved window cleanly to (372, 264)")
+        print("  [PASS 4/14] Serial-validated MSG_BEGIN_MOVE moved window cleanly to (372, 264)")
 
         # --------------------------------------------------------------------
         # Check 5: Anchored Left-Edge MSG_BEGIN_RESIZE(EDGE_LEFT)
@@ -1399,7 +1462,7 @@ def main() -> int:
         # New left close button at x = 292 + 18 = 310; pinned right maximize button at x = 852 - 18 = 834
         assert color_close(px_rgb(w, pix5, 310, 280), (0xED, 0x53, 0x53)), f"left edge did not grow to x=292: {px_rgb(w, pix5, 310, 280)}"
         assert color_close(px_rgb(w, pix5, 834, 280), (0x68, 0xB7, 0x23)), f"right edge did not stay pinned at x=852: {px_rgb(w, pix5, 834, 280)}"
-        print("  [PASS 5/9] Anchored EDGE_LEFT resize widened window to 560x320 with right edge pinned at x=852")
+        print("  [PASS 5/14] Anchored EDGE_LEFT resize widened window to 560x320 with right edge pinned at x=852")
 
         # --------------------------------------------------------------------
         # Check 6: Maximize / Restore Toggles `has_maximized`
@@ -1417,7 +1480,7 @@ def main() -> int:
         assert ok, "Restore did not clear has_maximized=0"
         ok, serial_buf = read_until(fd, "title=Smoke 560x320 t0", serial_buf, timeout=5.0, start_pos=mark)
         assert ok, "Restored window did not return to 560x320"
-        print("  [PASS 6/9] Maximize / Restore toggled has_maximized (0 -> 1 -> 0) and restored 560x320")
+        print("  [PASS 6/14] Maximize / Restore toggled has_maximized (0 -> 1 -> 0) and restored 560x320")
 
         # --------------------------------------------------------------------
         # Check 7: Live Retina Scale (1.0x -> 1.5x -> 2.0x -> 1.0x) + Dark Theme
@@ -1451,7 +1514,7 @@ def main() -> int:
         wp_dark_px = px_rgb(w, pix6, 20, 20)
         assert color_close(dark_body, (0x2B, 0x2B, 0x2B)), f"Dark theme window body expected #2B2B2B, got {dark_body}"
         assert sum(wp_dark_px) < sum(wp_light_px), f"Dark wallpaper {wp_dark_px} not darker than light {wp_light_px}"
-        print(f"  [PASS 7/9] Live Retina scale (1.0x->1.5x->2.0x->1.0x) + Dark theme ({dark_body}, wp {wp_dark_px})")
+        print(f"  [PASS 7/14] Live Retina scale (1.0x->1.5x->2.0x->1.0x) + Dark theme ({dark_body}, wp {wp_dark_px})")
 
         # --------------------------------------------------------------------
         # Check 8: Super+S Multitasking View Toggle & Scaled Thumbnail
@@ -1485,15 +1548,183 @@ def main() -> int:
         qmp.key("meta_l", False)
         ok, serial_buf = read_until(fd, "ov=0", serial_buf, timeout=5.0, start_pos=mark)
         assert ok, "Second Super+S did not exit Multitasking View"
-        print(f"  [PASS 8/9] Super+S toggled Multitasking View (workspace pill {pill_px}) and exited cleanly")
+        print(f"  [PASS 8/14] Super+S toggled Multitasking View (workspace pill {pill_px}) and exited cleanly")
 
         # --------------------------------------------------------------------
-        # Check 9: Clean Window Close Frees Client VMOs + Clean Shutdown
+        # Check 9: Dynamic GVEC Cursor Switch (MSG_SET_CURSOR -> CURSOR_TEXT)
+        # --------------------------------------------------------------------
+        qmp.move_abs(600, 420)
+        serial_buf = drain_serial(fd, serial_buf, 0.20)
+        w, h, pix_cur_def = qmp.screendump(ppm_path)
+        mark = len(serial_buf)
+        qmp.key("p", True)
+        time.sleep(0.05)
+        qmp.key("p", False)
+        ok, serial_buf = read_until(fd, "[porygon] cursor=2", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"MSG_SET_CURSOR(CURSOR_TEXT) did not activate cursor=2; tail: {serial_buf[mark:]}"
+        serial_buf = drain_serial(fd, serial_buf, 0.25)
+        w, h, pix_cur_txt = qmp.screendump(ppm_path)
+        cur_changed = sum(
+            1
+            for cy in range(404, 444)
+            for cx in range(584, 624)
+            if px_rgb(w, pix_cur_def, cx, cy) != px_rgb(w, pix_cur_txt, cx, cy)
+        )
+        assert cur_changed >= 15, f"Dynamic GVEC cursor switch did not visibly change cursor pixels (diff={cur_changed})"
+        mark = len(serial_buf)
+        qmp.key("r", True)
+        time.sleep(0.05)
+        qmp.key("r", False)
+        ok, serial_buf = read_until(fd, "[porygon] cursor=0", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, "Failed to switch cursor back to CURSOR_DEFAULT (0)"
+        print(f"  [PASS 9/14] Dynamic GVEC cursor switch (CURSOR_DEFAULT <-> CURSOR_TEXT, {cur_changed} px diff)")
+
+        # --------------------------------------------------------------------
+        # Check 10: Visual Edge-Snap Preview Ghost + Left-Half Tile Commit + Super+Down Restore
+        # --------------------------------------------------------------------
+        mark = len(serial_buf)
+        qmp.move_abs(450, 280)
+        time.sleep(0.08)
+        qmp.btn(True)
+        time.sleep(0.10)
+        qmp.move_abs(4, 300)  # Enter left edge snap zone (x <= 10) while holding!
+        serial_buf = drain_serial(fd, serial_buf, 0.25)
+        w, h, pix_snap = qmp.screendump(ppm_path)
+        # Verify Pink Aqua translucent snap-preview ghost rendered over left half (20, 60) above dragged window
+        ghost_px = px_rgb(w, pix_snap, 20, 60)
+        wp_ref = px_rgb(w, pix6, 20, 60)
+        assert ghost_px[0] > wp_ref[0] + 15, f"Edge-snap preview ghost not visible at (20,60): got {ghost_px} vs wp {wp_ref}"
+        # Release to commit exact left-half tile (512x768)
+        qmp.btn(False)
+        ok, serial_buf = read_until(fd, "mode=1", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"Edge-snap release did not commit SNAP_LEFT (mode=1); tail: {serial_buf[mark:]}"
+        ok, serial_buf = read_until(fd, "title=Smoke 512x768 t1", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"Snapped window did not configure to exact left half 512x768; tail: {serial_buf[mark:]}"
+        # Restore via Super+Down global shortcut!
+        mark = len(serial_buf)
+        qmp.key("meta_l", True)
+        time.sleep(0.05)
+        qmp.key("down", True)
+        time.sleep(0.05)
+        qmp.key("down", False)
+        time.sleep(0.05)
+        qmp.key("meta_l", False)
+        ok, serial_buf = read_until(fd, "title=Smoke 560x320 t1", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"Super+Down did not restore snapped window to 560x320; tail: {serial_buf[mark:]}"
+        print(f"  [PASS 10/14] Edge-snap ghost ({wp_ref} -> {ghost_px}) + left-half tile 512x768 + Super+Down restore")
+
+        # --------------------------------------------------------------------
+        # Check 11: Focus-Gated Clipboard Round-Trip (MSG_CLIPBOARD_SET + GET -> EVENT_CLIPBOARD_DATA)
+        # --------------------------------------------------------------------
+        mark = len(serial_buf)
+        qmp.key("c", True)
+        time.sleep(0.05)
+        qmp.key("c", False)
+        ok, serial_buf = read_until(fd, "title=Clip:GroudonClip!", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"Focus-gated clipboard round-trip failed; tail: {serial_buf[mark:]}"
+        print("  [PASS 11/14] Focus-gated clipboard round-tripped exact UTF-8 payload ('GroudonClip!')")
+
+        # --------------------------------------------------------------------
+        # Check 12: Serial-Validated Drag-and-Drop (MSG_BEGIN_DRAG -> CURSOR_COPY -> EVENT_DROP)
+        # Window restored at (292, 264, 560x320); drag pad is local [280..360) x [80..180) -> screen (612, 384)
+        # --------------------------------------------------------------------
+        mark = len(serial_buf)
+        qmp.move_abs(612, 384)
+        time.sleep(0.08)
+        qmp.btn(True)
+        ok, serial_buf = read_until(fd, "[porygon] cursor=11", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"MSG_BEGIN_DRAG did not switch cursor to CURSOR_COPY (11); tail: {serial_buf[mark:]}"
+        qmp.move_abs(712, 414)
+        time.sleep(0.08)
+        qmp.btn(False)
+        ok, serial_buf = read_until(fd, "[porygon] drop target=1 kind=3 len=7", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"Porygon did not deliver EVENT_DROP; tail: {serial_buf[mark:]}"
+        ok, serial_buf = read_until(fd, "title=Drop:DropOK!", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"Client did not receive exact DropEvent payload 'DropOK!'; tail: {serial_buf[mark:]}"
+        print("  [PASS 12/14] Serial-validated MSG_BEGIN_DRAG (CURSOR_COPY) -> EVENT_DROP ('DropOK!')")
+
+        # --------------------------------------------------------------------
+        # Check 13: Alt+Tab Switcher Overlay + Night Light Warmth + Hot Corner + Desktop Right-Click
+        # --------------------------------------------------------------------
+        qmp.move_abs(80, 80)
+        serial_buf = drain_serial(fd, serial_buf, 0.20)
+        w, h, pix_pre_at = qmp.screendump(ppm_path)
+        mark = len(serial_buf)
+        qmp.key("alt", True)
+        time.sleep(0.05)
+        qmp.key("tab", True)
+        time.sleep(0.05)
+        qmp.key("tab", False)
+        ok, serial_buf = read_until(fd, "[porygon] alttab open count=1", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"Alt+Tab did not open switcher overlay; tail: {serial_buf[mark:]}"
+        serial_buf = drain_serial(fd, serial_buf, 0.25)
+        w, h, pix_at = qmp.screendump(ppm_path)
+        at_diff = sum(
+            1
+            for cy in range(330, 440, 2)
+            for cx in range(440, 584, 2)
+            if px_rgb(w, pix_pre_at, cx, cy) != px_rgb(w, pix_at, cx, cy)
+        )
+        assert at_diff >= 200, f"Alt+Tab frosted switcher overlay did not render visibly at center (diff={at_diff})"
+        qmp.key("alt", False)
+        ok, serial_buf = read_until(fd, "[porygon] alttab commit slot=0", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"Releasing Alt did not commit Alt+Tab selection; tail: {serial_buf[mark:]}"
+
+        # Night Light warmth filter via SHELL_SET_PREFS (night_light=80 -> Blue channel drops cleanly!)
+        serial_buf = drain_serial(fd, serial_buf, 0.20)
+        w, h, pix_pre_nl = qmp.screendump(ppm_path)
+        pre_nl_px = px_rgb(w, pix_pre_nl, 620, 420)
+        mark = len(serial_buf)
+        proc.stdin.write(b"n")
+        proc.stdin.flush()
+        ok, serial_buf = read_until(fd, "[porygon] prefs night_light=80", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"SHELL_SET_PREFS(night_light=80) not applied; tail: {serial_buf[mark:]}"
+        serial_buf = drain_serial(fd, serial_buf, 0.25)
+        w, h, pix_nl = qmp.screendump(ppm_path)
+        nl_px = px_rgb(w, pix_nl, 620, 420)
+        assert nl_px[0] == pre_nl_px[0] and nl_px[2] <= pre_nl_px[2] - 10, (
+            f"Night Light warmth did not attenuate Blue channel: pre={pre_nl_px} post={nl_px}"
+        )
+        mark = len(serial_buf)
+        proc.stdin.write(b"N")
+        proc.stdin.flush()
+        ok, serial_buf = read_until(fd, "[porygon] prefs night_light=0", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, "SHELL_SET_PREFS(night_light=0) did not reset Night Light"
+
+        # Bottom-left hot corner -> Multitasking View, then Esc exits cleanly
+        mark = len(serial_buf)
+        qmp.move_abs(2, 766)
+        ok, serial_buf = read_until(fd, "[porygon] hot_corner overview", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"Bottom-left hot corner did not trigger overview; tail: {serial_buf[mark:]}"
+        ok, serial_buf = read_until(fd, "ov=1", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, "Hot corner overview did not broadcast ov=1"
+        qmp.move_abs(80, 80)
+        time.sleep(0.06)
+        mark = len(serial_buf)
+        qmp.key("esc", True)
+        time.sleep(0.05)
+        qmp.key("esc", False)
+        ok, serial_buf = read_until(fd, "ov=0", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, "Esc did not exit overview"
+
+        # Empty desktop right-click -> SHELL_DESKTOP_MENU
+        mark = len(serial_buf)
+        qmp.move_abs(80, 80)
+        time.sleep(0.06)
+        qmp.btn(True, button="right")
+        time.sleep(0.06)
+        qmp.btn(False, button="right")
+        ok, serial_buf = read_until(fd, "[SHELL] desktop_menu aux=", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"Right-clicking empty desktop did not send SHELL_DESKTOP_MENU; tail: {serial_buf[mark:]}"
+        print(f"  [PASS 13/14] Alt+Tab overlay ({at_diff} px) + Night Light ({pre_nl_px}->{nl_px}) + Hot Corner + Desktop Right-Click")
+
+        # --------------------------------------------------------------------
+        # Check 14: Clean Window Close Frees Client VMOs + Clean Shutdown
         # --------------------------------------------------------------------
         mark = len(serial_buf)
         proc.stdin.write(b"c")
         proc.stdin.flush()
-        ok, serial_buf = read_until(fd, "[porygon] closed Smoke", serial_buf, timeout=5.0, start_pos=mark)
+        ok, serial_buf = read_until(fd, "[porygon] closed ", serial_buf, timeout=5.0, start_pos=mark)
         assert ok, "Porygon did not log clean window close"
         ok, serial_buf = read_until(fd, "[WINLIST] count=0", serial_buf, timeout=5.0, start_pos=mark)
         assert ok, "Window count did not drop to 0 after close"
@@ -1507,8 +1738,8 @@ def main() -> int:
         rc = proc.wait(timeout=5.0)
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         assert rc == 33, f"expected clean exit rc=33, got rc={rc}"
-        print(f"  [PASS 9/9] Clean window close freed client VMOs & VM exited cleanly (rc=33)")
-        print(f"[PORYGON E2E PASS] All 9/9 live QEMU VirtIO-GPU checks passed ({elapsed_ms:.0f} ms)!")
+        print(f"  [PASS 14/14] Clean window close freed client VMOs & VM exited cleanly (rc=33)")
+        print(f"[PORYGON E2E PASS] All 14/14 live QEMU VirtIO-GPU checks passed ({elapsed_ms:.0f} ms)!")
         return 0
 
     except Exception as exc:

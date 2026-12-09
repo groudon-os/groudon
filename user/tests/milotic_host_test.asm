@@ -1447,6 +1447,971 @@ test_render_suite:
     ret
 
 // ============================================================================
+// Suite 6: Plan 08 Dynamic Tree Arena Reuse, set_icon, set_disabled, set_tooltip
+// ============================================================================
+
+test_plan08_dynamic_suite:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    call reset_tree_arena
+    call reset_sheet_arena
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + uiml_plan08]
+    mov rdx, uiml_plan08_end - uiml_plan08
+    lea rcx, [rip + diag_buf]
+    call milotic.load_uiml
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_file_buf]
+    mov rdx, qword [rip + css_file_len]
+    lea rcx, [rip + diag_buf]
+    call milotic.load_css
+    test eax, eax
+    jnz .fail
+
+    // Find container #p8-list
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_p8_list]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax
+
+    // Populate 3 nested rows (row -> icon + label = 9 nodes), record baseline node_count & str_used,
+    // then clear_children + re-populate 20 times to prove ZERO node or string arena leaks!
+    xor ebx, ebx
+    xor r14d, r14d              // baseline node_count
+    xor r15d, r15d              // baseline str_used
+.dyn_lp:
+    cmp ebx, 20
+    jae .dyn_ok
+
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    call milotic.clear_children
+
+    // Verify cleared child id is no longer discoverable
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_p8_row]
+    mov edx, 6
+    call milotic.find_by_id
+    cmp eax, -1
+    jne .fail
+
+    // Add 3 nested rows (each has box + icon + label)
+    xor ecx, ecx
+.row_lp:
+    cmp ecx, 3
+    jae .row_done
+    push rcx
+
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    mov edx, mtypes.Tag__Box
+    call milotic.add_node
+    test eax, eax
+    js .fail_pop
+    mov r13d, eax
+
+    // Tag first row with id="p8-row"
+    mov rax, qword [rsp]
+    test rax, rax
+    jnz .skip_id
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    lea rdx, [rip + id_p8_row]
+    mov ecx, 6
+    call milotic.set_id
+    test eax, eax
+    jnz .fail_pop
+.skip_id:
+    // Child icon
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, mtypes.Tag__Icon
+    call milotic.add_node
+    test eax, eax
+    js .fail_pop
+    mov edi, eax
+    push rdi
+    lea rdi, [rip + ui_tree]
+    mov esi, eax
+    lea rdx, [rip + s_icon_folder]
+    mov ecx, 6
+    call milotic.set_icon
+    pop rdi
+    test eax, eax
+    jnz .fail_pop
+
+    // Child label
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, mtypes.Tag__Label
+    call milotic.add_node
+    test eax, eax
+    js .fail_pop
+    lea rdi, [rip + ui_tree]
+    mov esi, eax
+    lea rdx, [rip + s_dyn_text]
+    mov ecx, 7
+    call milotic.set_text
+    test eax, eax
+    jnz .fail_pop
+
+    pop rcx
+    inc ecx
+    jmp .row_lp
+.fail_pop:
+    pop rcx
+    jmp .fail
+.row_done:
+    test ebx, ebx
+    jnz .check_reuse
+    mov r14d, dword [rip + ui_tree + mtypes.Tree.node_count]
+    mov r15d, dword [rip + ui_tree + mtypes.Tree.str_used]
+    jmp .next_iter
+.check_reuse:
+    // MUST reuse exact same node slots & reclaimed string tail!
+    cmp dword [rip + ui_tree + mtypes.Tree.node_count], r14d
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.str_used], r15d
+    jne .fail
+.next_iter:
+    inc ebx
+    jmp .dyn_lp
+.dyn_ok:
+
+    // Verify set_icon, set_disabled (blocks clicks!), and set_tooltip (sets tooltip_node_id on hover)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_p8_btn]
+    mov edx, 6
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax
+
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    lea rdx, [rip + s_icon_folder]
+    mov ecx, 6
+    call milotic.set_icon
+    test eax, eax
+    jnz .fail
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.icon_name + mtypes.Span.len], 6
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    lea rdx, [rip + s_tip_text]
+    mov ecx, 11
+    call milotic.set_tooltip
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+    lea rdi, [rip + ui_tree]
+    mov esi, WIN_W
+    mov edx, WIN_H
+    mov ecx, math.SCALE_ONE
+    lea r8, [rip + font_svc]
+    call milotic.layout
+
+    // Hover button -> tooltip_node_id MUST equal r12d and active_cursor == CURSOR_POINTER
+    mov edi, r12d
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_pt + mtypes.Rect.x]
+    add r13d, 10
+    mov r14d, dword [rax + mtypes.Node.box_pt + mtypes.Rect.y]
+    add r14d, 10
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    call milotic.on_pointer_move
+    cmp dword [rip + ui_tree + mtypes.Tree.tooltip_node_id], r12d
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.active_cursor], mtypes.CURSOR_POINTER
+    jne .fail
+
+    // Disable button -> press + release MUST NOT emit EVENT_CLICK, cursor MUST drop to CURSOR_DEFAULT!
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    mov edx, 1
+    call milotic.set_disabled
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    call milotic.on_pointer_move
+    cmp byte [rip + ui_tree + mtypes.Tree.active_cursor], mtypes.CURSOR_DEFAULT
+    jne .fail
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    cmp eax, mtypes.EVENT_NONE
+    jne .fail
+
+    // Re-enable button -> click MUST emit EVENT_CLICK again!
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    xor edx, edx
+    call milotic.set_disabled
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    cmp eax, mtypes.EVENT_CLICK
+    jne .fail
+
+    lea rdi, [rip + t_p8_dyn]
+    mov rsi, t_p8_dyn_end - t_p8_dyn
+    call record_pass
+    jmp .done
+.fail:
+    lea rdi, [rip + t_p8_dyn]
+    mov rsi, t_p8_dyn_end - t_p8_dyn
+    call record_fail
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+// ============================================================================
+// Suite 7: Plan 08 Double-Click, Right-Click Context Menu & HeaderBar Menu
+// ============================================================================
+
+test_plan08_clicks_suite:
+    push rbx
+    push r12
+    push r13
+    push r14
+
+    call reset_tree_arena
+    call reset_sheet_arena
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + uiml_plan08]
+    mov rdx, uiml_plan08_end - uiml_plan08
+    lea rcx, [rip + diag_buf]
+    call milotic.load_uiml
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_file_buf]
+    mov rdx, qword [rip + css_file_len]
+    lea rcx, [rip + diag_buf]
+    call milotic.load_css
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+    lea rdi, [rip + ui_tree]
+    mov esi, WIN_W
+    mov edx, WIN_H
+    mov ecx, math.SCALE_ONE
+    lea r8, [rip + font_svc]
+    call milotic.layout
+
+    // Locate #row-a inside <list-box> (has on-double-click & on-context-menu)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_row_a]
+    mov edx, 5
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax
+    mov edi, r12d
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_pt + mtypes.Rect.x]
+    add r13d, 15
+    mov r14d, dword [rax + mtypes.Node.box_pt + mtypes.Rect.y]
+    add r14d, 12
+
+    // 7.1: Double-click within 400ms & <=4pt -> first click EVENT_CHANGE, second click EVENT_DOUBLE_CLICK!
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    mov r9d, 1000
+    call milotic.on_pointer_button_at
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    mov r9d, 1020
+    call milotic.on_pointer_button_at
+    cmp eax, mtypes.EVENT_CHANGE
+    jne .fail
+
+    // Second click at t=1250ms, dx=+2pt -> MUST emit EVENT_DOUBLE_CLICK!
+    lea rdi, [rip + ui_tree]
+    lea esi, [r13d + 2]
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    mov r9d, 1230
+    call milotic.on_pointer_button_at
+    lea rdi, [rip + ui_tree]
+    lea esi, [r13d + 2]
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    mov r9d, 1250
+    call milotic.on_pointer_button_at
+    cmp eax, mtypes.EVENT_DOUBLE_CLICK
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.last_event + mtypes.UiEvent.node_id], r12d
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.last_event + mtypes.UiEvent.handler + mtypes.Span.len], 6
+    jne .fail
+
+    // 7.2: Timing threshold: click at t=2000ms then t=2500ms (>400ms) -> NOT double-click!
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    mov r9d, 2000
+    call milotic.on_pointer_button_at
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    mov r9d, 2010
+    call milotic.on_pointer_button_at
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    mov r9d, 2500
+    call milotic.on_pointer_button_at
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    mov r9d, 2510
+    call milotic.on_pointer_button_at
+    cmp eax, mtypes.EVENT_CHANGE
+    jne .fail
+
+    // 7.3: Distance threshold: click at (x,y) t=3000ms then (x+10,y) t=3100ms (>4pt) -> NOT double-click!
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    mov r9d, 3000
+    call milotic.on_pointer_button_at
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    mov r9d, 3010
+    call milotic.on_pointer_button_at
+    lea rdi, [rip + ui_tree]
+    lea esi, [r13d + 10]
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    mov r9d, 3100
+    call milotic.on_pointer_button_at
+    lea rdi, [rip + ui_tree]
+    lea esi, [r13d + 10]
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    mov r9d, 3110
+    call milotic.on_pointer_button_at
+    cmp eax, mtypes.EVENT_CHANGE
+    jne .fail
+
+    // 7.4: Double-clicking HeaderBar empty area toggles maximize!
+    lea rdi, [rip + ui_tree]
+    mov esi, 500
+    mov edx, 18
+    mov ecx, 1
+    mov r8d, 1
+    mov r9d, 4000
+    call milotic.on_pointer_button_at
+    cmp eax, mtypes.EVENT_BEGIN_MOVE
+    jne .fail
+    lea rdi, [rip + ui_tree]
+    mov esi, 500
+    mov edx, 18
+    mov ecx, 1
+    mov r8d, 1
+    mov r9d, 4180
+    call milotic.on_pointer_button_at
+    cmp eax, mtypes.EVENT_TOGGLE_MAXIMIZE
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.maximized], 1
+    jne .fail
+    lea rdi, [rip + ui_tree]
+    xor esi, esi
+    call milotic.set_maximized
+
+    // 7.5: Right-click (button==2) on #row-a -> EVENT_CONTEXT_MENU with (node_id, x, y) + handler
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 2
+    mov r8d, 1
+    mov r9d, 5000
+    call milotic.on_pointer_button_at
+    cmp eax, mtypes.EVENT_CONTEXT_MENU
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.last_event + mtypes.UiEvent.node_id], r12d
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.last_event + mtypes.UiEvent.value], r13d
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.last_event + mtypes.UiEvent.aux], r14d
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.last_event + mtypes.UiEvent.handler + mtypes.Span.len], 6
+    jne .fail
+
+    // 7.6: Right-click on <header-bar> opens built-in HeaderBar Context Menu (4 items) & clicking Minimize works!
+    lea rdi, [rip + ui_tree]
+    mov esi, 500
+    mov edx, 18
+    mov ecx, 2
+    mov r8d, 1
+    mov r9d, 5500
+    call milotic.on_pointer_button_at
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.visible], 1
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.item_count], 4
+    jne .fail
+
+    // Click item 1 ("Minimize"): y = box.y + 5 + 28 + 14
+    mov r13d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.x]
+    add r13d, 30
+    mov r14d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.y]
+    add r14d, 47
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    cmp eax, mtypes.EVENT_MINIMIZE_REQ
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.visible], 0
+    jne .fail
+
+    lea rdi, [rip + t_p8_clicks]
+    mov rsi, t_p8_clicks_end - t_p8_clicks
+    call record_pass
+    jmp .done
+.fail:
+    lea rdi, [rip + t_p8_clicks]
+    mov rsi, t_p8_clicks_end - t_p8_clicks
+    call record_fail
+.done:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+// ============================================================================
+// Suite 8: Plan 08 Overlay Menu/Dialog, SplitPane Drag, ScrollView Scrollbar, TextField & Cursors
+// ============================================================================
+
+test_plan08_overlays_and_direct_suite:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 128                // local MenuItemSpec / DialogSpec / Rect scratch
+
+    call reset_tree_arena
+    call reset_sheet_arena
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + uiml_plan08]
+    mov rdx, uiml_plan08_end - uiml_plan08
+    lea rcx, [rip + diag_buf]
+    call milotic.load_uiml
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_file_buf]
+    mov rdx, qword [rip + css_file_len]
+    lea rcx, [rip + diag_buf]
+    call milotic.load_css
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+    lea rdi, [rip + ui_tree]
+    mov esi, WIN_W
+    mov edx, WIN_H
+    mov ecx, math.SCALE_ONE
+    lea r8, [rip + font_svc]
+    call milotic.layout
+
+    // 8.1: Overlay Menu hit-testing, click-item callback, click-outside & Esc dismiss
+    lea rdi, [rip + ui_tree]
+    mov esi, 750                // near right edge -> MUST clamp inside viewport!
+    mov edx, 480                // near bottom edge -> MUST clamp inside viewport!
+    call milotic.menu_begin
+
+    // Item 0: "Open"
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, mtypes.MenuItemSpec.SIZE
+    rep stosb
+    lea rax, [rip + s_menu_open]
+    mov qword [rsp + mtypes.MenuItemSpec.label_ptr], rax
+    mov qword [rsp + mtypes.MenuItemSpec.label_len], 4
+    lea rax, [rip + s_menu_cb]
+    mov qword [rsp + mtypes.MenuItemSpec.cb_ptr], rax
+    mov qword [rsp + mtypes.MenuItemSpec.cb_len], 7
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.menu_add_item
+
+    // Item 1: Separator
+    mov byte [rsp + mtypes.MenuItemSpec.kind], mtypes.MENU_ITEM_SEPARATOR
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.menu_add_item
+
+    // Item 2: "Delete" (destructive)
+    mov byte [rsp + mtypes.MenuItemSpec.kind], mtypes.MENU_ITEM_NORMAL
+    mov byte [rsp + mtypes.MenuItemSpec.flags], mtypes.MENU_FLAG_DESTRUCTIVE
+    lea rax, [rip + s_menu_del]
+    mov qword [rsp + mtypes.MenuItemSpec.label_ptr], rax
+    mov qword [rsp + mtypes.MenuItemSpec.label_len], 6
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.menu_add_item
+
+    lea rdi, [rip + ui_tree]
+    call milotic.menu_finish
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.visible], 1
+    jne .fail
+    // Verify clamping inside 800x520
+    mov eax, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.x]
+    add eax, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.w]
+    cmp eax, WIN_W
+    jg .fail
+    mov eax, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.y]
+    add eax, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.h]
+    cmp eax, WIN_H
+    jg .fail
+
+    // Hover item 0 -> hovered==0 & cursor==CURSOR_POINTER
+    mov r13d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.x]
+    add r13d, 24
+    mov r14d, dword [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.box_pt + mtypes.Rect.y]
+    add r14d, 16
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    call milotic.on_pointer_move
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.hovered], 0
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.active_cursor], mtypes.CURSOR_POINTER
+    jne .fail
+
+    // Click item 0 -> emits EVENT_MENU_ITEM with value=0 and dismisses!
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    cmp eax, mtypes.EVENT_MENU_ITEM
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.last_event + mtypes.UiEvent.value], 0
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.visible], 0
+    jne .fail
+
+    // Re-open & click outside (x=10, y=10) -> dismisses!
+    lea rdi, [rip + ui_tree]
+    call milotic.menu_finish
+    lea rdi, [rip + ui_tree]
+    mov esi, 10
+    mov edx, 10
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.visible], 0
+    jne .fail
+
+    // Re-open & press Esc -> dismisses!
+    lea rdi, [rip + ui_tree]
+    call milotic.menu_finish
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x29               // HID_ESC
+    mov edx, 27
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    cmp byte [rip + ui_tree + mtypes.Tree.menu + mtypes.OverlayMenu.visible], 0
+    jne .fail
+
+    // 8.2: Overlay MessageDialog hit-testing, Confirm, Cancel & Esc dismiss + paint smoke
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, mtypes.DialogSpec.SIZE
+    rep stosb
+    lea rax, [rip + s_dlg_title]
+    mov qword [rsp + mtypes.DialogSpec.title_ptr], rax
+    mov qword [rsp + mtypes.DialogSpec.title_len], 11
+    lea rax, [rip + s_dlg_body]
+    mov qword [rsp + mtypes.DialogSpec.body_ptr], rax
+    mov qword [rsp + mtypes.DialogSpec.body_len], 23
+    lea rax, [rip + s_menu_del]
+    mov qword [rsp + mtypes.DialogSpec.confirm_ptr], rax
+    mov qword [rsp + mtypes.DialogSpec.confirm_len], 6
+    lea rax, [rip + s_menu_cb]
+    mov qword [rsp + mtypes.DialogSpec.cb_ptr], rax
+    mov qword [rsp + mtypes.DialogSpec.cb_len], 7
+    mov dword [rsp + mtypes.DialogSpec.destructive], 1
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.dialog_show
+    cmp byte [rip + ui_tree + mtypes.Tree.dialog + mtypes.OverlayDialog.visible], 1
+    jne .fail
+
+    // Paint with dialog visible (verifies overlay renderer path runs cleanly with zero crash!)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + paint_ctx]
+    call milotic.paint
+
+    // Hover & click Confirm button -> emits EVENT_DIALOG_CONFIRM and dismisses!
+    mov r13d, dword [rip + ui_tree + mtypes.Tree.dialog + mtypes.OverlayDialog.confirm_rect_pt + mtypes.Rect.x]
+    add r13d, 20
+    mov r14d, dword [rip + ui_tree + mtypes.Tree.dialog + mtypes.OverlayDialog.confirm_rect_pt + mtypes.Rect.y]
+    add r14d, 15
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    call milotic.on_pointer_move
+    cmp byte [rip + ui_tree + mtypes.Tree.dialog + mtypes.OverlayDialog.hovered_btn], 2
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.active_cursor], mtypes.CURSOR_POINTER
+    jne .fail
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    cmp eax, mtypes.EVENT_DIALOG_CONFIRM
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.dialog + mtypes.OverlayDialog.visible], 0
+    jne .fail
+
+    // Re-open & Esc dismisses cleanly
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.dialog_show
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x29
+    mov edx, 27
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    cmp byte [rip + ui_tree + mtypes.Tree.dialog + mtypes.OverlayDialog.visible], 0
+    jne .fail
+
+    // 8.3: Interactive <split-pane> hover cursor (CURSOR_RESIZE_EW) & live drag to x=280
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_p8_split]
+    mov edx, 8
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax
+    // Divider is at x=210, y=200
+    lea rdi, [rip + ui_tree]
+    mov esi, 210
+    mov edx, 200
+    call milotic.on_pointer_move
+    cmp byte [rip + ui_tree + mtypes.Tree.active_cursor], mtypes.CURSOR_RESIZE_EW
+    jne .fail
+    // Press on divider & drag to x=280
+    lea rdi, [rip + ui_tree]
+    mov esi, 210
+    mov edx, 200
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, 280
+    mov edx, 200
+    call milotic.on_pointer_move
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.num_val], 280
+    jne .fail
+    cmp byte [rip + ui_tree + mtypes.Tree.need_relayout], 1
+    jne .fail
+    // Release drag & re-layout -> left pane width MUST now be 280!
+    lea rdi, [rip + ui_tree]
+    mov esi, 280
+    mov edx, 200
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, WIN_W
+    mov edx, WIN_H
+    mov ecx, math.SCALE_ONE
+    lea r8, [rip + font_svc]
+    call milotic.layout
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_p8_left]
+    mov edx, 7
+    call milotic.find_by_id
+    mov edi, eax
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 280
+    jne .fail
+
+    // 8.4: Interactive <scroll-view> scrollbar geometry & thumb dragging
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_p8_scroll]
+    mov edx, 9
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax
+    mov edi, r12d
+    call node_ptr_by_id
+    // Verify content_h > box_pt.h
+    mov ecx, dword [rax + mtypes.Node.content_h]
+    cmp ecx, dword [rax + mtypes.Node.box_pt + mtypes.Rect.h]
+    jle .fail
+    // Compute scrollbar thumb rect
+    mov rdi, rax
+    mov rsi, rsp
+    call milotic.scrollbar_thumb_rect
+    test eax, eax
+    jz .fail
+    cmp dword [rsp + mtypes.Rect.w], 5
+    jne .fail
+    cmp dword [rsp + mtypes.Rect.h], 20
+    jl .fail
+    // Grab scrollbar thumb & drag down by 120pt -> scroll_y MUST increase > 0!
+    mov r13d, dword [rsp + mtypes.Rect.x]
+    add r13d, 2
+    mov r14d, dword [rsp + mtypes.Rect.y]
+    add r14d, 8
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    lea edx, [r14d + 120]
+    call milotic.on_pointer_move
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    lea edx, [r14d + 120]
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.scroll_y], 100
+    jl .fail
+
+    // 8.5: <text-field> caret movement (Home/Right/End), Delete, Ctrl+A, Ctrl+C, Ctrl+V & paste_text + CURSOR_TEXT
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_p8_input]
+    mov edx, 8
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax
+    mov edi, r12d
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_pt + mtypes.Rect.x]
+    add r13d, 12
+    mov r14d, dword [rax + mtypes.Node.box_pt + mtypes.Rect.y]
+    add r14d, 12
+    // Hover -> CURSOR_TEXT
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    call milotic.on_pointer_move
+    cmp byte [rip + ui_tree + mtypes.Tree.active_cursor], mtypes.CURSOR_TEXT
+    jne .fail
+    // Click to focus (value is "hello", caret_pos = 5)
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    mov r8d, 1
+    call milotic.on_pointer_button
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 1
+    xor r8d, r8d
+    call milotic.on_pointer_button
+    // Home -> caret_pos == 0; Right -> caret_pos == 1; Delete -> removes 'e' ("hllo", len=4)
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x4A               // HID_HOME
+    xor edx, edx
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.caret_pos], 0
+    jne .fail
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x4F               // HID_RIGHT
+    xor edx, edx
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x4C               // HID_DELETE
+    xor edx, edx
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    cmp eax, mtypes.EVENT_INPUT
+    jne .fail
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.value + mtypes.Span.len], 4
+    jne .fail
+    // Ctrl+A -> sel_anchor=0, caret=4; Ctrl+C -> EVENT_CLIPBOARD_COPY with clip_span.len == 4
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x04               // HID_A
+    xor edx, edx
+    mov ecx, 0x04               // MOD_CTRL
+    mov r8d, 1
+    call milotic.on_key
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x06               // HID_C
+    xor edx, edx
+    mov ecx, 0x04               // MOD_CTRL
+    mov r8d, 1
+    call milotic.on_key
+    cmp eax, mtypes.EVENT_CLIPBOARD_COPY
+    jne .fail
+    cmp dword [rip + ui_tree + mtypes.Tree.clip_span + mtypes.Span.len], 4
+    jne .fail
+    // Ctrl+V -> EVENT_CLIPBOARD_PASTE; paste_text("world") replaces selection -> len == 5
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x19               // HID_V
+    xor edx, edx
+    mov ecx, 0x04               // MOD_CTRL
+    mov r8d, 1
+    call milotic.on_key
+    cmp eax, mtypes.EVENT_CLIPBOARD_PASTE
+    jne .fail
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + s_paste_txt]
+    mov edx, 5
+    call milotic.paste_text
+    cmp eax, mtypes.EVENT_INPUT
+    jne .fail
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.value + mtypes.Span.len], 5
+    jne .fail
+
+    // 8.6: Resize corner cursor reporting (2,2) -> CURSOR_RESIZE_NW
+    lea rdi, [rip + ui_tree]
+    mov esi, 2
+    mov edx, 2
+    call milotic.on_pointer_move
+    cmp byte [rip + ui_tree + mtypes.Tree.active_cursor], mtypes.CURSOR_RESIZE_NW
+    jne .fail
+
+    lea rdi, [rip + t_p8_overlays]
+    mov rsi, t_p8_overlays_end - t_p8_overlays
+    call record_pass
+    jmp .done
+.fail:
+    lea rdi, [rip + t_p8_overlays]
+    mov rsi, t_p8_overlays_end - t_p8_overlays
+    call record_fail
+.done:
+    add rsp, 128
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+// ============================================================================
 // Entry Point
 // ============================================================================
 
@@ -1474,6 +2439,9 @@ _start:
     call test_layout_suite
     call test_interaction_suite
     call test_render_suite
+    call test_plan08_dynamic_suite
+    call test_plan08_clicks_suite
+    call test_plan08_overlays_and_direct_suite
 
     // Summary line
     lea rdi, [rip + s_sum_pre]
@@ -1541,6 +2509,7 @@ emit muiml.rodata
 emit mcss.rodata
 emit mlay.rodata
 emit mren.rodata
+emit milotic.rodata
 
 // ============================================================================
 // Read-Only Test Fixtures & Strings
@@ -1581,6 +2550,65 @@ t_interact:     byte "4.  Interaction & Press-Tracking (hover, commit/cancel, sw
 t_interact_end:
 t_render:       byte "5.  Real Pixel Rendering (fonts.gfnt + core_icons.gvp + system.css Light & Dark -> PPM)"
 t_render_end:
+t_p8_dyn:       byte "6.  Plan 08 Dynamic Tree (20x add/clear zero arena leak, set_icon, set_disabled, set_tooltip)"
+t_p8_dyn_end:
+t_p8_clicks:    byte "7.  Plan 08 Double-Click (timing/distance/HeaderBar), Right-Click Context Menu & HeaderBar Menu"
+t_p8_clicks_end:
+t_p8_overlays:  byte "8.  Plan 08 Overlays (Menu/Dialog), SplitPane Drag, ScrollView Scrollbar, TextField Caret/Clipboard & Cursors"
+t_p8_overlays_end:
+
+id_p8_list:     byte "p8-list"
+id_p8_row:      byte "p8-row"
+id_p8_btn:      byte "p8-btn"
+id_row_a:       byte "row-a"
+id_p8_split:    byte "p8-split"
+id_p8_left:     byte "p8-left"
+id_p8_scroll:   byte "p8-scroll"
+id_p8_input:    byte "p8-input"
+s_icon_folder:  byte "folder"
+s_tip_text:     byte "Apply edits"
+s_menu_open:    byte "Open"
+s_menu_del:     byte "Delete"
+s_menu_cb:      byte "on_item"
+s_dlg_title:    byte "Delete File"
+s_dlg_body:     byte "Move item to the trash?"
+s_paste_txt:    byte "world"
+
+uiml_plan08:
+    byte "<window title=\"Plan 08 Test\" width=\"800\" height=\"520\" resizable=\"true\">", 10
+    byte "  <header-bar><label slot=\"center\">Plan 08</label></header-bar>", 10
+    byte "  <split-pane id=\"p8-split\" position=\"210\">", 10
+    byte "    <box id=\"p8-left\" class=\"sidebar\">", 10
+    byte "      <text-field id=\"p8-input\" value=\"hello\" placeholder=\"Type...\"/>", 10
+    byte "      <button id=\"p8-btn\" on-click=\"on_btn\">Run</button>", 10
+    byte "      <list-box id=\"p8-list\">", 10
+    byte "        <box id=\"row-a\" on-double-click=\"on_dbl\" on-context-menu=\"on_ctx\"><label>Item A</label></box>", 10
+    byte "        <box id=\"row-b\"><label>Item B</label></box>", 10
+    byte "      </list-box>", 10
+    byte "    </box>", 10
+    byte "    <scroll-view id=\"p8-scroll\">", 10
+    byte "      <box class=\"content-area\">", 10
+    byte "        <box class=\"card\"><label>Row 1</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 2</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 3</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 4</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 5</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 6</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 7</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 8</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 9</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 10</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 11</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 12</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 13</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 14</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 15</label></box>", 10
+    byte "        <box class=\"card\"><label>Row 16</label></box>", 10
+    byte "      </box>", 10
+    byte "    </scroll-view>", 10
+    byte "  </split-pane>", 10
+    byte "</window>", 10
+uiml_plan08_end:
 
 id_main_switch: byte "main-switch"
 id_ent_lbl:     byte "ent-lbl"

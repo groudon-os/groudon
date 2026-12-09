@@ -333,6 +333,13 @@ back-button:active {
     shadow: none;
 }
 
+back-button:disabled {
+    opacity: 0.45;
+    color: @text-disabled;
+    shadow: none;
+    cursor: default;
+}
+
 /* ---- Segmented ModeButtons ---- */
 
 mode-buttons {
@@ -462,6 +469,12 @@ spin-button:focus {
     border: 1pt @accent;
 }
 
+spin-button:disabled {
+    opacity: 0.45;
+    color: @text-disabled;
+    cursor: default;
+}
+
 /* ---- Selectable ListBox & Sidebar Rows ---- */
 
 list-box {
@@ -491,6 +504,16 @@ list-box > box:checked {
     background: @accent-bg;
     color: @accent-text;
     border: 1pt @accent-border;
+}
+
+list-box > box:disabled {
+    opacity: 0.45;
+    color: @text-disabled;
+    cursor: default;
+}
+
+.clickable {
+    cursor: pointer;
 }
 
 /* ---- Floating Dark Toast Pill (inside <overlay>) ---- */
