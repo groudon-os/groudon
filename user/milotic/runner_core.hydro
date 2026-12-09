@@ -19,6 +19,7 @@ import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
 import "user/lib/gfx/surface.asm" as surf
 import "user/lib/gfx/font.asm" as font
+import "user/lib/grd1.asm" as grd1
 import "user/lib/rayquaza/protocol.asm" as proto
 import "user/lib/milotic/types.hydro" as mtypes
 import "user/lib/milotic/milotic.hydro" as milotic
@@ -302,7 +303,7 @@ region text
         local digits: [24]u8
         local n: u64 = 0
         while v > 0 and n < 24 do
-            local q: i64 = mtypes.gfx_div_s64(v, 10)
+            local q: i64 = math.divide_signed_64(v, 10)
             local r: i64 = v - (q * 10)
             digits[n] = ('0' + (r as u8))
             n += 1
@@ -324,101 +325,8 @@ region text
     end
 
     // ========================================================================
-    // Asset VMO Header Probing & GRD1 Archive Lookup
+    // GRD1 Bundle Manifest & Member Lookup (via shared user/lib/grd1.asm)
     // ========================================================================
-
-    // Handles both raw asset VMOs ("GFNT"/"GVP2" at +0) and 8-byte u64 len-prefixed VMOs (magic at +8).
-    // Returns (data_offset, total_vmo_bytes); returns (0, 0) if unrecognized.
-    export function probe_asset_vmo(first_page: *const u8, magic_le: u32, raw_len_off: u64): (u64, u64)
-        if (first_page as u64) == 0 then
-            return 0, 0
-        end
-        local m0: u32 = read_u32_le(first_page, 0)
-        if m0 == magic_le then
-            local total: u64 = read_u32_le(first_page, raw_len_off) as u64
-            if total >= 32 and total <= 67108864 then
-                return 0, total
-            end
-            return 0, 0
-        end
-        local m8: u32 = read_u32_le(first_page, 8)
-        if m8 == magic_le then
-            local payload_len: u64 = read_u64_le(first_page, 0)
-            if payload_len >= 32 and payload_len <= 67108864 then
-                return 8, 8 + payload_len
-            end
-            // Fallback to embedded header length if u64 prefix is 0
-            local hlen: u64 = read_u32_le(first_page, 8 + raw_len_off) as u64
-            if hlen >= 32 and hlen <= 67108864 then
-                return 8, 8 + hlen
-            end
-        end
-        return 0, 0
-    end
-
-    // Handles both raw GRD1 ("GRD1" at +0) and 8-byte u64 len-prefixed GRD1 ("GRD1" at +8).
-    export function probe_grd1_vmo(first_page: *const u8): (u64, u64)
-        if (first_page as u64) == 0 then
-            return 0, 0
-        end
-        if read_u32_le(first_page, 0) == MAGIC_GRD1 then
-            local total: u64 = read_u64_le(first_page, 16)
-            if total >= 4096 and total <= 67108864 then
-                return 0, total
-            end
-            return 0, 0
-        end
-        if read_u32_le(first_page, 8) == MAGIC_GRD1 then
-            local payload_len: u64 = read_u64_le(first_page, 0)
-            if payload_len >= 4096 and payload_len <= 67108864 then
-                return 8, 8 + payload_len
-            end
-            local total: u64 = read_u64_le(first_page, 24)
-            if total >= 4096 and total <= 67108864 then
-                return 8, 8 + total
-            end
-        end
-        return 0, 0
-    end
-
-    // Lookup member `name` in a GRD1 archive; returns (member_ptr, member_len) or (0, 0)
-    export function grd1_find(archive_ptr: *const u8, archive_len: u64, name_ptr: *const u8, name_len: u64): (u64, u64)
-        if (archive_ptr as u64) == 0 or archive_len < 32 or name_len == 0 or name_len >= 32 then
-            return 0, 0
-        end
-        if read_u32_le(archive_ptr, 0) ~= MAGIC_GRD1 then
-            return 0, 0
-        end
-        if read_u32_le(archive_ptr, 4) ~= 1 then
-            return 0, 0
-        end
-        local count: u64 = read_u32_le(archive_ptr, 8) as u64
-        local total: u64 = read_u64_le(archive_ptr, 16)
-        if total > archive_len then
-            return 0, 0
-        end
-        if 32 + (count * 48) > archive_len then
-            return 0, 0
-        end
-
-        for i in 0 ..< count do
-            local eoff: u64 = 32 + (i * 48)
-            local eptr: *const u8 = ((archive_ptr as u64) + eoff) as *const u8
-            local elen: u64 = 0
-            while elen < 32 and eptr[elen] ~= 0 do
-                elen += 1
-            end
-            if mtypes.bytes_equal(eptr, elen, name_ptr, name_len) then
-                local doff: u64 = read_u64_le(archive_ptr, eoff + 32)
-                local dsz: u64 = read_u64_le(archive_ptr, eoff + 40)
-                if doff <= archive_len and dsz <= (archive_len - doff) then
-                    return (archive_ptr as u64) + doff, dsz
-                end
-                return 0, 0
-            end
-        end
-        return 0, 0
-    end
 
     // Parse app.toml via shared std/toml.asm and resolve bundle members in GRD1
     export function load_bundle_files(archive_ptr: *const u8, archive_len: u64, out: *BundleFiles): bool
@@ -435,9 +343,7 @@ region text
         out.app_id_len = 0
         out.name_len = 0
 
-        local tptr, tlen = grd1_find(archive_ptr, archive_len, "app.toml", 8)
-        out.toml_ptr = tptr
-        out.toml_len = tlen
+        grd1.find(archive_ptr, archive_len, "app.toml", 8, &out.toml_ptr, &out.toml_len)
 
         // Default member names (overridable by app.toml keys)
         local view_name: [32]u8
@@ -456,10 +362,10 @@ region text
         local icon_nlen: u64 = 9
         copy_bytes(&icon_name[0], "icon.gvec", 9)
 
-        if tptr ~= 0 and tlen > 0 then
+        if out.toml_ptr ~= 0 and out.toml_len > 0 then
             local tp: toml.TomlParser
             local ev: toml.TomlEvent
-            toml.init(&tp, tptr as *const u8, tlen as usize)
+            toml.init(&tp, out.toml_ptr as *const u8, out.toml_len as usize)
             while true do
                 local kind: i64 = toml.next(&tp, &ev)
                 if kind == toml.TOML_EOF then
@@ -507,21 +413,10 @@ region text
             end
         end
 
-        local vp, vl = grd1_find(archive_ptr, archive_len, &view_name[0], view_nlen)
-        out.view_ptr = vp
-        out.view_len = vl
-
-        local sp, sl = grd1_find(archive_ptr, archive_len, &style_name[0], style_nlen)
-        out.style_ptr = sp
-        out.style_len = sl
-
-        local ep, el = grd1_find(archive_ptr, archive_len, &script_name[0], script_nlen)
-        out.script_ptr = ep
-        out.script_len = el
-
-        local ip, il = grd1_find(archive_ptr, archive_len, &icon_name[0], icon_nlen)
-        out.icon_ptr = ip
-        out.icon_len = il
+        grd1.find(archive_ptr, archive_len, &view_name[0], view_nlen, &out.view_ptr, &out.view_len)
+        grd1.find(archive_ptr, archive_len, &style_name[0], style_nlen, &out.style_ptr, &out.style_len)
+        grd1.find(archive_ptr, archive_len, &script_name[0], script_nlen, &out.script_ptr, &out.script_len)
+        grd1.find(archive_ptr, archive_len, &icon_name[0], icon_nlen, &out.icon_ptr, &out.icon_len)
 
         return out.view_ptr ~= 0 and out.view_len > 0
     end
@@ -925,41 +820,36 @@ region text
         if sc == 0 then sc = math.SCALE_ONE as u32 end
         local nw: i32 = ctx.surface.width as i32
         local nh: i32 = ctx.surface.height as i32
-        local pad_x: i32 = mtypes.gfx_scale_q16(16, sc)
-        local pill_h: i32 = mtypes.gfx_scale_q16(36, sc)
-        local est_w: i32 = mtypes.gfx_scale_q16((runner.toast_len as i32) * 8, sc)
+        local pad_x: i32 = math.scale_q16(16, sc)
+        local pill_h: i32 = math.scale_q16(36, sc)
+        local est_w: i32 = math.scale_q16((runner.toast_len as i32) * 8, sc)
         local pill_w: i32 = est_w + (pad_x << 1)
         if pill_w > nw - 32 then pill_w = nw - 32 end
         if pill_w < 80 then pill_w = 80 end
 
         local px: i32 = (nw - pill_w) >> 1
-        local py: i32 = nh - pill_h - mtypes.gfx_scale_q16(20, sc)
+        local py: i32 = nh - pill_h - math.scale_q16(20, sc)
         if py < 8 then py = 8 end
 
-        local box: surf.RoundedBoxSpec
-        box.x = px
-        box.y = py
-        box.width = pill_w
-        box.height = pill_h
-        box.radius_px = pill_h >> 1
-        box._pad = 0
-        box.fill_top = 0xEB222222
-        box.fill_bottom = 0xEB1A1A1A
-        box.border_color = 0x24FFFFFF
-        box.highlight_color = 0x18FFFFFF
-        mtypes.gfx_draw_bordered(ctx.surface, &box)
+        local box: surf.RoundedBoxSpec = {
+            x = px, y = py, width = pill_w, height = pill_h,
+            radius_px = pill_h >> 1,
+            fill_top = 0xEB222222, fill_bottom = 0xEB1A1A1A,
+            border_color = 0x24FFFFFF, highlight_color = 0x18FFFFFF,
+            ..0,
+        }
+        surf.draw_bordered_box(ctx.surface, &box)
 
         if (ctx.fonts as u64) ~= 0 then
-            local dp: font.DrawParams
-            dp.face = font.FACE_SANS_MEDIUM as u32
-            dp.ppem_q6 = ((13 * sc) + 512) >> 10
-            dp.x_q6 = (px + pad_x) << 6
-            dp.base_y = py + ((pill_h * 2) >> 2) + mtypes.gfx_scale_q16(5, sc)
-            dp.fg_argb = 0xFFFFFFFF
-            dp.flags = 0
-            dp.cell_w = 0
-            dp._pad = 0
-            mtypes.gfx_draw_text(ctx.fonts, ctx.surface, &dp, &runner.toast_buf[0], runner.toast_len as u64)
+            local dp: font.DrawParams = {
+                face = font.FACE_SANS_MEDIUM as u32,
+                ppem_q6 = ((13 * sc) + 512) >> 10,
+                x_q6 = (px + pad_x) << 6,
+                base_y = py + ((pill_h * 2) >> 2) + math.scale_q16(5, sc),
+                fg_argb = 0xFFFFFFFF,
+                ..0,
+            }
+            font.draw_text(ctx.fonts, ctx.surface, &dp, &runner.toast_buf[0], runner.toast_len as u64)
         end
     end
 
@@ -1529,7 +1419,8 @@ region text
     export function handle_native(runner: *RunnerState, vm_ptr: *u8, nat_id: u32, nargs: u32): i64
         local vm: *VmView = vm_ptr as *VmView
 
-        if nat_id == NAT_UI_SET_TEXT then
+        match nat_id
+        when NAT_UI_SET_TEXT then
             if nargs < 2 then return 0 end
             local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
             if nid < 0 then return 0 end
@@ -1558,7 +1449,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_SET_VALUE then
+        when NAT_UI_SET_VALUE then
             if nargs < 2 then return 0 end
             local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
             if nid < 0 then return 0 end
@@ -1590,7 +1481,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_SET_CHECKED then
+        when NAT_UI_SET_CHECKED then
             if nargs < 2 then return 0 end
             local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
             if nid < 0 then return 0 end
@@ -1601,7 +1492,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_ADD_CLASS then
+        when NAT_UI_ADD_CLASS then
             if nargs < 2 then return 0 end
             local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
             local cl_p, cl_l = extract_str(arg_slot(vm, nargs, 1))
@@ -1612,7 +1503,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_REMOVE_CLASS then
+        when NAT_UI_REMOVE_CLASS then
             if nargs < 2 then return 0 end
             local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
             local cl_p, cl_l = extract_str(arg_slot(vm, nargs, 1))
@@ -1623,7 +1514,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_SET_ACTIVE then
+        when NAT_UI_SET_ACTIVE then
             if nargs < 2 then return 0 end
             local sid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
             local cid_p, cid_l = extract_str(arg_slot(vm, nargs, 1))
@@ -1634,7 +1525,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_SHOW_TOAST then
+        when NAT_UI_SHOW_TOAST then
             if nargs < 1 then return 0 end
             local mp, ml = extract_str(arg_slot(vm, nargs, 0))
             if (mp as u64) == 0 or ml == 0 then return 0 end
@@ -1654,7 +1545,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_SET_APPEARANCE then
+        when NAT_UI_SET_APPEARANCE then
             local req_theme: u32 = 0xFFFFFFFF
             local req_accent: u32 = 0xFFFFFFFF
             local req_scale: u32 = 0
@@ -1693,7 +1584,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_SYS_INFO then
+        when NAT_UI_SYS_INFO then
             local cores: i64 = 1
             local ram_mib: i64 = 256
             local arch_id: u32 = typ.ARCH_ID_X86_64 as u32
@@ -1752,11 +1643,11 @@ region text
             kcore.gc_pop_roots(vm_ptr, 1)
             return 1
 
-        elseif nat_id == NAT_UI_CLOSE then
+        when NAT_UI_CLOSE then
             runner.should_exit = 1
             return 0
 
-        elseif nat_id == NAT_UI_CLEAR then
+        when NAT_UI_CLEAR then
             if nargs < 1 then return 0 end
             local pid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
             if pid < 0 then return 0 end
@@ -1766,7 +1657,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_ADD then
+        when NAT_UI_ADD then
             if nargs < 2 then
                 kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
                 return 1
@@ -1849,7 +1740,7 @@ region text
             kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
             return 1
 
-        elseif nat_id == NAT_UI_SET_ICON then
+        when NAT_UI_SET_ICON then
             if nargs < 2 then return 0 end
             local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
             local ip, il = extract_str(arg_slot(vm, nargs, 1))
@@ -1858,7 +1749,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_SET_DISABLED then
+        when NAT_UI_SET_DISABLED then
             if nargs < 2 then return 0 end
             local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
             if nid < 0 then return 0 end
@@ -1867,7 +1758,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_SET_TOOLTIP then
+        when NAT_UI_SET_TOOLTIP then
             if nargs < 2 then return 0 end
             local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
             if nid < 0 then return 0 end
@@ -1879,7 +1770,7 @@ region text
             end
             return 0
 
-        elseif nat_id == NAT_UI_SHOW_MENU then
+        when NAT_UI_SHOW_MENU then
             if nargs < 3 then return 0 end
             local x_v, ok_x = extract_int(arg_slot(vm, nargs, 0))
             local y_v, ok_y = extract_int(arg_slot(vm, nargs, 1))
@@ -1983,7 +1874,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_SHOW_DIALOG then
+        when NAT_UI_SHOW_DIALOG then
             if nargs < 1 then return 0 end
             local ds: mtypes.DialogSpec
             ds.title_ptr = 0 as *const u8
@@ -2085,7 +1976,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_CLIPBOARD_COPY then
+        when NAT_UI_CLIPBOARD_COPY then
             if nargs < 1 then return 0 end
             local cp, cl = extract_str(arg_slot(vm, nargs, 0))
             if (cp as u64) == 0 then return 0 end
@@ -2096,7 +1987,7 @@ region text
             runner.clip_copy_pending = 1
             return 0
 
-        elseif nat_id == NAT_UI_CLIPBOARD_PASTE then
+        when NAT_UI_CLIPBOARD_PASTE then
             runner.clip_get_pending = 1
             local s: *u8 = kcore.kstr_new(vm_ptr, &runner.clip_in_buf[0], runner.clip_in_len as u64)
             if (s as u64) ~= 0 then
@@ -2106,7 +1997,7 @@ region text
             end
             return 1
 
-        elseif nat_id == NAT_UI_LAUNCH_APP then
+        when NAT_UI_LAUNCH_APP then
             if nargs < 1 then return 0 end
             local pp, pl = extract_str(arg_slot(vm, nargs, 0))
             if (pp as u64) == 0 or pl == 0 then return 0 end
@@ -2117,7 +2008,7 @@ region text
             runner.launch_pending = 1
             return 0
 
-        elseif nat_id == NAT_UI_NOTIFY then
+        when NAT_UI_NOTIFY then
             if nargs < 1 then return 0 end
             local tp, tl = extract_str(arg_slot(vm, nargs, 0))
             if (tp as u64) == 0 then return 0 end
@@ -2148,7 +2039,7 @@ region text
             runner.notify_pending = 1
             return 0
 
-        elseif nat_id == NAT_UI_SET_PREFS then
+        when NAT_UI_SET_PREFS then
             runner.prefs_night_light = 0xFFFFFFFF
             runner.prefs_hot_corners = 0xFFFFFFFF
             runner.prefs_dock_intellihide = 0xFFFFFFFF
@@ -2164,7 +2055,7 @@ region text
             runner.prefs_pending = 1
             return 0
 
-        elseif nat_id == NAT_UI_FOCUS then
+        when NAT_UI_FOCUS then
             local nid: i32 = -1
             if nargs >= 1 then
                 local a0: *const KValView = arg_slot(vm, nargs, 0)
@@ -2178,7 +2069,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_SCROLL_TO then
+        when NAT_UI_SCROLL_TO then
             if nargs < 2 then return 0 end
             local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
             if nid < 0 then return 0 end
@@ -2196,7 +2087,7 @@ region text
             runner.need_paint = 1
             return 0
 
-        elseif nat_id == NAT_UI_TEXT_INSERT then
+        when NAT_UI_TEXT_INSERT then
             if nargs < 2 then
                 kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
                 return 1
@@ -2222,7 +2113,7 @@ region text
             end
             return 1
 
-        elseif nat_id == NAT_UI_TEXT_WRAP then
+        when NAT_UI_TEXT_WRAP then
             if nargs < 2 then
                 kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
                 return 1
@@ -2253,7 +2144,7 @@ region text
             end
             return 1
 
-        elseif nat_id == NAT_UI_TEXT_BACKSPACE then
+        when NAT_UI_TEXT_BACKSPACE then
             if nargs < 1 then
                 kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
                 return 1
@@ -2276,7 +2167,7 @@ region text
             end
             return 1
 
-        elseif nat_id == NAT_UI_SET_WINDOW_SIZE then
+        when NAT_UI_SET_WINDOW_SIZE then
             if nargs < 2 then return 0 end
             local wv, ok_w = extract_int(arg_slot(vm, nargs, 0))
             local hv, ok_h = extract_int(arg_slot(vm, nargs, 1))
@@ -2481,7 +2372,7 @@ region text
                 local pb: u8 = ptr[i - 1]
                 at_start = (pb == 10 or pb == 13 or pb == 32 or pb == 9)
             end
-            if at_start and mtypes.bytes_equal(((ptr as u64) + i) as *const u8, 6, "canvas", 6) and (ptr[i + 6] == 32 or ptr[i + 6] == 9) then
+            if at_start and mtypes.bytes_equal(&ptr[i], 6, "canvas", 6) and (ptr[i + 6] == 32 or ptr[i + 6] == 9) then
                 local p: u64 = i + 6
                 local vals: [2]u32
                 local vc: u32 = 0
@@ -2504,7 +2395,7 @@ region text
                 if vc == 2 and vals[0] > 0 and vals[1] > 0 then
                     return vals[0], vals[1]
                 end
-            elseif at_start and mtypes.bytes_equal(((ptr as u64) + i) as *const u8, 7, "viewbox", 7) then
+            elseif at_start and mtypes.bytes_equal(&ptr[i], 7, "viewbox", 7) then
                 local p: u64 = i + 7
                 // Skip x and y, parse w and h
                 local vals: [4]u32
@@ -2600,17 +2491,18 @@ region text
             return 1
         end
 
-        // 2. GRD1 .app bundle (raw at +0 or 8-byte len-prefixed at +8) -> extract icon.gvec
+        // 2. GRD1 .app bundle (raw at +0 or 8-byte len-prefixed at +8) -> extract icon.gvec via shared user/lib/grd1.asm
         local gvec_ptr: *const u8 = 0 as *const u8
         local gvec_len: u64 = 0
-        if slen >= 32 and read_u32_le(src, 0) == MAGIC_GRD1 then
-            local ip, il = grd1_find(src, slen, "icon.gvec", 9)
-            gvec_ptr = ip as *const u8
-            gvec_len = il
-        elseif slen >= 40 and read_u32_le(src, 8) == MAGIC_GRD1 then
-            local ip, il = grd1_find(((src as u64) + 8) as *const u8, slen - 8, "icon.gvec", 9)
-            gvec_ptr = ip as *const u8
-            gvec_len = il
+        local grd_data: u64 = 0
+        local grd_len: u64 = 0
+        if grd1.probe(src, slen, &grd_data, &grd_len) ~= 0 then
+            local ip: u64 = 0
+            local il: u64 = 0
+            if grd1.find(grd_data as *const u8, grd_len, "icon.gvec", 9, &ip, &il) ~= 0 then
+                gvec_ptr = ip as *const u8
+                gvec_len = il
+            end
         elseif (src[0] == 'g' and src[1] == 'v' and src[2] == 'e' and src[3] == 'c' and (src[4] == ' ' or src[4] == 9 or src[4] == 10)) or read_u32_le(src, 0) == 0x43455647 then
             // 3. Raw .gvec text or binary .gvecb
             gvec_ptr = src
