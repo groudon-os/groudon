@@ -1,8 +1,0 @@
-gvec 1
-canvas 16 16
-
-fill current
-roundrect 2 2 5 5 1
-roundrect 9 2 5 5 1
-roundrect 2 9 5 5 1
-roundrect 9 9 5 5 1

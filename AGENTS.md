@@ -94,8 +94,11 @@ Write **idiomatic Kyogre assembly** and **idiomatic Hydro** — never translate 
 
 ---
 
-## 6. Verification Discipline
+## 6. Multi-Repo Organization (`groudon-os/*`) & Verification Discipline
 
+- **Standalone Component & App Repositories (`groudon-os/*`):**
+  - Core components & apps live in dedicated repositories under `https://github.com/groudon-os/*` mounted as git submodules (`user/lib/gfx` → `gfx`, `assets/rayquaza/icons` → `icons`, `user/rayquaza` → `rayquaza`, `user/lib/milotic` → `milotic`, `user/apps/{terminal,code,files,klink,showcase}` → matching `groudon-os/*` repos; `user/kahlua` remains upstream `sharkkhq/kahlua`).
+  - On every wave/milestone: commit & push changes inside each modified `groudon-os/*` submodule FIRST, then commit & push the updated submodule pointers in the root repo to BOTH `groudon-os` and `origin`.
 - Never claim green without running real commands: `make check`, `make all`, and relevant QEMU / host verification suites.
 - Keep kernel `G0`–`G5` gates (`<= 30,000 LOC`, `stack_max <= 12 KiB`, `--no-simd`, `0` RWX pages, acyclic `L0`–`L5` DAG) passing on every change.
 - Always verify both `x86_64` and `aarch64` builds cleanly.
