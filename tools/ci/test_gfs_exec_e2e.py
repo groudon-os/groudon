@@ -120,51 +120,55 @@ def run_suite(tmp: Path) -> int:
         disk,
         total_blocks=1024,
         seeds=[
-            ("startup.lua", startup_lua),
-            ("apps/hello.gex", hello_x64),
-            ("apps/info.gex", info_x64),
-            ("apps/lua.gex", lua_x64),
-            ("apps/badcrc.gex", bytes(badcrc)),
-            ("apps/arm64.gex", hello_arm64),
+            ("Settings/startup.lua", startup_lua),
+            ("System/Commands/hello.gex", hello_x64),
+            ("System/Commands/info.gex", info_x64),
+            ("System/Commands/lua.gex", lua_x64),
+            ("System/Commands/badcrc.gex", bytes(badcrc)),
+            ("System/Commands/arm64.gex", hello_arm64),
         ],
-        immutable_paths={"apps/hello.gex", "apps/info.gex", "apps/lua.gex"},
-        immutable_dirs={"apps"},
+        immutable_paths={
+            "System/Commands/hello.gex",
+            "System/Commands/info.gex",
+            "System/Commands/lua.gex",
+        },
+        immutable_dirs={"System", "System/Commands"},
     )
     seed_report = gfs_tool.verify_volume(disk)
     assert seed_report.ok, f"Seed GFS v1 image failed verify_volume: {seed_report.errors}"
-    assert seed_report.verified_objects == 8 and seed_report.verified_extents >= 5, (
+    assert seed_report.verified_objects == 10 and seed_report.verified_extents >= 5, (
         f"Unexpected seed GFS v1 report: {seed_report}"
     )
 
-    # ---- Boot 1: App listing, disk-backed execution, security negatives, 8x soak, live 10 KiB CoW write ----
+    # ---- Boot 1: Command listing, disk-backed execution, security negatives, 8x soak, live 10 KiB CoW write ----
     q = QemuSession(disk)
     try:
         mark = q.wait_for("groudon> ", start=0, timeout=10.0)
 
-        # 0. `run` with no arguments lists built-in apps + disk `/apps/`!
+        # 0. `run` with no arguments lists built-in apps + disk `/System/Commands/`!
         q.send("run\n")
         mark = q.wait_for("Built-in apps: clock, lua", start=mark)
         mark = q.wait_for("info.gex", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
 
-        # 1a. Execute standalone /apps/info.gex from disk!
-        q.send("run /apps/info.gex\n")
+        # 1a. Execute standalone /System/Commands/info.gex from disk!
+        q.send("run /System/Commands/info.gex\n")
         mark = q.wait_for("Groudon 0.1", start=mark)
         mark = q.wait_for("Architecture: x86_64", start=mark)
         mark = q.wait_for("Isolation: 4 MiB memory limit", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
 
-        # 1b. Execute standalone /apps/hello.gex from disk & verify strict confinement!
-        q.send("run /apps/hello.gex\n")
+        # 1b. Execute standalone /System/Commands/hello.gex from disk & verify strict confinement!
+        q.send("run /System/Commands/hello.gex\n")
         mark = q.wait_for(
-            "[hello.gex] Hello from /apps/hello.gex! (arch=x86_64, read-only code, 4 MiB limit)",
+            "[hello.gex] Hello from /System/Commands/hello.gex! (arch=x86_64, read-only code, 4 MiB limit)",
             start=mark,
         )
         mark = q.wait_for("[hello.gex] confinement s3=- s4=S s5=C s6=- s7=-", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
 
-        # 2. Execute 131 KiB (33-page) multi-block indirect /apps/lua.gex from disk!
-        q.send("run /apps/lua.gex\n")
+        # 2. Execute 131 KiB (33-page) multi-block indirect /System/Commands/lua.gex from disk!
+        q.send("run /System/Commands/lua.gex\n")
         mark = q.wait_for("lua> ", start=mark)
         q.send("print(6 * 7)\n")
         mark = q.wait_for("42", start=mark)
@@ -174,30 +178,30 @@ def run_suite(tmp: Path) -> int:
 
         # 3. Negative security gates: bad CRC, wrong arch, traversal, /bin/ rejected, missing
         for bad_cmd in (
-            "run /apps/badcrc.gex",
-            "run /apps/arm64.gex",
-            "run /apps/../hello.gex",
+            "run /System/Commands/badcrc.gex",
+            "run /System/Commands/arm64.gex",
+            "run /System/Commands/../hello.gex",
             "run /bin/hello.gex",
-            "run /apps/missing.gex",
+            "run /System/Commands/missing.gex",
         ):
             q.send(bad_cmd + "\n")
             mark = q.wait_for("[panes] could not start app", start=mark)
             mark = q.wait_for("groudon> ", start=mark)
 
-        # 4. Immutable `apps/` folder & binary protection (create, overwrite, delete all denied!)
-        q.send("write apps/evil.txt pwn\n")
+        # 4. Immutable `System/Commands/` folder & binary protection (create, overwrite, delete all denied!)
+        q.send("write System/Commands/evil.txt pwn\n")
         mark = q.wait_for("cannot save file: not allowed", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
-        q.send('lua print("IMM_WR=" .. tostring(write_file("apps/hello.gex", "pwn")))\n')
+        q.send('lua print("IMM_WR=" .. tostring(write_file("System/Commands/hello.gex", "pwn")))\n')
         mark = q.wait_for("IMM_WR=false", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
-        q.send("delete apps/hello.gex\n")
+        q.send("delete System/Commands/hello.gex\n")
         mark = q.wait_for("cannot delete: not allowed", start=mark)
         mark = q.wait_for("groudon> ", start=mark)
 
         # 5. Repeated 8x disk-backed execution soak (proves zero handle/VMO/Job leaks!)
         for _ in range(8):
-            q.send("run /apps/hello.gex\n")
+            q.send("run /System/Commands/hello.gex\n")
             mark = q.wait_for("[hello.gex] confinement s3=- s4=S s5=C s6=- s7=-", start=mark)
             mark = q.wait_for("groudon> ", start=mark)
 
@@ -246,8 +250,8 @@ def run_suite(tmp: Path) -> int:
         q2.send("delete cow_renamed.dat\n")
         mark = q2.wait_for("groudon> ", start=mark)
 
-        # Confirm /apps/hello.gex still runs cleanly after all CoW commits & deletes!
-        q2.send("run /apps/hello.gex\n")
+        # Confirm /System/Commands/hello.gex still runs cleanly after all CoW commits & deletes!
+        q2.send("run /System/Commands/hello.gex\n")
         mark = q2.wait_for("[hello.gex] confinement s3=- s4=S s5=C s6=- s7=-", start=mark)
         mark = q2.wait_for("groudon> ", start=mark)
 
@@ -269,8 +273,8 @@ def run_suite(tmp: Path) -> int:
     elapsed_ms = (time.monotonic() - t_start) * 1000.0
     print(
         f"[GFS-EXEC E2E PASS] x86_64 SMP-4 ({elapsed_ms:.1f} ms): "
-        f"run listing + /apps/info.gex + /apps/hello.gex (10x) + 131KiB /apps/lua.gex + "
-        f"immutable /apps/ & badcrc/arm64/traversal denies + 2-boot 10KiB CoW rename/shrink/delete "
+        f"run listing + /System/Commands/info.gex + /System/Commands/hello.gex (10x) + 131KiB /System/Commands/lua.gex + "
+        f"immutable /System/Commands/ & badcrc/arm64/traversal denies + 2-boot 10KiB CoW rename/shrink/delete "
         f"(gen={info2.generation}, objects={info2.verified_objects}, free={info2.free_blocks}, 0 leaks) OK!"
     )
     return 0

@@ -701,26 +701,35 @@ LOCAL_WALLPAPERS := $(sort $(wildcard \
 	assets/rayquaza/wallpapers/local/*.qoi \
 	assets/rayquaza/wallpapers/local/*.bmp \
 	assets/rayquaza/wallpapers/local/*.gvec))
-LOCAL_WP_SEEDS   := $(foreach f,$(LOCAL_WALLPAPERS),wallpapers/$(notdir $(f))=$(f))
+LOCAL_WP_SEEDS   := $(foreach f,$(LOCAL_WALLPAPERS),System/Wallpapers/$(notdir $(f))=$(f))
 
 define MKGFS_DISK_RECIPE
-	$(PYTHON) user/gfs/tools/gfs_tool.py pack $@ --size $(DISK_MB)M --label "Groudon" --ro-dir apps \
-		--mkdir home home/Documents wallpapers .trash \
-		--seed startup.lua=user/startup.lua \
-			home/rayquaza-crest.gvec=user/apps/onboarding/icon.gvec \
-			home/calculator-icon.gvec=user/apps/calculator/icon.gvec \
+	$(PYTHON) user/gfs/tools/gfs_tool.py pack $@ --size $(DISK_MB)M --label "Groudon" \
+		--ro-dir Applications System System/Commands System/Shims System/Wallpapers \
+		--mkdir Home Home/Documents Home/Downloads Home/Pictures Home/Projects \
+			Settings System System/Commands System/Shims System/Wallpapers \
+			Temp Trash Volumes \
+		--seed Settings/startup.lua=user/startup.lua \
+			Home/Pictures/rayquaza-crest.gvec=user/apps/onboarding/icon.gvec \
+			Home/Pictures/calculator-icon.gvec=user/apps/calculator/icon.gvec \
 			$(LOCAL_WP_SEEDS) \
-		--seed-ro apps/hello.gex=$(1) apps/info.gex=$(2) apps/lua.gex=$(3) \
-			apps/Showcase.app=$(4) apps/Settings.app=$(5) apps/Files.app=$(6) \
-			apps/Terminal.app=$(7) apps/Code.app=$(8) apps/Onboarding.app=$(9) \
-			apps/Calculator.app=$(10) apps/Monitor.app=$(11) apps/ImageViewer.app=$(12)
+		--seed-ro System/Commands/hello.gex=$(1) System/Commands/info.gex=$(2) System/Commands/lua.gex=$(3) \
+		--seed-dir-ro Applications/Showcase.app=user/apps/showcase \
+			Applications/Settings.app=user/apps/klink \
+			Applications/Files.app=user/apps/files \
+			Applications/Terminal.app=$(4) \
+			Applications/Code.app=$(5) \
+			Applications/Onboarding.app=user/apps/onboarding \
+			Applications/Calculator.app=user/apps/calculator \
+			Applications/Monitor.app=user/apps/monitor \
+			Applications/ImageViewer.app=user/apps/viewer
 endef
 
 $(DISK_IMG_X64): user/gfs/tools/gfs_tool.py user/startup.lua user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_X64) $(CODE_APP_X64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
-	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(SHOWCASE_APP),$(SETTINGS_APP),$(FILES_APP),$(TERMINAL_APP_X64),$(CODE_APP_X64),$(ONBOARDING_APP),$(CALCULATOR_APP),$(MONITOR_APP),$(VIEWER_APP))
+	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(BUILD_DIR)/stage/x64/Terminal.app,$(BUILD_DIR)/stage/x64/Code.app)
 
 $(DISK_IMG_ARM64): user/gfs/tools/gfs_tool.py user/startup.lua user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_ARM64) $(CODE_APP_ARM64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
-	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(SHOWCASE_APP),$(SETTINGS_APP),$(FILES_APP),$(TERMINAL_APP_ARM64),$(CODE_APP_ARM64),$(ONBOARDING_APP),$(CALCULATOR_APP),$(MONITOR_APP),$(VIEWER_APP))
+	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(BUILD_DIR)/stage/arm64/Terminal.app,$(BUILD_DIR)/stage/arm64/Code.app)
 
 _HOST_OS   := $(shell uname -s)
 _HOST_M    := $(shell uname -m)

@@ -64,7 +64,7 @@ region rodata, alloc, align=8
     str_nat_mfoc:   byte "focus_pane", 0
     str_nat_mkdir:  byte "make_folder", 0
     str_nat_ren:    byte "rename_file", 0
-    str_init_lua:   byte "startup.lua", 0
+    str_init_lua:   byte "Settings/startup.lua", 0
     msg_safe_mode:  byte "[shell] safe mode (restarts >= 2): skipping startup.lua\n", 0
     msg_init_err:   byte "[startup.lua error] ", 0
     msg_init_fuel:  byte "[startup.lua error] script ran too long\n", 0
@@ -136,7 +136,7 @@ region rodata, alloc, align=8
     msg_prompt:     byte "groudon> ", 0
     msg_help:       byte "Files:   list/ls [dir], read/cat <file>, write <file> <text>, cp <src> <dst>,\n"
                     byte "         delete/rm <path>, newfolder/mkdir <path>, rename/mv <old> <new>, touch <file>\n"
-                    byte "Apps:    run [clock | lua | /apps/app.gex | file.lua], open <app>, lua <code>\n"
+                    byte "Apps:    run [clock | lua | /System/Commands/<name>.gex | file.lua], open <app>, lua <code>\n"
                     byte "Panes:   panes/tmux [split right|down | list | focus <n> | close | peek <n> | off]\n"
                     byte "Network: network/ip/ifconfig <status | lookup <host> | time [ip] [port]>\n"
                     byte "AI:      ai <question | setup <url> <model> [key] | demo | stop>\n"
@@ -160,10 +160,11 @@ region rodata, alloc, align=8
     msg_mux_closed: byte "[panes] closed pane ", 0
     msg_mux_last:   byte "[panes] cannot close the last pane\n", 0
     msg_mux_exited: byte "[panes] app exited\n", 0
-    msg_run_usage:  byte "Usage: run [clock | lua | /apps/<app>.gex | file.lua]\n", 0
+    msg_run_usage:  byte "Usage: run [clock | lua | /System/Commands/<name>.gex | file.lua]\n", 0
     msg_run_bltin:  byte "Built-in apps: clock, lua\n", 0
-    msg_run_disk:   byte "Disk apps (/apps/):\n", 0
-    str_apps_dir:   byte "apps", 0
+    msg_run_disk:   byte "System commands (/System/Commands/):\n", 0
+    str_cmds_dir:   byte "System/Commands", 0
+    str_apps_dir:   byte "Applications", 0
     msg_run_busy:   byte "[panes] another app is already starting\n", 0
     msg_run_reqerr: byte "[panes] could not send start request\n", 0
     msg_run_sp1:    byte "[panes] starting ", 0
@@ -916,6 +917,51 @@ region text, exec, align=16
             ret
         end
 
+    // path_matches_prefix_ci(arg0=buf, arg1=blen, arg2=cstr) -> ret0 = 1 if buf equals cstr
+    // or starts with "<cstr>/" (ASCII case-insensitive), else 0
+    align 4
+    path_matches_prefix_ci:
+        do
+            let buf @ abi.arg0, blen @ abi.arg1, s @ abi.arg2
+            let i @ abi.arg3, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            i = 0
+            while i <u blen do
+                t0 = mem8[s + i]
+                if t0 == 0 then
+                    t1 = mem8[buf + i]
+                    if t1 == '/' then
+                        r0 = 1
+                    else
+                        r0 = 0
+                    end
+                    ret
+                end
+                t1 = mem8[buf + i]
+                if t0 >=u 'A' then
+                    if t0 <=u 'Z' then
+                        t0 += 32
+                    end
+                end
+                if t1 >=u 'A' then
+                    if t1 <=u 'Z' then
+                        t1 += 32
+                    end
+                end
+                if t1 ~= t0 then
+                    r0 = 0
+                    ret
+                end
+                i += 1
+            end
+            t0 = mem8[s + i]
+            if t0 == 0 then
+                r0 = 1
+            else
+                r0 = 0
+            end
+            ret
+        end
+
     // json_find_value(arg0=jptr, arg1=jlen, arg2=key_cstr) -> (ret0=val_off, ret1=found)
     // Scans JSON string tokens (skipping string interiors safely) for "<key>" : <val>,
     // returning the byte offset of <val> after optional whitespace.
@@ -1077,7 +1123,8 @@ region text, exec, align=16
             ret
         end
 
-    // is_protected_path(arg0=ptr, arg1=len) -> ret0 = 1 if invalid or protected ("startup.lua", "bin/*", "*.gex"), else 0
+    // is_protected_path(arg0=ptr, arg1=len) -> ret0 = 1 if invalid or protected
+    // ("Settings/startup.lua", "System/Commands/*", "Applications/*", "*.gex"), else 0
     align 4
     is_protected_path:
         do
@@ -1091,41 +1138,32 @@ region text, exec, align=16
                     r0 = 1
                     goto .done
                 end
+                // Hard-deny "Settings/startup.lua" (case-insensitive)
                 a0 := p
                 a1 := n
                 addr @a2, str_init_lua
-                invoke buf_eq_cstr
+                invoke path_matches_prefix_ci
                 if r0 ~= 0 then
                     r0 = 1
                     goto .done
                 end
-                // Hard-deny "apps" or "apps/..." (executable namespace)
-                if n >=u 4 then
-                    t0 = mem8[p + 0]
-                    t0 |= 0x20
-                    if t0 == 'a' then
-                        t0 = mem8[p + 1]
-                        t0 |= 0x20
-                        if t0 == 'p' then
-                            t0 = mem8[p + 2]
-                            t0 |= 0x20
-                            if t0 == 'p' then
-                                t0 = mem8[p + 3]
-                                t0 |= 0x20
-                                if t0 == 's' then
-                                    if n == 4 then
-                                        r0 = 1
-                                        goto .done
-                                    end
-                                    t0 = mem8[p + 4]
-                                    if t0 == '/' then
-                                        r0 = 1
-                                        goto .done
-                                    end
-                                end
-                            end
-                        end
-                    end
+                // Hard-deny "System/Commands" or "System/Commands/..." (immutable CLI binaries)
+                a0 := p
+                a1 := n
+                addr @a2, str_cmds_dir
+                invoke path_matches_prefix_ci
+                if r0 ~= 0 then
+                    r0 = 1
+                    goto .done
+                end
+                // Hard-deny "Applications" or "Applications/..." (immutable .app bundles)
+                a0 := p
+                a1 := n
+                addr @a2, str_apps_dir
+                invoke path_matches_prefix_ci
+                if r0 ~= 0 then
+                    r0 = 1
+                    goto .done
                 end
                 // Hard-deny any "*.gex" executable suffix (case-insensitive)
                 if n >=u 4 then
@@ -2011,7 +2049,7 @@ region text, exec, align=16
                         if r1 == 0 then
                             goto .tc_deny_path
                         end
-                        // Hard security deny (WITHOUT prompting!) for invalid paths or "startup.lua"
+                        // Hard security deny (WITHOUT prompting!) for invalid or protected paths
                         addr @a0, tool_path_buf
                         a1 = mem64[stack + frame.plen_s]
                         invoke is_protected_path
@@ -3217,11 +3255,11 @@ region text, exec, align=16
             ret
         end
 
-    // shell_run_init_lua() — Boot-time /init.lua loader with Safe Mode (restarts >= 2)!
+    // shell_run_init_lua() — Boot-time Settings/startup.lua loader with Safe Mode (restarts >= 2)!
     // Priority:
-    //   1. If restart_count >= 2: skip init.lua (safe mode).
-    //   2. If GFS mounted: read "startup.lua". If found -> eval & return (NEVER run fallback on error!).
-    //   3. ONLY if GFS not mounted OR "startup.lua" is ERR_NOT_FOUND: if Slot 8 RO VMO present, map & eval.
+    //   1. If restart_count >= 2: skip startup.lua (safe mode).
+    //   2. If GFS mounted: read "Settings/startup.lua". If found -> eval & return (NEVER run fallback on error!).
+    //   3. ONLY if GFS not mounted OR "Settings/startup.lua" is ERR_NOT_FOUND: if Slot 8 RO VMO present, map & eval.
     align 4
     shell_run_init_lua:
         do
@@ -3235,7 +3273,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // Safe mode guard: if restarts >= 2, skip init.lua!
+                // Safe mode guard: if restarts >= 2, skip startup.lua!
                 addr @t0, shell_restart_count
                 t0 = mem64[t0]
                 if t0 >=u 2 then
@@ -3245,12 +3283,12 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 1. Primary: persistent disk startup.lua
+                // 1. Primary: persistent disk Settings/startup.lua
                 addr @t0, has_gfs
                 t0 = mem64[t0]
                 if t0 ~= 0 then
                     addr @a0, str_init_lua
-                    a1 = 11
+                    a1 = 20
                     addr @a2, fs_io_buf
                     movi @a3, 65536
                     invoke gfs.fs_read
@@ -5433,7 +5471,7 @@ region text, exec, align=16
                 name_p = a1
                 name_n = a2
 
-                // 1. Parse program name token; if omitted, list built-in and /apps/ disk apps!
+                // 1. Parse program name token; if omitted, list built-in and /System/Commands/ disk commands!
                 a0 := name_p
                 a1 := name_n
                 a2 = 0
@@ -5445,8 +5483,8 @@ region text, exec, align=16
                     addr @t0, has_gfs
                     t0 = mem64[t0]
                     if t0 ~= 0 then
-                        addr @a0, str_apps_dir
-                        a1 = 4
+                        addr @a0, str_cmds_dir
+                        a1 = 15
                         addr @a2, fs_io_buf
                         movi @a3, FS_IO_BUF_CAP
                         invoke gfs.fs_list_dir
@@ -5466,7 +5504,7 @@ region text, exec, align=16
                     r0 = 0
                     goto .done
                 end
-                if r1 >u 64 then
+                if r1 >u 128 then
                     a0 := pid
                     addr @a1, msg_run_usage
                     invoke pane_out_cstr

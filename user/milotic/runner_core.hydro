@@ -153,6 +153,18 @@ export struct BundleFiles
     app_name:   [48]u8
 end
 
+export struct BundleManifestNames
+    view_len:   u32
+    style_len:  u32
+    script_len: u32
+    icon_len:   u32
+    view:       [32]u8
+    style:      [32]u8
+    script:     [32]u8
+    icon:       [32]u8
+end
+const assert(sizeof(BundleManifestNames) == 144)
+
 export struct MediaDecodeSpec
     node_id:     i32
     _pad0:       u32
@@ -347,8 +359,78 @@ region text
     end
 
     // ========================================================================
-    // GRD1 Bundle Manifest & Member Lookup (via shared user/lib/grd1.asm)
+    // Bundle Manifest (`app.toml`) & Member Lookup (Shared by `.app/` dirs & GRD1)
     // ========================================================================
+
+    // Parse app.toml via shared std/toml.asm, filling app_id/app_name in out_files
+    // and resolved member filenames (view/style/entry/icon) in out_names.
+    export function parse_bundle_manifest(toml_ptr: *const u8, toml_len: u64, out_files: *BundleFiles, out_names: *BundleManifestNames)
+        out_files.app_id_len = 0
+        out_files.name_len = 0
+
+        // Default member names (overridable by app.toml keys)
+        copy_bytes(&out_names.view[0], "view.uiml", 9)
+        out_names.view_len = 9
+        copy_bytes(&out_names.style[0], "style.css", 9)
+        out_names.style_len = 9
+        copy_bytes(&out_names.script[0], "main.lua", 8)
+        out_names.script_len = 8
+        copy_bytes(&out_names.icon[0], "icon.gvec", 9)
+        out_names.icon_len = 9
+
+        if (toml_ptr as u64) == 0 or toml_len == 0 then
+            return
+        end
+
+        local tp: toml.TomlParser
+        local ev: toml.TomlEvent
+        toml.init(&tp, toml_ptr, toml_len as usize)
+        while true do
+            local kind: i64 = toml.next(&tp, &ev)
+            if kind == toml.TOML_EOF then
+                break
+            elseif kind == toml.TOML_ERR then
+                // Skip lines with TOML arrays (e.g. permissions = [...]) cleanly
+                local sptr: *const u8 = tp.src as *const u8
+                while tp.pos < tp.len and sptr[tp.pos] ~= 10 do
+                    tp.pos += 1
+                end
+                if tp.pos < tp.len then
+                    tp.pos += 1
+                    tp.line += 1
+                end
+                continue
+            elseif kind == toml.TOML_KV_STR then
+                local kp: *const u8 = ev.key_ptr as *const u8
+                local kl: u64 = ev.key_len
+                local vp: *const u8 = ev.val_ptr as *const u8
+                local vl: u64 = ev.val_len
+                if mtypes.bytes_equal(kp, kl, "identifier", 10) then
+                    local c: u64 = vl
+                    if c > 47 then c = 47 end
+                    copy_bytes(&out_files.app_id[0], vp, c)
+                    out_files.app_id_len = c as u32
+                elseif mtypes.bytes_equal(kp, kl, "name", 4) then
+                    local c: u64 = vl
+                    if c > 47 then c = 47 end
+                    copy_bytes(&out_files.app_name[0], vp, c)
+                    out_files.name_len = c as u32
+                elseif mtypes.bytes_equal(kp, kl, "view", 4) and vl > 0 and vl < 32 then
+                    copy_bytes(&out_names.view[0], vp, vl)
+                    out_names.view_len = vl as u32
+                elseif mtypes.bytes_equal(kp, kl, "style", 5) and vl > 0 and vl < 32 then
+                    copy_bytes(&out_names.style[0], vp, vl)
+                    out_names.style_len = vl as u32
+                elseif mtypes.bytes_equal(kp, kl, "entry", 5) and vl > 0 and vl < 32 then
+                    copy_bytes(&out_names.script[0], vp, vl)
+                    out_names.script_len = vl as u32
+                elseif mtypes.bytes_equal(kp, kl, "icon", 4) and vl > 0 and vl < 32 then
+                    copy_bytes(&out_names.icon[0], vp, vl)
+                    out_names.icon_len = vl as u32
+                end
+            end
+        end
+    end
 
     // Parse app.toml via shared std/toml.asm and resolve bundle members in GRD1
     export function load_bundle_files(archive_ptr: *const u8, archive_len: u64, out: *BundleFiles): bool
@@ -367,78 +449,13 @@ region text
 
         grd1.find(archive_ptr, archive_len, "app.toml", 8, &out.toml_ptr, &out.toml_len)
 
-        // Default member names (overridable by app.toml keys)
-        local view_name: [32]u8
-        local view_nlen: u64 = 9
-        copy_bytes(&view_name[0], "view.uiml", 9)
+        local names: BundleManifestNames
+        parse_bundle_manifest(out.toml_ptr as *const u8, out.toml_len, out, &names)
 
-        local style_name: [32]u8
-        local style_nlen: u64 = 9
-        copy_bytes(&style_name[0], "style.css", 9)
-
-        local script_name: [32]u8
-        local script_nlen: u64 = 8
-        copy_bytes(&script_name[0], "main.lua", 8)
-
-        local icon_name: [32]u8
-        local icon_nlen: u64 = 9
-        copy_bytes(&icon_name[0], "icon.gvec", 9)
-
-        if out.toml_ptr ~= 0 and out.toml_len > 0 then
-            local tp: toml.TomlParser
-            local ev: toml.TomlEvent
-            toml.init(&tp, out.toml_ptr as *const u8, out.toml_len as usize)
-            while true do
-                local kind: i64 = toml.next(&tp, &ev)
-                if kind == toml.TOML_EOF then
-                    break
-                elseif kind == toml.TOML_ERR then
-                    // Skip lines with TOML arrays (e.g. permissions = [...]) cleanly
-                    local sptr: *const u8 = tp.src as *const u8
-                    while tp.pos < tp.len and sptr[tp.pos] ~= 10 do
-                        tp.pos += 1
-                    end
-                    if tp.pos < tp.len then
-                        tp.pos += 1
-                        tp.line += 1
-                    end
-                    continue
-                elseif kind == toml.TOML_KV_STR then
-                    local kp: *const u8 = ev.key_ptr as *const u8
-                    local kl: u64 = ev.key_len
-                    local vp: *const u8 = ev.val_ptr as *const u8
-                    local vl: u64 = ev.val_len
-                    if mtypes.bytes_equal(kp, kl, "identifier", 10) then
-                        local c: u64 = vl
-                        if c > 47 then c = 47 end
-                        copy_bytes(&out.app_id[0], vp, c)
-                        out.app_id_len = c as u32
-                    elseif mtypes.bytes_equal(kp, kl, "name", 4) then
-                        local c: u64 = vl
-                        if c > 47 then c = 47 end
-                        copy_bytes(&out.app_name[0], vp, c)
-                        out.name_len = c as u32
-                    elseif mtypes.bytes_equal(kp, kl, "view", 4) and vl > 0 and vl < 32 then
-                        copy_bytes(&view_name[0], vp, vl)
-                        view_nlen = vl
-                    elseif mtypes.bytes_equal(kp, kl, "style", 5) and vl > 0 and vl < 32 then
-                        copy_bytes(&style_name[0], vp, vl)
-                        style_nlen = vl
-                    elseif mtypes.bytes_equal(kp, kl, "entry", 5) and vl > 0 and vl < 32 then
-                        copy_bytes(&script_name[0], vp, vl)
-                        script_nlen = vl
-                    elseif mtypes.bytes_equal(kp, kl, "icon", 4) and vl > 0 and vl < 32 then
-                        copy_bytes(&icon_name[0], vp, vl)
-                        icon_nlen = vl
-                    end
-                end
-            end
-        end
-
-        grd1.find(archive_ptr, archive_len, &view_name[0], view_nlen, &out.view_ptr, &out.view_len)
-        grd1.find(archive_ptr, archive_len, &style_name[0], style_nlen, &out.style_ptr, &out.style_len)
-        grd1.find(archive_ptr, archive_len, &script_name[0], script_nlen, &out.script_ptr, &out.script_len)
-        grd1.find(archive_ptr, archive_len, &icon_name[0], icon_nlen, &out.icon_ptr, &out.icon_len)
+        grd1.find(archive_ptr, archive_len, &names.view[0], names.view_len as u64, &out.view_ptr, &out.view_len)
+        grd1.find(archive_ptr, archive_len, &names.style[0], names.style_len as u64, &out.style_ptr, &out.style_len)
+        grd1.find(archive_ptr, archive_len, &names.script[0], names.script_len as u64, &out.script_ptr, &out.script_len)
+        grd1.find(archive_ptr, archive_len, &names.icon[0], names.icon_len as u64, &out.icon_ptr, &out.icon_len)
 
         return out.view_ptr ~= 0 and out.view_len > 0
     end

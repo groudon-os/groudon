@@ -18,9 +18,9 @@ export _start
 
 region rodata, alloc, align=8
     if_arch x86
-        msg_banner: byte "[hello.gex] Hello from /apps/hello.gex! (arch=x86_64, read-only code, 4 MiB limit)\n", 0
+        msg_banner: byte "[hello.gex] Hello from /System/Commands/hello.gex! (arch=x86_64, read-only code, 4 MiB limit)\n", 0
     elseif_arch aarch64
-        msg_banner: byte "[hello.gex] Hello from /apps/hello.gex! (arch=aarch64, read-only code, 4 MiB limit)\n", 0
+        msg_banner: byte "[hello.gex] Hello from /System/Commands/hello.gex! (arch=aarch64, read-only code, 4 MiB limit)\n", 0
     end
     msg_audit:      byte "[hello.gex] confinement s3=? s4=? s5=? s6=? s7=?\n", 0
 end

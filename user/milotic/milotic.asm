@@ -10,7 +10,7 @@
 //   Slot 3: HANDLE_WINDOW (private ChannelEnd to porygon.gex)
 //   Slot 4: HANDLE_FONTS  (RO VmObj: fonts.gfnt — raw "GFNT" at +0 or u64-len prefixed at +8)
 //   Slot 5: HANDLE_ICONS  (RO VmObj: icons.gvp / core_icons.gvp — raw "GVP2" at +0 or u64-len prefixed at +8)
-//   Slot 6: HANDLE_BUNDLE  (RO VmObj: .app GRD1 bundle — app.toml, view.uiml, optional style.css, main.lua, icon.gvec)
+//   Slot 6: HANDLE_BUNDLE  (Storage Protocol v1 ChannelEnd for `.app/` dir bundle OR RO VmObj for flat GRD1 fallback)
 //   Slot 7: HANDLE_EXTRA   (optional: ChannelEnd for system_settings)
 //   Slot 8: HANDLE_STORAGE (optional: ChannelEnd for Storage Protocol v1 via storage.gex)
 
@@ -97,6 +97,22 @@ assert RuntimeState.SIZE == 0xF0
 // ============================================================================
 // Machine-Checked Dual-Arch Contracts (100% Local Routine Coverage)
 // ============================================================================
+
+contract load_bundle_file_ro
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 7168
+    stack_net 0
+end
+
+contract load_bundle_dir
+    inputs    abi.arg0
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 7680
+    stack_net 0
+end
 
 contract resolve_parent_object
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
@@ -292,6 +308,8 @@ region rodata, alloc, align=16
     str_wp_day:               byte "default:day"
     str_wp_night:             byte "default:night"
     str_wp_solid:             byte "default:solid"
+    str_app_toml:             byte "app.toml"
+    str_icon_gvec:            byte "icon.gvec"
 
     align 8
     emit deflate.rodata
@@ -335,6 +353,229 @@ end
 // ============================================================================
 
 region text, exec, align=16
+
+    // load_bundle_file_ro(bundle_ch, name_ptr, name_len, out_ptr, out_len) -> ret0 = 1 ok, 0 fail
+    // Opens a regular file inside a Storage Protocol v1 `.app/` directory bundle,
+    // obtains an immutable RO VmObj via storage.map_file_as_memory, maps it RO into HANDLE_SELF_SPACE
+    // (page-aligned up to 4 KiB), closes the temporary VmObj handle (kernel VMA keeps the mapping alive),
+    // and writes (mapped_va, exact_size_bytes) to (*out_ptr, *out_len).
+    align 4
+    load_bundle_file_ro:
+        do
+            let bch @ abi.s0, out_p @ abi.s1, out_l @ abi.s2, fsize @ abi.s3, map_va @ abi.s4, ok @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            t0 = 0
+            if a3 ~= 0 then
+                mem64[a3] = t0
+            end
+            if a4 ~= 0 then
+                mem64[a4] = t0
+            end
+            if a0 == 0 then
+                r0 = 0
+                ret
+            end
+            if a1 == 0 then
+                r0 = 0
+                ret
+            end
+            if a2 == 0 then
+                r0 = 0
+                ret
+            end
+            if a3 == 0 then
+                r0 = 0
+                ret
+            end
+            if a4 == 0 then
+                r0 = 0
+                ret
+            end
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(vmo_h: u64, info: u8[sproto.ObjectInfo.SIZE]), align 16
+                bch := a0
+                out_p := a3
+                out_l := a4
+                fsize = 0
+                map_va = 0
+                ok = 0
+                t0 = 0
+                mem64[stack + frame.vmo_h] = t0
+
+                // 1. Open file relative to `.app/` directory bundle root (base_object_id = 0)
+                a3 := a1
+                a4 := a2
+                a0 := bch
+                addr @a1, rstate
+                a1 += RuntimeState.fs_port_h
+                a2 = 0
+                addr_stack @a5, frame.info
+                invoke storage.open_path
+                if r0 ~= err.OK then
+                    goto .done
+                end
+
+                addr_stack @t0, frame.info
+                t1 = mem16[t0 + sproto.ObjectInfo.kind]
+                if t1 ~= sproto.OBJECT_KIND_FILE then
+                    goto .done
+                end
+                fsize = mem64[t0 + sproto.ObjectInfo.size_bytes]
+                if fsize == 0 then
+                    goto .done
+                end
+                movi @t1, rt.MAX_ASSET_BYTES
+                if fsize >u t1 then
+                    goto .done
+                end
+
+                // 2. Snapshot file as immutable RO VmObj via storage.map_file_as_memory
+                a2 = mem64[t0 + sproto.ObjectInfo.object_id]
+                a0 := bch
+                addr @a1, rstate
+                a1 += RuntimeState.fs_port_h
+                addr_stack @a3, frame.vmo_h
+                invoke storage.map_file_as_memory
+                if r0 ~= err.OK then
+                    goto .cleanup
+                end
+
+                t0 = mem64[stack + frame.vmo_h]
+                if t0 == 0 then
+                    goto .done
+                end
+
+                // 3. Map RO into HANDLE_SELF_SPACE (page-aligned up to 4 KiB)
+                a4 := fsize
+                a4 += 4095
+                movi @t1, typ.PAGE_MASK
+                a4 &= t1
+                movi @a0, proto.HANDLE_SELF_SPACE
+                a1 = 0
+                a2 := t0
+                a3 = 0
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                if r1 == err.OK then
+                    map_va := r0
+                    ok = 1
+                end
+
+            .cleanup:
+                // Close VmObj handle (kernel VMA keeps the mapping alive if u_sys_vm_map succeeded)
+                a1 = mem64[stack + frame.vmo_h]
+                if a1 ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+
+                if ok ~= 0 then
+                    mem64[out_p] = map_va
+                    mem64[out_l] = fsize
+                end
+            .done:
+                r0 := ok
+            end
+            ret
+        end
+
+    // load_bundle_dir(bundle_ch) -> ret0 = 1 ok, 0 fail
+    // Loads a real macOS-style `.app/` directory bundle anchored at Storage Protocol v1 `bundle_ch`:
+    //   app.toml (optional) -> parsed via shared rcore.parse_bundle_manifest
+    //   view (required, default "view.uiml"), style (optional, "style.css"),
+    //   entry (optional, "main.lua"), icon (optional, "icon.gvec").
+    align 4
+    load_bundle_dir:
+        do
+            let bch @ abi.s0, ok @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, t0 @ abi.t0
+
+            frame save abi.lr, abi.s0, abi.s1, locals(names: u8[rcore.BundleManifestNames.SIZE]), align 16
+                bch := a0
+                ok = 0
+
+                addr @a0, bfiles
+                a1 = rcore.BundleFiles.SIZE
+                invoke mem.zero
+
+                // 1. Optional app.toml manifest
+                a0 := bch
+                addr @a1, str_app_toml
+                a2 = 8
+                addr @a3, bfiles
+                a3 += rcore.BundleFiles.toml_ptr
+                addr @a4, bfiles
+                a4 += rcore.BundleFiles.toml_len
+                invoke load_bundle_file_ro
+
+                // 2. Parse app.toml via shared rcore.parse_bundle_manifest (zero duplication with GRD1!)
+                addr @t0, bfiles
+                a0 = mem64[t0 + rcore.BundleFiles.toml_ptr]
+                a1 = mem64[t0 + rcore.BundleFiles.toml_len]
+                a2 := t0
+                addr_stack @a3, frame.names
+                invoke rcore.parse_bundle_manifest
+
+                // 3. Required view UIML file
+                a0 := bch
+                addr_stack @a1, frame.names
+                a2:32 = mem32[a1 + rcore.BundleManifestNames.view_len]
+                a1 += rcore.BundleManifestNames.view
+                addr @a3, bfiles
+                a3 += rcore.BundleFiles.view_ptr
+                addr @a4, bfiles
+                a4 += rcore.BundleFiles.view_len
+                invoke load_bundle_file_ro
+                if r0 == 0 then
+                    goto .done
+                end
+
+                // 4. Optional CSS stylesheet
+                a0 := bch
+                addr_stack @a1, frame.names
+                a2:32 = mem32[a1 + rcore.BundleManifestNames.style_len]
+                a1 += rcore.BundleManifestNames.style
+                addr @a3, bfiles
+                a3 += rcore.BundleFiles.style_ptr
+                addr @a4, bfiles
+                a4 += rcore.BundleFiles.style_len
+                invoke load_bundle_file_ro
+
+                // 5. Optional Kahlua script (entry)
+                a0 := bch
+                addr_stack @a1, frame.names
+                a2:32 = mem32[a1 + rcore.BundleManifestNames.script_len]
+                a1 += rcore.BundleManifestNames.script
+                addr @a3, bfiles
+                a3 += rcore.BundleFiles.script_ptr
+                addr @a4, bfiles
+                a4 += rcore.BundleFiles.script_len
+                invoke load_bundle_file_ro
+
+                // 6. Optional GVEC app icon
+                a0 := bch
+                addr_stack @a1, frame.names
+                a2:32 = mem32[a1 + rcore.BundleManifestNames.icon_len]
+                a1 += rcore.BundleManifestNames.icon
+                addr @a3, bfiles
+                a3 += rcore.BundleFiles.icon_ptr
+                addr @a4, bfiles
+                a4 += rcore.BundleFiles.icon_len
+                invoke load_bundle_file_ro
+
+                ok = 1
+            .done:
+                r0 := ok
+            end
+            ret
+        end
 
     // resolve_parent_object(path_ptr, path_len, out_leaf_ptr, out_leaf_len)
     //   -> (ret0 = parent_object_id, ret1 = status)
@@ -545,7 +786,12 @@ region text, exec, align=16
                     mem64[t0 + rcore.StorageListItem.name_len] = t1
                     if r0 == err.OK then
                         addr_stack @a0, frame.info
-                        t1 = mem64[a0 + sproto.ObjectInfo.size_bytes]
+                        t1 = mem64[stack + frame.is_dir]
+                        if t1 ~= 0 then
+                            t1 = mem64[a0 + sproto.ObjectInfo.subtree_logical_bytes]
+                        else
+                            t1 = mem64[a0 + sproto.ObjectInfo.size_bytes]
+                        end
                         mem64[t0 + rcore.StorageListItem.size_bytes] = t1
                         t1 = mem64[a0 + sproto.ObjectInfo.modified_nanoseconds]
                         mem64[t0 + rcore.StorageListItem.modified_nanoseconds] = t1
@@ -851,7 +1097,7 @@ region text, exec, align=16
         end
 
     // os_load_media(node_id: i32, path_ptr, path_len) -> ret0 = 1 ok, 0 fail
-    // Reads a .png, .qoi, .jpg, .gvec, or .app (GRD1) file via Storage Protocol v1 and decodes into media VMO.
+    // Reads a .png, .qoi, .jpg, .gvec, .app (GRD1), or .app/ directory bundle's icon.gvec via Storage Protocol v1 and decodes into media VMO.
     align 4
     os_load_media:
         do
@@ -888,7 +1134,7 @@ region text, exec, align=16
                     goto .done
                 end
 
-                // 1. Resolve file via storage.open_path
+                // 1. Resolve file (or `.app/` directory bundle's child `icon.gvec`) via storage.open_path
                 addr @t0, rstate
                 a0 = mem64[t0 + RuntimeState.storage_h]
                 a1 := t0
@@ -904,6 +1150,23 @@ region text, exec, align=16
 
                 addr_stack @t0, frame.info
                 t1 = mem16[t0 + sproto.ObjectInfo.kind]
+                if t1 == sproto.OBJECT_KIND_DIRECTORY then
+                    // Directory bundle (e.g. /Applications/Calculator.app) -> open child "icon.gvec"
+                    a2 = mem64[t0 + sproto.ObjectInfo.object_id]
+                    addr @t1, rstate
+                    a0 = mem64[t1 + RuntimeState.storage_h]
+                    a1 := t1
+                    a1 += RuntimeState.fs_port_h
+                    addr @a3, str_icon_gvec
+                    a4 = 9
+                    addr_stack @a5, frame.info
+                    invoke storage.open_path
+                    if r0 ~= err.OK then
+                        goto .done
+                    end
+                    addr_stack @t0, frame.info
+                    t1 = mem16[t0 + sproto.ObjectInfo.kind]
+                end
                 if t1 ~= sproto.OBJECT_KIND_FILE then
                     goto .done
                 end
@@ -2728,24 +2991,47 @@ region text, exec, align=16
                 mem64[t0 + RuntimeState.icons_data_len] = r1
             end
 
-            // 6. Map Slot 6 (HANDLE_BUNDLE: .app GRD1 bundle) and resolve app.toml / view.uiml / style.css / main.lua
-            movi @a0, proto.HANDLE_BUNDLE
-            movi @a1, rt.MAGIC_GRD1
-            movi @a2, 4096
-            a3 = 1
-            invoke rt.map_ro_asset_vmo
-            if r0 == 0 then
+            // 6. Inspect Slot 6 (HANDLE_BUNDLE):
+            //    - OBJ_CHANNEL_END: real macOS-style `.app/` directory bundle (Storage Protocol v1)
+            //    - OBJ_VMOBJ:       legacy flat GRD1 archive bundle (initrd fallback)
+            a0 = sc.SYS_HANDLE_INSPECT
+            movi @a1, proto.HANDLE_BUNDLE
+            a2 = 0
+            a3 = 0
+            a4 = 0
+            a5 = 0
+            invoke usys.u_syscall5
+            if r1 ~= err.OK then
                 goto .exit_fail
             end
-            addr @t0, rstate
-            mem64[t0 + RuntimeState.bundle_data_ptr] = r0
-            mem64[t0 + RuntimeState.bundle_data_len] = r1
+            r0 &= 0xFFFF
+            if r0 == typ.OBJ_CHANNEL_END then
+                movi @a0, proto.HANDLE_BUNDLE
+                invoke load_bundle_dir
+                if r0 == 0 then
+                    goto .exit_fail
+                end
+            elseif r0 == typ.OBJ_VMOBJ then
+                movi @a0, proto.HANDLE_BUNDLE
+                movi @a1, rt.MAGIC_GRD1
+                movi @a2, 4096
+                a3 = 1
+                invoke rt.map_ro_asset_vmo
+                if r0 == 0 then
+                    goto .exit_fail
+                end
+                addr @t0, rstate
+                mem64[t0 + RuntimeState.bundle_data_ptr] = r0
+                mem64[t0 + RuntimeState.bundle_data_len] = r1
 
-            a0 := r0
-            a1 := r1
-            addr @a2, bfiles
-            invoke rcore.load_bundle_files
-            if r0 == 0 then
+                a0 := r0
+                a1 := r1
+                addr @a2, bfiles
+                invoke rcore.load_bundle_files
+                if r0 == 0 then
+                    goto .exit_fail
+                end
+            else
                 goto .exit_fail
             end
 

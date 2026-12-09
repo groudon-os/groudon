@@ -89,7 +89,7 @@ str_verb_askrng: byte "random", 0
 str_verb_spawn_pfx: byte "start ", 0
 str_verb_spawn_clock: byte "start clock", 0
 str_verb_spawn_kahlua: byte "start lua", 0
-str_verb_spawn_bin: byte "start /apps/", 0
+str_verb_spawn_bin: byte "start /System/Commands/", 0
 str_agent_gex:  byte "agent.gex", 0
 str_netd_gex:   byte "network.gex", 0
 str_storage_gex: byte "storage.gex", 0
@@ -5430,7 +5430,7 @@ _start:
         end
 
     // overseer_load_gfs_gex(arg0=rel_ptr, arg1=rel_len) -> ret0=sealed_exec_vmo_h (0 on error)
-    // Loads a disk-backed GEX1 binary from userspace storage.gex (e.g. "apps/hello.gex") via
+    // Loads a disk-backed GEX1 binary from userspace storage.gex (e.g. "System/Commands/hello.gex") via
     // Storage Protocol v1 open_path + map_file_as_memory: validates GEX1 header & file_bytes,
     // copies into a fresh anonymous VmObj, unmaps both, closes fvmo, and calls SYS_VMOBJ_SEAL_EXEC(..., 0).
     // Guarantees zero leaked handles or VM mappings on EVERY success and error exit path!
@@ -6018,7 +6018,7 @@ _start:
                     goto .fail
                 end
 
-                // 2. Match exact builtin allowlist ("clock", "kahlua") OR explicit disk path "/bin/<name>.gex"!
+                // 2. Match exact builtin allowlist ("clock", "lua") OR explicit disk path "/System/Commands/<name>.gex"!
                 addr @a0, k_msg_buf
                 a1 := mlen
                 addr @a2, str_verb_spawn_clock
@@ -6037,24 +6037,24 @@ _start:
                         t1 = mem64[t0]
                         mem64[stack + frame.img_h] = t1
                     else
-                        // Explicit disk-backed GEX1 path: "start /apps/<name>.gex" (17..240 bytes)
-                        if mlen >=u 17 then
+                        // Explicit disk-backed GEX1 path: "start /System/Commands/<name>.gex" (28..240 bytes)
+                        if mlen >=u 28 then
                             if mlen <=u 240 then
                                 addr @a0, k_msg_buf
-                                a1 = 12
+                                a1 = 23
                                 addr @a2, str_verb_spawn_bin
                                 invoke overseer_streq
                                 if r0 ~= 0 then
-                                    // Validate single component k_msg_buf[12..mlen):
+                                    // Validate single component k_msg_buf[23..mlen):
                                     // - first char != '.' (prevents '.gex', '.', '..')
                                     // - every char in [A-Za-z0-9._-] (rejects '/', '..', NUL, spaces)
                                     // - ends with exact ".gex"
                                     addr @a0, k_msg_buf
-                                    t0 = mem8[a0 + 12]
+                                    t0 = mem8[a0 + 23]
                                     if t0 == '.' then
                                         goto .fail
                                     end
-                                    a1 = 12
+                                    a1 = 23
                                     while a1 <u mlen do
                                         t0 = mem8[a0 + a1]
                                         t1 = 0
@@ -6105,7 +6105,7 @@ _start:
                                         goto .fail
                                     end
 
-                                    // Pass relative GFS path "apps/<name>.gex" = &k_msg_buf[7], len = mlen - 7
+                                    // Pass relative GFS path "System/Commands/<name>.gex" = &k_msg_buf[7], len = mlen - 7
                                     addr @a0, k_msg_buf
                                     a0 += 7
                                     a1 = mlen

@@ -417,7 +417,7 @@ def run_virtio_gpu_suite(save_dir: str | None) -> None:
             qmp.screendump(ppm_code)
             if save_dir:
                 save_ppm_as_png(ppm_code, os.path.join(save_dir, "04_code.png"))
-            print("  [PASS 4/8] Launched Files.app & Code.app from GFS /apps/*.app")
+            print("  [PASS 4/8] Launched Files.app & Code.app from GFS /Applications/*.app/")
 
             # 5. Open Wingull Quick Settings -> toggle Dark Style + Purple Accent
             pos = len(out)
@@ -545,8 +545,8 @@ def run_virtio_gpu_suite(save_dir: str | None) -> None:
             if "[porygon] opened Welcome" in out2 or "Onboarding.app" in out2:
                 raise RuntimeError(f"Onboarding.app unexpectedly re-launched after onboarding_complete=true!\n--- serial ---\n{out2}")
             if "[porygon] appearance theme=1 accent=1" not in out2:
-                raise RuntimeError(f"Persisted Dark+Purple appearance not restored from /settings/desktop.toml!\n--- serial ---\n{out2}")
-            print("  [PASS 9/9] Second boot skipped Onboarding.app & restored persisted /settings/desktop.toml (Dark + Purple)")
+                raise RuntimeError(f"Persisted Dark+Purple appearance not restored from /Settings/desktop.toml!\n--- serial ---\n{out2}")
+            print("  [PASS 9/9] Second boot skipped Onboarding.app & restored persisted /Settings/desktop.toml (Dark + Purple)")
         finally:
             if p2.poll() is None:
                 p2.kill()

@@ -19,7 +19,7 @@ HANDLE_SELF_JOB        = (1 << 16) | 2
 HANDLE_WINDOW          = (1 << 16) | 3          // Private ChannelEnd to porygon.gex
 HANDLE_FONTS           = (1 << 16) | 4          // Read-only VmObj of fonts.gfnt
 HANDLE_ICONS           = (1 << 16) | 5          // Read-only VmObj of icons.gvp
-HANDLE_BUNDLE          = (1 << 16) | 6          // Read-only VmObj / Dir of own .app bundle
+HANDLE_BUNDLE          = (1 << 16) | 6          // Derived Storage Protocol ChannelEnd or RO VmObj of own .app bundle
 
 // ---- Surface Roles ----
 ROLE_WINDOW            = 1                      // Toplevel CSD application window
@@ -292,7 +292,7 @@ struct LaunchRequest, layout=c
     header:            Header                   // +0x00 (16 B)
     path_len:          u32                      // +0x10 bytes in path (0..63)
     _pad:              u32                      // +0x14 0
-    path:              u8[64]                   // +0x18 e.g. "/apps/Showcase.app"
+    path:              u8[64]                   // +0x18 e.g. "/Applications/Showcase.app"
 end
 assert LaunchRequest.SIZE == 88
 
@@ -300,7 +300,7 @@ struct DragRequest, layout=c
     header:            Header                   // +0x00 (16 B; serial = live press_serial)
     kind:              u32                      // +0x10 1=app_bundle, 2=file, 3=text
     payload_len:       u32                      // +0x14 0..63
-    payload:           u8[64]                   // +0x18 e.g. "/apps/Showcase.app"
+    payload:           u8[64]                   // +0x18 e.g. "/Applications/Showcase.app"
 end
 assert DragRequest.SIZE == 88
 
@@ -342,7 +342,7 @@ struct AppCatalogEntry, layout=c
     icon_len:          u16                      // +0x06 0..39
     name:              u8[32]                   // +0x08 e.g. "Showcase"
     category:          u8[24]                   // +0x28 e.g. "Development"
-    path:              u8[48]                   // +0x40 e.g. "apps/Showcase.app"
+    path:              u8[48]                   // +0x40 e.g. "Applications/Showcase.app"
     icon:              u8[40]                   // +0x70 e.g. "applications-development"
 end
 assert AppCatalogEntry.SIZE == 152

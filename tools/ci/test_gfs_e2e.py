@@ -180,7 +180,12 @@ def run_suite(tmp: pathlib.Path) -> int:
         ok, out = read_since(fd, pos, "groudon> ", out, timeout=5.0)
 
         pos = len(out)
-        p.stdin.write(b"lua print('READ:' .. tostring(read_file('note.txt'))); write_file('startup.lua', 'print(\"[gfs-init] custom persisted startup.lua!\")')\n")
+        p.stdin.write(b"newfolder Settings\n")
+        p.stdin.flush()
+        ok, out = read_since(fd, pos, "groudon> ", out, timeout=5.0)
+
+        pos = len(out)
+        p.stdin.write(b"lua print('READ:' .. tostring(read_file('note.txt'))); write_file('Settings/startup.lua', 'print(\"[gfs-init] custom persisted startup.lua!\")')\n")
         p.stdin.flush()
         ok, out = read_since(fd, pos, "READ:hello persistent gfs", out, timeout=5.0)
         if not ok:
@@ -188,11 +193,11 @@ def run_suite(tmp: pathlib.Path) -> int:
         ok, out = read_since(fd, out.rfind("READ:hello persistent gfs"), "groudon> ", out, timeout=5.0)
 
         pos = len(out)
-        p.stdin.write(b"run startup.lua\n")
+        p.stdin.write(b"run Settings/startup.lua\n")
         p.stdin.flush()
         ok, out = read_since(fd, pos, "[gfs-init] custom persisted startup.lua!", out, timeout=5.0)
         if not ok:
-            raise RuntimeError("luafile startup.lua did not execute custom GFS script")
+            raise RuntimeError("luafile Settings/startup.lua did not execute custom GFS script")
         ok, out = read_since(fd, out.rfind("[gfs-init]"), "groudon> ", out, timeout=5.0)
 
         pos = len(out)

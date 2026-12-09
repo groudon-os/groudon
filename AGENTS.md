@@ -73,11 +73,15 @@ Write **idiomatic Kyogre assembly** and **idiomatic Hydro** — never translate 
 
 ## 5. Configuration, Packaging & Desktop Invariants
 
+- **Plain-English Filesystem Layout (Zero Unix/Linux FHS Cruft):**
+  - `/Applications/` — macOS-style `.app/` directory bundles (`app.toml`, `icon.gvec`, plus `main.gex` or `view.uiml` + `style.css` + `main.lua`). `.app` suffixes are hidden in UI inside `/Applications/` while preserved on disk and outside `/Applications/`. Dropping a `.app/` bundle into `/Applications/` installs it; deleting it uninstalls it cleanly; dragging to Pelipper pins it.
+  - `/Home/` (`Documents/`, `Downloads/`, `Pictures/`, `Projects/`) — user's personal space.
+  - `/Settings/` — human-readable TOML configuration (`desktop.toml`, `startup.lua`), plus optional per-app subfolders (`/Settings/<AppName>/`) for apps needing multiple config files outside their bundle.
+  - `/System/` — read-only OS core (`Commands/` for standalone CLI `.gex` binaries, `Shims/` for sandboxed storage shims, `Wallpapers/` for bundled system wallpapers).
+  - `/Temp/` — system-level temporary scratch files.
+  - `/Trash/` — plain-English Trash (zero Unix `.trash` dotfile).
+  - `/Volumes/` — mounted external drives, partitions, archives, and network shares.
 - **Human-readable TOML everywhere:** `boot.toml`, `app.toml`, `desktop.toml`, `network.toml` — parsed via one shared `std/toml.asm`. No ad-hoc custom config formats or INI files.
-- **AppImage / macOS `.app` bundles — Drag-and-Drop is King:**
-  - Every app is a self-contained `.app` bundle (`app.toml`, `icon.gvec`, plus either `main.gex` for native Hydro/Kyogre or `view.uiml` + `style.css` + `main.lua` for Kahlua).
-  - Zero central app registry: Wingull, Pelipper, Files, and Rayquaza discover apps directly from `/apps/*.app`.
-  - Dropping a `.app` into `/apps/` installs it; deleting it uninstalls it cleanly; dragging to Pelipper pins it.
 - **Shared Runtime Code, Independently Isolated Processes (Never Shared Failure Domains):**
   - Every Kahlua `.app` instance MUST execute in its **own independent `Proc`, `VmSpace`, `Job` quota, Kahlua heap, and handle table**.
   - Multiple Kahlua apps share only the immutable, sealed read-only executable `VmObj` of `milotic.gex` (sharing code pages without sharing failure domains, memory, or capability tables). A crash, OOM, or fuel exhaustion in one `.app` can never affect any other `.app`.
