@@ -36,6 +36,8 @@ M4CHK_X64        := $(BUILD_DIR)/x64/m4_check.gex
 M4CHK_ARM64      := $(BUILD_DIR)/arm64/m4_check.gex
 NETWORK_X64      := $(BUILD_DIR)/x64/network.gex
 NETWORK_ARM64    := $(BUILD_DIR)/arm64/network.gex
+STORAGE_X64      := $(BUILD_DIR)/x64/storage.gex
+STORAGE_ARM64    := $(BUILD_DIR)/arm64/storage.gex
 SHELL_X64        := $(BUILD_DIR)/x64/shell.gex
 SHELL_ARM64      := $(BUILD_DIR)/arm64/shell.gex
 AGENT_X64        := $(BUILD_DIR)/x64/agent.gex
@@ -121,7 +123,7 @@ export KYOGRE HYDRO OVMF_CODE OVMF_VARS AAVMF_CODE AAVMF_VARS QEMU_X64 QEMU_ARM6
 
 KAHLUA_SENTINEL  := user/kahlua/kahlua/kahlua_lib.asm
 
-.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui fonts icons test-gfx test-font test-gvec test-phase1 test-milotic test-porygon test-rayquaza test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-exec test-tls test-panes test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui fonts icons test-gfx test-font test-gvec test-phase1 test-milotic test-porygon test-rayquaza test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-unit test-gfs-exec test-tls test-panes test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
@@ -188,7 +190,7 @@ define BUILD_USER_ARM64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 endef
 
-user: $(OVERSEER_X64) $(OVERSEER_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64) $(PORYGON_X64) $(PORYGON_ARM64) $(WINGULL_X64) $(WINGULL_ARM64) $(PELIPPER_X64) $(PELIPPER_ARM64) $(RAYQUAZA_X64) $(RAYQUAZA_ARM64) $(MILOTIC_X64) $(MILOTIC_ARM64) $(TERMINAL_X64) $(TERMINAL_ARM64) $(CODE_X64) $(CODE_ARM64)
+user: $(OVERSEER_X64) $(OVERSEER_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(STORAGE_X64) $(STORAGE_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64) $(PORYGON_X64) $(PORYGON_ARM64) $(WINGULL_X64) $(WINGULL_ARM64) $(PELIPPER_X64) $(PELIPPER_ARM64) $(RAYQUAZA_X64) $(RAYQUAZA_ARM64) $(MILOTIC_X64) $(MILOTIC_ARM64) $(TERMINAL_X64) $(TERMINAL_ARM64) $(CODE_X64) $(CODE_ARM64)
 
 # ---- Userspace Hydro -> Portable Kyogre .asm Modules ----
 user/network/tcp_core.asm: user/network/tcp_core.hydro
@@ -266,10 +268,16 @@ $(NETWORK_X64): user/network/network.asm user/network/tcp_core.asm user/lib/syst
 $(NETWORK_ARM64): user/network/network.asm user/network/tcp_core.asm user/lib/system_calls.asm user/lib/network_messages.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(SHELL_X64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(STORAGE_X64): user/gfs/service/storage.asm user/gfs/service/storage_server.asm $(wildcard user/gfs/core/*.asm) $(wildcard user/gfs/protocol/*.asm) $(wildcard user/gfs/shim/*.asm) user/lib/system_calls.asm user/lib/console_messages.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(SHELL_ARM64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(STORAGE_ARM64): user/gfs/service/storage.asm user/gfs/service/storage_server.asm $(wildcard user/gfs/core/*.asm) $(wildcard user/gfs/protocol/*.asm) $(wildcard user/gfs/shim/*.asm) user/lib/system_calls.asm user/lib/console_messages.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_ARM64)
+
+$(SHELL_X64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) user/gfs/protocol/storage_protocol.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_X64)
+
+$(SHELL_ARM64): user/shell/shell.asm user/shell/panes_core.asm user/shell/files.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) user/gfs/protocol/storage_protocol.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
 $(AGENT_X64): user/agent/agent.asm user/agent/agent_core.asm user/agent/sse.asm user/agent/json_util.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
@@ -324,16 +332,16 @@ $(PELIPPER_X64): user/rayquaza/pelipper/pelipper.asm user/rayquaza/pelipper/peli
 $(PELIPPER_ARM64): user/rayquaza/pelipper/pelipper.asm user/rayquaza/pelipper/pelipper_core.asm user/rayquaza/common/panel_ui.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(RAYQUAZA_X64): user/rayquaza/session/rayquaza.asm user/rayquaza/session/session_core.asm user/lib/gfx/math.asm user/lib/gfx/color.asm $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(RAYQUAZA_X64): user/rayquaza/session/rayquaza.asm user/rayquaza/session/session_core.asm user/lib/gfx/math.asm user/lib/gfx/color.asm $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/gfs/protocol/storage_protocol.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(RAYQUAZA_ARM64): user/rayquaza/session/rayquaza.asm user/rayquaza/session/session_core.asm user/lib/gfx/math.asm user/lib/gfx/color.asm $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(RAYQUAZA_ARM64): user/rayquaza/session/rayquaza.asm user/rayquaza/session/session_core.asm user/lib/gfx/math.asm user/lib/gfx/color.asm $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/gfs/protocol/storage_protocol.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(MILOTIC_X64): user/milotic/milotic.asm user/milotic/runner_core.asm $(wildcard user/lib/milotic/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) assets/rayquaza/styles/system.css user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(MILOTIC_X64): user/milotic/milotic.asm user/milotic/runner_core.asm $(wildcard user/lib/milotic/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/gfs/protocol/storage_protocol.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) assets/rayquaza/styles/system.css user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(MILOTIC_ARM64): user/milotic/milotic.asm user/milotic/runner_core.asm $(wildcard user/lib/milotic/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) assets/rayquaza/styles/system.css user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(MILOTIC_ARM64): user/milotic/milotic.asm user/milotic/runner_core.asm $(wildcard user/lib/milotic/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/gfs/protocol/storage_protocol.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) assets/rayquaza/styles/system.css user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
 $(TERMINAL_X64): user/apps/terminal/terminal.asm user/apps/terminal/terminal_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
@@ -342,10 +350,10 @@ $(TERMINAL_X64): user/apps/terminal/terminal.asm user/apps/terminal/terminal_cor
 $(TERMINAL_ARM64): user/apps/terminal/terminal.asm user/apps/terminal/terminal_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(CODE_X64): user/apps/code/code.asm user/apps/code/code_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/storage.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(CODE_X64): user/apps/code/code.asm user/apps/code/code_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/storage.asm user/gfs/protocol/storage_protocol.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(CODE_ARM64): user/apps/code/code.asm user/apps/code/code_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/storage.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(CODE_ARM64): user/apps/code/code.asm user/apps/code/code_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/storage.asm user/gfs/protocol/storage_protocol.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
 # ---- Rayquaza Desktop Asset Archive & Self-Contained .app Bundles ----
@@ -410,10 +418,11 @@ $(CODE_APP_ARM64): user/apps/code/app.toml user/apps/code/icon.gvec $(CODE_ARM64
 
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(RAYQUAZA_X64) $(PORYGON_X64) $(WINGULL_X64) $(PELIPPER_X64) $(MILOTIC_X64) $(TERMINAL_X64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua tools/mkinitrd.py
+$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETWORK_X64) $(STORAGE_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(RAYQUAZA_X64) $(PORYGON_X64) $(WINGULL_X64) $(PELIPPER_X64) $(MILOTIC_X64) $(TERMINAL_X64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(OVERSEER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETWORK_X64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(STORAGE_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SHELL_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(AGENT_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(CLOCK_X64)
@@ -424,12 +433,13 @@ $(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETWORK_X64) $(SHELL_X64) $(AGENT_
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(PELIPPER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(MILOTIC_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(TERMINAL_X64)
-	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) rayquaza.gex=$(RAYQUAZA_X64) porygon.gex=$(PORYGON_X64) wingull.gex=$(WINGULL_X64) pelipper.gex=$(PELIPPER_X64) milotic.gex=$(MILOTIC_X64) terminal.gex=$(TERMINAL_X64) rayquaza.grd=$(RAYQUAZA_GRD) boot.toml=user/boot.toml startup.lua=user/startup.lua
+	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) storage.gex=$(STORAGE_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) rayquaza.gex=$(RAYQUAZA_X64) porygon.gex=$(PORYGON_X64) wingull.gex=$(WINGULL_X64) pelipper.gex=$(PELIPPER_X64) milotic.gex=$(MILOTIC_X64) terminal.gex=$(TERMINAL_X64) rayquaza.grd=$(RAYQUAZA_GRD) boot.toml=user/boot.toml startup.lua=user/startup.lua
 
-$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(RAYQUAZA_ARM64) $(PORYGON_ARM64) $(WINGULL_ARM64) $(PELIPPER_ARM64) $(MILOTIC_ARM64) $(TERMINAL_ARM64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua tools/mkinitrd.py
+$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(STORAGE_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(RAYQUAZA_ARM64) $(PORYGON_ARM64) $(WINGULL_ARM64) $(PELIPPER_ARM64) $(MILOTIC_ARM64) $(TERMINAL_ARM64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua tools/mkinitrd.py
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(OVERSEER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETWORK_ARM64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(STORAGE_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SHELL_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(AGENT_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(CLOCK_ARM64)
@@ -440,7 +450,7 @@ $(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(SHELL_ARM64
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(PELIPPER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(MILOTIC_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(TERMINAL_ARM64)
-	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) rayquaza.gex=$(RAYQUAZA_ARM64) porygon.gex=$(PORYGON_ARM64) wingull.gex=$(WINGULL_ARM64) pelipper.gex=$(PELIPPER_ARM64) milotic.gex=$(MILOTIC_ARM64) terminal.gex=$(TERMINAL_ARM64) rayquaza.grd=$(RAYQUAZA_GRD) boot.toml=user/boot.toml startup.lua=user/startup.lua
+	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) storage.gex=$(STORAGE_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) rayquaza.gex=$(RAYQUAZA_ARM64) porygon.gex=$(PORYGON_ARM64) wingull.gex=$(WINGULL_ARM64) pelipper.gex=$(PELIPPER_ARM64) milotic.gex=$(MILOTIC_ARM64) terminal.gex=$(TERMINAL_ARM64) rayquaza.grd=$(RAYQUAZA_GRD) boot.toml=user/boot.toml startup.lua=user/startup.lua
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -618,6 +628,24 @@ test-live-llm: check direct initrd
 
 test-gfs: check direct initrd
 	$(PYTHON) tools/ci/test_gfs_e2e.py
+
+test-gfs-unit: | $(BUILD_DIR)
+	@mkdir -p /tmp/opencode
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -c 'import sys; sys.path.insert(0, "user/gfs/tools"); import gfs_tool as g; \
+		seeds = [("hello.txt", b"Hello from gfs_tool.py pack!"), ("sub/nested.txt", b"Nested reverse cross-oracle payload.")]; \
+		g.build_gfs_image("/tmp/opencode/gfs_cross_test.img", total_blocks=1024, seeds=seeds); \
+		g.build_gfs_image("/tmp/opencode/gfs_py_packed.img", total_blocks=1024, seeds=seeds)'
+	@set -e; for t in crypto tree allocator volume protocol_client shim_sdk volumes storage_server; do \
+		echo "=== [GFS HOST TEST] $$t ==="; \
+		$(KYOGRE) build --target sysv_x64 --emit obj -I . -o $(BUILD_DIR)/gfs_$${t}_host_test.o user/gfs/tests/$${t}_host_test.asm; \
+		$(LD) -o $(BUILD_DIR)/gfs_$${t}_host_test $(BUILD_DIR)/gfs_$${t}_host_test.o; \
+		./$(BUILD_DIR)/gfs_$${t}_host_test; \
+	done
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) user/gfs/tools/gfs_tool.py verify /tmp/opencode/gfs_hydro_written.img
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) user/gfs/tools/gfs_tool.py verify /tmp/opencode/gfs_py_mutated.img
+	@rm -f /tmp/opencode/gfs_cross_test.img /tmp/opencode/gfs_py_packed.img /tmp/opencode/gfs_hydro_written.img /tmp/opencode/gfs_py_mutated.img
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) user/gfs/tools/test_gfs_tool.py
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) user/gfs/tools/shim_verify.py
 
 test-gfs-exec: check direct initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 	$(PYTHON) tools/ci/test_gfs_exec_e2e.py
