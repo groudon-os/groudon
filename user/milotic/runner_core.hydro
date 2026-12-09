@@ -220,6 +220,16 @@ export struct RunnerState
     media_h:              u32
     media_ptr:            u64
     media_len:            u64
+    live_night_light:     u32
+    live_hot_corners:     u32
+    live_dock_intellihide: u32
+    live_clock_24h:       u32
+    live_dnd:             u32
+    has_live_prefs:       u32
+    has_configured:       u32
+    last_cb_theme:        u32
+    last_cb_accent:       u32
+    last_cb_scale:        u32
 end
 
 region text
@@ -562,6 +572,16 @@ region text
         runner.media_h = 0
         runner.media_ptr = 0
         runner.media_len = 0
+        runner.live_night_light = 0
+        runner.live_hot_corners = 0
+        runner.live_dock_intellihide = 1
+        runner.live_clock_24h = 1
+        runner.live_dnd = 0
+        runner.has_live_prefs = 0
+        runner.has_configured = 0
+        runner.last_cb_theme = color.THEME_LIGHT as u32
+        runner.last_cb_accent = color.ACCENT_BLUE as u32
+        runner.last_cb_scale = math.SCALE_ONE as u32
 
         // Partition the 2.5 MiB caller-provided RW arena into 16B-aligned pools
         local cur: u64 = align16(arena_base)
@@ -717,7 +737,7 @@ region text
     // Event State Transitions, Scroll, Toast & Paint Preparation
     // ========================================================================
 
-    export function apply_configure(runner: *RunnerState, ev: *const proto.ConfigureEvent, fonts: *font.Service)
+    export function apply_configure(runner: *RunnerState, ev: *const proto.ConfigureEvent, fonts: *font.Service): u32
         runner.log_w = ev.width as i32
         runner.log_h = ev.height as i32
         runner.scale_q16 = ev.scale_q16
@@ -727,6 +747,18 @@ region text
         runner.theme = ev.theme
         runner.accent = ev.accent
         runner.states = ev.states
+
+        local notify_lua: u32 = 0
+        if runner.has_configured == 0 or
+           runner.last_cb_theme ~= runner.theme or
+           runner.last_cb_accent ~= runner.accent or
+           runner.last_cb_scale ~= runner.scale_q16 then
+            runner.has_configured = 1
+            runner.last_cb_theme = runner.theme
+            runner.last_cb_accent = runner.accent
+            runner.last_cb_scale = runner.scale_q16
+            notify_lua = 1
+        end
 
         local is_backdrop: u32 = 0
         if (ev.states & (proto.STATE_FOCUSED as u32)) == 0 then
@@ -748,6 +780,60 @@ region text
         runner.need_resolve = 0
         runner.need_layout = 0
         runner.need_paint = 1
+        return notify_lua
+    end
+
+    export function apply_live_prefs(runner: *RunnerState, msg_ptr: *const u8, msg_len: u64): u32
+        if (msg_ptr as u64) == 0 or msg_len < (sizeof(proto.PrefsRequest) as u64) then
+            return 0
+        end
+        local req: *const proto.PrefsRequest = msg_ptr as *const proto.PrefsRequest
+        if req.header.kind ~= (proto.SHELL_SET_PREFS as u16) then
+            return 0
+        end
+
+        local changed: u32 = 0
+        if runner.has_live_prefs == 0 then
+            changed = 1
+        end
+        if req.night_light ~= 0xFFFFFFFF and req.night_light <= 100 then
+            if runner.live_night_light ~= req.night_light then
+                runner.live_night_light = req.night_light
+                changed = 1
+            end
+        end
+        if req.hot_corners ~= 0xFFFFFFFF then
+            if runner.live_hot_corners ~= req.hot_corners then
+                runner.live_hot_corners = req.hot_corners
+                changed = 1
+            end
+        end
+        if req.dock_intellihide ~= 0xFFFFFFFF then
+            local v: u32 = 0
+            if req.dock_intellihide ~= 0 then v = 1 end
+            if runner.live_dock_intellihide ~= v then
+                runner.live_dock_intellihide = v
+                changed = 1
+            end
+        end
+        if req.clock_24h ~= 0xFFFFFFFF then
+            local v: u32 = 0
+            if req.clock_24h ~= 0 then v = 1 end
+            if runner.live_clock_24h ~= v then
+                runner.live_clock_24h = v
+                changed = 1
+            end
+        end
+        if req.dnd_enabled ~= 0xFFFFFFFF then
+            local v: u32 = 0
+            if req.dnd_enabled ~= 0 then v = 1 end
+            if runner.live_dnd ~= v then
+                runner.live_dnd = v
+                changed = 1
+            end
+        end
+        runner.has_live_prefs = 1
+        return changed
     end
 
     export function apply_focus(runner: *RunnerState, focused: u32)
@@ -1004,6 +1090,24 @@ region text
         p = buf_append(out_buf, p, out_cap, "if type(on_clipboard_data) == \"function\" then on_clipboard_data(\"", 65)
         p = buf_append_lua_escaped(out_buf, p, out_cap, &runner.clip_in_buf[0], runner.clip_in_len as u64)
         p = buf_append(out_buf, p, out_cap, "\") end", 6)
+        return p
+    end
+
+    export function format_appearance_callback(runner: *const RunnerState, out_buf: *u8, out_cap: u64): u64
+        local p: u64 = 0
+        p = buf_append(out_buf, p, out_cap, "if type(on_appearance_changed) == \"function\" then on_appearance_changed(", 72)
+        p = buf_append_i64(out_buf, p, out_cap, runner.theme as i64)
+        p = buf_append_byte(out_buf, p, out_cap, ',')
+        p = buf_append_i64(out_buf, p, out_cap, runner.accent as i64)
+        p = buf_append_byte(out_buf, p, out_cap, ',')
+        p = buf_append_i64(out_buf, p, out_cap, runner.scale_q16 as i64)
+        p = buf_append(out_buf, p, out_cap, ") end", 5)
+        return p
+    end
+
+    export function format_prefs_callback(runner: *const RunnerState, out_buf: *u8, out_cap: u64): u64
+        local p: u64 = 0
+        p = buf_append(out_buf, p, out_cap, "if type(on_prefs_changed) == \"function\" then on_prefs_changed() end", 67)
         return p
     end
 
@@ -1609,7 +1713,7 @@ region text
             sp_len = buf_append_i64(&sum[0], sp_len, 128, ram_mib)
             sp_len = buf_append(&sum[0], sp_len, 128, " MiB RAM", 8)
 
-            local tbl: *u8 = kcore.ktable_new(vm_ptr, 0, 12)
+            local tbl: *u8 = kcore.ktable_new(vm_ptr, 0, 16)
             if (tbl as u64) == 0 then
                 kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
                 return 1
@@ -1623,6 +1727,11 @@ region text
             set_table_int_field(vm_ptr, tbl, "theme", 5, runner.tree.theme as i64)
             set_table_int_field(vm_ptr, tbl, "accent", 6, runner.tree.accent as i64)
             set_table_int_field(vm_ptr, tbl, "scale_q16", 9, runner.tree.scale_q16 as i64)
+            set_table_int_field(vm_ptr, tbl, "night_light", 11, runner.live_night_light as i64)
+            set_table_int_field(vm_ptr, tbl, "hot_corners", 11, runner.live_hot_corners as i64)
+            set_table_int_field(vm_ptr, tbl, "dock_intellihide", 16, runner.live_dock_intellihide as i64)
+            set_table_int_field(vm_ptr, tbl, "clock_24h", 9, runner.live_clock_24h as i64)
+            set_table_int_field(vm_ptr, tbl, "dnd_enabled", 11, runner.live_dnd as i64)
             kcore.kval_set_table(arg_slot(vm, nargs, 0) as *u8, tbl)
             kcore.gc_pop_roots(vm_ptr, 1)
             return 1

@@ -52,6 +52,7 @@ export _start
 // Single-Port event correlation keys
 KEY_WINDOW       = 1
 KEY_TOAST_TIMER  = 2
+KEY_SETTINGS     = 3
 
 KAHLUA_OUT_CAP   = 2048
 CALLBACK_BUF_CAP = 512
@@ -2624,6 +2625,25 @@ region text, exec, align=16
                             a2 = 0
                         end
                         invoke rcore.apply_configure
+                        if r0 ~= 0 then
+                            addr @t0, rt
+                            t1 = mem64[t0 + RuntimeState.kheap_va]
+                            if t1 ~= 0 then
+                                addr @a0, runner
+                                addr @a1, cb_buf
+                                movi @a2, CALLBACK_BUF_CAP
+                                invoke rcore.format_appearance_callback
+                                if r0 ~= 0 then
+                                    a2 := r0
+                                    addr @a0, kahlua_vm
+                                    addr @a1, cb_buf
+                                    movi @a3, rcore.KAHLUA_CALLBACK_FUEL
+                                    addr @a4, kahlua_out
+                                    movi @a5, KAHLUA_OUT_CAP
+                                    invoke klua.kahlua_eval
+                                end
+                            end
+                        end
                         invoke flush_ui_updates
                     end
 
@@ -2860,6 +2880,87 @@ region text, exec, align=16
             ret
         end
 
+    // drain_settings_channel() — drains queued SHELL_SET_PREFS messages from Slot 7 settings_h,
+    // updates runner.live_*, and notifies Lua via on_prefs_changed() + flush_ui_updates.
+    align 4
+    drain_settings_channel:
+        do
+            let any_changed @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            addr @t0, rt
+            t1 = mem64[t0 + RuntimeState.settings_h]
+            if t1 == 0 then
+                ret
+            end
+
+            frame save abi.lr, abi.s0, align 16
+                any_changed = 0
+            .drain:
+                addr @t0, rt
+                a0 = mem64[t0 + RuntimeState.settings_h]
+                if a0 == 0 then
+                    goto .drained
+                end
+                addr @a1, ev_rx_buf
+                movi @a2, ipc.CHAN_MAX_MSG_BYTES
+                a3 = 0
+                invoke window.receive_event
+                t0 = err.ERR_AGAIN
+                if r1 == t0 then
+                    goto .drained
+                end
+                if r1 ~= err.OK then
+                    // Peer closed or error: close and clear settings_h so port won't spin
+                    addr @t0, rt
+                    a1 = mem64[t0 + RuntimeState.settings_h]
+                    t1 = 0
+                    mem64[t0 + RuntimeState.settings_h] = t1
+                    if a1 ~= 0 then
+                        a0 = sc.SYS_HANDLE_CLOSE
+                        a2 = 0
+                        a3 = 0
+                        a4 = 0
+                        a5 = 0
+                        invoke usys.u_syscall5
+                    end
+                    goto .drained
+                end
+                a2 := r0
+                addr @a0, runner
+                addr @a1, ev_rx_buf
+                invoke rcore.apply_live_prefs
+                if r0 ~= 0 then
+                    any_changed = 1
+                end
+                goto .drain
+
+            .drained:
+                if any_changed ~= 0 then
+                    addr @t0, rt
+                    t1 = mem64[t0 + RuntimeState.kheap_va]
+                    if t1 ~= 0 then
+                        addr @a0, runner
+                        addr @a1, cb_buf
+                        movi @a2, CALLBACK_BUF_CAP
+                        invoke rcore.format_prefs_callback
+                        if r0 ~= 0 then
+                            a2 := r0
+                            addr @a0, kahlua_vm
+                            addr @a1, cb_buf
+                            movi @a3, rcore.KAHLUA_CALLBACK_FUEL
+                            addr @a4, kahlua_out
+                            movi @a5, KAHLUA_OUT_CAP
+                            invoke klua.kahlua_eval
+                        end
+                        invoke flush_ui_updates
+                    end
+                end
+            end
+            ret
+        end
+
     // ========================================================================
     // Entry Point
     // ========================================================================
@@ -3070,6 +3171,19 @@ region text, exec, align=16
             a5 = 0
             invoke usys.u_syscall5
 
+            // Bind optional Slot 7 system_settings channel (KEY_SETTINGS) and drain any initial SHELL_SET_PREFS
+            addr @t0, rt
+            a2 = mem64[t0 + RuntimeState.settings_h]
+            if a2 ~= 0 then
+                a1 = mem64[t0 + RuntimeState.port_h]
+                a0 = sc.SYS_PORT_BIND
+                a3 = ipc.SIG_READABLE | ipc.SIG_PEER_CLOSED
+                a4 = KEY_SETTINGS
+                a5 = 0
+                invoke usys.u_syscall5
+                invoke drain_settings_channel
+            end
+
             // 11. Build OpenRequest from <window> + app.toml and open CSD window
             addr @a0, runner
             addr @a1, bfiles
@@ -3155,6 +3269,22 @@ region text, exec, align=16
                     addr @a0, runner
                     invoke rcore.dismiss_toast
                     invoke flush_ui_updates
+                elseif key == KEY_SETTINGS then
+                    invoke drain_settings_channel
+                    if ev_closed ~= 0 then
+                        addr @t0, rt
+                        a1 = mem64[t0 + RuntimeState.settings_h]
+                        if a1 ~= 0 then
+                            t1 = 0
+                            mem64[t0 + RuntimeState.settings_h] = t1
+                            a0 = sc.SYS_HANDLE_CLOSE
+                            a2 = 0
+                            a3 = 0
+                            a4 = 0
+                            a5 = 0
+                            invoke usys.u_syscall5
+                        end
+                    end
                 end
                 i += 1
             end
