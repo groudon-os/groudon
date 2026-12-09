@@ -21,7 +21,9 @@ VM_POPULATE             = 0x0080
 VMO_KIND_ANON           = 1
 VMO_KIND_FILE_RO        = 2
 VMO_F_SEALED_EXEC       = 1 << 0
+VMO_F_SEALED_RO         = 1 << 1
 VMO_F_RING_PINNED       = 1 << 2
+VMO_SEAL_FLAG_READ_ONLY = 1 << 0
 
 // ---- Guarded Kernel Stack Slot Geometry (64 KiB slot) ----
 KSTACK_SLOT_BYTES       = 0x10000          // 64 KiB total slot

@@ -15,6 +15,7 @@ DEV_OP_GFS_FORMAT            = 0x10
 DEV_OP_GFS_MOUNT             = 0x11
 DEV_OP_GFS_REMOUNT           = 0x12
 DEV_OP_GFS_UNMOUNT           = 0x13
+DEV_OP_BLK_SCOPE             = 0x14
 DEV_OP_FI_WEDGE              = 0x80         // arg: 0=off, 1=slow, 2=permanent (B5)
 DEV_OP_FI_GFS_CUT            = 0x81         // arg: 0=off, 1=pre-flush1, 2=torn-sb, 3=pre-flush2 (B2)
 DEV_OP_FI_INPUT_SAT          = 0x82         // arg: saturate input ring (B1)
@@ -25,6 +26,7 @@ DMA_SYNC_FOR_DEV             = 1 << 0
 DMA_SYNC_FOR_CPU             = 1 << 1
 BLOCK_SECTOR_BYTES           = 512
 BLOCK_F_FUA                  = 1 << 0
+BLOCK_F_ATOMIC               = 1 << 1
 BLOCK_CQ_MEDIA               = 1 << 0
 GFS_SUPER_MAGIC              = 0x47524f5544465331 // "GROUDFS1"
 GFS_ROOT_MAGIC               = 0x474653524f4f5431 // "GFSROOT1"

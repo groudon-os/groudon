@@ -1395,12 +1395,12 @@ region text
             ret
         end
 
-    // ---- core_vmo_seal_exec_locked(arg0=vmo_idx, cpu) -> ret0=OK or ERR_BUSY/ERR_OOM ----
-    // Downgrades HHDM alias of every backing page to RO+NX and runs ARM I-cache sync.
+    // ---- core_vmo_seal_exec_locked(arg0=vmo_idx, arg1=seal_flag_bit, cpu) -> ret0=OK or ERR_BUSY/ERR_OOM/ERR_ACCESS ----
+    // Downgrades HHDM alias of every backing page to RO+NX (and runs ARM I-cache sync when VMO_F_SEALED_EXEC).
     // Caller must invoke core_tlb_shootdown_all AFTER releasing core_lock!
     align 4
     contract core_vmo_seal_exec_locked
-        inputs    abi.arg0, cpu
+        inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 320
@@ -1408,11 +1408,12 @@ region text
     end
     core_vmo_seal_exec_locked:
         do
-            let in_vidx @ abi.arg0
-            let vrec @ abi.s0, arr @ abi.s1, npg @ abi.s2, i @ abi.s3
+            let in_vidx @ abi.arg0, in_sbit @ abi.arg1
+            let vrec @ abi.s0, arr @ abi.s1, npg @ abi.s2, i @ abi.s3, sbit @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                sbit = in_sbit
                 t0 = in_vidx
                 invoke vmo_slot
                 vrec := t0
@@ -1424,9 +1425,15 @@ region text
                 end
                 t0 = mem16[vrec + st.VmObjRec.flags]
                 t1 = t0
-                t1 &= mm.VMO_F_SEALED_EXEC
+                t1 &= sbit
                 if t1 ~= 0 then
                     r0 = err.OK
+                    goto .done
+                end
+                t1 = t0
+                t1 &= mm.VMO_F_SEALED_EXEC | mm.VMO_F_SEALED_RO
+                if t1 ~= 0 then
+                    r0 = err.ERR_ACCESS
                     goto .done
                 end
 
@@ -1447,16 +1454,18 @@ region text
                     if r0 ~= err.OK then
                         goto .seal_rollback
                     end
-                    movi @a0, typ.GROUDON_HHDM_BASE
-                    t0 = mem64[arr + i * 8]
-                    a0 += t0
-                    a1 = typ.PAGE_SIZE
-                    invoke fpu_hal.icache_sync_range
+                    if sbit == mm.VMO_F_SEALED_EXEC then
+                        movi @a0, typ.GROUDON_HHDM_BASE
+                        t0 = mem64[arr + i * 8]
+                        a0 += t0
+                        a1 = typ.PAGE_SIZE
+                        invoke fpu_hal.icache_sync_range
+                    end
                     i += 1
                 end
 
                 t0 = mem16[vrec + st.VmObjRec.flags]
-                t0 |= mm.VMO_F_SEALED_EXEC
+                t0 |= sbit
                 mem16[vrec + st.VmObjRec.flags] = t0
                 r0 = err.OK
                 goto .done
@@ -1786,7 +1795,7 @@ region text
                     a0 &= mm.VM_PROT_WRITE
                     if a0 ~= 0 then
                         a1 = t1
-                        a1 &= mm.VMO_F_SEALED_EXEC
+                        a1 &= mm.VMO_F_SEALED_EXEC | mm.VMO_F_SEALED_RO
                         if a1 ~= 0 then
                             goto .err_access
                         end
@@ -2993,6 +3002,7 @@ end
                     t1 = mem8[a2 + gex_abi.GexSegment.kind]
                     if t1 == gex_abi.SEG_RX then
                         a0 = mem64[stack + frame.vmo_i]
+                        a1 = mm.VMO_F_SEALED_EXEC
                         invoke core_vmo_seal_exec_locked
                         if r0 ~= err.OK then
                             r1 := r0
@@ -3244,6 +3254,7 @@ end
                                 t0 = mem64[stack + frame.pass]
                                 if t0 == 0 then
                                     a0 := vidx
+                                    a1 = mm.VMO_F_SEALED_EXEC
                                     invoke core_vmo_seal_exec_locked
                                     if r0 ~= err.OK then
                                         res := r0
@@ -3814,10 +3825,11 @@ end
             ret
         end
 
-    // core_sys_vmo_seal_exec(arg0=vmo_handle, cpu) -> (ret0=0, ret1=err)
+    // core_sys_vmo_seal_exec(arg0=vmo_handle, arg1=flags, cpu) -> (ret0=0, ret1=err)
+    // flags=0 -> VMO_F_SEALED_EXEC (immutable + exec); flags=VMO_SEAL_FLAG_READ_ONLY -> VMO_F_SEALED_RO (immutable, NX).
     align 4
     contract core_sys_vmo_seal_exec
-        inputs    abi.arg0, cpu
+        inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.volatile_gp, flags
         stack_max 384
@@ -3825,11 +3837,25 @@ end
     end
     core_sys_vmo_seal_exec:
         do
-            let res @ abi.s0
+            let in_flg @ abi.arg1
+            let res @ abi.s0, sbit @ abi.s1
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             let r0 @ abi.ret0, r1 @ abi.ret1
 
-            frame save abi.lr, abi.s0, locals(saved: u64), align 16
+            if in_flg ~= 0 then
+                if in_flg ~= mm.VMO_SEAL_FLAG_READ_ONLY then
+                    r0 = 0
+                    r1 = err.ERR_INVAL
+                    ret
+                end
+            end
+
+            frame save abi.lr, abi.s0, abi.s1, locals(saved: u64), align 16
+                if in_flg == 0 then
+                    sbit = mm.VMO_F_SEALED_EXEC
+                else
+                    sbit = mm.VMO_F_SEALED_RO
+                end
                 a1 = typ.OBJ_VMOBJ
                 a2 = typ.RIGHT_WRITE
                 addr_stack @a3, frame.saved
@@ -3838,6 +3864,7 @@ end
                     goto .done
                 end
                 a0 := r0
+                a1 := sbit
                 invoke core_vmo_seal_exec_locked
                 res := r0
                 a0 = mem64[stack + frame.saved]
@@ -6742,7 +6769,7 @@ end
                     end
                     a1 = mem16[t0 + st.VmObjRec.flags]
                     a2 = a1
-                    a2 &= mm.VMO_F_SEALED_EXEC
+                    a2 &= mm.VMO_F_SEALED_EXEC | mm.VMO_F_SEALED_RO
                     if a2 ~= 0 then
                         goto .err_inval_core
                     end
@@ -8936,9 +8963,9 @@ end
                                     a1 = 2              // reaping
                                     mem32[t0 + st.VmObjRec.in_use] = a1:32
                                     mem64[stack + frame.p_ptr] = t0
-                                    // If VMO_F_SEALED_EXEC: restore HHDM RW+NX BEFORE global shootdown + PMM free!
+                                    // If VMO_F_SEALED_EXEC or VMO_F_SEALED_RO: restore HHDM RW+NX BEFORE global shootdown + PMM free!
                                     a1 = a0
-                                    a1 &= mm.VMO_F_SEALED_EXEC
+                                    a1 &= mm.VMO_F_SEALED_EXEC | mm.VMO_F_SEALED_RO
                                     if a1 ~= 0 then
                                         j = 0
                                         a2 = mem64[t0 + st.VmObjRec.page_count]
@@ -9291,6 +9318,32 @@ end
             t0 += r0
             r0 = mem64[t0 + st.VmObjRec.pages_pa_va]
             r1 = mem64[t0 + st.VmObjRec.page_count]
+            ret
+        end
+
+    // core_vmo_flags(arg0=vmo_idx) -> (ret0=flags, ret1=kind)
+    align 4
+    contract core_vmo_flags
+        inputs    abi.arg0
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.ret0, abi.ret1, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    core_vmo_flags:
+        do
+            let vidx @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            if vidx >=u st.MAX_VMOBJS then
+                r0 = 0
+                r1 = 0
+                ret
+            end
+            t0 = vidx
+            t0 <<= 6
+            addr @r0, vmobjs_pool
+            t0 += r0
+            r0 = mem16[t0 + st.VmObjRec.flags]
+            r1 = mem16[t0 + st.VmObjRec.kind]
             ret
         end
 

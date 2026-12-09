@@ -131,16 +131,18 @@ struct DevRec, layout=c
 end
 assert DevRec.SIZE == 200
 
-// ---- Per-Open Device Session (32 bytes, OBJ_DEVICE handle points here!) ----
+// ---- Per-Open Device Session (48 bytes, OBJ_DEVICE handle points here!) ----
 struct DevSession, layout=c
-    in_use:       u32                       // +0x00
-    dev_idx:      u32                       // +0x04 index into devs_pool (1..7)
-    owner_proc:   u32                       // +0x08
-    has_lease:    u32                       // +0x0C 1 if lease-bound
-    lease_epoch:  u64                       // +0x10 captured lease epoch
-    flags:        u64                       // +0x18
+    in_use:           u32                   // +0x00
+    dev_idx:          u32                   // +0x04 index into devs_pool (1..7)
+    owner_proc:       u32                   // +0x08
+    has_lease:        u32                   // +0x0C 1 if lease-bound
+    lease_epoch:      u64                   // +0x10 captured lease epoch
+    flags:            u64                   // +0x18
+    scope_base_bytes: u64                   // +0x20 partition LBA scope base (0 = full device)
+    scope_len_bytes:  u64                   // +0x28 partition LBA scope len (0 = full device)
 end
-assert DevSession.SIZE == 32
+assert DevSession.SIZE == 48
 
 // ---- Kernel DmaBuf Record (64 bytes, OBJ_DMABUF handle points here!) ----
 struct DmaBufRec, layout=c
@@ -405,7 +407,8 @@ region text
     session_slot:
         do
             let t0 @ abi.t0, t1 @ abi.t1
-            t0 <<= 5
+            movi @t1, DevSession.SIZE
+            t0 *= t1
             addr @t1, sessions_pool
             t0 += t1
             ret
@@ -1371,7 +1374,8 @@ end
                 t0 = 0
                 if dkind == devt.DEV_KIND_BLK then
                     t0 = r0
-                    t0 &= (1 << 9)                      // VIRTIO_BLK_F_FLUSH
+                    movi @t1, (1 << 9) | (1 << 13)      // VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD
+                    t0 &= t1
                 elseif dkind == devt.DEV_KIND_NET then
                     t0 = r0
                     t0 &= (1 << 5)                      // VIRTIO_NET_F_MAC
@@ -2000,16 +2004,81 @@ end
             ret
         end
 
-    // ---- virtio_blk_read_batch_locked(arg0=DevRec*, arg1=bat_ptr (32B*N), arg2=count (1..16), arg3=dma_i, cpu) ----
+    // ---- VirtIO-Blk Discard (caller holds dev_lock!) ----
+    // virtio_blk_discard_locked(arg0=dev_rec, arg1=start_sector, arg2=num_sectors) -> ret0=err
+    // Completes OK cleanly if device does not advertise VIRTIO_BLK_F_DISCARD (bit 13) or replies UNSUPP.
+    align 4
+    contract virtio_blk_discard_locked
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 224
+        stack_net 0
+    end
+    virtio_blk_discard_locked:
+        do
+            let in_dr @ abi.arg0, in_sec @ abi.arg1, in_nsec @ abi.arg2
+            let dr @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            t0:32 = mem32[in_dr + DevRec.offlined]
+            if t0:32 ~= 0 then
+                r0 = err.ERR_DEVICE_LOST
+                ret
+            end
+            t0:32 = mem32[in_dr + DevRec.aux0]
+            t0 &= (1 << 13)                             // VIRTIO_BLK_F_DISCARD
+            if t0 == 0 then
+                r0 = err.OK
+                ret
+            end
+            movi @t0, 0xffffffff
+            if in_nsec >u t0 then
+                r0 = err.ERR_RANGE
+                ret
+            end
+
+            frame save abi.lr, abi.s0, align 16
+                dr = in_dr
+                // Populate 16-byte virtio_blk_discard_write_zeroes descriptor at scratch_va[0x20..0x30)
+                t0 = mem64[dr + DevRec.scratch_va]
+                mem64[t0 + 0x20] = in_sec
+                mem32[t0 + 0x28] = in_nsec:32
+                t1 = 0
+                mem32[t0 + 0x2c] = t1:32
+
+                a0 := dr
+                a1 = VIRTIO_BLK_T_DISCARD
+                a2 = 0
+                a3 = mem64[dr + DevRec.scratch_pa]
+                a3 += 0x20
+                a4 = 1
+                a4 <<= 63                               // single contiguous raw PA mode
+                a5 = 16
+                invoke virtio_blk_rw_locked
+                t0 = err.ERR_IO
+                if r0 == t0 then
+                    t0 = mem64[dr + DevRec.scratch_va]
+                    t1 = mem8[t0 + 0x40]
+                    if t1 == 2 then                     // VIRTIO_BLK_S_UNSUPP -> advisory discard OK
+                        r0 = err.OK
+                    end
+                end
+            end
+            ret
+        end
+
+    // ---- virtio_blk_read_batch_locked(arg0=DevRec*, arg1=bat_ptr (32B*N), arg2=count (1..16), arg3=dma_i, arg4=scope_base, arg5=scope_len, cpu) ----
     // Enqueues up to 16 single-page VirtIO-Blk READs onto Q0 with ONE MMIO doorbell kick!
     // Input per 32B item: +0x00 user_key, +0x08 req_id, +0x10 target_off, +0x18 (len<<48)|buf_off.
     // Output per 32B item: +0x10 len, +0x18 status (OK or negative ERR_*).
     align 4
     contract virtio_blk_read_batch_locked
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 192
+        stack_max 224
         stack_net 0
     end
     virtio_blk_read_batch_locked:
@@ -2017,10 +2086,17 @@ end
             let dr @ abi.s0, bat @ abi.s1, cnt @ abi.s2, drec @ abi.s3, i @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(n_sub: u64, qva: u64, sva: u64, spa: u64, dpa: u64, dlen: u64, hpa: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(n_sub: u64, qva: u64, sva: u64, spa: u64, dpa: u64, dlen: u64, hpa: u64, sbase: u64, ecap: u64), align 16
                 dr = a0
                 bat = a1
                 cnt = a2
+                mem64[stack + frame.sbase] = a4
+                if a5 == 0 then
+                    t0 = mem64[dr + DevRec.cap_bytes]
+                else
+                    t0 := a5
+                end
+                mem64[stack + frame.ecap] = t0
                 drec = a3
                 drec <<= 6
                 addr @t0, dmabufs_pool
@@ -2066,7 +2142,7 @@ end
                     movi @t0, 0x0000ffffffffffff
                     a2 &= t0                            // buf_off
 
-                    t0 = mem64[dr + DevRec.cap_bytes]
+                    t0 = mem64[stack + frame.ecap]
                     if a1 >u t0 then
                         goto .item_range
                     end
@@ -2106,6 +2182,8 @@ end
                     mem32[t1 + 0] = r0:32
                     r0 = 0
                     mem32[t1 + 4] = r0:32
+                    r0 = mem64[stack + frame.sbase]
+                    a1 += r0
                     a1 >>= 9
                     mem64[t1 + 8] = a1
                     r0 = 0xff
@@ -2232,7 +2310,8 @@ end
                 goto .bad
             end
             t0 := sidx
-            t0 <<= 5
+            movi @t1, DevSession.SIZE
+            t0 *= t1
             addr @t1, sessions_pool
             t0 += t1
             t1:32 = mem32[t0 + DevSession.in_use]
@@ -2513,6 +2592,8 @@ end
                                 mem32[t0 + DevSession.in_use] = t1:32
                                 mem32[t0 + DevSession.has_lease] = t1:32
                                 mem32[t0 + DevSession.owner_proc] = t1:32
+                                mem64[t0 + DevSession.scope_base_bytes] = t1
+                                mem64[t0 + DevSession.scope_len_bytes] = t1
                                 addr @t1, in_lease_sidx
                                 a0:32 = mem32[t1]
                                 if a0:32 == i:32 then
@@ -2835,6 +2916,26 @@ end
                 end
                 didx := r0                              // DevSession index
 
+                // Reject DMA_DIR_FROM_DEV (device-to-RAM write) targeting a sealed or RO VmObj!
+                t0 = mem64[stack + frame.dir_s]
+                t0 &= devt.DMA_DIR_FROM_DEV
+                if t0 ~= 0 then
+                    a0 := vidx
+                    invoke core.core_vmo_flags
+                    t0 = r0
+                    t0 &= mm.VMO_F_SEALED_EXEC | mm.VMO_F_SEALED_RO
+                    if t0 ~= 0 then
+                        r0 = 0
+                        r1 = err.ERR_ACCESS
+                        goto .done
+                    end
+                    if r1 == mm.VMO_KIND_FILE_RO then
+                        r0 = 0
+                        r1 = err.ERR_ACCESS
+                        goto .done
+                    end
+                end
+
                 // Inspect VmObj backing PA array & verify range [st_p, st_p+np) <= page_count!
                 a0 := vidx
                 invoke core.core_vmo_inspect
@@ -3144,6 +3245,8 @@ end
                         mem32[t0 + DevSession.owner_proc] = pidx:32
                         a1 = 0
                         mem32[t0 + DevSession.has_lease] = a1:32
+                        mem64[t0 + DevSession.scope_base_bytes] = a1
+                        mem64[t0 + DevSession.scope_len_bytes] = a1
                         a1 = mem64[a2 + DevRec.lease_epoch]
                         mem64[t0 + DevSession.lease_epoch] = a1
                         mem64[t0 + DevSession.flags] = flg
@@ -3188,7 +3291,7 @@ end
             let uva @ abi.s0, sidx @ abi.s1, saved @ abi.s2, res @ abi.s3
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(info: u8[64]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(info: u8[64], cap_s: u64), align 16
                 uva = in_va
                 a0 := in_dh
                 a1 = typ.OBJ_DEVICE
@@ -3207,6 +3310,13 @@ end
                 invoke dev_resolve_session_locked
                 res := r1
                 if r1 == err.OK then
+                    t0 := sidx
+                    invoke session_slot
+                    t1 = mem64[t0 + DevSession.scope_len_bytes]
+                    if t1 == 0 then
+                        t1 = mem64[r0 + DevRec.cap_bytes]
+                    end
+                    mem64[stack + frame.cap_s] = t1
                     sidx := r0                          // save DevRec* across smem.zero
                     addr_stack @a0, frame.info
                     a1 = devt.DevInfo.SIZE
@@ -3214,7 +3324,7 @@ end
                     addr_stack @a1, frame.info
                     t0:32 = mem32[sidx + DevRec.kind]
                     mem32[a1 + devt.DevInfo.kind] = t0:32
-                    t0 = mem64[sidx + DevRec.cap_bytes]
+                    t0 = mem64[stack + frame.cap_s]
                     mem64[a1 + devt.DevInfo.cap_bytes] = t0
                     t0:32 = mem32[sidx + DevRec.block_bytes]
                     mem32[a1 + devt.DevInfo.block_bytes] = t0:32
@@ -3291,11 +3401,13 @@ end
 
                 // K2 confinement: GFS admin (0x10..0x13) and fault-injection (0x80+) ops are PID-1-only!
                 if op >=u devt.DEV_OP_GFS_FORMAT then
-                    invoke core.core_cur_proc_job_idx
-                    if r0 ~= 1 then
-                        r0 = 0
-                        r1 = err.ERR_ACCESS
-                        goto .done
+                    if op ~= devt.DEV_OP_BLK_SCOPE then
+                        invoke core.core_cur_proc_job_idx
+                        if r0 ~= 1 then
+                            r0 = 0
+                            r1 = err.ERR_ACCESS
+                            goto .done
+                        end
                     end
                 end
 
@@ -3340,7 +3452,7 @@ end
                     a1 = devt.DEV_KIND_RNG
                 when devt.DEV_OP_NET_MAC then
                     a1 = devt.DEV_KIND_NET
-                when devt.DEV_OP_GFS_FORMAT, devt.DEV_OP_GFS_MOUNT, devt.DEV_OP_GFS_REMOUNT, devt.DEV_OP_GFS_UNMOUNT then
+                when devt.DEV_OP_GFS_FORMAT, devt.DEV_OP_GFS_MOUNT, devt.DEV_OP_GFS_REMOUNT, devt.DEV_OP_GFS_UNMOUNT, devt.DEV_OP_BLK_SCOPE then
                     a1 = devt.DEV_KIND_BLK
                 end
                 if a1 ~= 0 then
@@ -3407,6 +3519,59 @@ end
                     addr @a0, gfs_vol_dr
                     mem64[a0] = t0
                     goto .rel_ok
+                when devt.DEV_OP_BLK_SCOPE then
+                    // Partition LBA scoping: ca0 = base_bytes, ca1 = len_bytes (512B aligned, monotonic narrowing!)
+                    a0 = ca0
+                    a0 |= ca1
+                    a0 &= 511
+                    if ca1 == 0 then
+                        t0 = err.ERR_INVAL
+                        mem64[stack + frame.res_e] = t0
+                    elseif a0 ~= 0 then
+                        t0 = err.ERR_INVAL
+                        mem64[stack + frame.res_e] = t0
+                    else
+                        a0 = mem64[t1 + DevRec.cap_bytes]
+                        if ca0 >u a0 then
+                            t0 = err.ERR_RANGE
+                            mem64[stack + frame.res_e] = t0
+                        else
+                            a0 -= ca0
+                            if ca1 >u a0 then
+                                t0 = err.ERR_RANGE
+                                mem64[stack + frame.res_e] = t0
+                            else
+                                t0 := sidx
+                                invoke session_slot
+                                a1 = mem64[t0 + DevSession.scope_len_bytes]
+                                if a1 ~= 0 then
+                                    // Already scoped: enforce monotonic narrowing [ca0, ca0+ca1) <= [old_base, old_base+old_len)!
+                                    a0 = mem64[t0 + DevSession.scope_base_bytes]
+                                    if ca0 <u a0 then
+                                        t0 = err.ERR_ACCESS
+                                        mem64[stack + frame.res_e] = t0
+                                        goto .rel
+                                    end
+                                    a2 = ca0
+                                    a2 -= a0
+                                    if a2 >u a1 then
+                                        t0 = err.ERR_ACCESS
+                                        mem64[stack + frame.res_e] = t0
+                                        goto .rel
+                                    end
+                                    a1 -= a2
+                                    if ca1 >u a1 then
+                                        t0 = err.ERR_ACCESS
+                                        mem64[stack + frame.res_e] = t0
+                                        goto .rel
+                                    end
+                                end
+                                mem64[t0 + DevSession.scope_base_bytes] = ca0
+                                mem64[t0 + DevSession.scope_len_bytes] = ca1
+                                goto .rel_ok
+                            end
+                        end
+                    end
                 when devt.DEV_OP_FI_GFS_CUT then
                     mem32[t1 + DevRec.fi_gfs_cut] = ca0:32
                     goto .rel_ok
@@ -3807,7 +3972,7 @@ end
                 ret
             end
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ent: u8[64], sq_info: u64[3], bat: u8[512], dma_i: u64, rid_s: u64, saved: u64, io_e: u64, rmode: u64, f_tgt: u64, f_buf: u64, bn: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(ent: u8[64], sq_info: u64[3], bat: u8[512], dma_i: u64, rid_s: u64, saved: u64, io_e: u64, rmode: u64, f_tgt: u64, f_buf: u64, bn: u64, sbase: u64, dr_s: u64), align 16
                 uva = in_va
                 cnt = in_cnt
                 acc = 0
@@ -3987,6 +4152,10 @@ end
                                     end
                                 else
                                     a0 := r0
+                                    t0 := sidx
+                                    invoke session_slot
+                                    a4 = mem64[t0 + DevSession.scope_base_bytes]
+                                    a5 = mem64[t0 + DevSession.scope_len_bytes]
                                     addr_stack @a1, frame.bat
                                     a2 = mem64[stack + frame.bn]
                                     a3 = mem64[stack + frame.dma_i]
@@ -4138,11 +4307,27 @@ end
                         r0 := r1
                         goto .post_ev_r0
                     end
-                    a0 := r0                            // DevRec*
+                    mem64[stack + frame.dr_s] = r0      // DevRec*
+                    t1:32 = mem32[r0 + DevRec.kind]
+                    if t1:32 ~= devt.DEV_KIND_BLK then
+                        r0 = err.ERR_UNSUPPORTED
+                        goto .post_ev_r0
+                    end
+
+                    // Capture session LBA scope [scope_base_bytes, scope_base_bytes + eff_cap)
+                    t0 := sidx
+                    invoke session_slot
+                    a1 = mem64[t0 + DevSession.scope_base_bytes]
+                    mem64[stack + frame.sbase] = a1
+                    a3 = mem64[t0 + DevSession.scope_len_bytes]
+                    if a3 == 0 then
+                        a3 = mem64[r0 + DevRec.cap_bytes]
+                    end
 
                     addr_stack @t0, frame.ent
                     t1 = mem16[t0 + ipc.IoSubmitEntry.opcode]
                     if t1 == ipc.IO_OP_FLUSH then
+                        a0 = mem64[stack + frame.dr_s]
                         a1 = VIRTIO_BLK_T_FLUSH
                         a2 = 0
                         a3 = 0
@@ -4150,25 +4335,40 @@ end
                         a5 = 0
                         invoke virtio_blk_rw_locked
                     else
-                        // Validate sector alignment (512B), volume bounds, DmaBuf bounds & direction!
+                        // Validate sector alignment (512B), non-zero len, and scoped volume bounds!
                         a2 = mem64[t0 + ipc.IoSubmitEntry.target_off]
                         a5 = mem64[t0 + ipc.IoSubmitEntry.len]
-                        a3 = a2
-                        a3 |= a5
-                        a3 &= 511
-                        if a3 ~= 0 then
+                        a1 = a2
+                        a1 |= a5
+                        a1 &= 511
+                        if a1 ~= 0 then
                             goto .post_ev_inval
                         end
                         if a5 == 0 then
                             goto .post_ev_inval
                         end
-                        a3 = mem64[a0 + DevRec.cap_bytes]
                         if a2 >u a3 then
                             goto .post_ev_range
                         end
                         a3 -= a2
                         if a5 >u a3 then
                             goto .post_ev_range
+                        end
+
+                        // Handle IO_OP_DISCARD BEFORE the DmaBuf branch (never touches dmabuf_slot!)
+                        if t1 == ipc.IO_OP_DISCARD then
+                            a3 = mem64[t0 + ipc.IoSubmitEntry.buf_handle]
+                            if a3 ~= 0 then
+                                goto .post_ev_inval
+                            end
+                            a0 = mem64[stack + frame.dr_s]
+                            a1 = mem64[stack + frame.sbase]
+                            a1 += a2                    // physical byte offset = target_off + scope_base
+                            a1 >>= 9                    // start 512B sector LBA
+                            a2 := a5
+                            a2 >>= 9                    // num_sectors
+                            invoke virtio_blk_discard_locked
+                            goto .post_ev_r0
                         end
 
                         a4 = mem64[t0 + ipc.IoSubmitEntry.buf_off]
@@ -4214,8 +4414,11 @@ end
                         a3 = t0
                         a3 += t1
                         a4 &= typ.PAGE_OFFSET_MASK
+                        a0 = mem64[stack + frame.dr_s]
                         addr_stack @t0, frame.ent
                         a2 = mem64[t0 + ipc.IoSubmitEntry.target_off]
+                        t1 = mem64[stack + frame.sbase]
+                        a2 += t1                        // physical byte offset = target_off + scope_base
                         a2 >>= 9                        // byte offset -> 512B sector LBA
                         invoke virtio_blk_rw_locked
 

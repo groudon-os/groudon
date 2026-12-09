@@ -634,6 +634,7 @@ _start:
         r_c := r0                                // rw_va
         a0 = sc.SYS_VMOBJ_SEAL_EXEC
         a1 := r_b
+        a2 = 0
         invoke usys.u_syscall5
         t1 = err.ERR_BUSY
         if r1 ~= t1 then
@@ -652,6 +653,7 @@ _start:
         end
         a0 = sc.SYS_VMOBJ_SEAL_EXEC
         a1 := r_b
+        a2 = 0
         invoke usys.u_syscall5
         if r1 ~= err.OK then
             a0 = '3'
@@ -4344,6 +4346,7 @@ _start:
                 a0 = sc.SYS_VMOBJ_SEAL_EXEC
                 addr @t0, m7_sq_vmo
                 a1 = mem64[t0]
+                a2 = 0
                 invoke usys.u_syscall5
                 t1 = err.ERR_BUSY
                 if r1 ~= t1 then
@@ -5174,6 +5177,7 @@ _start:
 
                 a0 = sc.SYS_VMOBJ_SEAL_EXEC
                 a1 := vmo_h
+                a2 = 0
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then
                     a0 = sc.SYS_HANDLE_CLOSE
@@ -5350,6 +5354,7 @@ _start:
                 // 7. Seal anonymous VMO W^X -> RO+X!
                 a0 = sc.SYS_VMOBJ_SEAL_EXEC
                 a1 := exec_h
+                a2 = 0
                 invoke usys.u_syscall5
                 if r1 ~= err.OK then
                     goto .fail
