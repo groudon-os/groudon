@@ -201,24 +201,18 @@ region text
             local p: u64 = pos
             for i in 0 ..< n do
                 local c: u8 = src[i]
-                if c == '"' then
-                    p = jutil.buf_push_cstr(dst, p, cap, "\\\"")
-                elseif c == '\\' then
-                    p = jutil.buf_push_cstr(dst, p, cap, "\\\\")
-                elseif c == 10 then
-                    p = jutil.buf_push_cstr(dst, p, cap, "\\n")
-                elseif c == 13 then
-                    p = jutil.buf_push_cstr(dst, p, cap, "\\r")
-                elseif c == 9 then
-                    p = jutil.buf_push_cstr(dst, p, cap, "\\t")
-                elseif c == 8 then
-                    p = jutil.buf_push_cstr(dst, p, cap, "\\b")
-                elseif c == 12 then
-                    p = jutil.buf_push_cstr(dst, p, cap, "\\f")
-                elseif c < 32 then
-                    // skip other control chars
+                match c
+                when '"' then p = jutil.buf_push_cstr(dst, p, cap, "\\\"")
+                when '\\' then p = jutil.buf_push_cstr(dst, p, cap, "\\\\")
+                when 10 then p = jutil.buf_push_cstr(dst, p, cap, "\\n")
+                when 13 then p = jutil.buf_push_cstr(dst, p, cap, "\\r")
+                when 9 then p = jutil.buf_push_cstr(dst, p, cap, "\\t")
+                when 8 then p = jutil.buf_push_cstr(dst, p, cap, "\\b")
+                when 12 then p = jutil.buf_push_cstr(dst, p, cap, "\\f")
                 else
-                    p = jutil.buf_push_byte(dst, p, cap, c)
+                    if c >= 32 then
+                        p = jutil.buf_push_byte(dst, p, cap, c)
+                    end
                 end
             end
             return p
@@ -465,14 +459,17 @@ region text
             keep_start = cnt - keep_max
         end
 
+        local entries: *ContextEntry = st.ctx_entries_ptr as *ContextEntry
+        local arena: *u8 = st.ctx_arena_ptr as *u8
+        local stage: *u8 = st.http_req_ptr as *u8
+
         // Ensure retained entries fit in http_req_ptr staging buffer (HTTP_REQ_CAP - HTTP_HDR_RESERVE)
         local total_keep_bytes: u64 = 0
         local idx: u32 = cnt
         local final_start: u32 = cnt
         while idx > keep_start do
             idx -= 1
-            local e_addr: u64 = st.ctx_entries_ptr + ((idx as u64) * CTX_ENTRY_SIZE)
-            local ent: *ContextEntry = e_addr as *ContextEntry
+            local ent: *ContextEntry = &entries[idx]
             if total_keep_bytes + (ent.len as u64) > CTX_COMPACT_STAGE_CAP then
                 break
             end
@@ -481,22 +478,16 @@ region text
         end
 
         // Stage retained bytes into http_req_ptr (safe scratch: compaction happens before request build)
-        local arena: *u8 = st.ctx_arena_ptr as *u8
         local stage_pos: u32 = 0
-        local k: u32 = final_start
-        while k < cnt do
-            local e2_addr: u64 = st.ctx_entries_ptr + ((k as u64) * CTX_ENTRY_SIZE)
-            local ent2: *ContextEntry = e2_addr as *ContextEntry
-            local src_p: *const u8 = (st.ctx_arena_ptr + (ent2.off as u64)) as *const u8
-            local dst_p: *u8 = (st.http_req_ptr + (stage_pos as u64)) as *u8
-            jutil.memcpy(dst_p, src_p, ent2.len as u64)
+        for k in final_start ..< cnt do
+            local ent2: *ContextEntry = &entries[k]
+            jutil.memcpy(&stage[stage_pos], &arena[ent2.off], ent2.len as u64)
             stage_pos += ent2.len
-            k += 1
         end
 
         // Write disclosure marker at arena[0..43) and slot 0
         local dlen: u32 = jutil.buf_push_cstr(arena, 0, CTX_ARENA_CAP as u64, "[context compacted: older turns summarized]") as u32
-        local slot0: *ContextEntry = st.ctx_entries_ptr as *ContextEntry
+        local slot0: *ContextEntry = &entries[0]
         slot0.role = .System
         slot0.pad0 = 0
         slot0.pad1 = 0
@@ -508,16 +499,13 @@ region text
         local new_cnt: u32 = 1
         local new_used: u32 = dlen
         local st_off: u32 = 0
-        local r: u32 = final_start
-        while r < cnt do
-            local src_e_addr: u64 = st.ctx_entries_ptr + ((r as u64) * CTX_ENTRY_SIZE)
-            local src_e: *ContextEntry = src_e_addr as *ContextEntry
+        for r in final_start ..< cnt do
+            local src_e: *ContextEntry = &entries[r]
             local s_role: Role = src_e.role
             local s_tid: u32 = src_e.turn_id
             local s_len: u32 = src_e.len
 
-            local dst_e_addr: u64 = st.ctx_entries_ptr + ((new_cnt as u64) * CTX_ENTRY_SIZE)
-            local dst_e: *ContextEntry = dst_e_addr as *ContextEntry
+            local dst_e: *ContextEntry = &entries[new_cnt]
             dst_e.role = s_role
             dst_e.pad0 = 0
             dst_e.pad1 = 0
@@ -525,14 +513,11 @@ region text
             dst_e.off = new_used
             dst_e.len = s_len
 
-            local a_dst: *u8 = (st.ctx_arena_ptr + (new_used as u64)) as *u8
-            local s_src: *const u8 = (st.http_req_ptr + (st_off as u64)) as *const u8
-            jutil.memcpy(a_dst, s_src, s_len as u64)
+            jutil.memcpy(&arena[new_used], &stage[st_off], s_len as u64)
 
             new_used += s_len
             st_off += s_len
             new_cnt += 1
-            r += 1
         end
 
         st.ctx_count = new_cnt
@@ -687,7 +672,7 @@ region text
             if hlen == 0 or hlen > SCR_HOST_CAP then
                 return emit_invalid_cfg(st)
             end
-            jutil.memcpy(tmp_host, ((tmp_url as u64) + scheme_len) as *const u8, hlen)
+            jutil.memcpy(tmp_host, &tmp_url[scheme_len], hlen)
             if cfg.has_bad_chars(tmp_host, hlen, true) then
                 return emit_invalid_cfg(st)
             end
@@ -724,7 +709,7 @@ region text
                 if path_n > SCR_PATH_CAP then
                     return emit_invalid_cfg(st)
                 end
-                jutil.memcpy(tmp_path, ((tmp_url as u64) + idx) as *const u8, path_n)
+                jutil.memcpy(tmp_path, &tmp_url[idx], path_n)
                 if cfg.has_bad_chars(tmp_path, path_n, true) then
                     return emit_invalid_cfg(st)
                 end
@@ -1030,7 +1015,7 @@ region text
         hp += 4
 
         // Shift body right after headers (hp <= HTTP_HDR_RESERVE = 2048 -> always forward-copy safe!)
-        jutil.memcpy((st.http_req_ptr + hp) as *u8, body, bp)
+        jutil.memcpy(&req[hp], body, bp)
         st.http_req_len = hp + bp
         return st.http_req_len
     end
@@ -1057,14 +1042,14 @@ region text
         end
         local kind: u16 = hdr.kind
         local tid: u32 = hdr.turn_id
-        local pay: *const u8 = ((frame_ptr as u64) + FRAME_HDR_SIZE) as *const u8
+        local pay: *const u8 = &frame_ptr[FRAME_HDR_SIZE]
         local plen: u64 = frame_len - FRAME_HDR_SIZE
 
-        if kind == (pag.AGENT_MSG_SET_CONFIG as u16) then
+        match kind as u32
+        when pag.AGENT_MSG_SET_CONFIG then
             return handle_config(st, pay, plen)
-        end
 
-        if kind == (pag.AGENT_MSG_CANCEL as u16) then
+        when pag.AGENT_MSG_CANCEL then
             if st.turn_active == 1 then
                 if tid == 0 or tid == st.active_turn_id then
                     local cancel_tid: u32 = st.active_turn_id
@@ -1082,9 +1067,8 @@ region text
                 end
             end
             return 1
-        end
 
-        if kind == (pag.AGENT_MSG_PROMPT as u16) then
+        when pag.AGENT_MSG_PROMPT then
             // Abort any previous active turn cleanly
             if st.http_active == 1 then
                 st.http_active = 0
@@ -1104,9 +1088,8 @@ region text
                 return start_http_turn(st)
             end
             return mock.start_turn(st, pay, plen)
-        end
 
-        if kind == (pag.AGENT_MSG_TOOL_RESULT as u16) then
+        when pag.AGENT_MSG_TOOL_RESULT then
             if st.turn_active == 0 or tid ~= st.active_turn_id then
                 return 0
             end
@@ -1129,9 +1112,10 @@ region text
             st.mock_step = 10
             st.want_timer_ms = 5
             return 1
-        end
 
-        return 0
+        else
+            return 0
+        end
     end
 
     // ---- Timer Tick Handler (Mock streaming & HTTP timeout) ----

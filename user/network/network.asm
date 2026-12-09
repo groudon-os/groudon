@@ -16,14 +16,11 @@ import "l0/ipc_types.asm" as ipc
 import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
+import "std/mem.asm" as mem
 import "user/lib/system_calls.asm" as usys
 import "user/lib/console_messages.asm" as pcon
 import "user/lib/network_messages.asm" as pnet
 import "user/network/tcp_core.asm" as tcp
-
-if_arch x86
-    bits 64
-end
 
 export _start
 
@@ -240,12 +237,9 @@ region text, exec, align=16
                 tx += t0
 
                 // Zero 64 bytes
-                t0 = 0
-                t1 = 0
-                while t0 <u 64 do
-                    mem64[tx + t0] = t1
-                    t0 += 8
-                end
+                a0 := tx
+                a1 = 64
+                invoke mem.zero
 
                 // Ethernet header [0..14): dst=peer_mac, src=my_mac, type=0x0800 (BE: 08 00)
                 a0 := tx
@@ -288,14 +282,11 @@ region text, exec, align=16
                 mem8[tx + 39] = t0
 
                 // Payload [42..42+plen)
-                t0 = 0
-                a0 = tx
+                a0 := tx
                 a0 += 42
-                while t0 <u plen do
-                    t1 = mem8[pay + t0]
-                    mem8[a0 + t0] = t1
-                    t0 += 1
-                end
+                a1 := pay
+                a2 := plen
+                invoke mem.copy
                 r0 = 42
                 r0 += plen
             end
@@ -2301,16 +2292,12 @@ _start:
                             t0 = 0x06
                             mem8[tx + 13] = t0
                             // Copy ARP fixed header [14..20), set op=2 (Reply)
-                            a0 = rx
+                            a0 := tx
                             a0 += 14
-                            a1 = tx
+                            a1 := rx
                             a1 += 14
-                            t0 = 0
-                            while t0 <u 6 do
-                                t1 = mem8[a0 + t0]
-                                mem8[a1 + t0] = t1
-                                t0 += 1
-                            end
+                            a2 = 6
+                            invoke mem.copy
                             t0 = 0
                             mem8[tx + 20] = t0
                             t0 = 2
@@ -2355,28 +2342,24 @@ _start:
                         a0 += 6
                         addr @a1, my_mac
                         invoke copy_mac
-                        t0 = 12
-                        while t0 <u 42 do
-                            t1 = mem8[rx + t0]
-                            mem8[tx + t0] = t1
-                            t0 += 1
-                        end
+                        a0 := tx
+                        a0 += 12
+                        a1 := rx
+                        a1 += 12
+                        a2 = 30
+                        invoke mem.copy
                         t0:32 = mem32[rx + 26]          // orig src IP -> dst IP
                         mem32[tx + 30] = t0:32
                         movi @t0, IP_GUEST_A_LE
                         mem32[tx + 26] = t0:32
                         t0 = 'E'
                         mem8[tx + 42] = t0
-                        t0 = 0
-                        a0 = rx
-                        a0 += 42
-                        a1 = tx
-                        a1 += 43
-                        while t0 <u 15 do
-                            t1 = mem8[a0 + t0]
-                            mem8[a1 + t0] = t1
-                            t0 += 1
-                        end
+                        a0 := tx
+                        a0 += 43
+                        a1 := rx
+                        a1 += 42
+                        a2 = 15
+                        invoke mem.copy
                         a0 = 58
                         invoke send_tx
                     end
@@ -2400,12 +2383,10 @@ _start:
         end
         retries += 1
         // Build 42B ARP Request in tx[0..42)
-        t0 = 0
-        t1 = 0xff
-        while t0 <u 6 do
-            mem8[tx + t0] = t1
-            t0 += 1
-        end
+        a0 := tx
+        a1 = 0xff
+        a2 = 6
+        invoke mem.set
         a0 = tx
         a0 += 6
         addr @a1, my_mac
@@ -2436,14 +2417,10 @@ _start:
         invoke copy_mac
         movi @t0, IP_GUEST_B_LE
         mem32[tx + 28] = t0:32
-        a0 = tx
+        a0 := tx
         a0 += 32
-        t0 = 0
-        t1 = 0
-        while t0 <u 6 do
-            mem8[a0 + t0] = t1
-            t0 += 1
-        end
+        a1 = 6
+        invoke mem.zero
         movi @t0, IP_GUEST_A_LE
         mem32[tx + 38] = t0:32
         a0 = 42
@@ -2640,6 +2617,7 @@ _start:
         goto .cli_rt2_wait
     end
 
+emit mem.text
 emit tcp.text
 emit usys.text
 end

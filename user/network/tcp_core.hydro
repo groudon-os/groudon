@@ -205,18 +205,14 @@ region text
     end
 
     export function copy_bytes(dst: *u8, src: *const u8, n: u32)
-        local i: u32 = 0
-        while i < n do
+        for i in 0 ..< n do
             dst[i] = src[i]
-            i += 1
         end
     end
 
     export function zero_bytes(dst: *u8, n: u32)
-        local i: u32 = 0
-        while i < n do
+        for i in 0 ..< n do
             dst[i] = 0
-            i += 1
         end
     end
 
@@ -329,21 +325,17 @@ region text
     // ---- ARP Table (ARP_CAP Entries, LRU Eviction) & Packet Codec ----
     function arp_next_age(tbl: *ArpEntry): u32
         local max_age: u32 = 0
-        local i: u32 = 0
-        while i < ARP_CAP do
+        for i in 0 ..< ARP_CAP do
             if tbl[i].age > max_age then
                 max_age = tbl[i].age
             end
-            i += 1
         end
         if max_age == 0xFFFFFFFF then
             // Renormalize in place while preserving relative recency & keeping active ages >= 1
-            local k: u32 = 0
-            while k < ARP_CAP do
+            for k in 0 ..< ARP_CAP do
                 if tbl[k].age ~= 0 then
                     tbl[k].age = (tbl[k].age >> 1) | 1
                 end
-                k += 1
             end
             return 0x80000000
         end
@@ -351,14 +343,12 @@ region text
     end
 
     export function arp_lookup(tbl: *ArpEntry, ip_nbo: u32, mac_out: *u8): u32
-        local i: u32 = 0
-        while i < ARP_CAP do
+        for i in 0 ..< ARP_CAP do
             if (tbl[i].age ~= 0) and (tbl[i].ip_nbo == ip_nbo) then
                 copy_bytes(mac_out, &tbl[i].mac[0], 6)
                 tbl[i].age = arp_next_age(tbl)
                 return 1
             end
-            i += 1
         end
         return 0
     end
@@ -368,11 +358,10 @@ region text
             return
         end
         local next_age: u32 = arp_next_age(tbl)
-        local i: u32 = 0
         local free_slot: u32 = ARP_CAP
         local oldest_slot: u32 = 0
         local oldest_age: u32 = 0xFFFFFFFF
-        while i < ARP_CAP do
+        for i in 0 ..< ARP_CAP do
             local a: u32 = tbl[i].age
             if a == 0 then
                 if free_slot == ARP_CAP then
@@ -389,7 +378,6 @@ region text
                     oldest_slot = i
                 end
             end
-            i += 1
         end
         local slot: u32 = free_slot
         if slot >= ARP_CAP then
@@ -401,10 +389,8 @@ region text
     end
 
     export function arp_build_request(tx: *u8, my_mac: *const u8, my_ip_nbo: u32, target_ip_nbo: u32): u32
-        local i: u32 = 0
-        while i < 6 do
+        for i in 0 ..< 6 do
             tx[i] = 0xFF
-            i += 1
         end
         copy_bytes(&tx[6], my_mac, 6)
         wr_be16(&tx[12], ETH_TYPE_ARP)
@@ -765,17 +751,14 @@ region text
             return 0
         end
         local pos: u32 = 12
-        local qi: u32 = 0
-        while qi < qdcount do
+        for qi in 0 ..< qdcount do
             pos = dns_skip_name(pkt, pkt_len, pos)
             if (pos == 0) or ((pos + 4) > pkt_len) then
                 return 0
             end
             pos += 4
-            qi += 1
         end
-        local ai: u32 = 0
-        while ai < ancount do
+        for ai in 0 ..< ancount do
             pos = dns_skip_name(pkt, pkt_len, pos)
             if (pos == 0) or ((pos + 10) > pkt_len) then
                 return 0
@@ -791,7 +774,6 @@ region text
                 return rd_ip_nbo(&pkt[pos])
             end
             pos += rdlen
-            ai += 1
         end
         return 0
     end

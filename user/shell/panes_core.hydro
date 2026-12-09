@@ -105,45 +105,42 @@ region text
     // Internal helper: pointer to pane i's cell buffer (MAX_CELLS * 2 bytes per pane)
     function _pane_cells(ctx: *MuxCtx, pane_id: u32): *u8
         local off: u64 = (pane_id as u64) * ((MAX_CELLS as u64) * 2)
-        return ((ctx.cells as u64) + off) as *u8
+        return &ctx.cells[off]
     end
 
     // Internal helper: pointer to pane i's scrollback ring (SCROLL_LINES * MAX_COLS bytes)
     function _pane_scroll(ctx: *MuxCtx, pane_id: u32): *u8
         local off: u64 = (pane_id as u64) * ((SCROLL_LINES as u64) * (MAX_COLS as u64))
-        return ((ctx.scroll as u64) + off) as *u8
+        return &ctx.scroll[off]
     end
 
     // Internal helper: pointer to pane i's VtParser state (sizeof(vt.VtParser) bytes)
     function _pane_vt(ctx: *MuxCtx, pane_id: u32): *VtParser
         local off: u64 = (pane_id as u64) * (sizeof(vt.VtParser) as u64)
-        return ((ctx.vts as u64) + off) as *VtParser
+        return (&ctx.vts[off]) as *VtParser
     end
 
     // Internal helper: clear a pane's cell buffer to spaces with attr 0
     function _pane_clear_cells(ctx: *MuxCtx, pane_id: u32)
         local cbuf: *u8 = _pane_cells(ctx, pane_id)
-        local total: u64 = (MAX_CELLS as u64) * 2
-        local i: u64 = 0
-        while i < total do
-            cbuf[i] = 32
-            cbuf[i + 1] = 0
-            i += 2
+        for i in 0 ..< MAX_CELLS do
+            local off: u64 = (i as u64) * 2
+            cbuf[off] = 32
+            cbuf[off + 1] = 0
         end
     end
 
     // Internal helper: clear cell buffer range [start_cell .. end_cell) in pane
     function _pane_clear_range(ctx: *MuxCtx, pane_id: u32, start_cell: u32, end_cell: u32)
         local cbuf: *u8 = _pane_cells(ctx, pane_id)
-        local i: u32 = start_cell
-        while i < end_cell do
-            if i >= MAX_CELLS then
-                break
-            end
+        local lim: u32 = end_cell
+        if lim > MAX_CELLS then
+            lim = MAX_CELLS
+        end
+        for i in start_cell ..< lim do
             local off: u64 = (i as u64) * 2
             cbuf[off] = 32
             cbuf[off + 1] = 0
-            i += 1
         end
     end
 
@@ -161,15 +158,13 @@ region text
         // 1. Copy row 0 into scrollback ring slot p.scroll_head
         local slot: u32 = p.scroll_head
         local dst_off: u64 = (slot as u64) * (MAX_COLS as u64)
-        local c: u32 = 0
-        while c < MAX_COLS do
+        for c in 0 ..< MAX_COLS do
             if c < cols then
                 local src_off: u64 = (c as u64) * 2
                 sbuf[dst_off + (c as u64)] = cbuf[src_off]
             else
                 sbuf[dst_off + (c as u64)] = 32
             end
-            c += 1
         end
         p.scroll_head = (slot + 1) & (SCROLL_LINES - 1)
         if p.scroll_count < SCROLL_LINES then
@@ -178,28 +173,22 @@ region text
 
         // 2. Shift rows 1..rows-1 up by 1 row (each row has stride MAX_COLS * 2 bytes)
         local row_bytes: u64 = (MAX_COLS as u64) * 2
-        local r: u32 = 0
-        while r + 1 < rows do
+        for r in 0 ..< rows - 1 do
             local dbase: u64 = (r as u64) * row_bytes
             local sbase: u64 = ((r + 1) as u64) * row_bytes
-            local col: u32 = 0
-            while col < cols do
+            for col in 0 ..< cols do
                 local co: u64 = (col as u64) * 2
                 cbuf[dbase + co] = cbuf[sbase + co]
                 cbuf[dbase + co + 1] = cbuf[sbase + co + 1]
-                col += 1
             end
-            r += 1
         end
 
         // 3. Clear bottom row (rows - 1)
         local last_base: u64 = ((rows - 1) as u64) * row_bytes
-        local col2: u32 = 0
-        while col2 < MAX_COLS do
+        for col2 in 0 ..< MAX_COLS do
             local co: u64 = (col2 as u64) * 2
             cbuf[last_base + co] = 32
             cbuf[last_base + co + 1] = 0
-            col2 += 1
         end
     end
 
@@ -273,7 +262,7 @@ region text
     // Internal helper: transition terminal SGR state to attr bitmask (bit 0 = bold, bit 1 = reverse)
     function _emit_sgr(out: *u8, wpos: u64, cap: u64, attr: u8): u64
         local p: u64 = wpos
-        local n: isize = ansi.reset_style(((out as u64) + p) as *u8, (cap - p) as usize)
+        local n: isize = ansi.reset_style(&out[p], (cap - p) as usize)
         if n > 0 then
             p += n as u64
         end
@@ -303,13 +292,11 @@ region text
         // Collect active pane indices in order
         local ids: [MAX_PANES]u32
         local cnt: u32 = 0
-        local i: u32 = 0
-        while i < MAX_PANES do
+        for i in 0 ..< MAX_PANES do
             if ctx.panes[i].active ~= 0 then
                 ids[cnt] = i
                 cnt += 1
             end
-            i += 1
         end
         ctx.pane_count = cnt
 
@@ -393,8 +380,7 @@ region text
             local top_h: u32 = (usable_h - 1) >> 1
             local bot_h: u32 = usable_h - 1 - top_h
 
-            local idx: u32 = 0
-            while idx < cnt do
+            for idx in 0 ..< cnt do
                 local pg: *Pane = &ctx.panes[ids[idx]]
                 local col_i: u32 = idx
                 local row_y: u32 = 0
@@ -412,13 +398,11 @@ region text
                     pg.cols = last_w
                 end
                 pg.rows = row_h
-                idx += 1
             end
         end
 
         // Clamp cursors of all active panes into new bounds
-        local j: u32 = 0
-        while j < cnt do
+        for j in 0 ..< cnt do
             local pj: *Pane = &ctx.panes[ids[j]]
             if pj.cur_x >= pj.cols then
                 pj.cur_x = pj.cols - 1
@@ -426,7 +410,6 @@ region text
             if pj.cur_y >= pj.rows then
                 pj.cur_y = pj.rows - 1
             end
-            j += 1
         end
 
         ctx.dirty = 1
@@ -445,8 +428,7 @@ region text
         ctx.force_full = 1
         ctx.next_gen = 1
 
-        local i: u32 = 0
-        while i < MAX_PANES do
+        for i in 0 ..< MAX_PANES do
             local p: *Pane = &ctx.panes[i]
             p.active = 0
             p.kind = .REPL
@@ -471,18 +453,15 @@ region text
             p.h_job = 0
             _pane_clear_cells(ctx, i)
             vt.init(_pane_vt(ctx, i))
-            i += 1
         end
 
         // Clear front & back compositor buffers
-        local total: u64 = (MAX_CELLS as u64) * 2
-        local k: u64 = 0
-        while k < total do
-            ctx.front_buf[k] = 32
-            ctx.front_buf[k + 1] = 0
-            ctx.back_buf[k] = 32
-            ctx.back_buf[k + 1] = 0
-            k += 2
+        for k in 0 ..< MAX_CELLS do
+            local off: u64 = (k as u64) * 2
+            ctx.front_buf[off] = 32
+            ctx.front_buf[off + 1] = 0
+            ctx.back_buf[off] = 32
+            ctx.back_buf[off + 1] = 0
         end
 
         // Activate pane #0 as primary REPL pane
@@ -498,13 +477,11 @@ region text
     // Returns pane id (0..MAX_PANES-1) or -1 if full
     export function mux_split(ctx: *MuxCtx, kind: PaneKind, is_horiz: u32): i32
         local slot: i32 = -1
-        local i: u32 = 0
-        while i < MAX_PANES do
+        for i in 0 ..< MAX_PANES do
             if ctx.panes[i].active == 0 then
                 slot = i as i32
                 break
             end
-            i += 1
         end
         if slot < 0 then
             return -1
@@ -551,8 +528,7 @@ region text
     // Cycle focus forward (dir > 0) or backward (dir < 0) among active panes
     export function mux_focus_cycle(ctx: *MuxCtx, dir: i32): u32
         local cur: u32 = ctx.active_pane
-        local step: u32 = 1
-        while step <= MAX_PANES do
+        for step in 1 ..< MAX_PANES + 1 do
             local cand: u32 = 0
             if dir >= 0 then
                 cand = cur + step
@@ -570,7 +546,6 @@ region text
                 ctx.dirty = 1
                 return cand
             end
-            step += 1
         end
         return cur
     end
@@ -590,14 +565,12 @@ region text
 
     // Find existing AI pane or open a new one; returns pane id or -1 if full
     export function mux_find_or_open_ai(ctx: *MuxCtx): i32
-        local i: u32 = 0
-        while i < MAX_PANES do
+        for i in 0 ..< MAX_PANES do
             if ctx.panes[i].active ~= 0 and ctx.panes[i].kind == .AI then
                 ctx.active_pane = i
                 ctx.dirty = 1
                 return i as i32
             end
-            i += 1
         end
         return mux_split(ctx, .AI, 0)
     end
@@ -623,13 +596,11 @@ region text
 
         if ctx.active_pane == id then
             // Pick first remaining active pane
-            local i: u32 = 0
-            while i < MAX_PANES do
+            for i in 0 ..< MAX_PANES do
                 if ctx.panes[i].active ~= 0 then
                     ctx.active_pane = i
                     break
                 end
-                i += 1
             end
         end
         mux_recompute_layout(ctx)
@@ -660,10 +631,8 @@ region text
         if n > LINE_CAP - 1 then
             n = LINE_CAP - 1
         end
-        local i: u32 = 0
-        while i < n do
+        for i in 0 ..< n do
             ctx.hists[base + (i as u64)] = line[i]
-            i += 1
         end
         ctx.hists[base + (n as u64)] = 0
         p.hist_head = (slot + 1) & (HIST_CAP - 1)
@@ -688,15 +657,14 @@ region text
         local pos: u64 = 0
 
         while pos < len do
-            local ptr: *const u8 = ((data as u64) + pos) as *const u8
             local rem: usize = (len - pos) as usize
-            local n: usize = vt.next(vtp, ptr, rem, &ev)
+            local n: usize = vt.next(vtp, &data[pos], rem, &ev)
             pos += n as u64
 
-            local kind: u8 = ev.kind
-            if kind == (vt.VT_EV_NONE as u8) then
+            match ev.kind as u32
+            when vt.VT_EV_NONE then
                 break
-            elseif kind == (vt.VT_EV_PRINT as u8) then
+            when vt.VT_EV_PRINT then
                 local cp: u32 = ev.cp_or_len
                 local ch: u8 = '?' as u8
                 if cp >= 32 and cp <= 126 then
@@ -714,12 +682,12 @@ region text
                 cbuf[cell_idx] = ch
                 cbuf[cell_idx + 1] = p.cur_attr as u8
                 p.cur_x += 1
-            elseif kind == (vt.VT_EV_EXECUTE as u8) then
-                local fb: u8 = ev.final_byte
-                if fb == 13 then
+            when vt.VT_EV_EXECUTE then
+                match ev.final_byte
+                when 13 then
                     // CR
                     p.cur_x = 0
-                elseif fb == 10 then
+                when 10 then
                     // LF (also treat as CRLF for clean bare-metal serial panes)
                     p.cur_x = 0
                     p.cur_y += 1
@@ -727,24 +695,25 @@ region text
                         _pane_scroll_up(ctx, pane_id)
                         p.cur_y = p.rows - 1
                     end
-                elseif fb == 8 then
+                when 8 then
                     // BS
                     if p.cur_x > 0 then
                         p.cur_x -= 1
                     end
-                elseif fb == 9 then
+                when 9 then
                     // TAB -> next multiple of 8
                     local nx: u32 = (p.cur_x + 8) & (~(7 as u32))
                     if nx >= p.cols then
                         nx = p.cols - 1
                     end
                     p.cur_x = nx
+                else
                 end
-            elseif kind == (vt.VT_EV_CSI as u8) then
-                local fb: u8 = ev.final_byte
+            when vt.VT_EV_CSI then
                 local p0: u32 = ev.params[0] as u32
                 local p1: u32 = ev.params[1] as u32
-                if fb == 72 or fb == 102 then
+                match ev.final_byte
+                when 72, 102 then
                     // CUP 'H' / 'f'
                     local ry: u32 = 0
                     local rx: u32 = 0
@@ -754,7 +723,7 @@ region text
                     if rx >= p.cols then rx = p.cols - 1 end
                     p.cur_y = ry
                     p.cur_x = rx
-                elseif fb == 65 then
+                when 65 then
                     // CUU 'A'
                     local d: u32 = p0
                     if d == 0 then d = 1 end
@@ -763,7 +732,7 @@ region text
                     else
                         p.cur_y -= d
                     end
-                elseif fb == 66 then
+                when 66 then
                     // CUD 'B'
                     local d: u32 = p0
                     if d == 0 then d = 1 end
@@ -771,7 +740,7 @@ region text
                     if p.cur_y >= p.rows then
                         p.cur_y = p.rows - 1
                     end
-                elseif fb == 67 then
+                when 67 then
                     // CUF 'C'
                     local d: u32 = p0
                     if d == 0 then d = 1 end
@@ -779,7 +748,7 @@ region text
                     if p.cur_x >= p.cols then
                         p.cur_x = p.cols - 1
                     end
-                elseif fb == 68 then
+                when 68 then
                     // CUB 'D'
                     local d: u32 = p0
                     if d == 0 then d = 1 end
@@ -788,43 +757,50 @@ region text
                     else
                         p.cur_x -= d
                     end
-                elseif fb == 74 then
+                when 74 then
                     // ED 'J'
-                    if p0 == 2 then
+                    match p0
+                    when 2 then
                         _pane_clear_cells(ctx, pane_id)
                         p.cur_x = 0
                         p.cur_y = 0
-                    elseif p0 == 0 then
+                    when 0 then
                         local start_c: u32 = p.cur_y * MAX_COLS + p.cur_x
                         _pane_clear_range(ctx, pane_id, start_c, p.rows * MAX_COLS)
-                    elseif p0 == 1 then
+                    when 1 then
                         local end_c: u32 = p.cur_y * MAX_COLS + p.cur_x + 1
                         _pane_clear_range(ctx, pane_id, 0, end_c)
+                    else
                     end
-                elseif fb == 75 then
+                when 75 then
                     // EL 'K'
                     local row_start: u32 = p.cur_y * MAX_COLS
-                    if p0 == 2 then
+                    match p0
+                    when 2 then
                         _pane_clear_range(ctx, pane_id, row_start, row_start + p.cols)
-                    elseif p0 == 0 then
+                    when 0 then
                         _pane_clear_range(ctx, pane_id, row_start + p.cur_x, row_start + p.cols)
-                    elseif p0 == 1 then
+                    when 1 then
                         _pane_clear_range(ctx, pane_id, row_start, row_start + p.cur_x + 1)
+                    else
                     end
-                elseif fb == 109 then
+                when 109 then
                     // SGR 'm'
-                    if ev.nparams == 0 or p0 == 0 then
+                    if ev.nparams == 0 then
                         p.cur_attr = 0
-                    elseif p0 == 1 then
-                        p.cur_attr = p.cur_attr | 1
-                    elseif p0 == 7 then
-                        p.cur_attr = p.cur_attr | 2
-                    elseif p0 == 22 then
-                        p.cur_attr = p.cur_attr & (~(1 as u32))
-                    elseif p0 == 27 then
-                        p.cur_attr = p.cur_attr & (~(2 as u32))
+                    else
+                        match p0
+                        when 0 then p.cur_attr = 0
+                        when 1 then p.cur_attr = p.cur_attr | 1
+                        when 7 then p.cur_attr = p.cur_attr | 2
+                        when 22 then p.cur_attr = p.cur_attr & (~(1 as u32))
+                        when 27 then p.cur_attr = p.cur_attr & (~(2 as u32))
+                        else
+                        end
                     end
+                else
                 end
+            else
             end
         end
 
@@ -844,18 +820,14 @@ region text
 
         // Find last non-blank row
         local last_row: i32 = -1
-        local r: u32 = 0
-        while r < p.rows do
+        for r in 0 ..< p.rows do
             local rbase: u64 = (r as u64) * (MAX_COLS as u64) * 2
-            local c: u32 = 0
-            while c < p.cols do
+            for c in 0 ..< p.cols do
                 local ch: u8 = cbuf[rbase + (c as u64) * 2]
                 if ch > 32 then
                     last_row = r as i32
                 end
-                c += 1
             end
-            r += 1
         end
 
         if last_row < 0 then
@@ -863,8 +835,8 @@ region text
         end
 
         local wpos: u64 = 0
-        local row: u32 = 0
-        while (row as i32) <= last_row do
+        local row_lim: u32 = (last_row as u32) + 1
+        for row in 0 ..< row_lim do
             local rbase: u64 = (row as u64) * (MAX_COLS as u64) * 2
             // Trim trailing spaces
             local end_c: u32 = p.cols
@@ -875,8 +847,7 @@ region text
                 end
                 end_c -= 1
             end
-            local c: u32 = 0
-            while c < end_c do
+            for c in 0 ..< end_c do
                 if wpos + 1 >= cap then
                     return wpos
                 end
@@ -884,14 +855,12 @@ region text
                 if ch < 32 then ch = 32 end
                 out[wpos] = ch
                 wpos += 1
-                c += 1
             end
             if wpos + 1 >= cap then
                 return wpos
             end
             out[wpos] = 10   // '\n'
             wpos += 1
-            row += 1
         end
         return wpos
     end
@@ -914,68 +883,50 @@ region text
         local usable_h: u32 = h - 1
 
         // 1. Fill back_buf with spaces
-        local y: u32 = 0
-        while y < h do
-            local x: u32 = 0
-            while x < w do
+        for y in 0 ..< h do
+            for x in 0 ..< w do
                 _back_put(ctx, x, y, 32, 0)
-                x += 1
             end
-            y += 1
         end
 
         // 2. Blit each active pane into back_buf
-        local pid: u32 = 0
-        while pid < MAX_PANES do
+        for pid in 0 ..< MAX_PANES do
             local p: *Pane = &ctx.panes[pid]
             if p.active ~= 0 then
                 local cbuf: *u8 = _pane_cells(ctx, pid)
-                local pr: u32 = 0
-                while pr < p.rows do
+                for pr in 0 ..< p.rows do
                     local sbase: u64 = (pr as u64) * (MAX_COLS as u64) * 2
-                    local pc: u32 = 0
-                    while pc < p.cols do
+                    for pc in 0 ..< p.cols do
                         local ch: u8 = cbuf[sbase + (pc as u64) * 2]
                         local at: u8 = cbuf[sbase + (pc as u64) * 2 + 1]
                         if ch < 32 then ch = 32 end
                         _back_put(ctx, p.x + pc, p.y + pr, ch, at)
-                        pc += 1
                     end
-                    pr += 1
                 end
             end
-            pid += 1
         end
 
         // 3. Draw ASCII split borders
         match ctx.layout_mode
         when .VSPLIT then
             local bx: u32 = (w - 1) >> 1
-            local by: u32 = 0
-            while by < usable_h do
+            for by in 0 ..< usable_h do
                 _back_put(ctx, bx, by, '|' as u8, 0)
-                by += 1
             end
         when .HSPLIT then
             local by: u32 = (usable_h - 1) >> 1
-            local bx: u32 = 0
-            while bx < w do
+            for bx in 0 ..< w do
                 _back_put(ctx, bx, by, '-' as u8, 0)
-                bx += 1
             end
         when .GRID then
             local by: u32 = (usable_h - 1) >> 1
             if ctx.pane_count <= 4 then
                 local bx: u32 = (w - 1) >> 1
-                local gy: u32 = 0
-                while gy < usable_h do
+                for gy in 0 ..< usable_h do
                     _back_put(ctx, bx, gy, '|' as u8, 0)
-                    gy += 1
                 end
-                local gx: u32 = 0
-                while gx < w do
+                for gx in 0 ..< w do
                     _back_put(ctx, gx, by, '-' as u8, 0)
-                    gx += 1
                 end
                 _back_put(ctx, bx, by, '+' as u8, 0)
             else
@@ -983,17 +934,13 @@ region text
                 local bx0: u32 = col_w
                 local bx1: u32 = col_w * 2 + 1
                 local bx2: u32 = col_w * 3 + 2
-                local gy: u32 = 0
-                while gy < usable_h do
+                for gy in 0 ..< usable_h do
                     _back_put(ctx, bx0, gy, '|' as u8, 0)
                     _back_put(ctx, bx1, gy, '|' as u8, 0)
                     _back_put(ctx, bx2, gy, '|' as u8, 0)
-                    gy += 1
                 end
-                local gx: u32 = 0
-                while gx < w do
+                for gx in 0 ..< w do
                     _back_put(ctx, gx, by, '-' as u8, 0)
-                    gx += 1
                 end
                 _back_put(ctx, bx0, by, '+' as u8, 0)
                 _back_put(ctx, bx1, by, '+' as u8, 0)
@@ -1014,14 +961,12 @@ region text
         blen = _bar_append_u32(&bar[0], blen, 64, ctx.active_pane)
         blen = _bar_append_cstr(&bar[0], blen, 64, " | Ctrl-A ?]")
 
-        local bx2: u32 = 0
-        while bx2 < w do
+        for bx2 in 0 ..< w do
             local bch: u8 = 32
             if bx2 < blen then
                 bch = bar[bx2]
             end
             _back_put(ctx, bx2, srow, bch, 2)
-            bx2 += 1
         end
 
         // 5. Dirty-diff back_buf vs front_buf -> ANSI stream in out[0..cap)
@@ -1031,17 +976,16 @@ region text
 
         // Hide cursor during frame update
         if wpos + 16 < cap then
-            local n: isize = ansi.hide_cursor(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
+            local n: isize = ansi.hide_cursor(&out[wpos], (cap - wpos) as usize)
             if n > 0 then wpos += n as u64 end
         end
 
         if full ~= 0 and wpos + 16 < cap then
-            local n: isize = ansi.clear_screen(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
+            local n: isize = ansi.clear_screen(&out[wpos], (cap - wpos) as usize)
             if n > 0 then wpos += n as u64 end
         end
 
-        local ry: u32 = 0
-        while ry < h do
+        for ry in 0 ..< h do
             local rbase: u64 = (ry as u64) * (MAX_COLS as u64) * 2
             local rx: u32 = 0
             while rx < w do
@@ -1055,7 +999,7 @@ region text
                     if wpos + 24 >= cap then
                         break
                     end
-                    local n: isize = ansi.cursor_to(((out as u64) + wpos) as *u8, (cap - wpos) as usize, ry + 1, rx + 1)
+                    local n: isize = ansi.cursor_to(&out[wpos], (cap - wpos) as usize, ry + 1, rx + 1)
                     if n > 0 then wpos += n as u64 end
 
                     // Emit contiguous run of dirty cells on this row
@@ -1086,12 +1030,11 @@ region text
                     rx += 1
                 end
             end
-            ry += 1
         end
 
         // Reset SGR attributes before positioning and showing cursor
         if cur_sgr ~= 0 and cur_sgr ~= 255 and wpos + 8 < cap then
-            local n: isize = ansi.reset_style(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
+            local n: isize = ansi.reset_style(&out[wpos], (cap - wpos) as usize)
             if n > 0 then wpos += n as u64 end
         end
 
@@ -1100,11 +1043,11 @@ region text
         local cy: u32 = ap.y + ap.cur_y + 1
         local cx: u32 = ap.x + ap.cur_x + 1
         if wpos + 24 < cap then
-            local n: isize = ansi.cursor_to(((out as u64) + wpos) as *u8, (cap - wpos) as usize, cy, cx)
+            local n: isize = ansi.cursor_to(&out[wpos], (cap - wpos) as usize, cy, cx)
             if n > 0 then wpos += n as u64 end
         end
         if wpos + 16 < cap then
-            local n: isize = ansi.show_cursor(((out as u64) + wpos) as *u8, (cap - wpos) as usize)
+            local n: isize = ansi.show_cursor(&out[wpos], (cap - wpos) as usize)
             if n > 0 then wpos += n as u64 end
         end
 

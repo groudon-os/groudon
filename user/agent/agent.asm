@@ -22,10 +22,6 @@ import "user/agent/json_util.asm" as jutil
 import "user/agent/sse.asm" as sse
 import "user/agent/agent_core.asm" as core
 
-if_arch x86
-    bits 64
-end
-
 export _start
 
 // Single-Port correlation keys

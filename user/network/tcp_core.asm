@@ -776,38 +776,41 @@ copy_bytes:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3
-        frame save abi.s0, abi.s1, abi.s2, abi.s3, locals(e0: u64, e1: u64), align 16
+        frame save abi.s0, abi.s1, abi.s2, abi.s3, locals(e0: u64, e1: u64, e2: u64), align 16
             r_s1 := a0
             r_s2 := a1
             r_s3 := a2
             t0 = 0
             r_s0 := t0
+            t0 := r_s3
+            mem64[stack + frame.e0] = t0
             .L0:
             t0 := r_s0
-            t1 := r_s3
+            t1 = mem64[stack + frame.e0]
             if t0 >=u t1 then
-                goto .L1
+                goto .L2
             end
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
-            t0 := r_s0
-            t1 = mem64[stack + frame.e0]
-            t0 += t1
-            mem64[stack + frame.e0] = t0
-            t0 := r_s2
             mem64[stack + frame.e1] = t0
             t0 := r_s0
             t1 = mem64[stack + frame.e1]
             t0 += t1
+            mem64[stack + frame.e1] = t0
+            t0 := r_s2
+            mem64[stack + frame.e2] = t0
+            t0 := r_s0
+            t1 = mem64[stack + frame.e2]
+            t0 += t1
             t0 = mem8[t0]
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             mem8[t1] = t0
+            .L1:
             t0 := r_s0
             t0 += 1
             t0:32 := t0:32
             r_s0 := t0
             goto .L0
-            .L1:
+            .L2:
         .ret:
         end
         ret
@@ -820,32 +823,35 @@ zero_bytes:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
-        frame save abi.s0, abi.s1, abi.s2, locals(e0: u64), align 16
+        frame save abi.s0, abi.s1, abi.s2, locals(e0: u64, e1: u64), align 16
             r_s1 := a0
             r_s2 := a1
             t0 = 0
             r_s0 := t0
-            .L2:
+            t0 := r_s2
+            mem64[stack + frame.e0] = t0
+            .L3:
             t0 := r_s0
-            t1 := r_s2
+            t1 = mem64[stack + frame.e0]
             if t0 >=u t1 then
-                goto .L3
+                goto .L5
             end
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 = 0
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             mem8[t1] = t0
+            .L4:
             t0 := r_s0
             t0 += 1
             t0:32 := t0:32
             r_s0 := t0
-            goto .L2
-            .L3:
+            goto .L3
+            .L5:
         .ret:
         end
         ret
@@ -896,13 +902,13 @@ csum_add:
             r_s1 := t0
             t0 = 0
             r_s0 := t0
-            .L4:
+            .L6:
             t0 := r_s0
             t0 += 1
             t0:32 := t0:32
             t1 = mem64[stack + frame.l2]
             if t0 >=u t1 then
-                goto .L5
+                goto .L7
             end
             t0 := r_s2
             mem64[stack + frame.e0] = t0
@@ -936,8 +942,8 @@ csum_add:
             t0 += 2
             t0:32 := t0:32
             r_s0 := t0
-            goto .L4
-            .L5:
+            goto .L6
+            .L7:
             t0 := r_s0
             t1 = mem64[stack + frame.l2]
             if t0 <u t1 then
@@ -974,12 +980,12 @@ csum_fold:
             r_s1 := a0
             t0 := r_s1
             r_s0 := t0
-            .L6:
+            .L8:
             t0 := r_s0
             t0 >>= 16
             t1 = 0
             if t0 == t1 then
-                goto .L7
+                goto .L9
             end
             t0 := r_s0
             t1 = 65535
@@ -992,8 +998,8 @@ csum_fold:
             t0 += t1
             t0:32 := t0:32
             r_s0 := t0
-            goto .L6
-            .L7:
+            goto .L8
+            .L9:
             t0 := r_s0
             t0 = ~t0
             t0:32 := t0:32
@@ -1384,7 +1390,7 @@ parse_eth_ipv4:
                 t0 = 0
             end
             if t0 ~= 0 then
-                goto .L8
+                goto .L10
             end
             t0 = 14
             t1 := r_s1
@@ -1396,7 +1402,7 @@ parse_eth_ipv4:
             else
                 t0 = 0
             end
-            .L8:
+            .L10:
             if t0 ~= 0 then
             t0 = 0
             r0 := t0
@@ -1442,7 +1448,7 @@ parse_eth_ipv4:
                 t0 = 0
             end
             if t0 ~= 0 then
-                goto .L9
+                goto .L11
             end
             t0 = 14
             t1 := r_s4
@@ -1454,7 +1460,7 @@ parse_eth_ipv4:
             else
                 t0 = 0
             end
-            .L9:
+            .L11:
             if t0 ~= 0 then
             t0 = 0
             r0 := t0
@@ -1542,98 +1548,104 @@ arp_next_age:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3
-        frame save abi.s0, abi.s1, abi.s2, abi.s3, locals(e0: u64, e1: u64), align 16
-            r_s1 := a0
+        frame save abi.s0, abi.s1, abi.s2, abi.s3, locals(e0: u64, e1: u64, e2: u64), align 16
+            r_s0 := a0
             t0 = 0
             r_s3 := t0
             t0 = 0
             r_s2 := t0
-            .L10:
-            t0 := r_s2
-            t1 = 32
-            if t0 >=u t1 then
-                goto .L11
-            end
-            t0 := r_s1
+            t0 = 32
             mem64[stack + frame.e0] = t0
-            t0 := r_s2
-            t1 = 16
-            t0 *= t1
-            t1 = mem64[stack + frame.e0]
-            t0 += t1
-            t0 += 4
-            t0 = mem32[t0]
-            t1 := r_s3
-            if t0 >u t1 then
-            t0 := r_s1
-            mem64[stack + frame.e0] = t0
-            t0 := r_s2
-            t1 = 16
-            t0 *= t1
-            t1 = mem64[stack + frame.e0]
-            t0 += t1
-            t0 += 4
-            t0 = mem32[t0]
-            r_s3 := t0
-            end
-            t0 := r_s2
-            t0 += 1
-            t0:32 := t0:32
-            r_s2 := t0
-            goto .L10
-            .L11:
-            t0 := r_s3
-            movi @t1, 4294967295
-            if t0 == t1 then
-            t0 = 0
-            r_s0 := t0
             .L12:
-            t0 := r_s0
-            t1 = 32
+            t0 := r_s2
+            t1 = mem64[stack + frame.e0]
             if t0 >=u t1 then
-                goto .L13
+                goto .L14
             end
-            t0 := r_s1
-            mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t1 = 16
-            t0 *= t1
-            t1 = mem64[stack + frame.e0]
-            t0 += t1
-            t0 += 4
-            t0 = mem32[t0]
-            t1 = 0
-            if t0 ~= t1 then
-            t0 := r_s1
-            mem64[stack + frame.e0] = t0
-            t0 := r_s0
-            t1 = 16
-            t0 *= t1
-            t1 = mem64[stack + frame.e0]
-            t0 += t1
-            t0 += 4
-            mem64[stack + frame.e0] = t0
-            t0 := r_s1
             mem64[stack + frame.e1] = t0
-            t0 := r_s0
+            t0 := r_s2
             t1 = 16
             t0 *= t1
             t1 = mem64[stack + frame.e1]
             t0 += t1
             t0 += 4
             t0 = mem32[t0]
+            t1 := r_s3
+            if t0 >u t1 then
+            t0 := r_s0
+            mem64[stack + frame.e1] = t0
+            t0 := r_s2
+            t1 = 16
+            t0 *= t1
+            t1 = mem64[stack + frame.e1]
+            t0 += t1
+            t0 += 4
+            t0 = mem32[t0]
+            r_s3 := t0
+            end
+            .L13:
+            t0 := r_s2
+            t0 += 1
+            t0:32 := t0:32
+            r_s2 := t0
+            goto .L12
+            .L14:
+            t0 := r_s3
+            movi @t1, 4294967295
+            if t0 == t1 then
+            t0 = 0
+            r_s1 := t0
+            t0 = 32
+            mem64[stack + frame.e0] = t0
+            .L15:
+            t0 := r_s1
+            t1 = mem64[stack + frame.e0]
+            if t0 >=u t1 then
+                goto .L17
+            end
+            t0 := r_s0
+            mem64[stack + frame.e1] = t0
+            t0 := r_s1
+            t1 = 16
+            t0 *= t1
+            t1 = mem64[stack + frame.e1]
+            t0 += t1
+            t0 += 4
+            t0 = mem32[t0]
+            t1 = 0
+            if t0 ~= t1 then
+            t0 := r_s0
+            mem64[stack + frame.e1] = t0
+            t0 := r_s1
+            t1 = 16
+            t0 *= t1
+            t1 = mem64[stack + frame.e1]
+            t0 += t1
+            t0 += 4
+            mem64[stack + frame.e1] = t0
+            t0 := r_s0
+            mem64[stack + frame.e2] = t0
+            t0 := r_s1
+            t1 = 16
+            t0 *= t1
+            t1 = mem64[stack + frame.e2]
+            t0 += t1
+            t0 += 4
+            t0 = mem32[t0]
             t0 >>= 1
             t1 = 1
             t0 |= t1
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             mem32[t1] = t0
             end
-            t0 := r_s0
+            .L16:
+            t0 := r_s1
             t0 += 1
             t0:32 := t0:32
-            r_s0 := t0
-            goto .L12
-            .L13:
+            r_s1 := t0
+            goto .L15
+            .L17:
             movi @t0, 2147483648
             r0 := t0
             goto .ret
@@ -1654,24 +1666,26 @@ arp_lookup:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(e0: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(e0: u64, e1: u64), align 16
             r_s1 := a0
             r_s2 := a1
             r_s3 := a2
             t0 = 0
             r_s0 := t0
-            .L14:
+            t0 = 32
+            mem64[stack + frame.e0] = t0
+            .L18:
             t0 := r_s0
-            t1 = 32
+            t1 = mem64[stack + frame.e0]
             if t0 >=u t1 then
-                goto .L15
+                goto .L20
             end
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
             t1 = 16
             t0 *= t1
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             t0 += 4
             t0 = mem32[t0]
@@ -1682,14 +1696,14 @@ arp_lookup:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L16
+                goto .L21
             end
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
             t1 = 16
             t0 *= t1
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             t0 = mem32[t0]
             t1 := r_s2
@@ -1698,51 +1712,52 @@ arp_lookup:
             else
                 t0 = 0
             end
-            .L16:
+            .L21:
             if t0 ~= 0 then
             t0 := r_s3
             a0 := t0
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
             t1 = 16
             t0 *= t1
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             t0 += 8
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 = 0
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             a1 := t0
             t0 = 6
             a2 := t0
             invoke copy_bytes
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
             t1 = 16
             t0 *= t1
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             t0 += 4
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s1
             a0 := t0
             invoke arp_next_age
             t0 := r0
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             mem32[t1] = t0
             t0 = 1
             r0 := t0
             goto .ret
             end
+            .L19:
             t0 := r_s0
             t0 += 1
             t0:32 := t0:32
             r_s0 := t0
-            goto .L14
-            .L15:
+            goto .L18
+            .L20:
             t0 = 0
             r0 := t0
         .ret:
@@ -1757,7 +1772,7 @@ arp_insert:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l1: u64, l2: u64, l3: u64, l6: u64, l9: u64, e0: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l1: u64, l2: u64, l3: u64, l5: u64, l9: u64, e0: u64, e1: u64), align 16
             r_s1 := a0
             mem64[stack + frame.l1] = a1
             mem64[stack + frame.l2] = a2
@@ -1771,26 +1786,28 @@ arp_insert:
             invoke arp_next_age
             t0 := r0
             mem64[stack + frame.l3] = t0
-            t0 = 0
-            r_s0 := t0
             t0 = 32
             r_s3 := t0
             t0 = 0
-            mem64[stack + frame.l6] = t0
+            mem64[stack + frame.l5] = t0
             movi @t0, 4294967295
             r_s4 := t0
-            .L17:
+            t0 = 0
+            r_s0 := t0
+            t0 = 32
+            mem64[stack + frame.e0] = t0
+            .L22:
             t0 := r_s0
-            t1 = 32
+            t1 = mem64[stack + frame.e0]
             if t0 >=u t1 then
-                goto .L18
+                goto .L24
             end
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
             t1 = 16
             t0 *= t1
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             t0 += 4
             t0 = mem32[t0]
@@ -1806,26 +1823,26 @@ arp_insert:
             end
             else
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
             t1 = 16
             t0 *= t1
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             t0 = mem32[t0]
             t1 = mem64[stack + frame.l1]
             if t0 == t1 then
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
             t1 = 16
             t0 *= t1
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             t0 += 8
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 = 0
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             a0 := t0
             t0 = mem64[stack + frame.l2]
@@ -1834,16 +1851,16 @@ arp_insert:
             a2 := t0
             invoke copy_bytes
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
             t1 = 16
             t0 *= t1
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             t0 += 4
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 = mem64[stack + frame.l3]
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             mem32[t1] = t0
             goto .ret
             end
@@ -1853,21 +1870,22 @@ arp_insert:
             t0 := r_s2
             r_s4 := t0
             t0 := r_s0
-            mem64[stack + frame.l6] = t0
+            mem64[stack + frame.l5] = t0
             end
             end
+            .L23:
             t0 := r_s0
             t0 += 1
             t0:32 := t0:32
             r_s0 := t0
-            goto .L17
-            .L18:
+            goto .L22
+            .L24:
             t0 := r_s3
             mem64[stack + frame.l9] = t0
             t0 = mem64[stack + frame.l9]
             t1 = 32
             if t0 >=u t1 then
-            t0 = mem64[stack + frame.l6]
+            t0 = mem64[stack + frame.l5]
             mem64[stack + frame.l9] = t0
             end
             t0 := r_s1
@@ -1923,35 +1941,37 @@ arp_build_request:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(e0: u64), align 16
-            r_s1 := a0
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(e0: u64, e1: u64), align 16
+            r_s0 := a0
             r_s2 := a1
             r_s3 := a2
             r_s4 := a3
             t0 = 0
-            r_s0 := t0
-            .L19:
-            t0 := r_s0
-            t1 = 6
+            r_s1 := t0
+            t0 = 6
+            mem64[stack + frame.e0] = t0
+            .L25:
+            t0 := r_s1
+            t1 = mem64[stack + frame.e0]
             if t0 >=u t1 then
-                goto .L20
+                goto .L27
             end
-            t0 := r_s1
-            mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t1 = mem64[stack + frame.e0]
+            mem64[stack + frame.e1] = t0
+            t0 := r_s1
+            t1 = mem64[stack + frame.e1]
             t0 += t1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 = 255
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             mem8[t1] = t0
-            t0 := r_s0
-            t0 += 1
-            t0:32 := t0:32
-            r_s0 := t0
-            goto .L19
-            .L20:
+            .L26:
             t0 := r_s1
+            t0 += 1
+            r_s1 := t0
+            goto .L25
+            .L27:
+            t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 6
             t1 = mem64[stack + frame.e0]
@@ -1962,7 +1982,7 @@ arp_build_request:
             t0 = 6
             a2 := t0
             invoke copy_bytes
-            t0 := r_s1
+            t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 12
             t1 = mem64[stack + frame.e0]
@@ -1971,7 +1991,7 @@ arp_build_request:
             t0 = 2054
             a1 := t0
             invoke wr_be16
-            t0 := r_s1
+            t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 14
             t1 = mem64[stack + frame.e0]
@@ -1980,7 +2000,7 @@ arp_build_request:
             t0 = 1
             a1 := t0
             invoke wr_be16
-            t0 := r_s1
+            t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 16
             t1 = mem64[stack + frame.e0]
@@ -1989,7 +2009,7 @@ arp_build_request:
             t0 = 2048
             a1 := t0
             invoke wr_be16
-            t0 := r_s1
+            t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 18
             t1 = mem64[stack + frame.e0]
@@ -1998,7 +2018,7 @@ arp_build_request:
             t0 = 6
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 19
             t1 = mem64[stack + frame.e0]
@@ -2007,7 +2027,7 @@ arp_build_request:
             t0 = 4
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            t0 := r_s1
+            t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 20
             t1 = mem64[stack + frame.e0]
@@ -2016,7 +2036,7 @@ arp_build_request:
             t0 = 1
             a1 := t0
             invoke wr_be16
-            t0 := r_s1
+            t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 22
             t1 = mem64[stack + frame.e0]
@@ -2027,7 +2047,7 @@ arp_build_request:
             t0 = 6
             a2 := t0
             invoke copy_bytes
-            t0 := r_s1
+            t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 28
             t1 = mem64[stack + frame.e0]
@@ -2036,7 +2056,7 @@ arp_build_request:
             t0 := r_s3
             a1 := t0
             invoke wr_ip_nbo
-            t0 := r_s1
+            t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 32
             t1 = mem64[stack + frame.e0]
@@ -2045,7 +2065,7 @@ arp_build_request:
             t0 = 6
             a1 := t0
             invoke zero_bytes
-            t0 := r_s1
+            t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 38
             t1 = mem64[stack + frame.e0]
@@ -2251,7 +2271,7 @@ arp_handle_rx:
                 t0 = 0
             end
             if t0 ~= 0 then
-                goto .L21
+                goto .L28
             end
             t0 := r_s0
             mem64[stack + frame.e0] = t0
@@ -2265,7 +2285,7 @@ arp_handle_rx:
             else
                 t0 = 0
             end
-            .L21:
+            .L28:
             if t0 ~= 0 then
             t0 = 0
             r0 := t0
@@ -2317,7 +2337,7 @@ arp_handle_rx:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L22
+                goto .L29
             end
             t0 = mem64[stack + frame.l8]
             t1 := r_s1
@@ -2326,7 +2346,7 @@ arp_handle_rx:
             else
                 t0 = 0
             end
-            .L22:
+            .L29:
             if t0 ~= 0 then
             t0 = mem64[stack + frame.l3]
             a0 := t0
@@ -2645,7 +2665,7 @@ tcp_parse_frame:
                 t0 = 0
             end
             if t0 ~= 0 then
-                goto .L23
+                goto .L30
             end
             t0 := r_s3
             t1 := r_s4
@@ -2654,7 +2674,7 @@ tcp_parse_frame:
             else
                 t0 = 0
             end
-            .L23:
+            .L30:
             if t0 ~= 0 then
             t0 = 0
             r0 := t0
@@ -2797,24 +2817,17 @@ tcp_sock_on_rx:
             r_s2 := a1
             t0 := r_s0
             t0 = mem32[t0]
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.e0]
-            t1 = 0
-            if t0 == t1 then
-                goto .L26
+            match t0
+            when 0, 1 goto .L31
+            else goto .L33
             end
-            t1 = 1
-            if t0 == t1 then
-                goto .L26
-            end
-            goto .L25
-            .L26:
+            .L31:
             t0 = 0
             r0 := t0
             goto .ret
-            goto .L24
-            .L25:
-            .L24:
+            goto .L32
+            .L33:
+            .L32:
             t0 := r_s2
             t0 += 30
             t0 = mem8[t0]
@@ -2864,12 +2877,12 @@ tcp_sock_on_rx:
             end
             t0 := r_s0
             t0 = mem32[t0]
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.e0]
-            t1 = 2
-            if t0 ~= t1 then
-                goto .L28
+            match t0
+            when 2 goto .L34
+            when 3, 4, 5 goto .L35
+            else goto .L37
             end
+            .L34:
             t0 := r_s2
             t0 += 30
             t0 = mem8[t0]
@@ -2892,7 +2905,7 @@ tcp_sock_on_rx:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L29
+                goto .L38
             end
             t0 := r_s2
             t0 += 12
@@ -2908,7 +2921,7 @@ tcp_sock_on_rx:
             else
                 t0 = 0
             end
-            .L29:
+            .L38:
             if t0 ~= 0 then
             t0 := r_s0
             t0 += 16
@@ -2959,23 +2972,8 @@ tcp_sock_on_rx:
             end
             t0 = 0
             r0 := t0
-            goto .L27
-            .L28:
-            t0 = mem64[stack + frame.e0]
-            t1 = 3
-            if t0 == t1 then
-                goto .L31
-            end
-            t1 = 4
-            if t0 == t1 then
-                goto .L31
-            end
-            t1 = 5
-            if t0 == t1 then
-                goto .L31
-            end
-            goto .L30
-            .L31:
+            goto .L36
+            .L35:
             t0 = 0
             r_s1 := t0
             t0 := r_s2
@@ -3017,7 +3015,7 @@ tcp_sock_on_rx:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L32
+                goto .L39
             end
             t0 := r_s3
             t1 = mem64[stack + frame.l4]
@@ -3026,7 +3024,7 @@ tcp_sock_on_rx:
             else
                 t0 = 0
             end
-            .L32:
+            .L39:
             if t0 ~= 0 then
             t0 := r_s0
             t0 += 16
@@ -3077,7 +3075,7 @@ tcp_sock_on_rx:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L33
+                goto .L40
             end
             t0 := r_s0
             t0 += 52
@@ -3088,7 +3086,7 @@ tcp_sock_on_rx:
             else
                 t0 = 0
             end
-            .L33:
+            .L40:
             if t0 ~= 0 then
             t0 := r_s0
             mem64[stack + frame.e0] = t0
@@ -3137,7 +3135,7 @@ tcp_sock_on_rx:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L34
+                goto .L41
             end
             t0 := r_s0
             t0 += 52
@@ -3148,7 +3146,7 @@ tcp_sock_on_rx:
             else
                 t0 = 0
             end
-            .L34:
+            .L41:
             if t0 ~= 0 then
             t0 := r_s1
             t1 = 8
@@ -3207,11 +3205,11 @@ tcp_sock_on_rx:
             end
             t0 := r_s1
             r0 := t0
-            goto .L27
-            .L30:
+            goto .L36
+            .L37:
             t0 = 0
             r0 := t0
-            .L27:
+            .L36:
         .ret:
         end
         ret
@@ -3293,7 +3291,7 @@ tcp_sock_commit_rx:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L35
+                goto .L42
             end
             t0 := r_s0
             t0 += 52
@@ -3304,7 +3302,7 @@ tcp_sock_commit_rx:
             else
                 t0 = 0
             end
-            .L35:
+            .L42:
             if t0 ~= 0 then
             t0 := r_s0
             t0 += 52
@@ -3326,24 +3324,19 @@ tcp_sock_commit_rx:
             r_s1 := t0
             t0 := r_s0
             t0 = mem32[t0]
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.e0]
-            t1 = 3
-            if t0 ~= t1 then
-                goto .L37
+            match t0
+            when 3 goto .L43
+            when 4 goto .L44
+            else goto .L46
             end
+            .L43:
             t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 = 5
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
-            goto .L36
-            .L37:
-            t0 = mem64[stack + frame.e0]
-            t1 = 4
-            if t0 ~= t1 then
-                goto .L38
-            end
+            goto .L45
+            .L44:
             t0 := r_s0
             t0 += 16
             t0 = mem32[t0]
@@ -3364,9 +3357,9 @@ tcp_sock_commit_rx:
             t0 |= t1
             r_s1 := t0
             end
-            goto .L36
-            .L38:
-            .L36:
+            goto .L45
+            .L46:
+            .L45:
             end
             t0 := r_s1
             r0 := t0
@@ -3599,7 +3592,7 @@ udp_parse_frame:
                 t0 = 0
             end
             if t0 ~= 0 then
-                goto .L39
+                goto .L47
             end
             t0 := r_s3
             mem64[stack + frame.e0] = t0
@@ -3613,7 +3606,7 @@ udp_parse_frame:
             else
                 t0 = 0
             end
-            .L39:
+            .L47:
             if t0 ~= 0 then
             t0 = 0
             r0 := t0
@@ -3745,7 +3738,7 @@ dns_build_query_a:
                 t0 = 0
             end
             if t0 ~= 0 then
-                goto .L40
+                goto .L48
             end
             t0 = mem64[stack + frame.l4]
             t1 = 0
@@ -3754,7 +3747,7 @@ dns_build_query_a:
             else
                 t0 = 0
             end
-            .L40:
+            .L48:
             if t0 ~= 0 then
             t0 = 0
             r0 := t0
@@ -3796,11 +3789,11 @@ dns_build_query_a:
             r_s1 := t0
             t0 = 0
             r_s0 := t0
-            .L41:
+            .L49:
             t0 := r_s0
             t1 = mem64[stack + frame.l4]
             if t0 >=u t1 then
-                goto .L42
+                goto .L50
             end
             t0 = mem64[stack + frame.l3]
             mem64[stack + frame.e0] = t0
@@ -3812,7 +3805,7 @@ dns_build_query_a:
             t0 = mem64[stack + frame.l7]
             t1 = 0
             if t0 == t1 then
-            goto .L42
+            goto .L50
             end
             t0 := r_s1
             mem64[stack + frame.l8] = t0
@@ -3822,11 +3815,11 @@ dns_build_query_a:
             r_s1 := t0
             t0 = 0
             r_s3 := t0
-            .L43:
+            .L51:
             t0 := r_s0
             t1 = mem64[stack + frame.l4]
             if t0 >=u t1 then
-                goto .L44
+                goto .L52
             end
             t0 = mem64[stack + frame.l3]
             mem64[stack + frame.e0] = t0
@@ -3838,7 +3831,7 @@ dns_build_query_a:
             t0 := r_s2
             t1 = 0
             if t0 == t1 then
-            goto .L44
+            goto .L52
             end
             t0 := r_s2
             t1 = 46
@@ -3847,7 +3840,7 @@ dns_build_query_a:
             t0 += 1
             t0:32 := t0:32
             r_s0 := t0
-            goto .L44
+            goto .L52
             end
             t0 := r_s3
             t1 = 63
@@ -3857,7 +3850,7 @@ dns_build_query_a:
                 t0 = 0
             end
             if t0 ~= 0 then
-                goto .L45
+                goto .L53
             end
             t0 := r_s1
             t0 += 6
@@ -3868,7 +3861,7 @@ dns_build_query_a:
             else
                 t0 = 0
             end
-            .L45:
+            .L53:
             if t0 ~= 0 then
             t0 = 0
             r0 := t0
@@ -3895,8 +3888,8 @@ dns_build_query_a:
             t0 += 1
             t0:32 := t0:32
             r_s3 := t0
-            goto .L43
-            .L44:
+            goto .L51
+            .L52:
             t0 := r_s3
             t1 = 0
             if t0 == t1 then
@@ -3914,8 +3907,8 @@ dns_build_query_a:
             t0 = zext8(t0)
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
-            goto .L41
-            .L42:
+            goto .L49
+            .L50:
             t0 := r_s1
             t0 += 5
             t0:32 := t0:32
@@ -3978,11 +3971,11 @@ dns_skip_name:
             r_s4 := a2
             t0 := r_s4
             r_s0 := t0
-            .L46:
+            .L54:
             t0 := r_s0
             t1 := r_s2
             if t0 >=u t1 then
-                goto .L47
+                goto .L55
             end
             t0 := r_s3
             mem64[stack + frame.e0] = t0
@@ -4031,8 +4024,8 @@ dns_skip_name:
             t0 += t1
             t0:32 := t0:32
             r_s0 := t0
-            goto .L46
-            .L47:
+            goto .L54
+            .L55:
             t0 = 0
             r0 := t0
         .ret:
@@ -4047,7 +4040,7 @@ dns_parse_response_a:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l3: u64, l4: u64, l7: u64, l8: u64, l9: u64, e0: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l3: u64, l4: u64, l7: u64, l8: u64, l9: u64, e0: u64, e1: u64), align 16
             r_s1 := a0
             r_s2 := a1
             mem64[stack + frame.l2] = a2
@@ -4131,11 +4124,13 @@ dns_parse_response_a:
             r_s0 := t0
             t0 = 0
             r_s4 := t0
-            .L48:
+            t0 = mem64[stack + frame.l3]
+            mem64[stack + frame.e0] = t0
+            .L56:
             t0 := r_s4
-            t1 = mem64[stack + frame.l3]
+            t1 = mem64[stack + frame.e0]
             if t0 >=u t1 then
-                goto .L49
+                goto .L58
             end
             t0 := r_s1
             a0 := t0
@@ -4154,7 +4149,7 @@ dns_parse_response_a:
                 t0 = 0
             end
             if t0 ~= 0 then
-                goto .L50
+                goto .L59
             end
             t0 := r_s0
             t0 += 4
@@ -4165,7 +4160,7 @@ dns_parse_response_a:
             else
                 t0 = 0
             end
-            .L50:
+            .L59:
             if t0 ~= 0 then
             t0 = 0
             r0 := t0
@@ -4175,19 +4170,22 @@ dns_parse_response_a:
             t0 += 4
             t0:32 := t0:32
             r_s0 := t0
+            .L57:
             t0 := r_s4
             t0 += 1
             t0:32 := t0:32
             r_s4 := t0
-            goto .L48
-            .L49:
+            goto .L56
+            .L58:
             t0 = 0
             mem64[stack + frame.l7] = t0
-            .L51:
+            t0 = mem64[stack + frame.l4]
+            mem64[stack + frame.e0] = t0
+            .L60:
             t0 = mem64[stack + frame.l7]
-            t1 = mem64[stack + frame.l4]
+            t1 = mem64[stack + frame.e0]
             if t0 >=u t1 then
-                goto .L52
+                goto .L62
             end
             t0 := r_s1
             a0 := t0
@@ -4206,7 +4204,7 @@ dns_parse_response_a:
                 t0 = 0
             end
             if t0 ~= 0 then
-                goto .L53
+                goto .L63
             end
             t0 := r_s0
             t0 += 10
@@ -4217,38 +4215,38 @@ dns_parse_response_a:
             else
                 t0 = 0
             end
-            .L53:
+            .L63:
             if t0 ~= 0 then
             t0 = 0
             r0 := t0
             goto .ret
             end
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             a0 := t0
             invoke rd_be16
             t0 := r0
             mem64[stack + frame.l8] = t0
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
             t0 += 2
             t0:32 := t0:32
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             a0 := t0
             invoke rd_be16
             t0 := r0
             mem64[stack + frame.l9] = t0
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
             t0 += 8
             t0:32 := t0:32
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             a0 := t0
             invoke rd_be16
@@ -4277,7 +4275,7 @@ dns_parse_response_a:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L55
+                goto .L65
             end
             t0 = mem64[stack + frame.l9]
             t1 = 1
@@ -4286,9 +4284,9 @@ dns_parse_response_a:
             else
                 t0 = 0
             end
-            .L55:
+            .L65:
             if t0 == 0 then
-                goto .L54
+                goto .L64
             end
             t0 := r_s3
             t1 = 4
@@ -4297,12 +4295,12 @@ dns_parse_response_a:
             else
                 t0 = 0
             end
-            .L54:
+            .L64:
             if t0 ~= 0 then
             t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            mem64[stack + frame.e1] = t0
             t0 := r_s0
-            t1 = mem64[stack + frame.e0]
+            t1 = mem64[stack + frame.e1]
             t0 += t1
             a0 := t0
             invoke rd_ip_nbo
@@ -4313,12 +4311,13 @@ dns_parse_response_a:
             t0 += t1
             t0:32 := t0:32
             r_s0 := t0
+            .L61:
             t0 = mem64[stack + frame.l7]
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l7] = t0
-            goto .L51
-            .L52:
+            goto .L60
+            .L62:
             t0 = 0
             r0 := t0
         .ret:
@@ -4390,7 +4389,7 @@ sntp_parse_response:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L56
+                goto .L66
             end
             t0 := r_s1
             t1 = 5
@@ -4399,7 +4398,7 @@ sntp_parse_response:
             else
                 t0 = 0
             end
-            .L56:
+            .L66:
             if t0 ~= 0 then
             t0 = 0
             r0 := t0

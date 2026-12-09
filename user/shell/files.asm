@@ -8,13 +8,11 @@ import "l0/ipc_types.asm" as ipc
 import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
+import "std/mem.asm" as mem
 import "user/lib/system_calls.asm" as usys
-import "user/lib/helpers.asm" as uuser
 import "user/lib/console_messages.asm" as pcon
-
-if_arch x86
-    bits 64
-end
+import "user/lib/console.asm" as ucon
+import "user/lib/storage.asm" as storage
 
 FS_MAX_FILE_BYTES = devt.GFS_FILE_VMO_MAX_PAGES * typ.PAGE_SIZE // ~1.97 MiB (matches GFS v2 max)
 FS_CHUNK_BYTES    = devt.GFS_BLOCK_SIZE                               // 4 KiB per WRITE_EXTENT op
@@ -36,8 +34,6 @@ region bss, write, nobits, align=16
     fs_dents:        reserve u8[FS_DIR_BUF_BYTES]
     fs_stat_buf:     reserve u8[devt.FileStat.SIZE]
     fs_txop_buf:     reserve u8[devt.FsTxOp.SIZE]
-    fs_ev_buf:       reserve u8[ipc.PortEvent.SIZE]
-    fs_dec_rev:      reserve u8[24]
 end
 
 region text, exec, align=16
@@ -75,20 +71,15 @@ region text, exec, align=16
                     goto .done
                 end
 
-                a0 = sc.SYS_PORT_CREATE
-                movi @a1, pcon.H_SLOT_SELF_JOB
-                a2 = 4
-                a3 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    r0 := r1
+                addr @a0, fs_port_h
+                invoke storage.ensure_port
+                if r0 == 0 then
+                    r0 = err.ERR_OOM
                     goto .done
                 end
 
                 addr @t0, fs_root_h
                 mem64[t0] = dir_h
-                addr @t0, fs_port_h
-                mem64[t0] = r0
                 addr @t0, fs_ready
                 t1 = 1
                 mem64[t0] = t1
@@ -261,74 +252,23 @@ region text, exec, align=16
     align 4
     fs_append_u64:
         do
-            let dst @ abi.s0, wpos @ abi.s1, cap @ abi.s2, val @ abi.s3, cnt @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
-                dst = a0
-                wpos = a1
-                cap = a2
-                val = a3
-                if val == 0 then
-                    if wpos <u cap then
-                        t0 = '0'
-                        mem8[dst + wpos] = t0
-                        wpos += 1
-                    end
-                    r0 := wpos
-                    goto .done
-                end
-                cnt = 0
-                while val ~= 0 do
-                    a0 := val
-                    a1 = 10
-                    invoke uuser.g_umod_u64
-                    r0 += '0'
-                    addr @t0, fs_dec_rev
-                    mem8[t0 + cnt] = r0
-                    cnt += 1
-                    a0 := val
-                    a1 = 10
-                    invoke uuser.g_udiv_u64
-                    val = r0
-                end
-                while cnt ~= 0 do
-                    cnt -= 1
-                    if wpos >=u cap then
-                        break
-                    end
-                    addr @t0, fs_dec_rev
-                    t1 = mem8[t0 + cnt]
-                    mem8[dst + wpos] = t1
-                    wpos += 1
-                end
-                r0 := wpos
-            .done:
+            let dst @ abi.s0, wpos @ abi.s1, cap @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(tmp: u8[32]), align 16
+                dst := a0
+                wpos := a1
+                cap := a2
+                a0 := a3
+                addr_stack @a1, frame.tmp
+                invoke ucon.u64_to_dec
+                a4 := r0
+                a0 := dst
+                a1 := wpos
+                a2 := cap
+                addr_stack @a3, frame.tmp
+                invoke fs_append_bytes
             end
-            ret
-        end
-
-    // fs_split_parent(arg0=path, arg1=plen) -> (ret0=dir_len, ret1=leaf_off)
-    // Finds the last '/' in path[0..plen). Returns (0, 0) if flat, or (k, k+1) if nested.
-    align 4
-    fs_split_parent:
-        do
-            let ptr @ abi.arg0, plen @ abi.arg1
-            let dlen @ abi.arg2, loff @ abi.arg3, i @ abi.t1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
-            dlen = 0
-            loff = 0
-            i = 0
-            while i <u plen do
-                t0 = mem8[ptr + i]
-                if t0 == '/' then
-                    dlen := i
-                    loff := i
-                    loff += 1
-                end
-                i += 1
-            end
-            r0 := dlen
-            r1 := loff
             ret
         end
 
@@ -644,7 +584,7 @@ region text, exec, align=16
                     a0 := obuf
                     a1 = mem64[stack + frame.map_va]
                     a2 := t1
-                    invoke uuser.g_memcpy
+                    invoke mem.copy
                 end
                 t1 = err.OK
                 mem64[stack + frame.res_e] = t1
@@ -670,56 +610,6 @@ region text, exec, align=16
                 end
                 r0 = mem64[stack + frame.copied]
                 r1 = mem64[stack + frame.res_e]
-            end
-            ret
-        end
-
-    // Internal helper: fs_tx_commit_wait(arg0=dir_h, arg1=tx_id, arg2=user_key) -> ret0 = err.OK (0) or negative err
-    // Commits a staged GFS CoW transaction on private fs_port_h and waits for its terminal PortEvent.
-    // If SYS_FS_TX_COMMIT fails, automatically calls SYS_FS_TX_ABORT so the transaction never leaks.
-    align 4
-    fs_tx_commit_wait:
-        do
-            let dir_h @ abi.s0, tx_id @ abi.s1, res_e @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
-                dir_h = a0
-                tx_id = a1
-                a4 := a2                                // user_key
-                a0 = sc.SYS_FS_TX_COMMIT
-                a1 := dir_h
-                a2 := tx_id
-                addr @t0, fs_port_h
-                a3 = mem64[t0]
-                a5 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    res_e = r1
-                    a0 = sc.SYS_FS_TX_ABORT
-                    a1 := dir_h
-                    a2 := tx_id
-                    invoke usys.u_syscall5
-                    r0 := res_e
-                    goto .done
-                end
-
-                a0 = sc.SYS_PORT_WAIT
-                addr @t0, fs_port_h
-                a1 = mem64[t0]
-                addr @a2, fs_ev_buf
-                a3 = 1
-                a4 = 0
-                invoke usys.u_syscall5
-                if r1 ~= err.OK then
-                    r0 := r1
-                    goto .done
-                end
-
-                addr @t0, fs_ev_buf
-                r0:32 = mem32[t0 + ipc.PortEvent.status]
-                r0 = sext32(r0)
-            .done:
             end
             ret
         end
@@ -766,7 +656,7 @@ region text, exec, align=16
                 // Resolve parent folder if path contains '/' (e.g. "notes/todo.txt")
                 a0 := p_ptr
                 a1 := p_len
-                invoke fs_split_parent
+                invoke storage.split_parent_leaf
                 if r0 ~= 0 then
                     t0 := r0                            // parent dir len
                     t1 := r1                            // leaf start offset
@@ -812,9 +702,8 @@ region text, exec, align=16
 
                 // 2. Stage CREATE_FILE on anchor dir_h with leaf name (ERR_EXISTS is OK -> overwrite!)
                 addr @a0, fs_txop_buf
-                a1 = 0
-                a2 = devt.FsTxOp.SIZE
-                invoke uuser.g_memset
+                a1 = devt.FsTxOp.SIZE
+                invoke mem.zero
                 addr @t0, fs_txop_buf
                 t1 = devt.FS_TX_OP_CREATE_FILE
                 mem32[t0 + devt.FsTxOp.opcode]   = t1:32
@@ -850,9 +739,8 @@ region text, exec, align=16
                 mem64[stack + frame.ch] = t1
 
                 addr @a0, fs_txop_buf
-                a1 = 0
-                a2 = devt.FsTxOp.SIZE
-                invoke uuser.g_memset
+                a1 = devt.FsTxOp.SIZE
+                invoke mem.zero
                 addr @t0, fs_txop_buf
                 t1 = devt.FS_TX_OP_WRITE_EXTENT
                 mem32[t0 + devt.FsTxOp.opcode]   = t1:32
@@ -887,11 +775,11 @@ region text, exec, align=16
                 end
 
                 // 4. Commit on private fs_port_h & wait for terminal completion event!
-                a0 = mem64[stack + frame.dir_h]
-                a1 := tx_id
-                a2 = 1
+                addr @a0, fs_port_h
+                a1 = mem64[stack + frame.dir_h]
+                a2 := tx_id
                 tx_id = 0
-                invoke fs_tx_commit_wait
+                invoke storage.tx_commit_wait
                 res_e := r0
                 goto .close_dir
 
@@ -955,9 +843,8 @@ region text, exec, align=16
                 tx_id = r0
 
                 addr @a0, fs_txop_buf
-                a1 = 0
-                a2 = devt.FsTxOp.SIZE
-                invoke uuser.g_memset
+                a1 = devt.FsTxOp.SIZE
+                invoke mem.zero
                 addr @t0, fs_txop_buf
                 t1 = devt.FS_TX_OP_UNLINK
                 mem32[t0 + devt.FsTxOp.opcode]   = t1:32
@@ -975,12 +862,12 @@ region text, exec, align=16
                     goto .abort_tx
                 end
 
+                addr @a0, fs_port_h
                 addr @t0, fs_root_h
-                a0 = mem64[t0]
-                a1 := tx_id
-                a2 = 2
+                a1 = mem64[t0]
+                a2 := tx_id
                 tx_id = 0
-                invoke fs_tx_commit_wait
+                invoke storage.tx_commit_wait
                 goto .done
 
             .abort_tx:
@@ -1030,7 +917,7 @@ region text, exec, align=16
 
                 a0 := p_ptr
                 a1 := p_len
-                invoke fs_split_parent
+                invoke storage.split_parent_leaf
                 if r0 ~= 0 then
                     t0 := r0
                     t1 := r1
@@ -1074,9 +961,8 @@ region text, exec, align=16
                 tx_id = r0
 
                 addr @a0, fs_txop_buf
-                a1 = 0
-                a2 = devt.FsTxOp.SIZE
-                invoke uuser.g_memset
+                a1 = devt.FsTxOp.SIZE
+                invoke mem.zero
                 addr @t0, fs_txop_buf
                 t1 = devt.FS_TX_OP_CREATE_DIR
                 mem32[t0 + devt.FsTxOp.opcode]   = t1:32
@@ -1095,11 +981,11 @@ region text, exec, align=16
                     goto .abort_tx
                 end
 
-                a0 = mem64[stack + frame.dir_h]
-                a1 := tx_id
-                a2 = 3
+                addr @a0, fs_port_h
+                a1 = mem64[stack + frame.dir_h]
+                a2 := tx_id
                 tx_id = 0
-                invoke fs_tx_commit_wait
+                invoke storage.tx_commit_wait
                 res_e := r0
                 goto .close_dir
 
@@ -1162,7 +1048,7 @@ region text, exec, align=16
                 end
                 a0 := n_ptr
                 a1 := n_len
-                invoke fs_split_parent
+                invoke storage.split_parent_leaf
                 if r0 ~= 0 then
                     r0 = err.ERR_INVAL
                     goto .done
@@ -1180,9 +1066,8 @@ region text, exec, align=16
                 tx_id = r0
 
                 addr @a0, fs_txop_buf
-                a1 = 0
-                a2 = devt.FsTxOp.SIZE
-                invoke uuser.g_memset
+                a1 = devt.FsTxOp.SIZE
+                invoke mem.zero
                 addr @t0, fs_txop_buf
                 t1 = devt.FS_TX_OP_RENAME
                 mem32[t0 + devt.FsTxOp.opcode]   = t1:32
@@ -1202,12 +1087,12 @@ region text, exec, align=16
                     goto .abort_tx
                 end
 
+                addr @a0, fs_port_h
                 addr @t0, fs_root_h
-                a0 = mem64[t0]
-                a1 := tx_id
-                a2 = 4
+                a1 = mem64[t0]
+                a2 := tx_id
                 tx_id = 0
-                invoke fs_tx_commit_wait
+                invoke storage.tx_commit_wait
                 goto .done
 
             .abort_tx:

@@ -15,11 +15,10 @@ import "l0/dev_types.asm" as devt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
 import "std/abi/gex.asm" as gex_abi
+import "std/mem.asm" as mem
+import "std/str.asm" as str
+import "user/lib/grd1.asm" as grd1
 import "user/lib/system_calls.asm" as usys
-
-if_arch x86
-    bits 64
-end
 
 export _start
 
@@ -184,6 +183,7 @@ region bss, write, nobits, align=16
     k_h_rx:         reserve u64[8]
     k_h_tx:         reserve u64[2]
     k_initrd_va:    reserve u64
+    k_initrd_len:   reserve u64
     k_agent_img_h:  reserve u64
     k_netd_img_h:   reserve u64
     k_clock_img_h:  reserve u64
@@ -2528,13 +2528,9 @@ _start:
                 end
 
                 // Zero user VMO completely, then IO_OP_READ 8 KiB back from VirtIO-Blk!
-                t0 = 0
-                t1 = 0
+                a0 := r_d
                 movi @a1, 8192
-                while t0 <u a1 do
-                    mem64[r_d + t0] = t1
-                    t0 += 8
-                end
+                invoke mem.zero
 
                 addr @t0, m6_io_sq
                 t1 = 0x103
@@ -5022,92 +5018,118 @@ _start:
             ret
         end
 
-    // overseer_load_initrd_gex(arg0=name_cstr) -> ret0=sealed_vmo_h (0 if not found)
-    // Maps Slot 5 RO initrd archive, parses GRD1 table, carves & seals a VmObj for the named GEX binary!
+    // overseer_ensure_initrd() -> (ret0=iva, ret1=ilen) or (0, 0) on error
+    // Lazily maps Slot 5 (H_INITRD) RO once and validates the GRD1 archive via grd1.probe.
     align 4
-    overseer_load_initrd_gex:
+    overseer_ensure_initrd:
         do
-            let nm @ abi.s0, iva @ abi.s1, doff @ abi.s2, dsz @ abi.s3, vmo_h @ abi.s4
+            let iva @ abi.s0, ilen @ abi.s1
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(psz: u64, dst_va: u64), align 16
-                nm = a0
-                vmo_h = 0
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            addr @t0, k_initrd_va
+            r0 = mem64[t0]
+            if r0 ~= 0 then
+                addr @t0, k_initrd_len
+                r1 = mem64[t0]
+                ret
+            end
+            frame save abi.lr, abi.s0, abi.s1, locals(total_bytes: u64), align 16
+                iva = 0
+                ilen = 0
+                movi @a0, H_SELF_SPACE
+                a1 = 0
+                movi @a2, H_INITRD
+                a3 = 0
+                movi @a4, typ.PAGE_SIZE
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                iva := r0
 
-                // 1. Lazily map Slot 5 (H_INITRD) read-only into overseer's VmSpace!
-                addr @t0, k_initrd_va
-                iva = mem64[t0]
-                if iva == 0 then
-                    movi @a0, H_SELF_SPACE
-                    a1 = 0
-                    movi @a2, H_INITRD
-                    a3 = 0
-                    movi @a4, typ.PAGE_SIZE
-                    a5 = mm.VM_PROT_READ
-                    invoke usys.u_sys_vm_map
-                    if r1 ~= err.OK then
-                        goto .done
-                    end
-                    iva := r0
-                    // Check GRD1 magic (0x31445247) & total_bytes (+16)
-                    t0:32 = mem32[iva + 0]
-                    movi @t1, 0x31445247
-                    if t0:32 ~= t1:32 then
-                        goto .done
-                    end
-                    dsz = mem64[iva + 16]               // total_bytes (4 KiB aligned)
-                    // Unmap page 0 & remap full archive RO!
+                a0 := iva
+                movi @a1, typ.PAGE_SIZE
+                a2 = 0
+                addr_stack @a3, frame.total_bytes
+                invoke grd1.probe
+                if r0 == 0 then
                     a0 = sc.SYS_VM_UNMAP
                     movi @a1, H_SELF_SPACE
                     a2 := iva
                     movi @a3, typ.PAGE_SIZE
                     invoke usys.u_syscall5
-                    movi @a0, H_SELF_SPACE
-                    a1 = 0
-                    movi @a2, H_INITRD
-                    a3 = 0
-                    a4 := dsz
-                    a5 = mm.VM_PROT_READ
-                    invoke usys.u_sys_vm_map
-                    if r1 ~= err.OK then
-                        goto .done
-                    end
-                    iva := r0
-                    addr @t0, k_initrd_va
-                    mem64[t0] = iva
+                    iva = 0
+                    goto .done
                 end
+                ilen = mem64[stack + frame.total_bytes]
 
-                // 2. Scan Grd1Entry[0..entry_count) (48B each starting at iva + 32)
-                a0:32 = mem32[iva + 8]                  // entry_count
+                // Unmap probe page 0 & remap full archive RO!
+                a0 = sc.SYS_VM_UNMAP
+                movi @a1, H_SELF_SPACE
+                a2 := iva
+                movi @a3, typ.PAGE_SIZE
+                invoke usys.u_syscall5
+
+                movi @a0, H_SELF_SPACE
                 a1 = 0
-                while a1 <u a0 do
-                    a2 = a1
-                    a3 = 48
-                    a2 *= a3
-                    a2 += 32
-                    a2 += iva                           // &entry[a1]
-                    a3 = 0
-                    while a3 <u 32 do
-                        t0 = mem8[a2 + a3]
-                        t1 = mem8[nm + a3]
-                        if t0 ~= t1 then
-                            goto .next_ent
-                        end
-                        if t0 == 0 then
-                            doff = mem64[a2 + 32]       // data_off
-                            dsz = mem64[a2 + 40]        // data_size
-                            goto .found_ent
-                        end
-                        a3 += 1
-                    end
-                .next_ent:
-                    a1 += 1
+                movi @a2, H_INITRD
+                a3 = 0
+                a4 := ilen
+                a5 = mm.VM_PROT_READ
+                invoke usys.u_sys_vm_map
+                if r1 ~= err.OK then
+                    iva = 0
+                    ilen = 0
+                    goto .done
                 end
-                goto .done
+                iva := r0
+                addr @t0, k_initrd_va
+                mem64[t0] = iva
+                addr @t0, k_initrd_len
+                mem64[t0] = ilen
+            .done:
+                r0 := iva
+                r1 := ilen
+            end
+            ret
+        end
 
-            .found_ent:
-                // 3. Create page-rounded VmObj, map RW, copy payload, unmap, and seal RO+X!
-                a2 = dsz
+    // overseer_load_initrd_gex(arg0=name_cstr) -> ret0=sealed_vmo_h (0 if not found)
+    // Maps Slot 5 RO initrd archive, parses GRD1 table via user/lib/grd1.asm, carves & seals a VmObj!
+    align 4
+    overseer_load_initrd_gex:
+        do
+            let nm @ abi.s0, iva @ abi.s1, ilen @ abi.s2, dsz @ abi.s3, vmo_h @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(psz: u64, dst_va: u64, ent_ptr: u64, ent_len: u64), align 16
+                nm := a0
+                vmo_h = 0
+
+                invoke overseer_ensure_initrd
+                if r0 == 0 then
+                    goto .done
+                end
+                iva := r0
+                ilen := r1
+
+                a0 := nm
+                invoke str.len
+                a3 := r0
+                a0 := iva
+                a1 := ilen
+                a2 := nm
+                addr_stack @a4, frame.ent_ptr
+                addr_stack @a5, frame.ent_len
+                invoke grd1.find
+                if r0 == 0 then
+                    goto .done
+                end
+                dsz = mem64[stack + frame.ent_len]
+
+                // Create page-rounded VmObj, map RW, copy payload, unmap, and seal RO+X!
+                a2 := dsz
                 movi @t0, typ.PAGE_OFFSET_MASK
                 a2 += t0
                 movi @t0, typ.PAGE_MASK
@@ -5139,16 +5161,10 @@ _start:
                 end
                 mem64[stack + frame.dst_va] = r0
 
-                // Copy dsz bytes from iva + doff into dst_va
                 a0 := r0
-                a1 = iva
-                a1 += doff
-                a2 = 0
-                while a2 <u dsz do
-                    t0 = mem8[a1 + a2]
-                    mem8[a0 + a2] = t0
-                    a2 += 1
-                end
+                a1 = mem64[stack + frame.ent_ptr]
+                a2 := dsz
+                invoke mem.copy
 
                 a0 = sc.SYS_VM_UNMAP
                 movi @a1, H_SELF_SPACE
@@ -5298,23 +5314,11 @@ _start:
                 end
                 mem64[stack + frame.dst_va] = r0
 
-                // Copy fbytes from src_va -> dst_va (8-byte words + tail bytes)
+                // Copy fbytes from src_va -> dst_va via std/mem.copy
                 a0 := r0
                 a1 = mem64[stack + frame.src_va]
                 a2 = mem64[stack + frame.fbytes]
-                a3 = 0
-                t1 = a2
-                t1 &= ~7
-                while a3 <u t1 do
-                    t0 = mem64[a1 + a3]
-                    mem64[a0 + a3] = t0
-                    a3 += 8
-                end
-                while a3 <u a2 do
-                    t0 = mem8[a1 + a3]
-                    mem8[a0 + a3] = t0
-                    a3 += 1
-                end
+                invoke mem.copy
 
                 // 6. Unmap BOTH mappings & close file/fvmo BEFORE sealing exec_h!
                 a0 = sc.SYS_VM_UNMAP
@@ -5390,93 +5394,44 @@ _start:
         end
 
     // overseer_load_initrd_data_vmo(arg0=name_cstr) -> ret0=data_vmo_h (0 if not found)
-    // Carves a named data file (e.g. "startup.lua") from Slot 5 RO initrd (GRD1) into a
-    // page-aligned NX data VmObj (does NOT call SEAL_EXEC).
+    // Carves a named data file (e.g. "startup.lua") from Slot 5 RO initrd (GRD1) via user/lib/grd1.asm
+    // into a page-aligned NX data VmObj (does NOT call SEAL_EXEC).
     // Data VMO layout (zero-ambiguity exact length header):
     //   [0x00..0x08)            = u64 byte_len (exact payload length in bytes)
     //   [0x08..0x08 + byte_len) = raw file bytes (trailing bytes zero-filled)
     align 4
     overseer_load_initrd_data_vmo:
         do
-            let nm @ abi.s0, iva @ abi.s1, doff @ abi.s2, dsz @ abi.s3, vmo_h @ abi.s4
+            let nm @ abi.s0, iva @ abi.s1, ilen @ abi.s2, dsz @ abi.s3, vmo_h @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(psz: u64, dst_va: u64), align 16
-                nm = a0
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(psz: u64, dst_va: u64, ent_ptr: u64, ent_len: u64), align 16
+                nm := a0
                 vmo_h = 0
 
-                // 1. Lazily map Slot 5 (H_INITRD) read-only into overseer's VmSpace if not yet mapped
-                addr @t0, k_initrd_va
-                iva = mem64[t0]
-                if iva == 0 then
-                    movi @a0, H_SELF_SPACE
-                    a1 = 0
-                    movi @a2, H_INITRD
-                    a3 = 0
-                    movi @a4, typ.PAGE_SIZE
-                    a5 = mm.VM_PROT_READ
-                    invoke usys.u_sys_vm_map
-                    if r1 ~= err.OK then
-                        goto .done
-                    end
-                    iva := r0
-                    t0:32 = mem32[iva + 0]
-                    movi @t1, 0x31445247
-                    if t0:32 ~= t1:32 then
-                        goto .done
-                    end
-                    dsz = mem64[iva + 16]
-                    a0 = sc.SYS_VM_UNMAP
-                    movi @a1, H_SELF_SPACE
-                    a2 := iva
-                    movi @a3, typ.PAGE_SIZE
-                    invoke usys.u_syscall5
-                    movi @a0, H_SELF_SPACE
-                    a1 = 0
-                    movi @a2, H_INITRD
-                    a3 = 0
-                    a4 := dsz
-                    a5 = mm.VM_PROT_READ
-                    invoke usys.u_sys_vm_map
-                    if r1 ~= err.OK then
-                        goto .done
-                    end
-                    iva := r0
-                    addr @t0, k_initrd_va
-                    mem64[t0] = iva
+                invoke overseer_ensure_initrd
+                if r0 == 0 then
+                    goto .done
                 end
+                iva := r0
+                ilen := r1
 
-                // 2. Scan Grd1Entry[0..entry_count) (48B each starting at iva + 32)
-                a0:32 = mem32[iva + 8]
-                a1 = 0
-                while a1 <u a0 do
-                    a2 = a1
-                    a3 = 48
-                    a2 *= a3
-                    a2 += 32
-                    a2 += iva
-                    a3 = 0
-                    while a3 <u 32 do
-                        t0 = mem8[a2 + a3]
-                        t1 = mem8[nm + a3]
-                        if t0 ~= t1 then
-                            goto .next_ent
-                        end
-                        if t0 == 0 then
-                            doff = mem64[a2 + 32]
-                            dsz = mem64[a2 + 40]
-                            goto .found_ent
-                        end
-                        a3 += 1
-                    end
-                .next_ent:
-                    a1 += 1
+                a0 := nm
+                invoke str.len
+                a3 := r0
+                a0 := iva
+                a1 := ilen
+                a2 := nm
+                addr_stack @a4, frame.ent_ptr
+                addr_stack @a5, frame.ent_len
+                invoke grd1.find
+                if r0 == 0 then
+                    goto .done
                 end
-                goto .done
+                dsz = mem64[stack + frame.ent_len]
 
-            .found_ent:
-                // 3. Create page_align(dsz + 8) VmObj, map RW, write [0..8)=dsz + [8..8+dsz)=data, unmap (NX!)
-                a2 = dsz
+                // Create page_align(dsz + 8) VmObj, map RW, write [0..8)=dsz + [8..8+dsz)=data, unmap (NX!)
+                a2 := dsz
                 a2 += 8
                 movi @t0, typ.PAGE_OFFSET_MASK
                 a2 += t0
@@ -5509,24 +5464,12 @@ _start:
                 end
                 mem64[stack + frame.dst_va] = r0
 
-                a0 = mem64[stack + frame.dst_va]
+                a0 := r0
                 mem64[a0 + 0] = dsz
                 a0 += 8
-                a1 = iva
-                a1 += doff
-                a2 = 0
-                a3 = dsz
-                a3 &= (~7)
-                while a2 <u a3 do
-                    t0 = mem64[a1 + a2]
-                    mem64[a0 + a2] = t0
-                    a2 += 8
-                end
-                while a2 <u dsz do
-                    t0 = mem8[a1 + a2]
-                    mem8[a0 + a2] = t0
-                    a2 += 1
-                end
+                a1 = mem64[stack + frame.ent_ptr]
+                a2 := dsz
+                invoke mem.copy
 
                 a0 = sc.SYS_VM_UNMAP
                 movi @a1, H_SELF_SPACE
@@ -5547,10 +5490,10 @@ _start:
     align 4
     overseer_make_entropy_vmo:
         do
-            let job_h @ abi.s0, vmo_h @ abi.s1, dst_va @ abi.s2, idx @ abi.s3
+            let job_h @ abi.s0, vmo_h @ abi.s1, dst_va @ abi.s2
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 job_h = a0
                 vmo_h = 0
 
@@ -5600,15 +5543,11 @@ _start:
 
                 t0 = 64
                 mem64[dst_va + 0] = t0
-                addr @a1, k_rng_buf
-                a0 = dst_va
+                a0 := dst_va
                 a0 += 8
-                idx = 0
-                while idx <u 64 do
-                    t0 = mem8[a1 + idx]
-                    mem8[a0 + idx] = t0
-                    idx += 1
-                end
+                addr @a1, k_rng_buf
+                a2 = 64
+                invoke mem.copy
 
                 a0 = sc.SYS_VM_UNMAP
                 movi @a1, H_SELF_SPACE
@@ -5619,12 +5558,8 @@ _start:
             .zero_buf:
                 // Scrub k_rng_buf immediately so overseer retains zero seed bytes!
                 addr @a0, k_rng_buf
-                t1 = 0
-                idx = 0
-                while idx <u 64 do
-                    mem64[a0 + idx] = t1
-                    idx += 8
-                end
+                a1 = 64
+                invoke mem.zero
             .done:
                 r0 := vmo_h
             end
@@ -5727,27 +5662,19 @@ _start:
     align 4
     overseer_streq:
         do
-            let buf @ abi.arg0, n @ abi.arg1, pat @ abi.arg2, k @ abi.arg3
-            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            k = 0
-            while k <u n do
-                t0 = mem8[buf + k]
-                t1 = mem8[pat + k]
-                if t1 == 0 then
-                    r0 = 0
-                    ret
-                end
-                if t0 ~= t1 then
-                    r0 = 0
-                    ret
-                end
-                k += 1
-            end
-            t1 = mem8[pat + k]
-            if t1 == 0 then
-                r0 = 1
-            else
-                r0 = 0
+            let buf @ abi.s0, n @ abi.s1, pat @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                buf := a0
+                n := a1
+                pat := a2
+                a0 := pat
+                invoke str.len
+                a3 := r0
+                a0 := buf
+                a1 := n
+                a2 := pat
+                invoke str.span_eq
             end
             ret
         end
@@ -6157,6 +6084,8 @@ _start:
                 addr @t0, k_ctl_h
                 mem64[t0] = t1
                 addr @t0, k_initrd_va
+                mem64[t0] = t1
+                addr @t0, k_initrd_len
                 mem64[t0] = t1
                 addr @t0, k_agent_img_h
                 mem64[t0] = t1
@@ -7246,16 +7175,12 @@ _start:
                     if r0 ~= 0 then
                         // Build "pid1=overseer shell=ready restarts=<N>\n"
                         addr @a0, msg_k_st_pre
-                        addr @a1, k_rep_buf
-                        r_c = 0
-                        while r_c <u 64 do
-                            t1 = mem8[a0 + r_c]
-                            if t1 == 0 then
-                                break
-                            end
-                            mem8[a1 + r_c] = t1
-                            r_c += 1
-                        end
+                        invoke str.len
+                        r_c := r0
+                        addr @a0, k_rep_buf
+                        addr @a1, msg_k_st_pre
+                        a2 := r_c
+                        invoke mem.copy
                         addr @t0, k_restarts
                         a0 = mem64[t0]
                         addr @a1, k_rep_buf
@@ -7388,5 +7313,8 @@ _start:
             ret
         end
 
+emit mem.text
+emit str.text
+emit grd1.text
 emit usys.text
 end

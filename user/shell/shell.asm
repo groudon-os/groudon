@@ -16,10 +16,13 @@ import "l0/sys_types.asm" as st
 import "l0/trap_types.asm" as tt
 import "l0/syscalls.asm" as sc
 import "l0/errors.asm" as err
+import "std/mem.asm" as mem
 import "user/lib/system_calls.asm" as usys
 import "user/lib/helpers.asm" as uuser
 import "user/lib/error_text.asm" as errt
 import "user/lib/console_messages.asm" as pcon
+import "user/lib/console.asm" as ucon
+import "user/lib/storage.asm" as storage
 import "user/lib/agent_messages.asm" as pagent
 import "user/lib/network_messages.asm" as pnet
 import "std/tui/vt.asm" as vt
@@ -28,10 +31,6 @@ import "user/shell/panes_core.asm" as mux
 import "user/shell/files.asm" as gfs
 import "kahlua/kahlua_lib.asm" as klua
 import "kahlua/kahlua_core.asm" as kcore
-
-if_arch x86
-    bits 64
-end
 
 export _start
 
@@ -343,7 +342,6 @@ region bss, write, nobits, align=16
     net_tx_buf:       reserve u8[304]
     net_rx_buf:       reserve u8[256]
     tmp_buf:          reserve u8[512]
-    dec_rev:          reserve u8[24]
     one_byte:         reserve u8[8]
     snap_buf:         reserve u8[16384]
     render_buf:       reserve u8[RENDER_BUF_CAP]
@@ -367,93 +365,7 @@ end
 region text, exec, align=16
 
     // ========================================================================
-    // Chunked Console TX (<= 240B per SYS_STREAM_WRITE, zero dropped bytes/NULs)
-    // ========================================================================
-
-    // con_write_all(arg0=ptr, arg1=len)
-    align 4
-    con_write_all:
-        do
-            let ptr @ abi.s0, rem @ abi.s1, retries @ abi.s2, chunk @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
-                ptr = a0
-                rem = a1
-                retries = 0
-                while rem ~= 0 do
-                    chunk = rem
-                    if chunk >u 240 then
-                        chunk = 240
-                    end
-                    a0 = sc.SYS_STREAM_WRITE
-                    movi @a1, pcon.H_SHELL_CONSOLE
-                    a2 := ptr
-                    a3 := chunk
-                    invoke usys.u_syscall5
-                    if r1 == err.OK then
-                        if r0 == 0 then
-                            break
-                        end
-                        ptr += r0
-                        rem -= r0
-                        retries = 0
-                    else
-                        t0 = err.ERR_AGAIN
-                        if r1 == t0 then
-                            retries += 1
-                            movi @t0, 4096
-                            if retries >u t0 then
-                                break
-                            end
-                            a0 = sc.SYS_THREAD_YIELD
-                            invoke usys.u_syscall5
-                        else
-                            break
-                        end
-                    end
-                end
-            end
-            ret
-        end
-
-    // cstr_len(arg0=cstr) -> ret0=len (capped at 4095)
-    align 4
-    cstr_len:
-        do
-            let s @ abi.arg0, i @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0
-            i = 0
-            while i <u 4095 do
-                t0 = mem8[s + i]
-                if t0 == 0 then
-                    break
-                end
-                i += 1
-            end
-            r0 := i
-            ret
-        end
-
-    // con_write_cstr(arg0=cstr)
-    align 4
-    con_write_cstr:
-        do
-            let s @ abi.s0
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0
-            frame save abi.lr, abi.s0, align 16
-                s = a0
-                invoke cstr_len
-                if r0 ~= 0 then
-                    a1 := r0
-                    a0 := s
-                    invoke con_write_all
-                end
-            end
-            ret
-        end
-
-    // ========================================================================
-    // Multiplexer Render & Pane Output Helpers
+    // Multiplexer Render & Pane Output Helpers (Console I/O via user/lib/console.asm)
     // ========================================================================
 
     // arm_draw_timer() — arms 33 ms coalescing timer if mux_mode==1 and not armed
@@ -516,7 +428,7 @@ region text, exec, align=16
                 if r0 ~= 0 then
                     a1 := r0
                     addr @a0, render_buf
-                    invoke con_write_all
+                    invoke ucon.con_write_all
                 end
             .done:
             end
@@ -551,7 +463,7 @@ region text, exec, align=16
                     if pid == t1 then
                         a0 := ptr
                         a1 := n
-                        invoke con_write_all
+                        invoke ucon.con_write_all
                     end
                 else
                     invoke arm_draw_timer
@@ -571,7 +483,7 @@ region text, exec, align=16
                 pid = a0
                 s = a1
                 a0 := s
-                invoke cstr_len
+                invoke ucon.cstr_len
                 if r0 ~= 0 then
                     a2 := r0
                     a0 := pid
@@ -595,53 +507,8 @@ region text, exec, align=16
         end
 
     // ========================================================================
-    // Formatting & Parsing Helpers
+    // Formatting & Parsing Helpers (u64_to_dec & close_rx_handles via user/lib/console.asm)
     // ========================================================================
-
-    // u64_to_dec(arg0=val, arg1=dst) -> ret0=len (writes ASCII digits, no NUL)
-    align 4
-    u64_to_dec:
-        do
-            let val @ abi.s0, dst @ abi.s1, cnt @ abi.s2, i @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
-                val = a0
-                dst = a1
-                cnt = 0
-                if val == 0 then
-                    t0 = '0'
-                    mem8[dst] = t0
-                    r0 = 1
-                    goto .done
-                end
-                while val ~= 0 do
-                    a0 := val
-                    a1 = 10
-                    invoke uuser.g_umod_u64
-                    r0 += '0'
-                    addr @t0, dec_rev
-                    mem8[t0 + cnt] = r0
-                    cnt += 1
-                    a0 := val
-                    a1 = 10
-                    invoke uuser.g_udiv_u64
-                    val = r0
-                end
-                i = 0
-                while i <u cnt do
-                    addr @t0, dec_rev
-                    t1 = cnt
-                    t1 -= 1
-                    t1 -= i
-                    t0 = mem8[t0 + t1]
-                    mem8[dst + i] = t0
-                    i += 1
-                end
-                r0 := cnt
-            .done:
-            end
-            ret
-        end
 
     // parse_u32(arg0=ptr, arg1=len) -> (ret0=val, ret1=consumed)
     align 4
@@ -728,35 +595,6 @@ region text, exec, align=16
             ret
         end
 
-    // close_rx_handles(arg0=handles_ptr, arg1=nhand) — immediately closes every received handle
-    align 4
-    close_rx_handles:
-        do
-            let hptr @ abi.s0, nh @ abi.s1, i @ abi.s2
-            let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
-                hptr = a0
-                nh = a1
-                if nh >u 8 then
-                    nh = 8
-                end
-                i = 0
-                while i <u nh do
-                    t0 = i
-                    t0 <<= 3
-                    a1 = mem64[hptr + t0]
-                    t1 = 0
-                    mem64[hptr + t0] = t1
-                    if a1 ~= 0 then
-                        a0 = sc.SYS_HANDLE_CLOSE
-                        invoke usys.u_syscall5
-                    end
-                    i += 1
-                end
-            end
-            ret
-        end
-
     // i32_to_dec(arg0=val_i32, arg1=dst) -> ret0=len (signed 32-bit decimal)
     align 4
     i32_to_dec:
@@ -778,10 +616,10 @@ region text, exec, align=16
                     a0 := t0
                     a1 := dst
                     a1 += 1
-                    invoke u64_to_dec
+                    invoke ucon.u64_to_dec
                     r0 += 1
                 else
-                    invoke u64_to_dec
+                    invoke ucon.u64_to_dec
                 end
             end
             ret
@@ -826,7 +664,7 @@ region text, exec, align=16
                 a0 = ip
                 a0 &= 255
                 a1 := dst
-                invoke u64_to_dec
+                invoke ucon.u64_to_dec
                 wpos += r0
                 t0 = '.'
                 mem8[dst + wpos] = t0
@@ -837,7 +675,7 @@ region text, exec, align=16
                 a0 &= 255
                 a1 := dst
                 a1 += wpos
-                invoke u64_to_dec
+                invoke ucon.u64_to_dec
                 wpos += r0
                 t0 = '.'
                 mem8[dst + wpos] = t0
@@ -848,7 +686,7 @@ region text, exec, align=16
                 a0 &= 255
                 a1 := dst
                 a1 += wpos
-                invoke u64_to_dec
+                invoke ucon.u64_to_dec
                 wpos += r0
                 t0 = '.'
                 mem8[dst + wpos] = t0
@@ -859,7 +697,7 @@ region text, exec, align=16
                 a0 &= 255
                 a1 := dst
                 a1 += wpos
-                invoke u64_to_dec
+                invoke ucon.u64_to_dec
                 wpos += r0
                 r0 := wpos
             end
@@ -1416,7 +1254,7 @@ region text, exec, align=16
                 okf = a3
                 outc = a4
                 a0 := outc
-                invoke cstr_len
+                invoke ucon.cstr_len
                 a5 := r0
                 a0 := tid
                 a1 := idp
@@ -1674,7 +1512,7 @@ region text, exec, align=16
                     if nhand ~= 0 then
                         addr @a0, ctl_h_rx
                         a1 := nhand
-                        invoke close_rx_handles
+                        invoke ucon.close_rx_handles
                     end
                     addr @t0, pending_spawn_io
                     a1 = mem64[t0]
@@ -1867,7 +1705,7 @@ region text, exec, align=16
                 if nhand ~= 0 then
                     addr @a0, ctl_h_rx
                     a1 := nhand
-                    invoke close_rx_handles
+                    invoke ucon.close_rx_handles
                 end
 
                 addr @t0, overseer_pane
@@ -1930,7 +1768,7 @@ region text, exec, align=16
                 a1 >>= 32
                 if a1 ~= 0 then
                     addr @a0, rx_handles
-                    invoke close_rx_handles
+                    invoke ucon.close_rx_handles
                 end
                 if nbytes <u pagent.AgentFrameHdr.SIZE then
                     goto .loop
@@ -2259,7 +2097,7 @@ region text, exec, align=16
                         invoke pane_out_cstr
                         a0 = mem64[stack + frame.clen_s]
                         addr @a1, tmp_buf
-                        invoke u64_to_dec
+                        invoke ucon.u64_to_dec
                         t0 := r0
                         a0 := ai_pid
                         addr @a1, tmp_buf
@@ -2457,7 +2295,7 @@ region text, exec, align=16
                 a1 >>= 32
                 if a1 ~= 0 then
                     addr @a0, rx_handles
-                    invoke close_rx_handles
+                    invoke ucon.close_rx_handles
                 end
                 if nbytes <u pnet.NetRespHdr.SIZE then
                     goto .loop
@@ -2591,7 +2429,7 @@ region text, exec, align=16
                         a0 = mem8[t0 + pnet.NetStatusPayload.active_tcp]
                         addr @a1, tmp_buf
                         a1 += wpos
-                        invoke u64_to_dec
+                        invoke ucon.u64_to_dec
                         wpos += r0
 
                         addr @t0, tmp_buf
@@ -2660,7 +2498,7 @@ region text, exec, align=16
                         a0 = mem64[t0 + pnet.NetRespHdr.aux0]
                         addr @a1, tmp_buf
                         a1 += wpos
-                        invoke u64_to_dec
+                        invoke ucon.u64_to_dec
                         wpos += r0
                     else
                         addr @a0, tmp_buf
@@ -2784,7 +2622,7 @@ region text, exec, align=16
                 a1 >>= 32
                 if a1 ~= 0 then
                     addr @a0, rx_handles
-                    invoke close_rx_handles
+                    invoke ucon.close_rx_handles
                 end
                 if nbytes >=u pcon.ConCtrlFrame.SIZE then
                     addr @t0, con_ctrl_rx
@@ -4221,7 +4059,7 @@ region text, exec, align=16
                 // Format "<secs>.<3-digit-ms>s\n" in tmp_buf
                 a0 := secs
                 addr @a1, tmp_buf
-                invoke u64_to_dec
+                invoke ucon.u64_to_dec
                 wpos = r0
                 addr @t0, tmp_buf
                 t1 = '.'
@@ -4305,7 +4143,7 @@ region text, exec, align=16
                     a0 := idx
                     a0 += 1
                     addr @a1, tmp_buf
-                    invoke u64_to_dec
+                    invoke ucon.u64_to_dec
                     addr @t0, tmp_buf
                     t1 = ':'
                     mem8[t0 + r0] = t1
@@ -4403,7 +4241,7 @@ region text, exec, align=16
                         // "<cols>x<rows> (<x>,<y>) gen=<gen>\n"
                         a0:32 = mem32[p_ptr + mux.Pane.cols]
                         addr @a1, tmp_buf
-                        invoke u64_to_dec
+                        invoke ucon.u64_to_dec
                         wpos = r0
                         addr @t0, tmp_buf
                         t1 = 'x'
@@ -4413,7 +4251,7 @@ region text, exec, align=16
                         a0:32 = mem32[p_ptr + mux.Pane.rows]
                         addr @a1, tmp_buf
                         a1 += wpos
-                        invoke u64_to_dec
+                        invoke ucon.u64_to_dec
                         wpos += r0
                         addr @t0, tmp_buf
                         t1 = ' '
@@ -4426,7 +4264,7 @@ region text, exec, align=16
                         a0:32 = mem32[p_ptr + mux.Pane.x]
                         addr @a1, tmp_buf
                         a1 += wpos
-                        invoke u64_to_dec
+                        invoke ucon.u64_to_dec
                         wpos += r0
                         addr @t0, tmp_buf
                         t1 = ','
@@ -4436,7 +4274,7 @@ region text, exec, align=16
                         a0:32 = mem32[p_ptr + mux.Pane.y]
                         addr @a1, tmp_buf
                         a1 += wpos
-                        invoke u64_to_dec
+                        invoke ucon.u64_to_dec
                         wpos += r0
                         addr @t0, tmp_buf
                         t1 = ')'
@@ -4454,7 +4292,7 @@ region text, exec, align=16
 
                         a0:32 = mem32[p_ptr + mux.Pane.gen]
                         addr @a1, tmp_buf
-                        invoke u64_to_dec
+                        invoke ucon.u64_to_dec
                         addr @t0, tmp_buf
                         t1 = 10
                         mem8[t0 + r0] = t1
@@ -4512,7 +4350,7 @@ region text, exec, align=16
                     t1 = 0
                     mem32[t0 + mux.MuxCtx.mux_mode] = t1:32
                     addr @a0, msg_mux_off
-                    invoke con_write_cstr
+                    invoke ucon.con_write_cstr
                     r0 = 0
                     goto .done
                 end
@@ -4825,7 +4663,7 @@ region text, exec, align=16
                 addr @t0, mux_ctx
                 a0:32 = mem32[t0 + mux.MuxCtx.host_cols]
                 addr @a1, tmp_buf
-                invoke u64_to_dec
+                invoke ucon.u64_to_dec
                 cols = r0
                 addr @t0, tmp_buf
                 t1 = 'x'
@@ -4835,7 +4673,7 @@ region text, exec, align=16
                 a0:32 = mem32[t0 + mux.MuxCtx.host_rows]
                 addr @a1, tmp_buf
                 a1 += cols
-                invoke u64_to_dec
+                invoke ucon.u64_to_dec
                 cols += r0
                 addr @t0, tmp_buf
                 t1 = 10
@@ -5276,7 +5114,7 @@ region text, exec, align=16
                 invoke pane_out_cstr
                 a0 := d_len
                 addr @a1, tmp_buf
-                invoke u64_to_dec
+                invoke ucon.u64_to_dec
                 t0 := r0
                 a0 := pid
                 addr @a1, tmp_buf
@@ -6804,7 +6642,7 @@ region text, exec, align=16
                             a0 = mem64[t0]
                             addr @a1, tmp_buf
                             a1 += p_ptr
-                            invoke u64_to_dec
+                            invoke ucon.u64_to_dec
                             p_ptr += r0
                             addr @a0, tmp_buf
                             a1 := p_ptr
@@ -6913,9 +6751,9 @@ region text, exec, align=16
                             t1 = 0
                             mem32[t0 + mux.MuxCtx.mux_mode] = t1:32
                             addr @a0, msg_mux_off
-                            invoke con_write_cstr
+                            invoke ucon.con_write_cstr
                             addr @a0, msg_prompt
-                            invoke con_write_cstr
+                            invoke ucon.con_write_cstr
                         end
                         goto .done
                     elseif bch == 'q' then
@@ -6925,9 +6763,9 @@ region text, exec, align=16
                             t1 = 0
                             mem32[t0 + mux.MuxCtx.mux_mode] = t1:32
                             addr @a0, msg_mux_off
-                            invoke con_write_cstr
+                            invoke ucon.con_write_cstr
                             addr @a0, msg_prompt
-                            invoke con_write_cstr
+                            invoke ucon.con_write_cstr
                         end
                         goto .done
                     elseif bch == 'n' then
@@ -7567,7 +7405,10 @@ _start:
         goto .event_loop
     end
 
+emit mem.text
 emit uuser.text
+emit ucon.text
+emit storage.text
 emit errt.text
 emit vt.text
 emit ansi.text
