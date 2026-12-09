@@ -108,6 +108,30 @@ contract close
     stack_net 0
 end
 
+contract set_cursor
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 288
+    stack_net 0
+end
+
+contract clipboard_set
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 1344
+    stack_net 0
+end
+
+contract clipboard_get
+    inputs    abi.arg0
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 288
+    stack_net 0
+end
+
 contract receive_event
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0, abi.ret1
@@ -456,6 +480,79 @@ region text, align=16
             let a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
             frame save abi.lr, align 16
                 a1 = proto.MSG_CLOSE
+                a2 = 0
+                a3 = 0
+                invoke send_header
+            end
+            ret
+        end
+
+    // set_cursor(channel, cursor_kind) -> err
+    align 4
+    set_cursor:
+        do
+            let a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            frame save abi.lr, align 16
+                a3 := a1
+                a1 = proto.MSG_SET_CURSOR
+                a2 = 0
+                invoke send_header
+            end
+            ret
+        end
+
+    // clipboard_set(channel, text_ptr, text_len) -> err (focused surface only; up to 1024 B inline)
+    align 4
+    clipboard_set:
+        do
+            let channel @ abi.s0, src_ptr @ abi.s1, src_len @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(buf: u8[proto.Header.SIZE + 1024]), align 16
+                channel := a0
+                src_ptr := a1
+                src_len := a2
+                if src_ptr == 0 then
+                    src_len = 0
+                end
+                if src_len >u 1024 then
+                    src_len = 1024
+                end
+                addr_stack @t0, frame.buf
+                t1 = proto.MSG_CLIPBOARD_SET
+                mem16[t0 + proto.Header.kind] = t1
+                t1 = 0
+                mem16[t0 + proto.Header.flags] = t1
+                t1 := src_len
+                t1 += proto.Header.SIZE
+                mem32[t0 + proto.Header.size] = t1:32
+                a0 = 0
+                mem32[t0 + proto.Header.serial] = a0:32
+                mem32[t0 + proto.Header.aux] = src_len:32
+                a0 := t0
+                a0 += proto.Header.SIZE
+                a1 = 0
+                while a1 <u src_len do
+                    a2 = mem8[src_ptr + a1]
+                    mem8[a0 + a1] = a2
+                    a1 += 1
+                end
+                a0 := channel
+                a1 := t0
+                a2 := t1
+                a3 = 0
+                invoke send_raw
+            end
+            ret
+        end
+
+    // clipboard_get(channel) -> err (focused surface only -> EVENT_CLIPBOARD_DATA)
+    align 4
+    clipboard_get:
+        do
+            let a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            frame save abi.lr, align 16
+                a1 = proto.MSG_CLIPBOARD_GET
                 a2 = 0
                 a3 = 0
                 invoke send_header

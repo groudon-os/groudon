@@ -86,9 +86,28 @@ MSG_BEGIN_MOVE         = 5                      // Header (serial = live press_s
 MSG_BEGIN_RESIZE       = 6                      // Header (serial = live press_serial, aux = EDGE_*)
 MSG_REQUEST_STATE      = 7                      // Header (aux = REQUEST_*)
 MSG_ACK_CONFIGURE      = 8                      // Header (serial = config_serial)
-MSG_BEGIN_DRAG         = 9                      // Header (serial = live press_serial) + optional handle
+MSG_BEGIN_DRAG         = 9                      // DragRequest (serial = live press_serial) + optional handle
 MSG_CLOSE              = 10                     // Header (voluntary close)
 MSG_SET_PANEL_ZONE     = 11                     // Header (aux = exclusive_zone_pt | (visible << 16))
+MSG_SET_CURSOR         = 12                     // Header (aux = CURSOR_*)
+MSG_CLIPBOARD_SET      = 13                     // Header + UTF-8 bytes (focused surface ONLY)
+MSG_CLIPBOARD_GET      = 14                     // Header (focused surface ONLY -> EVENT_CLIPBOARD_DATA)
+
+// ---- Dynamic GVEC Cursor Kinds (MSG_SET_CURSOR header.aux) ----
+CURSOR_DEFAULT         = 0
+CURSOR_POINTER         = 1
+CURSOR_TEXT            = 2
+CURSOR_MOVE            = 3
+CURSOR_EW_RESIZE       = 4
+CURSOR_NS_RESIZE       = 5
+CURSOR_NWSE_RESIZE     = 6
+CURSOR_NESW_RESIZE     = 7
+CURSOR_GRAB            = 8
+CURSOR_GRABBING        = 9
+CURSOR_CROSSHAIR       = 10
+CURSOR_COPY            = 11
+CURSOR_NOT_ALLOWED     = 12
+CURSOR_WAIT            = 13
 
 // ---- Porygon -> Client Event Kinds ----
 EVENT_CONFIGURED       = 101                    // ConfigureEvent (size, scale, theme, accent, states)
@@ -99,6 +118,7 @@ EVENT_DROP             = 105                    // DropEvent + optional attenuat
 EVENT_FRAME_SHOWN      = 106                    // FrameEvent (frame presented on scanout)
 EVENT_BUFFER_RELEASED  = 107                    // FrameEvent (buffer slot safe to reuse)
 EVENT_CLOSE_REQUESTED  = 108                    // Header (compositor/shell requests clean close)
+EVENT_CLIPBOARD_DATA   = 109                    // Header + UTF-8 clipboard bytes (focused surface ONLY)
 
 // ---- Privileged Shell-Control Messages (Rayquaza / Wingull / Pelipper / Klink ONLY) ----
 SHELL_ADD_CLIENT       = 201                    // Rayquaza -> Porygon: Header + ChannelEnd handle (aux = flags)
@@ -112,6 +132,11 @@ SHELL_SET_APPEARANCE   = 208                    // Shell -> Porygon: AppearanceR
 SHELL_LAUNCH_APP       = 209                    // Wingull/Pelipper -> Rayquaza: LaunchRequest
 SHELL_POWER_OFF        = 210                    // Wingull -> Rayquaza -> Overseer: clean shutdown
 SHELL_SET_WALLPAPER    = 211                    // Shell -> Porygon: Header + RO PNG VmObj handle
+SHELL_NOTIFY           = 212                    // Any approved app -> Rayquaza -> Wingull: NotifyMessage
+SHELL_APP_CATALOG      = 213                    // Rayquaza -> Wingull/Pelipper: AppCatalogHeader + AppCatalogEntry[N]
+SHELL_SET_PREFS        = 214                    // Klink/Onboarding -> Rayquaza -> Porygon: PrefsRequest (night_light, hot_corners, onboarding_done, dock_mode)
+SHELL_DESKTOP_MENU     = 215                    // Porygon -> Wingull: Header (aux = (x << 16) | y on right-click empty desktop)
+SHELL_DOCK_SHORTCUT    = 216                    // Porygon -> Pelipper: Header (aux = 0..8 for Super+1..9)
 
 // ---- Frozen Wire Structs ----
 
@@ -269,3 +294,54 @@ struct LaunchRequest, layout=c
     path:              u8[64]                   // +0x18 e.g. "/apps/Showcase.app"
 end
 assert LaunchRequest.SIZE == 88
+
+struct DragRequest, layout=c
+    header:            Header                   // +0x00 (16 B; serial = live press_serial)
+    kind:              u32                      // +0x10 1=app_bundle, 2=file, 3=text
+    payload_len:       u32                      // +0x14 0..63
+    payload:           u8[64]                   // +0x18 e.g. "/apps/Showcase.app"
+end
+assert DragRequest.SIZE == 88
+
+struct NotifyMessage, layout=c
+    header:            Header                   // +0x00 (16 B)
+    urgency:           u32                      // +0x10 0=low, 1=normal, 2=critical
+    title_len:         u16                      // +0x14 0..47
+    body_len:          u16                      // +0x16 0..95
+    icon_len:          u16                      // +0x18 0..47
+    _pad:              u16                      // +0x1A 0
+    title:             u8[48]                   // +0x1C UTF-8 title
+    body:              u8[96]                   // +0x4C UTF-8 body
+    icon:              u8[48]                   // +0xAC icon name in icons.gvp
+end
+assert NotifyMessage.SIZE == 220
+
+struct PrefsRequest, layout=c
+    header:            Header                   // +0x00 (16 B)
+    night_light:       u32                      // +0x10 0..100 (0xFFFFFFFF = unchanged)
+    hot_corners:       u32                      // +0x14 packed 4x u8 (TL|TR<<8|BL<<16|BR<<24; 0xFFFFFFFF = unchanged)
+    dock_intellihide:  u32                      // +0x18 0/1 (0xFFFFFFFF = unchanged)
+    onboarding_done:   u32                      // +0x1C 0/1 (0xFFFFFFFF = unchanged)
+    clock_24h:         u32                      // +0x20 0/1 (0xFFFFFFFF = unchanged)
+    dnd_enabled:       u32                      // +0x24 0/1 (0xFFFFFFFF = unchanged)
+end
+assert PrefsRequest.SIZE == 40
+
+struct AppCatalogHeader, layout=c
+    header:            Header                   // +0x00 (16 B)
+    entry_count:       u32                      // +0x10 number of AppCatalogEntry records following (0..24)
+    _pad:              u32                      // +0x14 0
+end
+assert AppCatalogHeader.SIZE == 24
+
+struct AppCatalogEntry, layout=c
+    name_len:          u16                      // +0x00 0..31
+    category_len:      u16                      // +0x02 0..23
+    path_len:          u16                      // +0x04 0..47
+    icon_len:          u16                      // +0x06 0..39
+    name:              u8[32]                   // +0x08 e.g. "Showcase"
+    category:          u8[24]                   // +0x28 e.g. "Development"
+    path:              u8[48]                   // +0x40 e.g. "apps/Showcase.app"
+    icon:              u8[40]                   // +0x70 e.g. "applications-development"
+end
+assert AppCatalogEntry.SIZE == 152
