@@ -87,6 +87,10 @@ export const NAT_UI_SHOW_FILE_CHOOSER: u32 = 128
 export const NAT_UI_FOCUS: u32             = 129
 export const NAT_UI_SCROLL_TO: u32         = 130
 export const NAT_UI_LOAD_MEDIA: u32        = 131
+export const NAT_UI_TEXT_INSERT: u32       = 132
+export const NAT_UI_TEXT_WRAP: u32         = 133
+export const NAT_UI_TEXT_BACKSPACE: u32    = 134
+export const NAT_UI_SET_WINDOW_SIZE: u32   = 135
 
 // Kahlua value layout mirrors (verified against user/kahlua/kahlua/kahlua_core.hydro)
 const KVAL_NIL: u32   = 0
@@ -230,6 +234,9 @@ export struct RunnerState
     last_cb_theme:        u32
     last_cb_accent:       u32
     last_cb_scale:        u32
+    win_resize_pending:   u32
+    win_resize_w:         u32
+    win_resize_h:         u32
 end
 
 region text
@@ -582,6 +589,9 @@ region text
         runner.last_cb_theme = color.THEME_LIGHT as u32
         runner.last_cb_accent = color.ACCENT_BLUE as u32
         runner.last_cb_scale = math.SCALE_ONE as u32
+        runner.win_resize_pending = 0
+        runner.win_resize_w = 0
+        runner.win_resize_h = 0
 
         // Partition the 2.5 MiB caller-provided RW arena into 16B-aligned pools
         local cur: u64 = align16(arena_base)
@@ -975,7 +985,7 @@ region text
             if c == '"' or c == '\\' then
                 p = buf_append_byte(dst, p, cap, '\\')
                 p = buf_append_byte(dst, p, cap, c)
-            elseif c >= 32 and c < 127 then
+            elseif (c >= 32 and c < 127) or c >= 128 then
                 p = buf_append_byte(dst, p, cap, c)
             end
         end
@@ -1052,12 +1062,18 @@ region text
         elseif hid == 0x4A then
             copy_bytes(out_buf, "home", 4)
             return 4
+        elseif hid == 0x4B then
+            copy_bytes(out_buf, "page_up", 7)
+            return 7
         elseif hid == 0x4C then
             copy_bytes(out_buf, "delete", 6)
             return 6
         elseif hid == 0x4D then
             copy_bytes(out_buf, "end", 3)
             return 3
+        elseif hid == 0x4E then
+            copy_bytes(out_buf, "page_down", 9)
+            return 9
         elseif hid == 0x4F then
             copy_bytes(out_buf, "right", 5)
             return 5
@@ -2179,6 +2195,99 @@ region text
             runner.need_layout = 1
             runner.need_paint = 1
             return 0
+
+        elseif nat_id == NAT_UI_TEXT_INSERT then
+            if nargs < 2 then
+                kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+                return 1
+            end
+            local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
+            if nid < 0 then
+                kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+                return 1
+            end
+            local sp, sl = extract_str(arg_slot(vm, nargs, 1))
+            if (sp as u64) ~= 0 and sl > 0 then
+                milotic.text_insert(&runner.tree, nid, sp, sl)
+            end
+            milotic.focus_keep_caret(&runner.tree, nid)
+            runner.need_resolve = 1
+            runner.need_paint = 1
+            local fn: *const mtypes.Node = mtypes.node_const(&runner.tree, nid)
+            local s: *u8 = kcore.kstr_new(vm_ptr, mtypes.span_ptr(&runner.tree, &fn.value), fn.value.len as u64)
+            if (s as u64) ~= 0 then
+                kcore.kval_set_str(arg_slot(vm, nargs, 0) as *u8, s)
+            else
+                kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+            end
+            return 1
+
+        elseif nat_id == NAT_UI_TEXT_WRAP then
+            if nargs < 2 then
+                kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+                return 1
+            end
+            local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
+            if nid < 0 then
+                kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+                return 1
+            end
+            local pp, pl = extract_str(arg_slot(vm, nargs, 1))
+            local sp: *const u8 = 0 as *const u8
+            local sl: u64 = 0
+            if nargs >= 3 then
+                local s_p, s_l = extract_str(arg_slot(vm, nargs, 2))
+                sp = s_p
+                sl = s_l
+            end
+            milotic.text_wrap(&runner.tree, nid, pp, pl, sp, sl)
+            milotic.focus_keep_caret(&runner.tree, nid)
+            runner.need_resolve = 1
+            runner.need_paint = 1
+            local fn: *const mtypes.Node = mtypes.node_const(&runner.tree, nid)
+            local s: *u8 = kcore.kstr_new(vm_ptr, mtypes.span_ptr(&runner.tree, &fn.value), fn.value.len as u64)
+            if (s as u64) ~= 0 then
+                kcore.kval_set_str(arg_slot(vm, nargs, 0) as *u8, s)
+            else
+                kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+            end
+            return 1
+
+        elseif nat_id == NAT_UI_TEXT_BACKSPACE then
+            if nargs < 1 then
+                kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+                return 1
+            end
+            local nid: i32 = resolve_node_arg(&runner.tree, arg_slot(vm, nargs, 0))
+            if nid < 0 then
+                kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+                return 1
+            end
+            milotic.text_backspace(&runner.tree, nid)
+            milotic.focus_keep_caret(&runner.tree, nid)
+            runner.need_resolve = 1
+            runner.need_paint = 1
+            local fn: *const mtypes.Node = mtypes.node_const(&runner.tree, nid)
+            local s: *u8 = kcore.kstr_new(vm_ptr, mtypes.span_ptr(&runner.tree, &fn.value), fn.value.len as u64)
+            if (s as u64) ~= 0 then
+                kcore.kval_set_str(arg_slot(vm, nargs, 0) as *u8, s)
+            else
+                kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+            end
+            return 1
+
+        elseif nat_id == NAT_UI_SET_WINDOW_SIZE then
+            if nargs < 2 then return 0 end
+            local wv, ok_w = extract_int(arg_slot(vm, nargs, 0))
+            local hv, ok_h = extract_int(arg_slot(vm, nargs, 1))
+            if ok_w and ok_h and wv > 0 and hv > 0 then
+                if wv > 65535 then wv = 65535 end
+                if hv > 65535 then hv = 65535 end
+                runner.win_resize_w = wv as u32
+                runner.win_resize_h = hv as u32
+                runner.win_resize_pending = 1
+            end
+            return 0
         end
 
         return 0
@@ -2361,13 +2470,41 @@ region text
     // Media Loader (PNG, GVEC, and GRD1 .app icon.gvec) for ui_load_media
     // ========================================================================
 
-    function probe_gvec_dims(ptr: *const u8, len: u64): (u32, u32)
-        // Scan first 128 bytes for `viewbox x y w h` or `size w h`
+    export function probe_gvec_dims(ptr: *const u8, len: u64): (u32, u32)
+        // Scan first 256 bytes for canonical Spec 13 `canvas W H` or legacy `viewbox x y w h`
         local limit: u64 = len
-        if limit > 128 then limit = 128 end
+        if limit > 256 then limit = 256 end
         local i: u64 = 0
         while i + 7 < limit do
-            if mtypes.bytes_equal(((ptr as u64) + i) as *const u8, 7, "viewbox", 7) then
+            local at_start: bool = (i == 0)
+            if not at_start then
+                local pb: u8 = ptr[i - 1]
+                at_start = (pb == 10 or pb == 13 or pb == 32 or pb == 9)
+            end
+            if at_start and mtypes.bytes_equal(((ptr as u64) + i) as *const u8, 6, "canvas", 6) and (ptr[i + 6] == 32 or ptr[i + 6] == 9) then
+                local p: u64 = i + 6
+                local vals: [2]u32
+                local vc: u32 = 0
+                while p < limit and vc < 2 do
+                    while p < limit and (ptr[p] == 32 or ptr[p] == 9) do
+                        p += 1
+                    end
+                    if p >= limit or ptr[p] < '0' or ptr[p] > '9' then break end
+                    local v: u32 = 0
+                    while p < limit and ptr[p] >= '0' and ptr[p] <= '9' do
+                        v = (v * 10) + ((ptr[p] - '0') as u32)
+                        p += 1
+                    end
+                    while p < limit and ptr[p] ~= 32 and ptr[p] ~= 9 and ptr[p] ~= 10 and ptr[p] ~= 13 do
+                        p += 1
+                    end
+                    vals[vc as u64] = v
+                    vc += 1
+                end
+                if vc == 2 and vals[0] > 0 and vals[1] > 0 then
+                    return vals[0], vals[1]
+                end
+            elseif at_start and mtypes.bytes_equal(((ptr as u64) + i) as *const u8, 7, "viewbox", 7) then
                 local p: u64 = i + 7
                 // Skip x and y, parse w and h
                 local vals: [4]u32

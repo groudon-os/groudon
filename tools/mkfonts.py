@@ -44,10 +44,12 @@ def build_repertoire() -> list[int]:
     cps.extend(range(0x20, 0x7F))
     cps.extend(range(0xA0, 0x100))
     extras = [
+        0x02B8, 0x03C0,
         0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D,
         0x2022, 0x2026, 0x2039, 0x203A,
+        0x207B, 0x2080, 0x2081,
         0x2190, 0x2191, 0x2192, 0x2193,
-        0x2212, 0x2318, 0x25B6, 0x25BC, 0x2713,
+        0x2212, 0x221A, 0x2318, 0x25B6, 0x25BC, 0x2713,
     ]
     for cp in extras:
         if cp not in cps:
@@ -1314,7 +1316,11 @@ def verify_pack(pack_path: Path, expect_msdf: bool | None = None) -> None:
         (2, 400, 2),
     ]
     rep = build_repertoire()
-    required_ui_cps = [0x00D7, 0x2212, 0x2713, 0x2039, 0x203A, 0x2022, 0x2026, 0x2190, 0x2191, 0x2192, 0x2193, 0x2318]
+    required_ui_cps = [
+        0x00D7, 0x02B8, 0x03C0, 0x207B, 0x2080, 0x2081,
+        0x2212, 0x221A, 0x2713, 0x2039, 0x203A, 0x2022, 0x2026,
+        0x2190, 0x2191, 0x2192, 0x2193, 0x2318,
+    ]
 
     for idx, (exp_fam, exp_wt, exp_flg) in enumerate(expected_faces):
         foff, flen, fam_wt, flg = struct.unpack_from("<IIII", data, dir_off + idx * 16)
@@ -1348,7 +1354,7 @@ def verify_pack(pack_path: Path, expect_msdf: bool | None = None) -> None:
             cp, pg, _ = struct.unpack_from("<IHH", fb, cmap_off + 516 + ei * 8)
             cmap_map[cp] = pg
 
-        for cp in [ord("A"), ord("g"), ord("0"), 0x00D7, 0x2212, 0x2022, 0x2026]:
+        for cp in [ord("A"), ord("g"), ord("0"), 0x00D7, 0x03C0, 0x2212, 0x221A, 0x2022, 0x2026]:
             pg = cmap_map.get(cp, 0)
             if pg == 0 or pg >= num_g:
                 raise ValueError(f"{pack_path}: face {idx} missing U+{cp:04X} in cmap")
@@ -1357,6 +1363,9 @@ def verify_pack(pack_path: Path, expect_msdf: bool | None = None) -> None:
                 pg = cmap_map.get(cp, 0)
                 if pg == 0 or pg >= num_g:
                     raise ValueError(f"{pack_path}: Inter face {idx} missing UI glyph U+{cp:04X}")
+                out_rel = struct.unpack_from("<I", fb, metrics_off + pg * 32 + 12)[0]
+                if out_rel == 0xFFFFFFFF:
+                    raise ValueError(f"{pack_path}: Inter face {idx} UI glyph U+{cp:04X} has empty outline")
 
         # Verify glyph metrics & outline records
         outline_end = msdf_off if msdf_off > 0 else flen

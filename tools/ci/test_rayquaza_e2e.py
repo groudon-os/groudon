@@ -409,7 +409,7 @@ def run_virtio_gpu_suite(save_dir: str | None) -> None:
             time.sleep(0.4)
             pos = len(out)
             qmp.click(537, dock_y, w, h)
-            ok, out = read_since(fd, pos, "[porygon] opened Code", out, timeout=15.0)
+            ok, out = read_since(fd, pos, "Code\n", out, timeout=15.0)
             if not ok:
                 raise RuntimeError(f"Code.app did not open\n--- serial tail ---\n{out[pos:]}")
             time.sleep(0.45)

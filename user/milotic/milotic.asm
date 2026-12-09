@@ -148,6 +148,10 @@ region rodata, alloc, align=16
     str_ui_focus:             byte "ui_focus"
     str_ui_scroll_to:         byte "ui_scroll_to"
     str_ui_load_media:        byte "ui_load_media"
+    str_ui_text_insert:       byte "ui_text_insert"
+    str_ui_text_wrap:         byte "ui_text_wrap"
+    str_ui_text_backspace:    byte "ui_text_backspace"
+    str_ui_set_window_size:   byte "ui_set_window_size"
 
     align 8
     emit deflate.rodata
@@ -1580,6 +1584,18 @@ region text, exec, align=16
                     invoke window.clipboard_get
                 end
 
+                // 2b. Programmatic window resize (MSG_SET_SIZE on HANDLE_WINDOW)
+                addr @t0, runner
+                t1:32 = mem32[t0 + rcore.RunnerState.win_resize_pending]
+                if t1:32 ~= 0 then
+                    t1 = 0
+                    mem32[t0 + rcore.RunnerState.win_resize_pending] = t1:32
+                    a1:32 = mem32[t0 + rcore.RunnerState.win_resize_w]
+                    a2:32 = mem32[t0 + rcore.RunnerState.win_resize_h]
+                    movi @a0, proto.HANDLE_WINDOW
+                    invoke window.set_size
+                end
+
                 // Remaining shell-control messages require granted system_settings ChannelEnd
                 addr @t0, rt
                 t1 = mem64[t0 + RuntimeState.settings_h]
@@ -2204,6 +2220,30 @@ region text, exec, align=16
                 addr @a1, str_ui_load_media
                 a2 = 13
                 a3 = rcore.NAT_UI_LOAD_MEDIA
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_text_insert
+                a2 = 14
+                a3 = rcore.NAT_UI_TEXT_INSERT
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_text_wrap
+                a2 = 12
+                a3 = rcore.NAT_UI_TEXT_WRAP
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_text_backspace
+                a2 = 17
+                a3 = rcore.NAT_UI_TEXT_BACKSPACE
+                invoke klua.kahlua_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_set_window_size
+                a2 = 18
+                a3 = rcore.NAT_UI_SET_WINDOW_SIZE
                 invoke klua.kahlua_register_native
             end
             ret

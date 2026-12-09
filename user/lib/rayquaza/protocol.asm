@@ -92,6 +92,7 @@ MSG_SET_PANEL_ZONE     = 11                     // Header (aux = exclusive_zone_
 MSG_SET_CURSOR         = 12                     // Header (aux = CURSOR_*)
 MSG_CLIPBOARD_SET      = 13                     // Header + UTF-8 bytes (focused surface ONLY)
 MSG_CLIPBOARD_GET      = 14                     // Header (focused surface ONLY -> EVENT_CLIPBOARD_DATA)
+MSG_SET_SIZE           = 15                     // Header (aux = (w_pt << 16) | h_pt; ROLE_WINDOW programmatic resize)
 
 // ---- Dynamic GVEC Cursor Kinds (MSG_SET_CURSOR header.aux) ----
 CURSOR_DEFAULT         = 0

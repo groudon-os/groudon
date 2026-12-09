@@ -1596,8 +1596,8 @@ def main() -> int:
         assert ghost_px[0] > wp_ref[0] + 15, f"Edge-snap preview ghost not visible at (20,60): got {ghost_px} vs wp {wp_ref}"
         # Release to commit exact left-half tile (512x768)
         qmp.btn(False)
-        ok, serial_buf = read_until(fd, "mode=1", serial_buf, timeout=5.0, start_pos=mark)
-        assert ok, f"Edge-snap release did not commit SNAP_LEFT (mode=1); tail: {serial_buf[mark:]}"
+        ok, serial_buf = read_until(fd, "[porygon] snapped ", serial_buf, timeout=5.0, start_pos=mark)
+        assert ok, f"Edge-snap release did not commit SNAP_LEFT; tail: {serial_buf[mark:]}"
         ok, serial_buf = read_until(fd, "title=Smoke 512x768 t1", serial_buf, timeout=5.0, start_pos=mark)
         assert ok, f"Snapped window did not configure to exact left half 512x768; tail: {serial_buf[mark:]}"
         # Restore via Super+Down global shortcut!

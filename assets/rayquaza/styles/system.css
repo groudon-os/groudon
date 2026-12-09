@@ -11,6 +11,7 @@
 @color accent-500         #3689E6;
 @color accent-700         #0D52BF;
 @color accent-900         #002E99;
+@color accent-on-fill     #FFFFFF;
 @color window-bg          #FAFAFA;
 @color view-bg            #FFFFFF;
 @color sidebar-bg         #F2F2F2;
@@ -243,10 +244,10 @@ button.flat:active {
     border: none;
 }
 
-/* elementary OS 8 HIG: Suggested action uses vibrant solid Aqua gradient + crisp white bold text */
+/* elementary OS 8 HIG: Suggested action uses vibrant solid Aqua gradient + contrast-calibrated ink */
 button.suggested {
     background: linear-gradient(vertical, @accent-500, @accent-700);
-    color: #FFFFFF;
+    color: @accent-on-fill;
     border: 1pt @accent-700;
     inner-highlight: 1pt rgba(255, 255, 255, 0.30);
     font-weight: semibold;
@@ -254,13 +255,13 @@ button.suggested {
 
 button.suggested:hover {
     background: linear-gradient(vertical, @accent-300, @accent-500);
-    color: #FFFFFF;
+    color: @accent-on-fill;
     border: 1pt @accent-700;
 }
 
 button.suggested:active {
     background: @accent-700;
-    color: #FFFFFF;
+    color: @accent-on-fill;
     border: 1pt @accent-900;
     inner-highlight: none;
 }

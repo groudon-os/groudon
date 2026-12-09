@@ -132,6 +132,14 @@ contract clipboard_get
     stack_net 0
 end
 
+contract set_size
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 288
+    stack_net 0
+end
+
 contract receive_event
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0, abi.ret1
@@ -555,6 +563,26 @@ region text, align=16
                 a1 = proto.MSG_CLIPBOARD_GET
                 a2 = 0
                 a3 = 0
+                invoke send_header
+            end
+            ret
+        end
+
+    // set_size(channel, width_pt, height_pt) -> err
+    // Header-only programmatic window resize request: aux = (w_pt << 16) | h_pt.
+    align 4
+    set_size:
+        do
+            let a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, t0 @ abi.t0
+            frame save abi.lr, align 16
+                a3 := a1
+                a3 &= 0xFFFF
+                a3 <<= 16
+                t0 := a2
+                t0 &= 0xFFFF
+                a3 |= t0
+                a1 = proto.MSG_SET_SIZE
+                a2 = 0
                 invoke send_header
             end
             ret

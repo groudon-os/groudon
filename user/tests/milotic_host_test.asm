@@ -3491,6 +3491,682 @@ test_fix2a_suite:
     ret
 
 // ============================================================================
+// Suite 11: Step 4 Platform Enablers (Yellow Ink, Checkerboard, Progress Tint,
+//           SplitPane Collapse, UTF-8 TextField, Caret Helpers, text-align: end)
+// ============================================================================
+
+test_enablers_suite:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 128
+
+    // Load real system.css + Suite 11 app CSS + .hidden utility
+    call reset_sheet_arena
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_file_buf]
+    mov rdx, qword [rip + css_file_len]
+    lea rcx, [rip + diag_buf]
+    call milotic.load_css
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_s11_app]
+    mov rdx, css_s11_app_end - css_s11_app
+    lea rcx, [rip + diag_buf]
+    call milotic.append_css
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_f2a_hidden]
+    mov rdx, css_f2a_hidden_end - css_f2a_hidden
+    lea rcx, [rip + diag_buf]
+    call milotic.append_css
+    test eax, eax
+    jnz .fail
+
+    call reset_tree_arena
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + uiml_s11]
+    mov rdx, uiml_s11_end - uiml_s11
+    lea rcx, [rip + diag_buf]
+    call milotic.load_uiml
+    test eax, eax
+    jnz .fail
+
+    // ---- 11.1: Yellow Accent @accent-on-fill (#2B1F00) vs Blue (#FFFFFF) + CheckBox/Radio/Dialog ink ----
+    mov dword [rip + diag_buf + mtypes.Diagnostic.line], 111
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_s11_sug]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.color], 0xFFFFFFFF
+    jne .fail
+
+    // Switch to ACCENT_YELLOW (5) -> button.suggested color MUST resolve to 0xFF2B1F00!
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_YELLOW
+    call milotic.resolve
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.color], 0xFF2B1F00
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    mov esi, WIN_W
+    mov edx, WIN_H
+    mov ecx, 65536
+    lea r8, [rip + font_svc]
+    call milotic.layout
+
+    lea rdi, [rip + fb_surf]
+    lea rsi, [rip + fb_pixels]
+    mov edx, WIN_W
+    mov ecx, WIN_H
+    mov r8d, WIN_W
+    call blit.blit_surface_init
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + paint_ctx]
+    call milotic.paint
+
+    // Check RadioButton center dot pixel under Yellow accent -> MUST be dark ink 0xFF2B1F00!
+    mov dword [rip + diag_buf + mtypes.Diagnostic.line], 112
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_s11_rad]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_px + mtypes.Rect.x]
+    add r13d, 8                 // center of 16x16 radio circle
+    mov r14d, dword [rax + mtypes.Node.box_px + mtypes.Rect.y]
+    mov ecx, dword [rax + mtypes.Node.box_px + mtypes.Rect.h]
+    shr ecx, 1
+    add r14d, ecx
+    imul r14, r14, WIN_W
+    movsxd rcx, r13d
+    add r14, rcx
+    lea rdx, [rip + fb_pixels]
+    mov eax, dword [rdx + r14*4]
+    cmp eax, 0xFF2B1F00
+    jne .fail
+
+    // Check CheckBox checkmark box under Yellow accent -> MUST have dark ink (R < 0x90) pixels (white over yellow has R >= 0xD4)!
+    mov dword [rip + diag_buf + mtypes.Diagnostic.line], 113
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_s11_chk]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    mov edi, dword [rax + mtypes.Node.box_px + mtypes.Rect.x]
+    add edi, 2
+    mov esi, dword [rax + mtypes.Node.box_px + mtypes.Rect.y]
+    add esi, 2
+    mov edx, 12
+    mov ecx, dword [rax + mtypes.Node.box_px + mtypes.Rect.h]
+    sub ecx, 4
+    mov r8d, 0x90
+    call count_rect_dark_pixels
+    mov dword [rip + diag_buf + mtypes.Diagnostic.column], eax
+    cmp eax, 6
+    jb .fail
+
+    // Check non-destructive Dialog confirm button under Yellow accent -> dark ink text pixels (R < 0x90)!
+    mov dword [rip + diag_buf + mtypes.Diagnostic.line], 114
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, mtypes.DialogSpec.SIZE
+    rep stosb
+    lea rax, [rip + s_dlg_title]
+    mov qword [rsp + mtypes.DialogSpec.title_ptr], rax
+    mov qword [rsp + mtypes.DialogSpec.title_len], 11
+    lea rax, [rip + s_s11_ok]
+    mov qword [rsp + mtypes.DialogSpec.confirm_ptr], rax
+    mov qword [rsp + mtypes.DialogSpec.confirm_len], 4
+    mov dword [rsp + mtypes.DialogSpec.destructive], 0
+    lea rdi, [rip + ui_tree]
+    mov rsi, rsp
+    call milotic.dialog_show
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + paint_ctx]
+    call milotic.paint
+    mov edi, dword [rip + ui_tree + mtypes.Tree.dialog + mtypes.OverlayDialog.confirm_rect_pt + mtypes.Rect.x]
+    add edi, 4
+    mov esi, dword [rip + ui_tree + mtypes.Tree.dialog + mtypes.OverlayDialog.confirm_rect_pt + mtypes.Rect.y]
+    add esi, 4
+    mov edx, dword [rip + ui_tree + mtypes.Tree.dialog + mtypes.OverlayDialog.confirm_rect_pt + mtypes.Rect.w]
+    sub edx, 8
+    mov ecx, dword [rip + ui_tree + mtypes.Tree.dialog + mtypes.OverlayDialog.confirm_rect_pt + mtypes.Rect.h]
+    sub ecx, 8
+    mov r8d, 0x90
+    call count_rect_dark_pixels
+    cmp eax, 12
+    jb .fail
+    lea rdi, [rip + ui_tree]
+    call milotic.dialog_dismiss
+
+    // ---- 11.2: Checkerboard (.checkerboard-dark & .checkerboard-light) at 1.0x and 2.0x Retina ----
+    mov dword [rip + diag_buf + mtypes.Diagnostic.line], 120
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+    lea rdi, [rip + ui_tree]
+    mov esi, WIN_W
+    mov edx, WIN_H
+    mov ecx, 65536
+    lea r8, [rip + font_svc]
+    call milotic.layout
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + paint_ctx]
+    call milotic.paint
+
+    // Dark checkerboard at 1.0x: 8x8 px tiles (#202020 / #2A2A2A)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_s11_cbd]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax
+    mov edi, r12d
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_px + mtypes.Rect.x]
+    mov r14d, dword [rax + mtypes.Node.box_px + mtypes.Rect.y]
+    lea rdx, [rip + fb_pixels]
+    // (x+2, y+2) == 0xFF202020
+    movsxd rbx, r14d
+    add rbx, 2
+    imul rbx, rbx, WIN_W
+    movsxd rcx, r13d
+    add rbx, rcx
+    cmp dword [rdx + rbx*4 + 8], 0xFF202020
+    jne .fail
+    // (x+10, y+2) == 0xFF2A2A2A
+    cmp dword [rdx + rbx*4 + 40], 0xFF2A2A2A
+    jne .fail
+    // (x+2, y+10) == 0xFF2A2A2A and (x+10, y+10) == 0xFF202020
+    movsxd rbx, r14d
+    add rbx, 10
+    imul rbx, rbx, WIN_W
+    add rbx, rcx
+    cmp dword [rdx + rbx*4 + 8], 0xFF2A2A2A
+    jne .fail
+    cmp dword [rdx + rbx*4 + 40], 0xFF202020
+    jne .fail
+
+    // Light checkerboard at 1.0x: 8x8 px tiles (#E6E6E6 / #FFFFFF)
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_s11_cbl]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_px + mtypes.Rect.x]
+    mov r14d, dword [rax + mtypes.Node.box_px + mtypes.Rect.y]
+    lea rdx, [rip + fb_pixels]
+    movsxd rbx, r14d
+    add rbx, 2
+    imul rbx, rbx, WIN_W
+    movsxd rcx, r13d
+    add rbx, rcx
+    cmp dword [rdx + rbx*4 + 8], 0xFFE6E6E6
+    jne .fail
+    cmp dword [rdx + rbx*4 + 40], 0xFFFFFFFF
+    jne .fail
+
+    // ---- 11.3: <progress-bar> explicit CSS fill tint (#F37329) vs default Aqua Blue ----
+    mov dword [rip + diag_buf + mtypes.Diagnostic.line], 130
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_s11_pbt]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_px + mtypes.Rect.x]
+    add r13d, 12
+    mov r14d, dword [rax + mtypes.Node.box_px + mtypes.Rect.y]
+    mov ecx, dword [rax + mtypes.Node.box_px + mtypes.Rect.h]
+    shr ecx, 1
+    add r14d, ecx
+    imul r14, r14, WIN_W
+    movsxd rcx, r13d
+    add r14, rcx
+    lea rdx, [rip + fb_pixels]
+    cmp dword [rdx + r14*4], 0xFFF37329
+    jne .fail
+
+    // Default progress-bar MUST stay Aqua Blue (B > R)!
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_s11_pbd]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov edi, eax
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_px + mtypes.Rect.x]
+    add r13d, 12
+    mov r14d, dword [rax + mtypes.Node.box_px + mtypes.Rect.y]
+    mov ecx, dword [rax + mtypes.Node.box_px + mtypes.Rect.h]
+    shr ecx, 1
+    add r14d, ecx
+    imul r14, r14, WIN_W
+    movsxd rcx, r13d
+    add r14, rcx
+    lea rdx, [rip + fb_pixels]
+    mov eax, dword [rdx + r14*4]
+    mov ecx, eax
+    shr ecx, 16
+    and ecx, 0xFF               // R
+    and eax, 0xFF               // B
+    cmp eax, ecx
+    jbe .fail
+
+    // Check 2.0x Retina checkerboard tile scaling (16x16 px tiles!)
+    lea rdi, [rip + ui_tree]
+    mov esi, 400
+    mov edx, 260
+    mov ecx, 131072             // 2.0x Q16.16
+    lea r8, [rip + font_svc]
+    call milotic.layout
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + paint_ctx]
+    call milotic.paint
+    mov edi, r12d               // s11-cbd
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_px + mtypes.Rect.x]
+    mov r14d, dword [rax + mtypes.Node.box_px + mtypes.Rect.y]
+    lea rdx, [rip + fb_pixels]
+    movsxd rbx, r14d
+    add rbx, 2
+    imul rbx, rbx, WIN_W
+    movsxd rcx, r13d
+    add rbx, rcx
+    // At 2.0x, tile is 16px wide: (x+10, y+2) is STILL tile 0 (#202020), (x+18, y+2) is tile 1 (#2A2A2A)!
+    cmp dword [rdx + rbx*4 + 40], 0xFF202020
+    jne .fail
+    cmp dword [rdx + rbx*4 + 72], 0xFF2A2A2A
+    jne .fail
+
+    // Restore 1.0x layout for SplitPane & TextField checks
+    lea rdi, [rip + ui_tree]
+    mov esi, WIN_W
+    mov edx, WIN_H
+    mov ecx, 65536
+    lea r8, [rip + font_svc]
+    call milotic.layout
+
+    // ---- 11.4: <split-pane> Hidden-Child Collapse (trailing hidden -> leading hidden -> both visible) ----
+    mov dword [rip + diag_buf + mtypes.Diagnostic.line], 140
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_s11_sp0]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax               // sp0
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_s11_sp1]
+    mov edx, 7
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r13d, eax               // sp1
+
+    // Initially sp1 has class="hidden" -> sp0 MUST occupy full 400pt width, sp1 width == 0!
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 400
+    jne .fail
+    mov edi, r13d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 0
+    jne .fail
+
+    // Swap: hide sp0, show sp1 -> sp1 MUST occupy full 400pt width starting at sp.x, sp0 width == 0!
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    lea rdx, [rip + s_f2a_hidden]
+    mov ecx, 6
+    call milotic.add_class
+    lea rdi, [rip + ui_tree]
+    mov esi, r13d
+    lea rdx, [rip + s_f2a_hidden]
+    mov ecx, 6
+    call milotic.remove_class
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+    lea rdi, [rip + ui_tree]
+    mov esi, WIN_W
+    mov edx, WIN_H
+    mov ecx, 65536
+    lea r8, [rip + font_svc]
+    call milotic.layout
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 0
+    jne .fail
+    mov edi, r13d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 400
+    jne .fail
+
+    // Show both -> sp0 == 200pt, sp1 == 199pt (400 - 200 - 1px divider)!
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    lea rdx, [rip + s_f2a_hidden]
+    mov ecx, 6
+    call milotic.remove_class
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+    lea rdi, [rip + ui_tree]
+    mov esi, WIN_W
+    mov edx, WIN_H
+    mov ecx, 65536
+    lea r8, [rip + font_svc]
+    call milotic.layout
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 200
+    jne .fail
+    mov edi, r13d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.w], 199
+    jne .fail
+
+    // ---- 11.5: UTF-8 <text-field>, Caret Codepoint Stepping, text_insert/wrap/backspace & text-align: end ----
+    mov dword [rip + diag_buf + mtypes.Diagnostic.line], 150
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + id_s11_tf]
+    mov edx, 6
+    call milotic.find_by_id
+    test eax, eax
+    js .fail
+    mov r12d, eax               // s11-tf
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    call milotic.set_focus
+
+    // Type '2', '×' (U+00D7 -> C3 97), '√' (U+221A -> E2 88 9A), '3' via on_key
+    lea rdi, [rip + ui_tree]
+    xor esi, esi
+    mov edx, '2'
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    lea rdi, [rip + ui_tree]
+    xor esi, esi
+    mov edx, 0x00D7
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    lea rdi, [rip + ui_tree]
+    xor esi, esi
+    mov edx, 0x221A
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    lea rdi, [rip + ui_tree]
+    xor esi, esi
+    mov edx, '3'
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+
+    // Verify len == 7, caret == 7, and UTF-8 bytes intact!
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.value + mtypes.Span.len], 7
+    jne .fail
+    cmp dword [rax + mtypes.Node.caret_pos], 7
+    jne .fail
+    mov ecx, dword [rax + mtypes.Node.value + mtypes.Span.off]
+    lea rdx, [rip + str_arena]
+    cmp byte [rdx + rcx + 0], '2'
+    jne .fail
+    cmp byte [rdx + rcx + 1], 0xC3
+    jne .fail
+    cmp byte [rdx + rcx + 2], 0x97
+    jne .fail
+    cmp byte [rdx + rcx + 3], 0xE2
+    jne .fail
+    cmp byte [rdx + rcx + 4], 0x88
+    jne .fail
+    cmp byte [rdx + rcx + 5], 0x9A
+    jne .fail
+    cmp byte [rdx + rcx + 6], '3'
+    jne .fail
+
+    // Left x3: 7 -> 6 -> 3 -> 1 (clean UTF-8 codepoint boundaries!)
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x50
+    xor edx, edx
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.caret_pos], 6
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x50
+    xor edx, edx
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.caret_pos], 3
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x50
+    xor edx, edx
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.caret_pos], 1
+    jne .fail
+
+    // Right: 1 -> 3 (jumps 2-byte '×'), Delete: removes 3-byte '√' -> len 4 ("2×3"), caret 3!
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x4F
+    xor edx, edx
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.caret_pos], 3
+    jne .fail
+
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x4C
+    xor edx, edx
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.value + mtypes.Span.len], 4
+    jne .fail
+    cmp dword [rax + mtypes.Node.caret_pos], 3
+    jne .fail
+
+    // Backspace: removes 2-byte '×' -> len 2 ("23"), caret 1!
+    lea rdi, [rip + ui_tree]
+    mov esi, 0x2A
+    xor edx, edx
+    xor ecx, ecx
+    mov r8d, 1
+    call milotic.on_key
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.value + mtypes.Span.len], 2
+    jne .fail
+    cmp dword [rax + mtypes.Node.caret_pos], 1
+    jne .fail
+
+    // text_insert("÷") at caret 1 -> "2÷3" (len 4, caret 3)
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    lea rdx, [rip + s_s11_div]
+    mov ecx, 2
+    call milotic.text_insert
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.value + mtypes.Span.len], 4
+    jne .fail
+    cmp dword [rax + mtypes.Node.caret_pos], 3
+    jne .fail
+
+    // text_wrap("sin(", ")") with NO selection at caret 3 -> "2÷sin()3" (len 9, caret 7 between '(' and ')')!
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    lea rdx, [rip + s_s11_sin]
+    mov ecx, 4
+    lea r8, [rip + s_s11_rparen]
+    mov r9d, 1
+    call milotic.text_wrap
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.value + mtypes.Span.len], 9
+    jne .fail
+    cmp dword [rax + mtypes.Node.caret_pos], 7
+    jne .fail
+
+    // text_backspace() -> deletes '(' -> len 8, caret 6!
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    call milotic.text_backspace
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.value + mtypes.Span.len], 8
+    jne .fail
+    cmp dword [rax + mtypes.Node.caret_pos], 6
+    jne .fail
+
+    // text_wrap("(", ")^2") WITH active selection on "2+3" -> "(2+3)^2" (len 7, caret 7)!
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    lea rdx, [rip + s_s11_expr]
+    mov ecx, 3
+    call mtypes.set_text_value
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.caret_pos], 3
+    jne .fail
+    mov dword [rax + mtypes.Node.sel_anchor], 0
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    lea rdx, [rip + s_s11_lparen]
+    mov ecx, 1
+    lea r8, [rip + s_s11_sq]
+    mov r9d, 3
+    call milotic.text_wrap
+    mov edi, r12d
+    call node_ptr_by_id
+    cmp dword [rax + mtypes.Node.value + mtypes.Span.len], 7
+    jne .fail
+    cmp dword [rax + mtypes.Node.caret_pos], 7
+    jne .fail
+
+    // text-align: end pixel check: set value to "8", focus, paint -> right side dark >= 8, left side == 0!
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    lea rdx, [rip + s_s11_eight]
+    mov ecx, 1
+    call mtypes.set_text_value
+    lea rdi, [rip + ui_tree]
+    mov esi, r12d
+    call milotic.focus_keep_caret
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + paint_ctx]
+    call milotic.paint
+
+    mov edi, r12d
+    call node_ptr_by_id
+    mov r13d, dword [rax + mtypes.Node.box_px + mtypes.Rect.x]
+    mov r14d, dword [rax + mtypes.Node.box_px + mtypes.Rect.y]
+    mov r15d, dword [rax + mtypes.Node.box_px + mtypes.Rect.w]
+    mov ebx, dword [rax + mtypes.Node.box_px + mtypes.Rect.h]
+    // Left interior [x+10 .. x+90] must have 0 dark pixels (< 0xA0)
+    lea edi, [r13d + 10]
+    lea esi, [r14d + 4]
+    mov edx, 80
+    lea ecx, [ebx - 8]
+    mov r8d, 0xA0
+    call count_rect_dark_pixels
+    test eax, eax
+    jnz .fail
+    // Right interior [x+w-40 .. x+w-6] must have >= 8 dark glyph pixels (< 0xA0)
+    mov edi, r13d
+    add edi, r15d
+    sub edi, 40
+    lea esi, [r14d + 4]
+    mov edx, 34
+    lea ecx, [ebx - 8]
+    mov r8d, 0xA0
+    call count_rect_dark_pixels
+    cmp eax, 8
+    jb .fail
+
+    lea rdi, [rip + t_s11_suite]
+    mov rsi, t_s11_suite_end - t_s11_suite
+    call record_pass
+    jmp .done
+.fail:
+    lea rdi, [rip + t_s11_suite]
+    mov rsi, t_s11_suite_end - t_s11_suite
+    call record_fail
+.done:
+    add rsp, 128
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+// ============================================================================
 // Entry Point
 // ============================================================================
 
@@ -3523,6 +4199,7 @@ _start:
     call test_plan08_overlays_and_direct_suite
     call test_plan03_suite
     call test_fix2a_suite
+    call test_enablers_suite
 
     // Summary line
     lea rdi, [rip + s_sum_pre]
@@ -3641,6 +4318,8 @@ t_p3_suite:     byte "9.  Plan 03 Context Menu Icons/Accels, Built-In TextField 
 t_p3_suite_end:
 t_f2a_suite:    byte "10. Fix 2A (.hidden, >64 DFS, .linked seams, color inherit, shrink:0, wrap, UTF-8, HeaderBar, icon:ModeButtons, focus/scroll)"
 t_f2a_suite_end:
+t_s11_suite:    byte "11. Step 4 Platform Enablers (Yellow @accent-on-fill, 8pt Checkerboard, Progress Tint, SplitPane Collapse, UTF-8/End TextField)"
+t_s11_suite_end:
 
 s_p3_icon_open:  byte "document-open-symbolic"
 s_p3_accel_open: byte "Ctrl+O"
@@ -3943,6 +4622,57 @@ uiml_f2a:
     byte "  <scroll-view id=\"f2a-sv\" class=\"sv-box\"/>", 10
     byte "</window>", 10
 uiml_f2a_end:
+
+// Suite 11 (Step 4 Platform Enablers) fixtures
+id_s11_sug:     byte "s11-sug"
+id_s11_chk:     byte "s11-chk"
+id_s11_rad:     byte "s11-rad"
+id_s11_cbd:     byte "s11-cbd"
+id_s11_cbl:     byte "s11-cbl"
+id_s11_pbt:     byte "s11-pbt"
+id_s11_pbd:     byte "s11-pbd"
+id_s11_sp0:     byte "s11-sp0"
+id_s11_sp1:     byte "s11-sp1"
+id_s11_tf:      byte "s11-tf"
+s_s11_ok:       byte "Save"
+s_s11_div:      byte 0xC3, 0xB7
+s_s11_sin:      byte "sin("
+s_s11_lparen:   byte "("
+s_s11_rparen:   byte ")"
+s_s11_sq:       byte ")^2"
+s_s11_expr:     byte "2+3"
+s_s11_eight:    byte "8"
+
+css_s11_app:
+    byte ".cb-box { width: 64pt; height: 32pt; }", 10
+    byte ".pb-orange { background: #F37329; width: 200pt; height: 8pt; }", 10
+    byte ".pb-def { width: 200pt; height: 8pt; }", 10
+    byte ".sp-box { width: 400pt; height: 60pt; direction: row; }", 10
+    byte ".tf-end { text-align: end; width: 240pt; }", 10
+css_s11_app_end:
+
+uiml_s11:
+    byte "<window title=\"Suite 11\" width=\"800\" height=\"520\">", 10
+    byte "  <box class=\"row spaced\">", 10
+    byte "    <button id=\"s11-sug\" class=\"suggested\">OK</button>", 10
+    byte "    <check-box id=\"s11-chk\" checked=\"true\">Y</check-box>", 10
+    byte "    <radio-button id=\"s11-rad\" checked=\"true\">R</radio-button>", 10
+    byte "  </box>", 10
+    byte "  <box class=\"row spaced\">", 10
+    byte "    <box id=\"s11-cbd\" class=\"cb-box checkerboard-dark\"/>", 10
+    byte "    <box id=\"s11-cbl\" class=\"cb-box checkerboard-light\"/>", 10
+    byte "  </box>", 10
+    byte "  <box class=\"col tight\">", 10
+    byte "    <progress-bar id=\"s11-pbt\" class=\"pb-orange\" fraction=\"0.60\"/>", 10
+    byte "    <progress-bar id=\"s11-pbd\" class=\"pb-def\" fraction=\"0.60\"/>", 10
+    byte "  </box>", 10
+    byte "  <split-pane class=\"sp-box\" position=\"200\">", 10
+    byte "    <box id=\"s11-sp0\"/>", 10
+    byte "    <box id=\"s11-sp1\" class=\"hidden\"/>", 10
+    byte "  </split-pane>", 10
+    byte "  <text-field id=\"s11-tf\" class=\"tf-end\" value=\"\"/>", 10
+    byte "</window>", 10
+uiml_s11_end:
 
 align 4096
 text_end:
