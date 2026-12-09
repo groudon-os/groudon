@@ -49,3 +49,7 @@
 [submodule "user/apps/viewer"]
 	path = user/apps/viewer
 	url = https://github.com/groudon-os/viewer.git
+[submodule "user/gfs"]
+	path = user/gfs
+	url = https://github.com/groudon-os/gfs.git
+	branch = main
