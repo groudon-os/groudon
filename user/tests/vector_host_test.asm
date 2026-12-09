@@ -18,6 +18,7 @@ import "std/gfx/blit.asm" as blit
 import "std/gfx/ppm.asm" as ppm
 import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
+import "user/lib/gfx/surface.asm" as surface
 import "user/lib/gfx/blur_shadow.asm" as effects
 import "user/lib/gfx/vector.asm" as vector
 
@@ -892,6 +893,399 @@ test_transactional_and_deflate:
     call record_fail
     ret
 
+test_arc_micro_and_small_lam:
+    // 7a. Micro-arc (lam == 0 in Q16) & sub-ULP micro-arc must NOT explode into 180/360 deg semicircles!
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+
+    lea rdi, [rip + gvec_micro_arc]
+    mov rsi, gvec_micro_arc_e - gvec_micro_arc
+    mov edx, 64
+    mov ecx, 0xFFFFFFFF
+    xor r8d, r8d
+    call render_doc_helper
+    test eax, eax
+    jnz .fail
+
+    // Interior (32, 32) must be white
+    mov edi, 32
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+
+    // Exterior pixels where old lam==0 semicircle exploded MUST remain black!
+    mov edi, 56
+    mov esi, 20
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+
+    mov edi, 32
+    mov esi, 6
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+
+    mov edi, 10
+    mov esi, 20
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+
+    // 7b. Small-lam arc (chord=1, r=40 -> sagitta=0.003 px): must stay flat without bulging!
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+
+    lea rdi, [rip + gvec_small_lam_arc]
+    mov rsi, gvec_small_lam_arc_e - gvec_small_lam_arc
+    mov edx, 64
+    mov ecx, 0xFFFFFFFF
+    xor r8d, r8d
+    call render_doc_helper
+    test eax, eax
+    jnz .fail
+
+    // Interior (32, 42) must be white
+    mov edi, 32
+    mov esi, 42
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+
+    // 2px above chord at (32, 30) must remain black (no small-lam bulge!)
+    mov edi, 32
+    mov esi, 30
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+
+    lea rdi, [rip + tn_arc_reg]
+    mov rsi, tn_arc_reg_e - tn_arc_reg
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_arc_reg]
+    mov rsi, tn_arc_reg_e - tn_arc_reg
+    call record_fail
+    ret
+
+test_cubic_and_small_det_invert:
+    // 8a. flatten_cubic 4x tolerance regression:
+    //     Cubic arch from (0,32) with c1=(0,31.6667), c2=(64,31.6667), end=(64,32) has |3*y1-2*y0-y3| = 1.0 px
+    //     and midpoint y(0.5) = 31.75 (0.25 px into row y=31). Old tol16 (=1.0) skipped subdivision completely!
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+
+    lea rdi, [rip + gvec_cubic_tol]
+    mov rsi, gvec_cubic_tol_e - gvec_cubic_tol
+    mov edx, 64
+    mov ecx, 0xFFFFFFFF
+    xor r8d, r8d
+    call render_doc_helper
+    test eax, eax
+    jnz .fail
+
+    // Pixel (32, 31) MUST have non-trivial AA coverage (> 80 in linear-light sRGB) from the 0.25px arch!
+    mov edi, 32
+    mov esi, 31
+    mov edx, 64
+    call get_px
+    and eax, 0xFF
+    cmp eax, 80
+    jb .fail
+
+    // 8b. Small-determinant mat_invert regression (scale 0.002 0.002 -> a=d=131 Q16, old det truncated to 0 -> identity!):
+    //     Gradient runs from local x=0 (#FF0000) to x=32000 (#0000FF), mapped onto [0..64] via scale 0.002.
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+
+    lea rdi, [rip + gvec_small_det]
+    mov rsi, gvec_small_det_e - gvec_small_det
+    mov edx, 64
+    mov ecx, 0xFFFFFFFF
+    xor r8d, r8d
+    call render_doc_helper
+    test eax, eax
+    jnz .fail
+
+    // Left (8, 32): red-dominant (R > 200, B < 160)
+    mov edi, 8
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    mov ecx, eax
+    shr ecx, 16
+    and ecx, 0xFF                   // R
+    and eax, 0xFF                   // B
+    cmp ecx, 200
+    jb .fail
+    cmp eax, 160
+    ja .fail
+
+    // Right (56, 32): blue-dominant (B > 200, R < 160) — old identity fallback produced pure red here!
+    mov edi, 56
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    mov ecx, eax
+    shr ecx, 16
+    and ecx, 0xFF                   // R
+    and eax, 0xFF                   // B
+    cmp eax, 200
+    jb .fail
+    cmp ecx, 160
+    ja .fail
+
+    lea rdi, [rip + tn_cub_inv]
+    mov rsi, tn_cub_inv_e - tn_cub_inv
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_cub_inv]
+    mov rsi, tn_cub_inv_e - tn_cub_inv
+    call record_fail
+    ret
+
+test_subpixel_blur_rounding:
+    // 9a. blur 0.25 (< 0.5px) rounds to 0 -> crisp edge, zero bleed at (15, 32)
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+
+    lea rdi, [rip + gvec_blur_sub]
+    mov rsi, gvec_blur_sub_e - gvec_blur_sub
+    mov edx, 64
+    mov ecx, 0xFFFFFFFF
+    xor r8d, r8d
+    call render_doc_helper
+    test eax, eax
+    jnz .fail
+
+    mov edi, 15
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+    mov edi, 16
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+
+    // 9b. blur 0.5 (>= 0.5px) rounds to 1 -> visible bleed at (15, 32)
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+
+    lea rdi, [rip + gvec_blur_half]
+    mov rsi, gvec_blur_half_e - gvec_blur_half
+    mov edx, 64
+    mov ecx, 0xFFFFFFFF
+    xor r8d, r8d
+    call render_doc_helper
+    test eax, eax
+    jnz .fail
+
+    mov edi, 15
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    and eax, 0xFF
+    test eax, eax
+    jz .fail
+
+    lea rdi, [rip + tn_blur_sub]
+    mov rsi, tn_blur_sub_e - tn_blur_sub
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_blur_sub]
+    mov rsi, tn_blur_sub_e - tn_blur_sub
+    call record_fail
+    ret
+
+test_surface_bordered_box_ex:
+    // 10a. Per-corner radii (TL=10, TR=0, BR=6, BL=0) + 3px border + inner highlight at ry==3
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF202020
+    call init_surf
+
+    lea rsi, [rip + corner_box_spec]
+    mov dword [rsi + surface.CornerBoxSpec.x], 4
+    mov dword [rsi + surface.CornerBoxSpec.y], 4
+    mov dword [rsi + surface.CornerBoxSpec.width], 56
+    mov dword [rsi + surface.CornerBoxSpec.height], 56
+    mov dword [rsi + surface.CornerBoxSpec.radius_tl], 10
+    mov dword [rsi + surface.CornerBoxSpec.radius_tr], 0
+    mov dword [rsi + surface.CornerBoxSpec.radius_br], 6
+    mov dword [rsi + surface.CornerBoxSpec.radius_bl], 0
+    mov dword [rsi + surface.CornerBoxSpec.fill_top_argb], 0xFF406080
+    mov dword [rsi + surface.CornerBoxSpec.fill_bottom_argb], 0xFF406080
+    mov dword [rsi + surface.CornerBoxSpec.border_argb], 0xFF101010
+    mov dword [rsi + surface.CornerBoxSpec.border_width_px], 3
+    mov dword [rsi + surface.CornerBoxSpec.border_sides_mask], 0
+    mov dword [rsi + surface.CornerBoxSpec.inner_highlight_argb], 0xFFFFFFFF
+
+    lea rdi, [rip + canvas_surf]
+    call surface.draw_bordered_box_ex
+
+    // TL (4, 4) rounded -> untouched background 0xFF202020
+    mov edi, 4
+    mov esi, 4
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF202020
+    jne .fail
+    // TR (59, 4) square -> border 0xFF101010
+    mov edi, 59
+    mov esi, 4
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF101010
+    jne .fail
+    // BR (59, 59) rounded -> untouched background 0xFF202020
+    mov edi, 59
+    mov esi, 59
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF202020
+    jne .fail
+    // BL (4, 59) square -> border 0xFF101010
+    mov edi, 4
+    mov esi, 59
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF101010
+    jne .fail
+    // 3px top border: (32, 4), (32, 5), (32, 6) == 0xFF101010
+    mov edi, 32
+    mov esi, 4
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF101010
+    jne .fail
+    mov edi, 32
+    mov esi, 6
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF101010
+    jne .fail
+    // Inner top highlight right inside 3px border at (32, 7) == 0xFFFFFFFF
+    mov edi, 32
+    mov esi, 7
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+    // Interior (32, 32) == 0xFF406080
+    mov edi, 32
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF406080
+    jne .fail
+
+    // 10b. Linked-button border_sides_mask (TOP|RIGHT|BOTTOM = 0x7, skipping LEFT seam) + 2px border
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF202020
+    call init_surf
+
+    lea rsi, [rip + corner_box_spec]
+    mov dword [rsi + surface.CornerBoxSpec.x], 10
+    mov dword [rsi + surface.CornerBoxSpec.y], 10
+    mov dword [rsi + surface.CornerBoxSpec.width], 40
+    mov dword [rsi + surface.CornerBoxSpec.height], 30
+    mov dword [rsi + surface.CornerBoxSpec.radius_tl], 0
+    mov dword [rsi + surface.CornerBoxSpec.radius_tr], 6
+    mov dword [rsi + surface.CornerBoxSpec.radius_br], 6
+    mov dword [rsi + surface.CornerBoxSpec.radius_bl], 0
+    mov dword [rsi + surface.CornerBoxSpec.fill_top_argb], 0xFFE0E0E0
+    mov dword [rsi + surface.CornerBoxSpec.fill_bottom_argb], 0xFFE0E0E0
+    mov dword [rsi + surface.CornerBoxSpec.border_argb], 0xFF101010
+    mov dword [rsi + surface.CornerBoxSpec.border_width_px], 2
+    mov dword [rsi + surface.CornerBoxSpec.border_sides_mask], 7
+    mov dword [rsi + surface.CornerBoxSpec.inner_highlight_argb], 0
+
+    lea rdi, [rip + canvas_surf]
+    call surface.draw_bordered_box_ex
+
+    // Left edge (10, 25) and (11, 25) MUST be fill (no left border!)
+    mov edi, 10
+    mov esi, 25
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFE0E0E0
+    jne .fail
+    mov edi, 11
+    mov esi, 25
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFE0E0E0
+    jne .fail
+    // Top (30, 11), Right (48, 25), Bottom (30, 38) MUST be 2px border 0xFF101010
+    mov edi, 30
+    mov esi, 11
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF101010
+    jne .fail
+    mov edi, 48
+    mov esi, 25
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF101010
+    jne .fail
+    mov edi, 30
+    mov esi, 38
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF101010
+    jne .fail
+    // TR (49, 10) rounded -> background 0xFF202020; TL (10, 10) square -> top border 0xFF101010
+    mov edi, 49
+    mov esi, 10
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF202020
+    jne .fail
+    mov edi, 10
+    mov esi, 10
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF101010
+    jne .fail
+
+    lea rdi, [rip + tn_box_ex]
+    mov rsi, tn_box_ex_e - tn_box_ex
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_box_ex]
+    mov rsi, tn_box_ex_e - tn_box_ex
+    call record_fail
+    ret
+
 run_builtin_tests:
     lea rdi, [rip + s_banner]
     mov rsi, s_banner_e - s_banner
@@ -903,6 +1297,10 @@ run_builtin_tests:
     call test_clip_layer_define_tint
     call test_effects_mask_raster
     call test_transactional_and_deflate
+    call test_arc_micro_and_small_lam
+    call test_cubic_and_small_det_invert
+    call test_subpixel_blur_rounding
+    call test_surface_bordered_box_ex
 
     mov rax, qword [rip + n_fail]
     test rax, rax
@@ -1272,6 +1670,7 @@ emit blit.text
 emit ppm.text
 emit math.text
 emit color.text
+emit surface.text
 emit effects.text
 emit vector.text
 
@@ -1475,6 +1874,79 @@ gvec_bad_tx:
     byte "unknown_bad_cmd 1 2 3\n"
 gvec_bad_tx_e:
 
+gvec_micro_arc:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "fill #FFFFFF\n"
+    byte "path\n"
+    byte "    move 20 20\n"
+    byte "    line 44 20\n"
+    byte "    arc 20 20 0 0 0 44.01 20.01\n"
+    byte "    line 44 44\n"
+    byte "    arc 50 50 0 0 1 43.9999 44\n"
+    byte "    line 20 44\n"
+    byte "    close\n"
+    byte "end\n"
+gvec_micro_arc_e:
+
+gvec_small_lam_arc:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "fill #FFFFFF\n"
+    byte "path\n"
+    byte "    move 20 32\n"
+    byte "    line 31.5 32\n"
+    byte "    arc 40 40 0 0 1 32.5 32\n"
+    byte "    line 44 32\n"
+    byte "    line 44 52\n"
+    byte "    line 20 52\n"
+    byte "    close\n"
+    byte "end\n"
+gvec_small_lam_arc_e:
+
+gvec_cubic_tol:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "fill #FFFFFF\n"
+    byte "path\n"
+    byte "    move 0 32\n"
+    byte "    cubic 0 31.6667 64 31.6667 64 32\n"
+    byte "    line 64 48\n"
+    byte "    line 0 48\n"
+    byte "    close\n"
+    byte "end\n"
+gvec_cubic_tol_e:
+
+gvec_small_det:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "linear wide 0 0 32000 0\n"
+    byte "    stop 0 #FF0000\n"
+    byte "    stop 1 #0000FF\n"
+    byte "end\n"
+    byte "push\n"
+    byte "scale 0.002 0.002\n"
+    byte "fill @wide\n"
+    byte "rect 0 0 32000 32000\n"
+    byte "pop\n"
+gvec_small_det_e:
+
+gvec_blur_sub:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "blur 0.25\n"
+    byte "fill #FFFFFF\n"
+    byte "rect 16 16 32 32\n"
+gvec_blur_sub_e:
+
+gvec_blur_half:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "blur 0.5\n"
+    byte "fill #FFFFFF\n"
+    byte "rect 16 16 32 32\n"
+gvec_blur_half_e:
+
 s_banner:       byte "=== GVEC v1 (user/lib/gfx/vector*.asm) Built-In Host Verification ===\n"
 s_banner_e:
 s_pass:         byte "[PASS] "
@@ -1509,6 +1981,14 @@ tn_ext:         byte "5. extended effects (shadow, blur, blend multiply, mask/co
 tn_ext_e:
 tn_tx:          byte "6. transactional rollback on error & RENDER_DEFLATE decompression round-trip"
 tn_tx_e:
+tn_arc_reg:     byte "7. regression: flatten_arc lam==0 micro-arc & small-lam precision (no semicircle/bulge)"
+tn_arc_reg_e:
+tn_cub_inv:     byte "8. regression: flatten_cubic tol4 flatness & small-det mat_invert (scale 0.002)"
+tn_cub_inv_e:
+tn_blur_sub:    byte "9. regression: sub-pixel blur rounding (<0.5px crisp, >=0.5px blurs)"
+tn_blur_sub_e:
+tn_box_ex:      byte "10. regression: surface.draw_bordered_box_ex (per-corner radii, multi-px border, side mask)"
+tn_box_ex_e:
 
 flag_pack:      byte "--pack", 0
 flag_icon:      byte "--icon", 0
@@ -1546,4 +2026,5 @@ opt_val_only = opt_flags + 8
 opt_check_tx = opt_val_only + 8
 n_pass       = opt_check_tx + 8
 n_fail       = n_pass + 8
-mem_end      = n_fail + 4096
+corner_box_spec = n_fail + 8
+mem_end      = corner_box_spec + 4096

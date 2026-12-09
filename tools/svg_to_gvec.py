@@ -198,6 +198,61 @@ def mat_is_identity(m: Matrix, eps: float = 1e-6) -> bool:
     )
 
 
+def mat_invert(m: Matrix) -> Matrix | None:
+    a, b, c, d, e, f = m
+    det = a * d - b * c
+    if abs(det) < 1e-12:
+        return None
+    inv_det = 1.0 / det
+    ia = d * inv_det
+    ib = -b * inv_det
+    ic = -c * inv_det
+    id_ = a * inv_det
+    ie = -(ia * e + ic * f)
+    if_ = -(ib * e + id_ * f)
+    return (ia, ib, ic, id_, ie, if_)
+
+
+def mat_singular_values(m: Matrix) -> tuple[float, float]:
+    """Return (s1, s2) with s1 >= s2 >= 0 for the 2x2 linear part of m."""
+    a, b, c, d, _, _ = m
+    p = a * a + c * c
+    q = a * b + c * d
+    s = b * b + d * d
+    tr = p + s
+    disc = math.hypot(p - s, 2.0 * q)
+    s1 = math.sqrt(max(0.0, 0.5 * (tr + disc)))
+    s2 = math.sqrt(max(0.0, 0.5 * (tr - disc)))
+    return s1, s2
+
+
+def mat_radial_spd_decomp(m: Matrix) -> tuple[tuple[float, float, float, float], float, float] | None:
+    """Decompose 2x2 linear part L of m into symmetric positive-definite M_sym with
+    M_sym * M_sym^T = (L * L^T) / s1^2, eigenvalues (1, s2/s1), det = s2/s1 > 0.
+    Returns ((m00, m01, m10, m11), s1, s2) or None if singular.
+    """
+    a, b, c, d, _, _ = m
+    p = a * a + c * c
+    q = a * b + c * d
+    s = b * b + d * d
+    tr = p + s
+    disc = math.hypot(p - s, 2.0 * q)
+    s1 = math.sqrt(max(0.0, 0.5 * (tr + disc)))
+    s2 = math.sqrt(max(0.0, 0.5 * (tr - disc)))
+    if s1 <= 1e-12 or s2 <= 1e-12:
+        return None
+    inv_s1_sq = 1.0 / (s1 * s1)
+    p_n = p * inv_s1_sq
+    q_n = q * inv_s1_sq
+    s_n = s * inv_s1_sq
+    k = s2 / s1
+    denom = 1.0 + k
+    m00 = (p_n + k) / denom
+    m01 = q_n / denom
+    m11 = (s_n + k) / denom
+    return (m00, m01, m01, m11), s1, s2
+
+
 def parse_transform(raw: str | None) -> Matrix:
     if not raw or not raw.strip():
         return IDENTITY
@@ -383,13 +438,16 @@ def tokenize_svg_path(d: str) -> list[str]:
     return tokens
 
 
-def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, float] | None]:
-    """Convert an SVG path `d` attribute into absolute GVEC path command lines + approximate bbox."""
+PathOp = tuple
+
+
+def parse_svg_path_ops(d: str) -> tuple[list[PathOp], tuple[float, float, float, float] | None]:
+    """Parse an SVG path `d` attribute into absolute typed path ops + approximate bbox."""
     toks = tokenize_svg_path(d)
     if not toks:
         return [], None
 
-    cmds: list[str] = []
+    ops: list[PathOp] = []
     idx = 0
     n = len(toks)
     cx = cy = 0.0
@@ -412,7 +470,7 @@ def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, floa
     def ensure_move() -> None:
         nonlocal need_move
         if need_move:
-            cmds.append(f"move {fmt_num(cx)} {fmt_num(cy)}")
+            ops.append(("move", cx, cy))
             track(cx, cy)
             need_move = False
 
@@ -445,13 +503,13 @@ def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, floa
                 cx, cy = x, y
                 if first:
                     sx, sy = cx, cy
-                    cmds.append(f"move {fmt_num(cx)} {fmt_num(cy)}")
+                    ops.append(("move", cx, cy))
                     track(cx, cy)
                     need_move = False
                     first = False
                 else:
                     ensure_move()
-                    cmds.append(f"line {fmt_num(cx)} {fmt_num(cy)}")
+                    ops.append(("line", cx, cy))
                     track(cx, cy)
                 last_cmd = "L" if not first else "M"
             cur_cmd = "l" if rel else "L"
@@ -465,7 +523,7 @@ def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, floa
                     x += cx
                     y += cy
                 cx, cy = x, y
-                cmds.append(f"line {fmt_num(cx)} {fmt_num(cy)}")
+                ops.append(("line", cx, cy))
                 track(cx, cy)
                 last_cmd = "L"
         elif cur_cmd in ("H", "h"):
@@ -474,7 +532,7 @@ def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, floa
                 ensure_move()
                 x = take_float()
                 cx = (cx + x) if rel else x
-                cmds.append(f"line {fmt_num(cx)} {fmt_num(cy)}")
+                ops.append(("line", cx, cy))
                 track(cx, cy)
                 last_cmd = "L"
         elif cur_cmd in ("V", "v"):
@@ -483,7 +541,7 @@ def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, floa
                 ensure_move()
                 y = take_float()
                 cy = (cy + y) if rel else y
-                cmds.append(f"line {fmt_num(cx)} {fmt_num(cy)}")
+                ops.append(("line", cx, cy))
                 track(cx, cy)
                 last_cmd = "L"
         elif cur_cmd in ("C", "c"):
@@ -497,9 +555,7 @@ def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, floa
                     x1 += cx; y1 += cy
                     x2 += cx; y2 += cy
                     x += cx; y += cy
-                cmds.append(
-                    f"cubic {fmt_num(x1)} {fmt_num(y1)} {fmt_num(x2)} {fmt_num(y2)} {fmt_num(x)} {fmt_num(y)}"
-                )
+                ops.append(("cubic", x1, y1, x2, y2, x, y))
                 track(x1, y1); track(x2, y2); track(x, y)
                 last_c2x, last_c2y = x2, y2
                 cx, cy = x, y
@@ -518,9 +574,7 @@ def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, floa
                 if rel:
                     x2 += cx; y2 += cy
                     x += cx; y += cy
-                cmds.append(
-                    f"cubic {fmt_num(x1)} {fmt_num(y1)} {fmt_num(x2)} {fmt_num(y2)} {fmt_num(x)} {fmt_num(y)}"
-                )
+                ops.append(("cubic", x1, y1, x2, y2, x, y))
                 track(x1, y1); track(x2, y2); track(x, y)
                 last_c2x, last_c2y = x2, y2
                 cx, cy = x, y
@@ -534,7 +588,7 @@ def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, floa
                 if rel:
                     qx += cx; qy += cy
                     x += cx; y += cy
-                cmds.append(f"quad {fmt_num(qx)} {fmt_num(qy)} {fmt_num(x)} {fmt_num(y)}")
+                ops.append(("quad", qx, qy, x, y))
                 track(qx, qy); track(x, y)
                 last_qcx, last_qcy = qx, qy
                 cx, cy = x, y
@@ -551,7 +605,7 @@ def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, floa
                 x, y = take_float(), take_float()
                 if rel:
                     x += cx; y += cy
-                cmds.append(f"quad {fmt_num(qx)} {fmt_num(qy)} {fmt_num(x)} {fmt_num(y)}")
+                ops.append(("quad", qx, qy, x, y))
                 track(qx, qy); track(x, y)
                 last_qcx, last_qcy = qx, qy
                 cx, cy = x, y
@@ -574,25 +628,157 @@ def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, floa
                     last_cmd = "A"
                     continue
                 if rx < 1e-6 or ry < 1e-6:
-                    cmds.append(f"line {fmt_num(x)} {fmt_num(y)}")
+                    ops.append(("line", x, y))
                 else:
-                    cmds.append(
-                        f"arc {fmt_num(rx)} {fmt_num(ry)} {fmt_num(rot)} {large} {sweep} {fmt_num(x)} {fmt_num(y)}"
-                    )
+                    ops.append(("arc", rx, ry, rot, large, sweep, x, y))
                 track(x, y)
                 cx, cy = x, y
                 last_cmd = "A"
         elif cur_cmd in ("Z", "z"):
-            if cmds and not need_move:
-                cmds.append("close")
+            if ops and not need_move:
+                ops.append(("close",))
                 cx, cy = sx, sy
                 need_move = True
             last_cmd = "Z"
             cur_cmd = ""
 
-    # Strip trailing orphaned moves that draw nothing (unless single move? No, GVEC allows move-only, keep if non-empty)
     bbox = (min_x, min_y, max_x, max_y) if math.isfinite(min_x) else None
-    return cmds, bbox
+    return ops, bbox
+
+
+def transform_path_ops(ops: list[PathOp], m: Matrix) -> list[PathOp]:
+    """Transform absolute path ops by affine matrix m (including exact elliptical arcs)."""
+    if mat_is_identity(m):
+        return list(ops)
+    a, b, c, d, _, _ = m
+    det = a * d - b * c
+    flip_sweep = det < 0.0
+    out: list[PathOp] = []
+    cx = cy = 0.0
+    sx = sy = 0.0
+    for op in ops:
+        kind = op[0]
+        if kind == "move":
+            cx, cy = op[1], op[2]
+            sx, sy = cx, cy
+            nx, ny = mat_apply(m, cx, cy)
+            out.append(("move", nx, ny))
+        elif kind == "line":
+            cx, cy = op[1], op[2]
+            nx, ny = mat_apply(m, cx, cy)
+            out.append(("line", nx, ny))
+        elif kind == "quad":
+            qx, qy = mat_apply(m, op[1], op[2])
+            nx, ny = mat_apply(m, op[3], op[4])
+            cx, cy = op[3], op[4]
+            out.append(("quad", qx, qy, nx, ny))
+        elif kind == "cubic":
+            x1, y1 = mat_apply(m, op[1], op[2])
+            x2, y2 = mat_apply(m, op[3], op[4])
+            nx, ny = mat_apply(m, op[5], op[6])
+            cx, cy = op[5], op[6]
+            out.append(("cubic", x1, y1, x2, y2, nx, ny))
+        elif kind == "arc":
+            rx, ry, rot_deg, large, sweep, x, y = op[1], op[2], op[3], op[4], op[5], op[6], op[7]
+            x0p, y0p = mat_apply(m, cx, cy)
+            x1p, y1p = mat_apply(m, x, y)
+            cx, cy = x, y
+            if abs(x1p - x0p) < 1e-6 and abs(y1p - y0p) < 1e-6:
+                continue
+            rad = math.radians(rot_deg)
+            cr, sr = math.cos(rad), math.sin(rad)
+            # B = L * R(rot) * diag(rx, ry)
+            b00 = (a * cr + c * sr) * rx
+            b01 = (-a * sr + c * cr) * ry
+            b10 = (b * cr + d * sr) * rx
+            b11 = (-b * sr + d * cr) * ry
+            # Semi-axes & rotation from eigendecomposition of B * B^T
+            p = b00 * b00 + b01 * b01
+            q = b00 * b10 + b01 * b11
+            s = b10 * b10 + b11 * b11
+            tr = p + s
+            disc = math.hypot(p - s, 2.0 * q)
+            rx_p = math.sqrt(max(0.0, 0.5 * (tr + disc)))
+            ry_p = math.sqrt(max(0.0, 0.5 * (tr - disc)))
+            rot_p = 0.0 if disc < 1e-12 else 0.5 * math.degrees(math.atan2(2.0 * q, p - s))
+            sweep_p = (1 - sweep) if flip_sweep else sweep
+            if rx_p < 1e-6 or ry_p < 1e-6:
+                out.append(("line", x1p, y1p))
+            else:
+                out.append(("arc", rx_p, ry_p, rot_p, large, sweep_p, x1p, y1p))
+        elif kind == "close":
+            cx, cy = sx, sy
+            out.append(("close",))
+    return out
+
+
+def format_path_ops(ops: list[PathOp]) -> list[str]:
+    """Format typed absolute path ops into GVEC v1 path command lines."""
+    cmds: list[str] = []
+    for op in ops:
+        kind = op[0]
+        if kind == "move":
+            cmds.append(f"move {fmt_num(op[1])} {fmt_num(op[2])}")
+        elif kind == "line":
+            cmds.append(f"line {fmt_num(op[1])} {fmt_num(op[2])}")
+        elif kind == "quad":
+            cmds.append(f"quad {fmt_num(op[1])} {fmt_num(op[2])} {fmt_num(op[3])} {fmt_num(op[4])}")
+        elif kind == "cubic":
+            cmds.append(
+                f"cubic {fmt_num(op[1])} {fmt_num(op[2])} {fmt_num(op[3])} {fmt_num(op[4])} {fmt_num(op[5])} {fmt_num(op[6])}"
+            )
+        elif kind == "arc":
+            cmds.append(
+                f"arc {fmt_num(op[1])} {fmt_num(op[2])} {fmt_num(op[3])} {op[4]} {op[5]} {fmt_num(op[6])} {fmt_num(op[7])}"
+            )
+        elif kind == "close":
+            cmds.append("close")
+    return cmds
+
+
+def rect_to_path_ops(x: float, y: float, w: float, h: float, rx: float = 0.0, ry: float = 0.0) -> list[PathOp]:
+    """Convert an axis-aligned rectangle (with optional rounded corners) into path ops."""
+    rx = clamp(rx, 0.0, w * 0.5)
+    ry = clamp(ry, 0.0, h * 0.5)
+    if rx <= 1e-5 or ry <= 1e-5:
+        return [
+            ("move", x, y),
+            ("line", x + w, y),
+            ("line", x + w, y + h),
+            ("line", x, y + h),
+            ("close",),
+        ]
+    ops: list[PathOp] = [("move", x + rx, y)]
+    if w - 2.0 * rx > 1e-6:
+        ops.append(("line", x + w - rx, y))
+    ops.append(("arc", rx, ry, 0.0, 0, 1, x + w, y + ry))
+    if h - 2.0 * ry > 1e-6:
+        ops.append(("line", x + w, y + h - ry))
+    ops.append(("arc", rx, ry, 0.0, 0, 1, x + w - rx, y + h))
+    if w - 2.0 * rx > 1e-6:
+        ops.append(("line", x + rx, y + h))
+    ops.append(("arc", rx, ry, 0.0, 0, 1, x, y + h - ry))
+    if h - 2.0 * ry > 1e-6:
+        ops.append(("line", x, y + ry))
+    ops.append(("arc", rx, ry, 0.0, 0, 1, x + rx, y))
+    ops.append(("close",))
+    return ops
+
+
+def ellipse_to_path_ops(cx: float, cy: float, rx: float, ry: float) -> list[PathOp]:
+    """Convert an axis-aligned ellipse into two closed half-arcs."""
+    return [
+        ("move", cx + rx, cy),
+        ("arc", rx, ry, 0.0, 1, 0, cx - rx, cy),
+        ("arc", rx, ry, 0.0, 1, 0, cx + rx, cy),
+        ("close",),
+    ]
+
+
+def convert_svg_path(d: str) -> tuple[list[str], tuple[float, float, float, float] | None]:
+    """Convert an SVG path `d` attribute into absolute GVEC path command lines + approximate bbox."""
+    ops, bbox = parse_svg_path_ops(d)
+    return format_path_ops(ops), bbox
 
 
 # ---- Gradient Definitions & Resolution ----
@@ -622,6 +808,14 @@ class DrawState:
     opacity: str = "1"
     blur: str = "0"
     blend: str = "source-over"
+
+
+@dataclasses.dataclass
+class ResolvedPaint:
+    paint: str
+    current_alpha: float = 1.0
+    grad_matrix: Matrix | None = None
+    grad_cmd: str | None = None
 
 
 @dataclasses.dataclass
@@ -658,6 +852,7 @@ class SvgToGvecConverter:
         self.raster_defs: list[str] = []
         self.body_lines: list[str] = []
         self.state_stack: list[DrawState] = [DrawState()]
+        self.ctm_stack: list[Matrix] = [IDENTITY]
         self._block_depth = 0
         self._mask_luminance_mode = False
         self._active_masks: set[str] = set()
@@ -814,9 +1009,12 @@ class SvgToGvecConverter:
         gid: str,
         alpha_mul: float,
         bbox: tuple[float, float, float, float] | None,
-    ) -> str | None:
+        *,
+        allow_nonuniform: bool = False,
+    ) -> ResolvedPaint | None:
         if gid in self.svg_meshes and gid not in self.svg_grads:
-            return self._materialize_meshgradient(gid, alpha_mul, bbox)
+            mg = self._materialize_meshgradient(gid, alpha_mul, bbox)
+            return ResolvedPaint(mg) if mg is not None else None
         resolved = self._resolve_gradient(gid)
         if not resolved:
             self.warn(f"unresolved gradient reference '#{gid}'")
@@ -833,7 +1031,7 @@ class SvgToGvecConverter:
             norm_stops.append((off_c, rgba_to_hex(mr, mg, mb, ma)))
 
         if len(norm_stops) == 1:
-            return norm_stops[0][1]
+            return ResolvedPaint(norm_stops[0][1])
 
         if norm_stops[0][0] > 0.0:
             norm_stops.insert(0, (0.0, norm_stops[0][1]))
@@ -863,23 +1061,40 @@ class SvgToGvecConverter:
         else:
             eff_mat = gmat
 
+        stops_tuple = tuple((fmt_num(o, 6), col) for o, col in norm_stops)
+
         if kind == "linear":
             x1 = parse_gcoord("x1", "0%", self.canvas_w)
             y1 = parse_gcoord("y1", "0%", self.canvas_h)
             x2 = parse_gcoord("x2", "100%", self.canvas_w)
             y2 = parse_gcoord("y2", "0%", self.canvas_h)
+            dx = x2 - x1
+            dy = y2 - y1
+            v_len2 = dx * dx + dy * dy
+            det = mat_det(eff_mat)
+            if v_len2 < 1e-12 or abs(det) < 1e-12:
+                return ResolvedPaint(norm_stops[-1][1])
             tx1, ty1 = mat_apply(eff_mat, x1, y1)
-            tx2, ty2 = mat_apply(eff_mat, x2, y2)
+            # True gradient normal under arbitrary affine eff_mat:
+            # t(P) = ((L^-1)^T * (v / |v|^2)) . (P - M(p1)), so w = n / |n|^2 preserves exact iso-lines.
+            a, b, c, d, _, _ = eff_mat
+            vx = dx / v_len2
+            vy = dy / v_len2
+            nx = (d * vx - b * vy) / det
+            ny = (-c * vx + a * vy) / det
+            n_len2 = nx * nx + ny * ny
+            if n_len2 < 1e-12:
+                return ResolvedPaint(norm_stops[-1][1])
+            tx2 = tx1 + nx / n_len2
+            ty2 = ty1 + ny / n_len2
+            if abs(tx2) > MAX_COORD * 0.9 or abs(ty2) > MAX_COORD * 0.9:
+                tx2, ty2 = mat_apply(eff_mat, x2, y2)
             # Degenerate zero-length linear gradient -> solid last stop
             if math.hypot(tx2 - tx1, ty2 - ty1) < 1e-5:
-                return norm_stops[-1][1]
-            key = (
-                "linear",
-                fmt_num(tx1), fmt_num(ty1), fmt_num(tx2), fmt_num(ty2),
-                tuple((fmt_num(o, 6), col) for o, col in norm_stops),
-            )
+                return ResolvedPaint(norm_stops[-1][1])
+            key = ("linear", fmt_num(tx1), fmt_num(ty1), fmt_num(tx2), fmt_num(ty2), stops_tuple)
             if key in self.emitted_grads:
-                return f"@{self.emitted_grads[key]}"
+                return ResolvedPaint(f"@{self.emitted_grads[key]}")
             name = f"g{len(self.emitted_grads)}"
             self.emitted_grads[key] = name
             lines = [f"linear {name} {key[1]} {key[2]} {key[3]} {key[4]}"]
@@ -887,23 +1102,63 @@ class SvgToGvecConverter:
                 lines.append(f"    stop {o_s} {col}")
             lines.append("end")
             self.grad_defs.extend(lines)
-            return f"@{name}"
+            return ResolvedPaint(f"@{name}")
         else:
             cx = parse_gcoord("cx", "50%", self.canvas_w)
             cy = parse_gcoord("cy", "50%", self.canvas_h)
             r = parse_gcoord("r", "50%", math.hypot(self.canvas_w, self.canvas_h) / math.sqrt(2.0))
             tcx, tcy = mat_apply(eff_mat, cx, cy)
+            decomp = mat_radial_spd_decomp(eff_mat)
+            if decomp is not None:
+                (m00, m01, m10, m11), s1, s2 = decomp
+                ratio = s1 / s2
+                r_major = abs(r) * s1
+                if (
+                    allow_nonuniform
+                    and ratio > 1.03
+                    and (s2 / s1) >= 0.002
+                    and 1e-4 <= r_major <= MAX_COORD * 0.5
+                    and abs(tcx) <= MAX_COORD * 0.5
+                    and abs(tcy) <= MAX_COORD * 0.5
+                ):
+                    a_s, b_s = fmt_num(m00, 6), fmt_num(m01, 6)
+                    c_s, d_s = fmt_num(m10, 6), fmt_num(m11, 6)
+                    e_s, f_s = fmt_num(tcx), fmt_num(tcy)
+                    g_emitted: Matrix = (float(a_s), float(b_s), float(c_s), float(d_s), float(e_s), float(f_s))
+                    inv_g = mat_invert(g_emitted)
+                    if inv_g is not None and abs(mat_det(g_emitted)) >= 1e-4:
+                        corners = ((bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1))
+                        coords_ok = True
+                        for px, py in corners:
+                            gx, gy = mat_apply(inv_g, px, py)
+                            if abs(gx) > MAX_COORD * 0.5 or abs(gy) > MAX_COORD * 0.5:
+                                coords_ok = False
+                                break
+                        if coords_ok:
+                            if g_emitted[1] == 0.0 and g_emitted[2] == 0.0 and g_emitted[4] == 0.0 and g_emitted[5] == 0.0:
+                                g_cmd = f"scale {a_s} {d_s}"
+                            else:
+                                g_cmd = f"matrix {a_s} {b_s} {c_s} {d_s} {e_s} {f_s}"
+                            key = ("radial", "0", "0", fmt_num(r_major), stops_tuple)
+                            if key in self.emitted_grads:
+                                name = self.emitted_grads[key]
+                            else:
+                                name = f"g{len(self.emitted_grads)}"
+                                self.emitted_grads[key] = name
+                                lines = [f"radial {name} 0 0 {key[3]}"]
+                                for o_s, col in key[4]:
+                                    lines.append(f"    stop {o_s} {col}")
+                                lines.append("end")
+                                self.grad_defs.extend(lines)
+                            return ResolvedPaint(f"@{name}", grad_matrix=g_emitted, grad_cmd=g_cmd)
+
             det = abs(mat_det(eff_mat))
             tr = abs(r) * math.sqrt(det) if det > 1e-12 else 0.0
             if tr < 1e-4:
-                return norm_stops[-1][1]
-            key = (
-                "radial",
-                fmt_num(tcx), fmt_num(tcy), fmt_num(tr),
-                tuple((fmt_num(o, 6), col) for o, col in norm_stops),
-            )
+                return ResolvedPaint(norm_stops[-1][1])
+            key = ("radial", fmt_num(tcx), fmt_num(tcy), fmt_num(tr), stops_tuple)
             if key in self.emitted_grads:
-                return f"@{self.emitted_grads[key]}"
+                return ResolvedPaint(f"@{self.emitted_grads[key]}")
             name = f"g{len(self.emitted_grads)}"
             self.emitted_grads[key] = name
             lines = [f"radial {name} {key[1]} {key[2]} {key[3]}"]
@@ -911,7 +1166,7 @@ class SvgToGvecConverter:
                 lines.append(f"    stop {o_s} {col}")
             lines.append("end")
             self.grad_defs.extend(lines)
-            return f"@{name}"
+            return ResolvedPaint(f"@{name}")
 
     def _resolve_paint(
         self,
@@ -919,10 +1174,12 @@ class SvgToGvecConverter:
         paint_opacity: float,
         current_color: tuple[int, int, int, float],
         bbox: tuple[float, float, float, float] | None,
-    ) -> str:
+        *,
+        allow_nonuniform: bool = False,
+    ) -> ResolvedPaint:
         s = raw.strip()
         if not s or s.lower() == "none":
-            return "none"
+            return ResolvedPaint("none")
 
         # GTK4 GPA symbolic paint syntax: `url(#gpa:foreground) #555761`
         gpa_m = re.match(r"^url\(\s*['\"]?#gpa:([a-zA-Z0-9_-]+)['\"]?\s*\)\s*(.*)$", s)
@@ -930,40 +1187,48 @@ class SvgToGvecConverter:
             gpa_role = gpa_m.group(1).lower()
             fallback = gpa_m.group(2).strip()
             if self.symbolic and gpa_role == "foreground":
-                return "current"
+                fb_rgba = parse_color_rgba(fallback, current_color) if fallback else None
+                fb_a = fb_rgba[3] if fb_rgba is not None else 1.0
+                eff_a = clamp(fb_a * paint_opacity, 0.0, 1.0)
+                return ResolvedPaint("none") if eff_a <= 0.0 else ResolvedPaint("current", current_alpha=eff_a)
             if fallback:
                 s = fallback
             else:
-                return "current" if self.symbolic else "#000000"
+                if self.symbolic:
+                    eff_a = clamp(paint_opacity, 0.0, 1.0)
+                    return ResolvedPaint("none") if eff_a <= 0.0 else ResolvedPaint("current", current_alpha=eff_a)
+                return ResolvedPaint("#000000")
 
         # Gradient reference `url(#id)`
         url_m = re.match(r"^url\(\s*['\"]?#([^)'\"]+)['\"]?\s*\)\s*(.*)$", s)
         if url_m:
             ref_id = url_m.group(1)
             fallback = url_m.group(2).strip()
-            g = self._materialize_gradient(ref_id, paint_opacity, bbox)
+            can_push_grad = allow_nonuniform and (len(self.state_stack) + self._block_depth < MAX_NESTING - 2)
+            g = self._materialize_gradient(ref_id, paint_opacity, bbox, allow_nonuniform=can_push_grad)
             if g is not None:
                 return g
             if fallback:
                 s = fallback
             else:
-                return "none"
+                return ResolvedPaint("none")
 
         if self.symbolic and s.lower() == "currentcolor":
-            return "current"
+            eff_a = clamp(current_color[3] * paint_opacity, 0.0, 1.0)
+            return ResolvedPaint("none") if eff_a <= 0.0 else ResolvedPaint("current", current_alpha=eff_a)
 
         rgba = parse_color_rgba(s, current_color)
         if rgba is None:
             self.warn(f"unrecognized paint value {raw!r}")
-            return "none"
+            return ResolvedPaint("none")
 
         r, g, b, a = rgba
         r, g, b, eff_a = self._map_rgba(r, g, b, clamp(a * paint_opacity, 0.0, 1.0))
         if eff_a <= 0.0:
-            return "none"
+            return ResolvedPaint("none")
         if not self._mask_luminance_mode and self.symbolic and (r, g, b) in SYMBOLIC_MONO_RGB:
-            return "current"
-        return rgba_to_hex(r, g, b, eff_a)
+            return ResolvedPaint("current", current_alpha=eff_a)
+        return ResolvedPaint(rgba_to_hex(r, g, b, eff_a))
 
     # ---- State Emitter (avoids redundant state lines) ----
 
@@ -973,10 +1238,76 @@ class SvgToGvecConverter:
     def _push(self) -> None:
         self.body_lines.append("push")
         self.state_stack.append(dataclasses.replace(self.state_stack[-1]))
+        self.ctm_stack.append(self.ctm_stack[-1])
 
     def _pop(self) -> None:
         self.body_lines.append("pop")
         self.state_stack.pop()
+        self.ctm_stack.pop()
+
+    def _canvas_bounds_in_local(self) -> tuple[float, float, float, float]:
+        """Return (x, y, w, h) in current local space whose image under CTM covers the canvas [0..W]x[0..H]."""
+        cur = self.ctm_stack[-1]
+        if mat_is_identity(cur):
+            return (0.0, 0.0, self.canvas_w, self.canvas_h)
+        inv = mat_invert(cur)
+        if inv is None:
+            return (0.0, 0.0, self.canvas_w, self.canvas_h)
+        corners = (
+            mat_apply(inv, 0.0, 0.0),
+            mat_apply(inv, self.canvas_w, 0.0),
+            mat_apply(inv, self.canvas_w, self.canvas_h),
+            mat_apply(inv, 0.0, self.canvas_h),
+        )
+        xs = [p[0] for p in corners]
+        ys = [p[1] for p in corners]
+        x0, x1 = min(xs), max(xs)
+        y0, y1 = min(ys), max(ys)
+        w = max(1e-3, x1 - x0)
+        h = max(1e-3, y1 - y0)
+        if max(abs(x0), abs(y0), abs(w), abs(h)) > MAX_COORD * 0.5:
+            return (0.0, 0.0, self.canvas_w, self.canvas_h)
+        return (x0, y0, w, h)
+
+    def _count_painted_descendants(self, el: ET.Element, depth: int = 0) -> int:
+        """Count visible painted leaf shapes inside container `el` (capped at 2 once >1 is established)."""
+        if depth > 12:
+            return 0
+        count = 0
+        for child in el:
+            ctag = local_tag(child)
+            if ctag in ("defs", "metadata", "title", "desc", "namedview", "style", "script", "filter", "clipPath", "mask", "linearGradient", "radialGradient", "meshgradient", "path-effect", "symbol"):
+                continue
+            css = self._merged_css(child)
+            disp = css.get("display", child.attrib.get("display"))
+            if disp and disp.strip().lower() == "none":
+                continue
+            op_s = css.get("opacity", child.attrib.get("opacity"))
+            if op_s is not None and op_s.strip().lower() != "inherit":
+                try:
+                    if float(op_s) <= 0.0:
+                        continue
+                except ValueError:
+                    pass
+            if ctag in ("rect", "circle", "ellipse", "line", "polygon", "polyline", "path", "image"):
+                vis = css.get("visibility", child.attrib.get("visibility"))
+                if vis and vis.strip().lower() in ("hidden", "collapse"):
+                    continue
+                count += 1
+            elif ctag == "use":
+                href = get_href(child)
+                if href and href.startswith("#") and href[1:] in self.id_map:
+                    target = self.id_map[href[1:]]
+                    ttag = local_tag(target)
+                    if ttag in ("rect", "circle", "ellipse", "line", "polygon", "polyline", "path", "image"):
+                        count += 1
+                    else:
+                        count += self._count_painted_descendants(target, depth + 1)
+            elif ctag in ("svg", "g", "a", "switch"):
+                count += self._count_painted_descendants(child, depth + 1)
+            if count >= 2:
+                return count
+        return count
 
     def _set_state(
         self,
@@ -1118,78 +1449,112 @@ class SvgToGvecConverter:
             vals = vals[:MAX_DASHES]
         return f"{fmt_num(offset)} " + " ".join(fmt_num(v) for v in vals)
 
-    def _collect_clip_geometry(self, el: ET.Element, out: list[str], depth: int = 0) -> None:
+    def _collect_clip_geometry(
+        self,
+        el: ET.Element,
+        ops_out: list[PathOp],
+        cur_mat: Matrix,
+        clip_rules: list[str],
+        depth: int = 0,
+    ) -> None:
         if depth > 8:
             return
         for child in el:
             ctag = local_tag(child)
-            if ctag == "path":
+            if ctag in ("defs", "metadata", "title", "desc", "namedview", "style", "script"):
+                continue
+            css = self._merged_css(child)
+            disp = css.get("display", child.attrib.get("display"))
+            if disp and disp.strip().lower() == "none":
+                continue
+            cr = css.get("clip-rule", child.attrib.get("clip-rule"))
+            if cr and cr.strip().lower() in ("nonzero", "evenodd"):
+                clip_rules.append(cr.strip().lower())
+            t_mat = parse_transform(child.attrib.get("transform"))
+            child_mat = mat_mul(cur_mat, t_mat)
+            if abs(mat_det(child_mat)) < 1e-12:
+                continue
+
+            if ctag in ("g", "a", "switch"):
+                self._collect_clip_geometry(child, ops_out, child_mat, clip_rules, depth + 1)
+            elif ctag == "path":
                 d = child.attrib.get("d", "")
                 if d.strip():
-                    cmds, _ = convert_svg_path(d)
-                    out.extend(cmds)
+                    ops, _ = parse_svg_path_ops(d)
+                    if ops:
+                        ops_out.extend(transform_path_ops(ops, child_mat))
             elif ctag == "rect":
                 x = parse_length(child.attrib.get("x"), self.canvas_w)
                 y = parse_length(child.attrib.get("y"), self.canvas_h)
                 w = parse_length(child.attrib.get("width"), self.canvas_w)
                 h = parse_length(child.attrib.get("height"), self.canvas_h)
                 if w > 1e-5 and h > 1e-5:
-                    out.extend([
-                        f"move {fmt_num(x)} {fmt_num(y)}",
-                        f"line {fmt_num(x + w)} {fmt_num(y)}",
-                        f"line {fmt_num(x + w)} {fmt_num(y + h)}",
-                        f"line {fmt_num(x)} {fmt_num(y + h)}",
-                        "close",
-                    ])
+                    rx_raw = child.attrib.get("rx")
+                    ry_raw = child.attrib.get("ry")
+                    rx = parse_length(rx_raw, self.canvas_w) if rx_raw is not None else None
+                    ry = parse_length(ry_raw, self.canvas_h) if ry_raw is not None else None
+                    if rx is None and ry is None:
+                        rx = ry = 0.0
+                    elif rx is None:
+                        rx = ry
+                    elif ry is None:
+                        ry = rx
+                    assert rx is not None and ry is not None
+                    ops = rect_to_path_ops(x, y, w, h, rx, ry)
+                    ops_out.extend(transform_path_ops(ops, child_mat))
             elif ctag == "circle":
                 cx = parse_length(child.attrib.get("cx"), self.canvas_w)
                 cy = parse_length(child.attrib.get("cy"), self.canvas_h)
                 r = parse_length(child.attrib.get("r"), self.canvas_w)
                 if r > 1e-5:
-                    out.extend([
-                        f"move {fmt_num(cx + r)} {fmt_num(cy)}",
-                        f"arc {fmt_num(r)} {fmt_num(r)} 0 1 0 {fmt_num(cx - r)} {fmt_num(cy)}",
-                        f"arc {fmt_num(r)} {fmt_num(r)} 0 1 0 {fmt_num(cx + r)} {fmt_num(cy)}",
-                        "close",
-                    ])
+                    ops_out.extend(transform_path_ops(ellipse_to_path_ops(cx, cy, r, r), child_mat))
             elif ctag == "ellipse":
                 cx = parse_length(child.attrib.get("cx"), self.canvas_w)
                 cy = parse_length(child.attrib.get("cy"), self.canvas_h)
                 rx = parse_length(child.attrib.get("rx"), self.canvas_w)
                 ry = parse_length(child.attrib.get("ry"), self.canvas_h)
                 if rx > 1e-5 and ry > 1e-5:
-                    out.extend([
-                        f"move {fmt_num(cx + rx)} {fmt_num(cy)}",
-                        f"arc {fmt_num(rx)} {fmt_num(ry)} 0 1 0 {fmt_num(cx - rx)} {fmt_num(cy)}",
-                        f"arc {fmt_num(rx)} {fmt_num(ry)} 0 1 0 {fmt_num(cx + rx)} {fmt_num(cy)}",
-                        "close",
-                    ])
+                    ops_out.extend(transform_path_ops(ellipse_to_path_ops(cx, cy, rx, ry), child_mat))
             elif ctag in ("polygon", "polyline"):
                 nums = parse_number_list(child.attrib.get("points", ""))
                 pts = [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
                 if len(pts) >= 2:
-                    out.append(f"move {fmt_num(pts[0][0])} {fmt_num(pts[0][1])}")
+                    ops: list[PathOp] = [("move", pts[0][0], pts[0][1])]
                     for px, py in pts[1:]:
-                        out.append(f"line {fmt_num(px)} {fmt_num(py)}")
-                    out.append("close")
+                        ops.append(("line", px, py))
+                    ops.append(("close",))
+                    ops_out.extend(transform_path_ops(ops, child_mat))
             elif ctag == "use":
                 href = get_href(child)
                 if href and href.startswith("#") and href[1:] in self.id_map:
+                    ux = parse_length(child.attrib.get("x"), self.canvas_w)
+                    uy = parse_length(child.attrib.get("y"), self.canvas_h)
+                    use_mat = mat_mul(child_mat, (1.0, 0.0, 0.0, 1.0, ux, uy)) if (abs(ux) > 1e-6 or abs(uy) > 1e-6) else child_mat
                     wrapper = ET.Element("g")
                     wrapper.append(self.id_map[href[1:]])
-                    self._collect_clip_geometry(wrapper, out, depth + 1)
+                    self._collect_clip_geometry(wrapper, ops_out, use_mat, clip_rules, depth + 1)
 
     def _emit_clip_open(self, clip_id: str) -> bool:
         clip_el = self.clip_paths.get(clip_id)
         if clip_el is None:
             self.warn(f"unresolved clip-path '#{clip_id}'")
             return False
-        path_lines: list[str] = []
-        self._collect_clip_geometry(clip_el, path_lines)
+        clip_mat = parse_transform(clip_el.attrib.get("transform"))
+        if abs(mat_det(clip_mat)) < 1e-12:
+            return False
+        clip_rules: list[str] = []
+        css = self._merged_css(clip_el)
+        cr = css.get("clip-rule", clip_el.attrib.get("clip-rule"))
+        if cr and cr.strip().lower() in ("nonzero", "evenodd"):
+            clip_rules.append(cr.strip().lower())
+        ops: list[PathOp] = []
+        self._collect_clip_geometry(clip_el, ops, clip_mat, clip_rules)
+        path_lines = format_path_ops(ops)
         if not path_lines:
             self.warn(f"clip-path '#{clip_id}' has no supported path geometry")
             return False
-        self.body_lines.append("clip nonzero")
+        rule = "evenodd" if "evenodd" in clip_rules else "nonzero"
+        self.body_lines.append(f"clip {rule}")
         for ln in path_lines:
             self.body_lines.append(f"    {ln}")
         self.body_lines.append("end")
@@ -1204,63 +1569,90 @@ class SvgToGvecConverter:
     ) -> None:
         if style.visibility != "visible" or elem_opacity <= 0.0:
             return
-        fill_paint = self._resolve_paint(style.fill, style.fill_opacity, style.color, bbox)
-        stroke_paint = "none"
+        fill_res = self._resolve_paint(style.fill, style.fill_opacity, style.color, bbox, allow_nonuniform=True)
+        stroke_res = ResolvedPaint("none")
         stroke_w_str = fmt_num(style.stroke_width) if style.stroke_width > 1e-6 else "0"
         if float(stroke_w_str) > 0.0:
-            stroke_paint = self._resolve_paint(style.stroke, style.stroke_opacity, style.color, bbox)
-        if fill_paint == "none" and stroke_paint == "none":
+            stroke_res = self._resolve_paint(style.stroke, style.stroke_opacity, style.color, bbox, allow_nonuniform=False)
+        if fill_res.paint == "none" and stroke_res.paint == "none":
             return
 
-        # For symbolic `current` paint, fold fill-opacity/stroke-opacity into element opacity if needed
-        eff_opacity = elem_opacity
-        if fill_paint == "current" and stroke_paint == "none":
-            eff_opacity = clamp(elem_opacity * style.fill_opacity, 0.0, 1.0)
-        elif stroke_paint == "current" and fill_paint == "none":
-            eff_opacity = clamp(elem_opacity * style.stroke_opacity, 0.0, 1.0)
-        if eff_opacity <= 0.0:
+        # For symbolic `current` paint, fold its effective alpha (rgba[3] * paint_opacity) into element opacity
+        fill_op = clamp(elem_opacity * (fill_res.current_alpha if fill_res.paint == "current" else 1.0), 0.0, 1.0)
+        stroke_op = clamp(elem_opacity * (stroke_res.current_alpha if stroke_res.paint == "current" else 1.0), 0.0, 1.0)
+        if fill_res.paint != "none" and fill_op <= 0.0:
+            fill_res = ResolvedPaint("none")
+        if stroke_res.paint != "none" and stroke_op <= 0.0:
+            stroke_res = ResolvedPaint("none")
+        if fill_res.paint == "none" and stroke_res.paint == "none":
             return
 
-        # If both fill and stroke are present and either is `current` with differing opacities, split passes
-        if fill_paint != "none" and stroke_paint != "none" and (
-            (fill_paint == "current" and abs(style.fill_opacity - style.stroke_opacity) > 1e-4)
-            or (stroke_paint == "current" and abs(style.fill_opacity - style.stroke_opacity) > 1e-4)
-        ):
-            self._set_state(
-                fill=fill_paint,
-                stroke="none",
-                winding=style.fill_rule,
-                opacity=fmt_num(clamp(elem_opacity * (style.fill_opacity if fill_paint == "current" else 1.0), 0.0, 1.0)),
-            )
-            emit_geom_fn()
+        def emit_fill_pass() -> None:
+            if fill_res.grad_matrix is not None:
+                inv_g = mat_invert(fill_res.grad_matrix)
+                assert inv_g is not None and fill_res.grad_cmd is not None
+                self._push()
+                self.body_lines.append(fill_res.grad_cmd)
+                self.ctm_stack[-1] = mat_mul(self.ctm_stack[-1], fill_res.grad_matrix)
+                self._set_state(
+                    fill=fill_res.paint,
+                    stroke="none",
+                    winding=style.fill_rule,
+                    opacity=fmt_num(fill_op),
+                )
+                emit_geom_fn(inv_g)
+                self._pop()
+            else:
+                self._set_state(
+                    fill=fill_res.paint,
+                    stroke="none",
+                    winding=style.fill_rule,
+                    opacity=fmt_num(fill_op),
+                )
+                emit_geom_fn(None)
+
+        def emit_stroke_pass() -> None:
             self._set_state(
                 fill="none",
-                stroke=stroke_paint,
+                stroke=stroke_res.paint,
                 width=stroke_w_str,
                 cap=style.stroke_linecap,
                 join=style.stroke_linejoin,
                 miter=fmt_num(style.stroke_miterlimit),
                 dash=self._format_dash(style.stroke_dasharray, style.stroke_dashoffset),
-                opacity=fmt_num(clamp(elem_opacity * (style.stroke_opacity if stroke_paint == "current" else 1.0), 0.0, 1.0)),
+                opacity=fmt_num(stroke_op),
             )
-            emit_geom_fn()
+            emit_geom_fn(None)
+
+        # Non-uniform elliptical radial fill uses a pushed gradient CTM; always separate from stroke
+        if fill_res.grad_matrix is not None:
+            emit_fill_pass()
+            if stroke_res.paint != "none":
+                emit_stroke_pass()
             return
 
+        # If both fill and stroke are present with differing `current` opacities, split passes
+        if fill_res.paint != "none" and stroke_res.paint != "none" and abs(fill_op - stroke_op) > 1e-4:
+            emit_fill_pass()
+            emit_stroke_pass()
+            return
+
+        eff_opacity = fill_op if fill_res.paint != "none" else stroke_op
         kwargs: dict[str, str | None] = {
-            "fill": fill_paint,
-            "stroke": stroke_paint,
+            "fill": fill_res.paint,
+            "stroke": stroke_res.paint,
             "opacity": fmt_num(eff_opacity),
         }
-        if fill_paint != "none":
+        if fill_res.paint != "none":
             kwargs["winding"] = style.fill_rule
-        if stroke_paint != "none":
+        if stroke_res.paint != "none":
             kwargs["width"] = stroke_w_str
             kwargs["cap"] = style.stroke_linecap
             kwargs["join"] = style.stroke_linejoin
             kwargs["miter"] = fmt_num(style.stroke_miterlimit)
             kwargs["dash"] = self._format_dash(style.stroke_dasharray, style.stroke_dashoffset)
         self._set_state(**kwargs)
-        emit_geom_fn()
+        emit_geom_fn(None)
 
     def _emit_embedded_image(self, el: ET.Element, elem_opacity: float) -> None:
         href = get_href(el) or ""
@@ -1341,9 +1733,11 @@ class SvgToGvecConverter:
                         self._active_masks.add(mask_id)
                         self._block_depth += 1
                         prev_lum = self._mask_luminance_mode
-                        self.body_lines.append(f"mask 0 0 {fmt_num(self.canvas_w)} {fmt_num(self.canvas_h)}")
-                        # Mask channel draws in luminance-to-alpha mode with isolated DrawState
-                        self.state_stack.append(DrawState())
+                        mx, my, mw, mh = self._canvas_bounds_in_local()
+                        self.body_lines.append(f"mask {fmt_num(mx)} {fmt_num(my)} {fmt_num(mw)} {fmt_num(mh)}")
+                        # Match vector_parse.asm: mask and content blocks inherit a copy of parent DrawState & CTM
+                        self.state_stack.append(dataclasses.replace(self.state_stack[-1]))
+                        self.ctm_stack.append(self.ctm_stack[-1])
                         self._mask_luminance_mode = True
                         try:
                             for mchild in mask_el:
@@ -1351,12 +1745,15 @@ class SvgToGvecConverter:
                         finally:
                             self._mask_luminance_mode = prev_lum
                             self.state_stack.pop()
+                            self.ctm_stack.pop()
                         self.body_lines.append("content")
-                        self.state_stack.append(DrawState())
+                        self.state_stack.append(dataclasses.replace(self.state_stack[-1]))
+                        self.ctm_stack.append(self.ctm_stack[-1])
                         try:
                             self._visit(el, parent_style, group_opacity, depth, allow_symbol=allow_symbol, skip_mask=True)
                         finally:
                             self.state_stack.pop()
+                            self.ctm_stack.pop()
                             self.body_lines.append("end")
                             self._block_depth -= 1
                             self._active_masks.discard(mask_id)
@@ -1402,6 +1799,35 @@ class SvgToGvecConverter:
             elif bm not in ("normal", "inherit"):
                 self.warn(f"element uses unsupported mix-blend-mode={bm_raw!r} (not translated)")
 
+        # Emit an isolated GVEC `layer` for multi-child translucent <g> to avoid overlap double-darkening
+        alpha_s = fmt_num(eff_op)
+        use_group_layer = (
+            tag == "g"
+            and 0.0 < float(alpha_s) < 1.0
+            and self._count_painted_descendants(el) > 1
+            and (len(self.state_stack) + self._block_depth < MAX_NESTING - 4)
+        )
+
+        # When <g> needs a layer and has no clip/blur/blend, wrap directly in `layer` (no extra push needed)
+        if use_group_layer and clip_id is None and blur_val is None and blend_val is None:
+            lx, ly, lw, lh = self._canvas_bounds_in_local()
+            self._block_depth += 1
+            self.body_lines.append(f"layer {fmt_num(lx)} {fmt_num(ly)} {fmt_num(lw)} {fmt_num(lh)} {alpha_s}")
+            self.state_stack.append(dataclasses.replace(self.state_stack[-1]))
+            self.ctm_stack.append(self.ctm_stack[-1])
+            try:
+                if t_cmd is not None:
+                    self.body_lines.append(t_cmd)
+                    self.ctm_stack[-1] = mat_mul(self.ctm_stack[-1], t_mat)
+                for child in el:
+                    self._visit(child, style, 1.0, depth + 1)
+            finally:
+                self.state_stack.pop()
+                self.ctm_stack.pop()
+                self.body_lines.append("end")
+                self._block_depth -= 1
+            return
+
         need_push = (t_cmd is not None) or (clip_id is not None) or (blur_val is not None) or (blend_val is not None)
         if need_push:
             if len(self.state_stack) + self._block_depth >= MAX_NESTING - 2:
@@ -1411,6 +1837,7 @@ class SvgToGvecConverter:
                 self._push()
                 if t_cmd is not None:
                     self.body_lines.append(t_cmd)
+                    self.ctm_stack[-1] = mat_mul(self.ctm_stack[-1], t_mat)
                 if blur_val is not None:
                     self._set_state(blur=blur_val)
                 if blend_val is not None:
@@ -1422,8 +1849,23 @@ class SvgToGvecConverter:
 
         try:
             if tag in ("svg", "g", "a", "switch", "symbol"):
-                for child in el:
-                    self._visit(child, style, eff_op, depth + 1)
+                if use_group_layer and (len(self.state_stack) + self._block_depth < MAX_NESTING - 4):
+                    lx, ly, lw, lh = self._canvas_bounds_in_local()
+                    self._block_depth += 1
+                    self.body_lines.append(f"layer {fmt_num(lx)} {fmt_num(ly)} {fmt_num(lw)} {fmt_num(lh)} {alpha_s}")
+                    self.state_stack.append(dataclasses.replace(self.state_stack[-1]))
+                    self.ctm_stack.append(self.ctm_stack[-1])
+                    try:
+                        for child in el:
+                            self._visit(child, style, 1.0, depth + 1)
+                    finally:
+                        self.state_stack.pop()
+                        self.ctm_stack.pop()
+                        self.body_lines.append("end")
+                        self._block_depth -= 1
+                else:
+                    for child in el:
+                        self._visit(child, style, eff_op, depth + 1)
             elif tag == "image":
                 if style.visibility == "visible":
                     self._emit_embedded_image(el, eff_op)
@@ -1437,6 +1879,7 @@ class SvgToGvecConverter:
                     if abs(ux) > 1e-6 or abs(uy) > 1e-6:
                         self._push()
                         self.body_lines.append(f"translate {fmt_num(ux)} {fmt_num(uy)}")
+                        self.ctm_stack[-1] = mat_mul(self.ctm_stack[-1], (1.0, 0.0, 0.0, 1.0, ux, uy))
                         self._visit(target, style, eff_op, depth + 1, allow_symbol=is_sym_target)
                         self._pop()
                     else:
@@ -1465,37 +1908,36 @@ class SvgToGvecConverter:
                 w_s, h_s = fmt_num(w), fmt_num(h)
                 if float(w_s) <= 0.0 or float(h_s) <= 0.0:
                     return
-                if rx <= 1e-5 or ry <= 1e-5:
-                    cmd = f"rect {fmt_num(x)} {fmt_num(y)} {w_s} {h_s}"
-                    self._emit_shape_with_style(style, eff_op, bbox, lambda: self.body_lines.append(cmd))
-                elif abs(rx - ry) <= 1e-4:
-                    r_max = min(float(w_s), float(h_s)) * 0.5
-                    r = min(rx, ry, r_max)
-                    r_s = fmt_num(r)
-                    if float(r_s) > r_max:
-                        r_s = fmt_num(math.floor(r_max * 10000.0) / 10000.0)
-                    cmd = f"roundrect {fmt_num(x)} {fmt_num(y)} {w_s} {h_s} {r_s}"
-                    self._emit_shape_with_style(style, eff_op, bbox, lambda: self.body_lines.append(cmd))
-                else:
-                    # Elliptical rounded rectangle as explicit GVEC path
-                    p_lines = [
-                        f"move {fmt_num(x + rx)} {fmt_num(y)}",
-                        f"line {fmt_num(x + w - rx)} {fmt_num(y)}",
-                        f"arc {fmt_num(rx)} {fmt_num(ry)} 0 0 1 {fmt_num(x + w)} {fmt_num(y + ry)}",
-                        f"line {fmt_num(x + w)} {fmt_num(y + h - ry)}",
-                        f"arc {fmt_num(rx)} {fmt_num(ry)} 0 0 1 {fmt_num(x + w - rx)} {fmt_num(y + h)}",
-                        f"line {fmt_num(x + rx)} {fmt_num(y + h)}",
-                        f"arc {fmt_num(rx)} {fmt_num(ry)} 0 0 1 {fmt_num(x)} {fmt_num(y + h - ry)}",
-                        f"line {fmt_num(x)} {fmt_num(y + ry)}",
-                        f"arc {fmt_num(rx)} {fmt_num(ry)} 0 0 1 {fmt_num(x + rx)} {fmt_num(y)}",
-                        "close",
-                    ]
-                    def emit_erect():
+
+                def emit_rect(inv_m: Matrix | None) -> None:
+                    if inv_m is None:
+                        if rx <= 1e-5 or ry <= 1e-5:
+                            self.body_lines.append(f"rect {fmt_num(x)} {fmt_num(y)} {w_s} {h_s}")
+                        elif abs(rx - ry) <= 1e-4:
+                            r_max = min(float(w_s), float(h_s)) * 0.5
+                            r = min(rx, ry, r_max)
+                            r_s = fmt_num(r)
+                            if float(r_s) > r_max:
+                                r_s = fmt_num(math.floor(r_max * 10000.0) / 10000.0)
+                            self.body_lines.append(f"roundrect {fmt_num(x)} {fmt_num(y)} {w_s} {h_s} {r_s}")
+                        else:
+                            p_lines = format_path_ops(rect_to_path_ops(x, y, w, h, rx, ry))
+                            self.body_lines.append("path")
+                            for ln in p_lines:
+                                self.body_lines.append(f"    {ln}")
+                            self.body_lines.append("end")
+                    elif (rx <= 1e-5 or ry <= 1e-5) and abs(inv_m[1]) < 1e-9 and abs(inv_m[2]) < 1e-9 and inv_m[0] > 0 and inv_m[3] > 0:
+                        nx, ny = mat_apply(inv_m, x, y)
+                        nw, nh = w * inv_m[0], h * inv_m[3]
+                        self.body_lines.append(f"rect {fmt_num(nx)} {fmt_num(ny)} {fmt_num(nw)} {fmt_num(nh)}")
+                    else:
+                        p_lines = format_path_ops(transform_path_ops(rect_to_path_ops(x, y, w, h, rx, ry), inv_m))
                         self.body_lines.append("path")
                         for ln in p_lines:
                             self.body_lines.append(f"    {ln}")
                         self.body_lines.append("end")
-                    self._emit_shape_with_style(style, eff_op, bbox, emit_erect)
+
+                self._emit_shape_with_style(style, eff_op, bbox, emit_rect)
             elif tag == "circle":
                 cx = parse_length(el.attrib.get("cx"), self.canvas_w)
                 cy = parse_length(el.attrib.get("cy"), self.canvas_h)
@@ -1503,8 +1945,25 @@ class SvgToGvecConverter:
                 if r <= 1e-5:
                     return
                 bbox = (cx - r, cy - r, cx + r, cy + r)
-                cmd = f"circle {fmt_num(cx)} {fmt_num(cy)} {fmt_num(r)}"
-                self._emit_shape_with_style(style, eff_op, bbox, lambda: self.body_lines.append(cmd))
+
+                def emit_circle(inv_m: Matrix | None) -> None:
+                    if inv_m is None:
+                        self.body_lines.append(f"circle {fmt_num(cx)} {fmt_num(cy)} {fmt_num(r)}")
+                    elif abs(inv_m[1]) < 1e-9 and abs(inv_m[2]) < 1e-9 and inv_m[0] > 0 and inv_m[3] > 0:
+                        ncx, ncy = mat_apply(inv_m, cx, cy)
+                        nrx, nry = r * inv_m[0], r * inv_m[3]
+                        if abs(nrx - nry) <= 1e-4:
+                            self.body_lines.append(f"circle {fmt_num(ncx)} {fmt_num(ncy)} {fmt_num(nrx)}")
+                        else:
+                            self.body_lines.append(f"ellipse {fmt_num(ncx)} {fmt_num(ncy)} {fmt_num(nrx)} {fmt_num(nry)}")
+                    else:
+                        p_lines = format_path_ops(transform_path_ops(ellipse_to_path_ops(cx, cy, r, r), inv_m))
+                        self.body_lines.append("path")
+                        for ln in p_lines:
+                            self.body_lines.append(f"    {ln}")
+                        self.body_lines.append("end")
+
+                self._emit_shape_with_style(style, eff_op, bbox, emit_circle)
             elif tag == "ellipse":
                 cx = parse_length(el.attrib.get("cx"), self.canvas_w)
                 cy = parse_length(el.attrib.get("cy"), self.canvas_h)
@@ -1513,19 +1972,40 @@ class SvgToGvecConverter:
                 if rx <= 1e-5 or ry <= 1e-5:
                     return
                 bbox = (cx - rx, cy - ry, cx + rx, cy + ry)
-                cmd = f"ellipse {fmt_num(cx)} {fmt_num(cy)} {fmt_num(rx)} {fmt_num(ry)}"
-                self._emit_shape_with_style(style, eff_op, bbox, lambda: self.body_lines.append(cmd))
+
+                def emit_ellipse(inv_m: Matrix | None) -> None:
+                    if inv_m is None:
+                        self.body_lines.append(f"ellipse {fmt_num(cx)} {fmt_num(cy)} {fmt_num(rx)} {fmt_num(ry)}")
+                    elif abs(inv_m[1]) < 1e-9 and abs(inv_m[2]) < 1e-9 and inv_m[0] > 0 and inv_m[3] > 0:
+                        ncx, ncy = mat_apply(inv_m, cx, cy)
+                        nrx, nry = rx * inv_m[0], ry * inv_m[3]
+                        if abs(nrx - nry) <= 1e-4:
+                            self.body_lines.append(f"circle {fmt_num(ncx)} {fmt_num(ncy)} {fmt_num(nrx)}")
+                        else:
+                            self.body_lines.append(f"ellipse {fmt_num(ncx)} {fmt_num(ncy)} {fmt_num(nrx)} {fmt_num(nry)}")
+                    else:
+                        p_lines = format_path_ops(transform_path_ops(ellipse_to_path_ops(cx, cy, rx, ry), inv_m))
+                        self.body_lines.append("path")
+                        for ln in p_lines:
+                            self.body_lines.append(f"    {ln}")
+                        self.body_lines.append("end")
+
+                self._emit_shape_with_style(style, eff_op, bbox, emit_ellipse)
             elif tag == "line":
                 x1 = parse_length(el.attrib.get("x1"), self.canvas_w)
                 y1 = parse_length(el.attrib.get("y1"), self.canvas_h)
                 x2 = parse_length(el.attrib.get("x2"), self.canvas_w)
                 y2 = parse_length(el.attrib.get("y2"), self.canvas_h)
                 bbox = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
-                def emit_line():
+
+                def emit_line(inv_m: Matrix | None) -> None:
+                    p1 = mat_apply(inv_m, x1, y1) if inv_m is not None else (x1, y1)
+                    p2 = mat_apply(inv_m, x2, y2) if inv_m is not None else (x2, y2)
                     self.body_lines.append("path")
-                    self.body_lines.append(f"    move {fmt_num(x1)} {fmt_num(y1)}")
-                    self.body_lines.append(f"    line {fmt_num(x2)} {fmt_num(y2)}")
+                    self.body_lines.append(f"    move {fmt_num(p1[0])} {fmt_num(p1[1])}")
+                    self.body_lines.append(f"    line {fmt_num(p2[0])} {fmt_num(p2[1])}")
                     self.body_lines.append("end")
+
                 self._emit_shape_with_style(style, eff_op, bbox, emit_line)
             elif tag in ("polygon", "polyline"):
                 nums = parse_number_list(el.attrib.get("points", ""))
@@ -1535,32 +2015,40 @@ class SvgToGvecConverter:
                 xs = [p[0] for p in pts]
                 ys = [p[1] for p in pts]
                 bbox = (min(xs), min(ys), max(xs), max(ys))
-                if tag == "polygon" and len(pts) >= 3:
-                    coords = " ".join(f"{fmt_num(x)} {fmt_num(y)}" for x, y in pts)
-                    cmd = f"polygon {coords}"
-                    self._emit_shape_with_style(style, eff_op, bbox, lambda: self.body_lines.append(cmd))
-                else:
-                    def emit_poly():
+
+                def emit_poly(inv_m: Matrix | None) -> None:
+                    use_pts = [mat_apply(inv_m, px, py) for px, py in pts] if inv_m is not None else pts
+                    if tag == "polygon" and len(use_pts) >= 3:
+                        coords = " ".join(f"{fmt_num(px)} {fmt_num(py)}" for px, py in use_pts)
+                        self.body_lines.append(f"polygon {coords}")
+                    else:
                         self.body_lines.append("path")
-                        self.body_lines.append(f"    move {fmt_num(pts[0][0])} {fmt_num(pts[0][1])}")
-                        for px, py in pts[1:]:
+                        self.body_lines.append(f"    move {fmt_num(use_pts[0][0])} {fmt_num(use_pts[0][1])}")
+                        for px, py in use_pts[1:]:
                             self.body_lines.append(f"    line {fmt_num(px)} {fmt_num(py)}")
                         if tag == "polygon":
                             self.body_lines.append("    close")
                         self.body_lines.append("end")
-                    self._emit_shape_with_style(style, eff_op, bbox, emit_poly)
+
+                self._emit_shape_with_style(style, eff_op, bbox, emit_poly)
             elif tag == "path":
                 d = el.attrib.get("d", "")
                 if not d.strip():
                     return
-                p_lines, bbox = convert_svg_path(d)
-                if not p_lines:
+                ops, bbox = parse_svg_path_ops(d)
+                if not ops:
                     return
-                def emit_path():
+
+                def emit_path(inv_m: Matrix | None) -> None:
+                    use_ops = transform_path_ops(ops, inv_m) if inv_m is not None else ops
+                    p_lines = format_path_ops(use_ops)
+                    if not p_lines:
+                        return
                     self.body_lines.append("path")
                     for ln in p_lines:
                         self.body_lines.append(f"    {ln}")
                     self.body_lines.append("end")
+
                 self._emit_shape_with_style(style, eff_op, bbox, emit_path)
             else:
                 self.warn(f"ignored unknown SVG element <{tag}>")
@@ -1605,8 +2093,10 @@ class SvgToGvecConverter:
                 vb_push = True
                 if abs(sx - 1.0) > 1e-5 or abs(sy - 1.0) > 1e-5:
                     self.body_lines.append(f"scale {fmt_num(sx, 6)} {fmt_num(sy, 6)}")
+                    self.ctm_stack[-1] = mat_mul(self.ctm_stack[-1], (sx, 0.0, 0.0, sy, 0.0, 0.0))
                 if abs(vx) > 1e-5 or abs(vy) > 1e-5:
                     self.body_lines.append(f"translate {fmt_num(-vx)} {fmt_num(-vy)}")
+                    self.ctm_stack[-1] = mat_mul(self.ctm_stack[-1], (1.0, 0.0, 0.0, 1.0, -vx, -vy))
 
         root_style, root_op, visible = self._inherit_style(root, SvgStyle())
         if visible and root_op > 0.0:

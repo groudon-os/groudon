@@ -343,10 +343,10 @@ $(CODE_ARM64): user/apps/code/code.asm user/apps/code/code_core.asm $(wildcard u
 	$(BUILD_USER_ARM64)
 
 # ---- Rayquaza Desktop Asset Archive & Self-Contained .app Bundles ----
-$(RAYQUAZA_GRD): assets/rayquaza/fonts/fonts.gfnt assets/rayquaza/icons/core_icons.gvp assets/rayquaza/wallpapers/default_light.png assets/rayquaza/wallpapers/default_dark.png tools/mkinitrd.py | $(BUILD_DIR)
+$(RAYQUAZA_GRD): assets/rayquaza/fonts/fonts.gfnt assets/rayquaza/icons/icons.gvp assets/rayquaza/wallpapers/default_light.png assets/rayquaza/wallpapers/default_dark.png tools/mkinitrd.py | $(BUILD_DIR)
 	$(PYTHON) tools/mkinitrd.py -o $@ \
 		fonts.gfnt=assets/rayquaza/fonts/fonts.gfnt \
-		core_icons.gvp=assets/rayquaza/icons/core_icons.gvp \
+		icons.gvp=assets/rayquaza/icons/icons.gvp \
 		default_light.png=assets/rayquaza/wallpapers/default_light.png \
 		default_dark.png=assets/rayquaza/wallpapers/default_dark.png
 
