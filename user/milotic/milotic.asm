@@ -142,6 +142,14 @@ contract os_load_media
     stack_net 0
 end
 
+contract os_set_wallpaper
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 512
+    stack_net 0
+end
+
 contract sync_cursor_if_changed
     inputs    none
     outputs   none
@@ -268,6 +276,10 @@ region rodata, alloc, align=16
     str_ui_text_wrap:         byte "ui_text_wrap"
     str_ui_text_backspace:    byte "ui_text_backspace"
     str_ui_set_window_size:   byte "ui_set_window_size"
+    str_ui_set_wallpaper:     byte "ui_set_wallpaper"
+    str_wp_day:               byte "default:day"
+    str_wp_night:             byte "default:night"
+    str_wp_solid:             byte "default:solid"
 
     align 8
     emit deflate.rodata
@@ -1151,6 +1163,228 @@ region text, exec, align=16
             ret
         end
 
+    // os_set_wallpaper(path_ptr, path_len) -> ret0 = 1 ok, 0 fail
+    // Requires granted system_settings channel (rstate.settings_h). Supports "default:day",
+    // "default:night", "default:solid", or any GFS PNG path (transferred as RO VmObj with RIGHT_TRANSFER).
+    align 4
+    os_set_wallpaper:
+        do
+            let p_ptr @ abi.s0, p_len @ abi.s1, fh @ abi.s2, vmo_h @ abi.s3, fsize @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(hdr: u8[proto.Header.SIZE], desc: u8[ipc.ChanMsgDesc.SIZE], grant: u8[st.HandleGrant.SIZE], ok: u64), align 16
+                p_ptr := a0
+                p_len := a1
+                fh = 0
+                vmo_h = 0
+                fsize = 0
+                t0 = 0
+                mem64[stack + frame.ok] = t0
+
+                addr @t0, rstate
+                t1 = mem64[t0 + RuntimeState.settings_h]
+                if t1 == 0 then
+                    goto .done
+                end
+                if p_len == 0 then
+                    goto .done
+                end
+
+                // Check built-in selectors: "default:day" (0), "default:night" (1), "default:solid" (2)
+                a0 := p_ptr
+                a1 := p_len
+                addr @a2, str_wp_day
+                a3 = 11
+                invoke str.span_eq
+                if r0 ~= 0 then
+                    addr @t0, rstate
+                    a0 = mem64[t0 + RuntimeState.settings_h]
+                    a1 = proto.SHELL_SET_WALLPAPER
+                    a2 = 0
+                    a3 = 0
+                    invoke window.send_header
+                    if r0 == err.OK then
+                        t0 = 1
+                        mem64[stack + frame.ok] = t0
+                    end
+                    goto .done
+                end
+
+                a0 := p_ptr
+                a1 := p_len
+                addr @a2, str_wp_night
+                a3 = 13
+                invoke str.span_eq
+                if r0 ~= 0 then
+                    addr @t0, rstate
+                    a0 = mem64[t0 + RuntimeState.settings_h]
+                    a1 = proto.SHELL_SET_WALLPAPER
+                    a2 = 0
+                    a3 = 1
+                    invoke window.send_header
+                    if r0 == err.OK then
+                        t0 = 1
+                        mem64[stack + frame.ok] = t0
+                    end
+                    goto .done
+                end
+
+                a0 := p_ptr
+                a1 := p_len
+                addr @a2, str_wp_solid
+                a3 = 13
+                invoke str.span_eq
+                if r0 ~= 0 then
+                    addr @t0, rstate
+                    a0 = mem64[t0 + RuntimeState.settings_h]
+                    a1 = proto.SHELL_SET_WALLPAPER
+                    a2 = 0
+                    a3 = 2
+                    invoke window.send_header
+                    if r0 == err.OK then
+                        t0 = 1
+                        mem64[stack + frame.ok] = t0
+                    end
+                    goto .done
+                end
+
+                // Custom GFS PNG path: requires granted storage_h
+                addr @t0, rstate
+                t1 = mem64[t0 + RuntimeState.storage_h]
+                if t1 == 0 then
+                    goto .done
+                end
+
+                a0 := p_ptr
+                a1 := p_len
+                invoke storage.strip_slashes
+                p_ptr := r0
+                p_len := r1
+                if p_len == 0 then
+                    goto .done
+                end
+
+                // 1. Open and stat file on GFS
+                a0 = sc.SYS_FILE_OPEN
+                addr @t0, rstate
+                a1 = mem64[t0 + RuntimeState.storage_h]
+                a2 := p_ptr
+                a3 := p_len
+                movi @a4, typ.RIGHT_READ | typ.RIGHT_INSPECT | typ.RIGHT_MAP
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .cleanup
+                end
+                fh := r0
+
+                a0 = sc.SYS_FILE_STAT
+                a1 := fh
+                addr @a2, file_stat_b
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .cleanup
+                end
+                addr @t0, file_stat_b
+                fsize = mem64[t0 + devt.FileStat.size_bytes]
+                if fsize <u 33 then
+                    goto .cleanup
+                end
+                movi @a0, devt.GFS_FILE_VMO_MAX_PAGES * typ.PAGE_SIZE
+                if fsize >u a0 then
+                    goto .cleanup
+                end
+
+                // 2. Snapshot RO VMO from GFS file
+                a0 = sc.SYS_FILE_AS_VMO
+                a1 := fh
+                a2 = 0
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 ~= err.OK then
+                    goto .cleanup
+                end
+                vmo_h := r0
+
+                // 3. Build SHELL_SET_WALLPAPER header + GRANT_MOVE descriptor (preserving RIGHT_TRANSFER for Rayquaza -> Porygon hop)
+                addr_stack @t0, frame.hdr
+                a0 = proto.SHELL_SET_WALLPAPER
+                mem16[t0 + proto.Header.kind] = a0
+                a0 = 0
+                mem16[t0 + proto.Header.flags] = a0
+                a0 = proto.Header.SIZE
+                mem32[t0 + proto.Header.size] = a0:32
+                a0 = 0
+                mem32[t0 + proto.Header.serial] = a0:32
+                mem32[t0 + proto.Header.aux] = fsize:32
+
+                addr_stack @a0, frame.grant
+                mem64[a0 + st.HandleGrant.src_handle] = vmo_h
+                t1 = 0
+                mem32[a0 + st.HandleGrant.dst_slot] = t1:32
+                movi @t1, typ.RIGHT_READ | typ.RIGHT_MAP | typ.RIGHT_INSPECT | typ.RIGHT_TRANSFER
+                mem32[a0 + st.HandleGrant.rights_mask] = t1:32
+                t1 = st.GRANT_MOVE
+                mem32[a0 + st.HandleGrant.flags] = t1:32
+                t1 = 0
+                mem32[a0 + st.HandleGrant.pad] = t1:32
+
+                addr_stack @t1, frame.desc
+                mem64[t1 + ipc.ChanMsgDesc.bytes_ptr] = t0
+                a1 = proto.Header.SIZE
+                mem32[t1 + ipc.ChanMsgDesc.bytes_len] = a1:32
+                mem64[t1 + ipc.ChanMsgDesc.handles_ptr] = a0
+                a1 = 1
+                mem32[t1 + ipc.ChanMsgDesc.handles_len] = a1:32
+                a1 = 0
+                mem32[t1 + ipc.ChanMsgDesc.flags] = a1:32
+                mem32[t1 + ipc.ChanMsgDesc.pad] = a1:32
+
+                a0 = sc.SYS_CHAN_SEND
+                addr @t0, rstate
+                a1 = mem64[t0 + RuntimeState.settings_h]
+                addr_stack @a2, frame.desc
+                a3 = 0
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    vmo_h = 0               // moved atomically to Rayquaza -> Porygon
+                    t0 = 1
+                    mem64[stack + frame.ok] = t0
+                end
+
+            .cleanup:
+                if vmo_h ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := vmo_h
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+                if fh ~= 0 then
+                    a0 = sc.SYS_HANDLE_CLOSE
+                    a1 := fh
+                    a2 = 0
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+            .done:
+                r0 = mem64[stack + frame.ok]
+            end
+            ret
+        end
+
     // sync_cursor_if_changed() — delegates to shared rt.sync_cursor
     align 4
     sync_cursor_if_changed:
@@ -1544,6 +1778,23 @@ region text, exec, align=16
                     invoke rcore.push_media_result
                     nret := r0
 
+                elseif nid:32 == rcore.NAT_UI_SET_WALLPAPER then
+                    a0 := vmp
+                    a1 := nargs
+                    a2 = 0
+                    addr @a3, dir_path_buf
+                    a4 = 255
+                    invoke rcore.extract_str_arg
+                    p1_l := r0
+                    addr @a0, dir_path_buf
+                    a1 := p1_l
+                    invoke os_set_wallpaper
+                    a2 := r0
+                    a0 := vmp
+                    a1 := nargs
+                    invoke rcore.push_bool_result
+                    nret := r0
+
                 else
                     addr @a0, runner
                     a1 := vmp
@@ -1783,6 +2034,12 @@ region text, exec, align=16
                 addr @a1, str_ui_set_window_size
                 a2 = 18
                 a3 = rcore.NAT_UI_SET_WINDOW_SIZE
+                invoke kvm.kahlua_vm_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_set_wallpaper
+                a2 = 16
+                a3 = rcore.NAT_UI_SET_WALLPAPER
                 invoke kvm.kahlua_vm_register_native
             end
             ret

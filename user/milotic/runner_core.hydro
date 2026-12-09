@@ -92,6 +92,7 @@ export const NAT_UI_TEXT_INSERT: u32       = 132
 export const NAT_UI_TEXT_WRAP: u32         = 133
 export const NAT_UI_TEXT_BACKSPACE: u32    = 134
 export const NAT_UI_SET_WINDOW_SIZE: u32   = 135
+export const NAT_UI_SET_WALLPAPER: u32     = 136
 
 // Kahlua value layout mirrors (verified against user/kahlua/kahlua/kahlua_core.hydro)
 const KVAL_NIL: u32   = 0

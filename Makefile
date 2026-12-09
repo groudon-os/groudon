@@ -663,22 +663,26 @@ test-porygon: check direct initrd
 test-rayquaza: check direct uefi initrd $(DISK_IMG_X64)
 	$(PYTHON) tools/ci/test_rayquaza_e2e.py
 
+LOCAL_WALLPAPERS := $(sort $(wildcard assets/rayquaza/wallpapers/local/*.png))
+LOCAL_WP_SEEDS   := $(foreach f,$(LOCAL_WALLPAPERS),wallpapers/$(notdir $(f))=$(f))
+
 define MKGFS_DISK_RECIPE
 	$(PYTHON) tools/mkgfs.py -o $@ --size-mb $(DISK_MB) --ro-dir apps \
-		--mkdir home home/Documents .trash \
+		--mkdir home home/Documents wallpapers .trash \
 		--seed startup.lua=user/startup.lua \
 			home/rayquaza-crest.gvec=user/apps/onboarding/icon.gvec \
 			home/calculator-icon.gvec=user/apps/calculator/icon.gvec \
+			$(LOCAL_WP_SEEDS) \
 		--seed-ro apps/hello.gex=$(1) apps/info.gex=$(2) apps/lua.gex=$(3) \
 			apps/Showcase.app=$(4) apps/Settings.app=$(5) apps/Files.app=$(6) \
 			apps/Terminal.app=$(7) apps/Code.app=$(8) apps/Onboarding.app=$(9) \
 			apps/Calculator.app=$(10) apps/Monitor.app=$(11) apps/ImageViewer.app=$(12)
 endef
 
-$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_X64) $(CODE_APP_X64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
+$(DISK_IMG_X64): tools/mkgfs.py user/startup.lua user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_X64) $(CODE_APP_X64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
 	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(SHOWCASE_APP),$(SETTINGS_APP),$(FILES_APP),$(TERMINAL_APP_X64),$(CODE_APP_X64),$(ONBOARDING_APP),$(CALCULATOR_APP),$(MONITOR_APP),$(VIEWER_APP))
 
-$(DISK_IMG_ARM64): tools/mkgfs.py user/startup.lua user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_ARM64) $(CODE_APP_ARM64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
+$(DISK_IMG_ARM64): tools/mkgfs.py user/startup.lua user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_ARM64) $(CODE_APP_ARM64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
 	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(SHOWCASE_APP),$(SETTINGS_APP),$(FILES_APP),$(TERMINAL_APP_ARM64),$(CODE_APP_ARM64),$(ONBOARDING_APP),$(CALCULATOR_APP),$(MONITOR_APP),$(VIEWER_APP))
 
 _HOST_OS   := $(shell uname -s)
@@ -714,7 +718,7 @@ XRES    ?= 1920
 YRES    ?= 1080
 SMP     ?= 4
 MEM     ?= 512M
-DISK_MB ?= 16
+DISK_MB ?= 24
 
 _RUN_ACCEL := $(ACCEL)
 ifeq ($(_RUN_ACCEL),auto)
