@@ -95,6 +95,8 @@ export const NAT_UI_TEXT_WRAP: u32         = 133
 export const NAT_UI_TEXT_BACKSPACE: u32    = 134
 export const NAT_UI_SET_WINDOW_SIZE: u32   = 135
 export const NAT_UI_SET_WALLPAPER: u32     = 136
+export const NAT_UI_SET_FONT: u32          = 137
+export const NAT_UI_FONT_INFO: u32         = 138
 
 // Kahlua value layout mirrors (verified against user/kahlua/kahlua/kahlua_core.hydro)
 const KVAL_NIL: u32   = 0
@@ -1180,6 +1182,20 @@ region text
         p = buf_append_byte(out_buf, p, out_cap, ',')
         p = buf_append_i64(out_buf, p, out_cap, runner.live_text_scale as i64)
         p = buf_append(out_buf, p, out_cap, ") end", 5)
+        return p
+    end
+
+    export function mark_font_dirty(runner: *RunnerState)
+        runner.need_resolve = 1
+        runner.need_layout = 1
+        runner.need_paint = 1
+        runner.tree.need_relayout = 1
+        runner.tree.dirty_full = 1
+    end
+
+    export function format_font_changed_callback(out_buf: *u8, out_cap: u64): u64
+        local p: u64 = 0
+        p = buf_append(out_buf, p, out_cap, "if type(on_font_changed) == \"function\" then on_font_changed() end", 65)
         return p
     end
 
@@ -2375,6 +2391,133 @@ region text
     // Extract optional path string argument for ui_list_dir(path) -> byte length
     export function extract_dir_path(vm_ptr: *u8, nargs: u32, out_buf: *u8, out_cap: u64): u64
         return extract_str_arg(vm_ptr, nargs, 0, out_buf, out_cap)
+    end
+
+    // Strict string extractor for ui_set_font(path [, role_hint]):
+    // Returns -1 if nargs < 1, arg 0 is not a string, or byte length exceeds out_cap (no silent truncation).
+    // Returns exact byte length (0..out_cap) on valid string argument (including empty "").
+    export function extract_font_path_arg(vm_ptr: *u8, nargs: u32, out_buf: *u8, out_cap: u64): i64
+        if nargs < 1 or (out_buf as u64) == 0 or out_cap == 0 then
+            return -1
+        end
+        local vm: *VmView = vm_ptr as *VmView
+        local v: *const KValView = arg_slot(vm, nargs, 0)
+        if v.tag ~= KVAL_STR or v.data == 0 then
+            return -1
+        end
+        local ks: *const KStrView = v.data as *const KStrView
+        local sl: u64 = ks.len as u64
+        if sl > out_cap then
+            return -1
+        end
+        if sl > 0 then
+            if (ks.ptr as u64) == 0 then
+                return -1
+            end
+            copy_bytes(out_buf, ks.ptr, sl)
+        end
+        return sl as i64
+    end
+
+    // Client-side validation for ui_set_font / os_set_font (mirrors session_core.sanitize_font_path):
+    //   - Rejects path_len > 127, control/NUL/DEL (c < 0x20 or c == 0x7F), '"' (0x22), '\\' (0x5C),
+    //     ".." traversal, and slash-only paths -> returns -1.
+    //   - Empty "" or exact "default" (case-insensitive) -> returns 0 (restore bundled default).
+    //   - Valid non-empty font path -> returns path_len (1..127).
+    export function validate_font_path(path_ptr: *const u8, path_len: u64): i64
+        if path_len > 127 then
+            return -1
+        end
+        if path_len == 0 then
+            return 0
+        end
+        if (path_ptr as u64) == 0 then
+            return -1
+        end
+        // Case-insensitive "default" restores bundled default (path_len = 0)
+        if path_len == 7 then
+            local def_s: *const u8 = "default"
+            local is_def: bool = true
+            for i in 0 ..< 7 do
+                local c: u8 = path_ptr[i]
+                if c >= 'A' and c <= 'Z' then
+                    c = c + 32
+                end
+                if c ~= def_s[i] then
+                    is_def = false
+                    break
+                end
+            end
+            if is_def then
+                return 0
+            end
+        end
+        local has_non_slash: bool = false
+        for i in 0 ..< path_len do
+            local c: u8 = path_ptr[i]
+            if c < 0x20 or c == 0x22 or c == 0x5C or c == 0x7F then
+                return -1
+            end
+            if c == '.' and (i + 1) < path_len and path_ptr[i + 1] == '.' then
+                return -1
+            end
+            if c ~= '/' then
+                has_non_slash = true
+            end
+        end
+        if not has_non_slash then
+            return -1
+        end
+        return path_len as i64
+    end
+
+    // Extract optional integer argument at `arg_idx` -> value or `default_val`
+    export function extract_int_arg(vm_ptr: *u8, nargs: u32, arg_idx: u32, default_val: i64): i64
+        if arg_idx >= nargs then
+            return default_val
+        end
+        local vm: *VmView = vm_ptr as *VmView
+        local iv, ok = extract_int(arg_slot(vm, nargs, arg_idx))
+        if ok then
+            return iv
+        end
+        return default_val
+    end
+
+    // Push { family, style, weight, faces, upem } (or nil if uninitialized) for ui_font_info()
+    export function push_font_info_result(vm_ptr: *u8, nargs: u32, svc: *const font.Service): i64
+        local vm: *VmView = vm_ptr as *VmView
+        if (svc as u64) == 0 or svc.valid == 0 then
+            kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+            return 1
+        end
+        local finfo: font.FaceInfo
+        if font.face_info(svc, 0, &finfo) ~= (font.OK as u64) then
+            kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+            return 1
+        end
+        local tbl: *u8 = kcore.ktable_new(vm_ptr, 0, 8)
+        if (tbl as u64) == 0 then
+            kcore.kval_set_nil(arg_slot(vm, nargs, 0) as *u8)
+            return 1
+        end
+        kcore.gc_push_root(vm_ptr, tbl)
+        if finfo.family_ptr ~= 0 and finfo.family_len > 0 then
+            set_table_str_field(vm_ptr, tbl, "family", 6, finfo.family_ptr as *const u8, finfo.family_len as u64)
+        else
+            set_table_str_field(vm_ptr, tbl, "family", 6, "", 0)
+        end
+        if finfo.style_ptr ~= 0 and finfo.style_len > 0 then
+            set_table_str_field(vm_ptr, tbl, "style", 5, finfo.style_ptr as *const u8, finfo.style_len as u64)
+        else
+            set_table_str_field(vm_ptr, tbl, "style", 5, "", 0)
+        end
+        set_table_int_field(vm_ptr, tbl, "weight", 6, finfo.weight as i64)
+        set_table_int_field(vm_ptr, tbl, "faces", 5, svc.num_faces as i64)
+        set_table_int_field(vm_ptr, tbl, "upem", 4, finfo.upem as i64)
+        kcore.kval_set_table(arg_slot(vm, nargs, 0) as *u8, tbl)
+        kcore.gc_pop_roots(vm_ptr, 1)
+        return 1
     end
 
     export function push_bool_result(vm_ptr: *u8, nargs: u32, ok: u32): i64

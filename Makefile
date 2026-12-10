@@ -812,6 +812,7 @@ define MKGFS_DISK_RECIPE
 		--seed-ro System/Commands/hello.gex=$(1) System/Commands/info.gex=$(2) System/Commands/lua.gex=$(3) \
 			System/Commands/gfnt.gex=$(6) \
 			System/Fonts/default.gfnt=assets/rayquaza/fonts/fonts.gfnt \
+			System/Fonts/RobotoMono-Regular.ttf=assets/rayquaza/fonts/RobotoMono-Regular.ttf \
 		--seed-dir-ro Applications/Showcase.app=user/apps/showcase \
 			Applications/Settings.app=user/apps/klink \
 			Applications/Files.app=user/apps/files \

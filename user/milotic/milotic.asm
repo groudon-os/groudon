@@ -76,8 +76,8 @@ struct RuntimeState, layout=c
     arena_va:        u64                // +0x70
     kheap_vmo_h:     u64                // +0x78  1 MiB isolated Kahlua heap VmObj
     kheap_va:        u64                // +0x80
-    fonts_va:        u64                // +0x88  mapped RO fonts.gfnt
-    fonts_map_len:   u64                // +0x90
+    fonts_va:        u64                // +0x88  prefix-stripped Slot 4 data_ptr from rt.map_ro_asset_vmo (fallback only, never unmapped)
+    fonts_map_len:   u64                // +0x90  prefix-stripped Slot 4 data_len from rt.map_ro_asset_vmo (fallback only, never unmapped)
     fonts_ready:     u32                // +0x98
     config_serial:   u32                // +0x9C
     icons_data_ptr:  u64                // +0xA0  mapped RO icons.gvp
@@ -91,8 +91,11 @@ struct RuntimeState, layout=c
     media_va:        u64                // +0xE0  mapped VA of media_vmo_h
     extra_kind:      u32                // +0xE8
     _pad0:           u32                // +0xEC
+    custom_font_vmo: u64                // +0xF0  active hot-swapped GFNT RO VmObj handle
+    custom_font_va:  u64                // +0xF8  mapped RO VA of custom_font_vmo
+    custom_font_mlen: u64               // +0x100 mapped byte length of custom_font_vmo
 end
-assert RuntimeState.SIZE == 0xF0
+assert RuntimeState.SIZE == 0x108
 
 // ============================================================================
 // Machine-Checked Dual-Arch Contracts (100% Local Routine Coverage)
@@ -178,6 +181,14 @@ contract os_set_wallpaper
     stack_net 0
 end
 
+contract os_set_font
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+    stack_max 1024
+    stack_net 0
+end
+
 contract sync_cursor_if_changed
     inputs    none
     outputs   none
@@ -243,7 +254,7 @@ contract flush_ui_updates
 end
 
 contract handle_porygon_event
-    inputs    abi.arg0, abi.arg1
+    inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   none
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
     stack_max 9216
@@ -305,6 +316,8 @@ region rodata, alloc, align=16
     str_ui_text_backspace:    byte "ui_text_backspace"
     str_ui_set_window_size:   byte "ui_set_window_size"
     str_ui_set_wallpaper:     byte "ui_set_wallpaper"
+    str_ui_set_font:          byte "ui_set_font"
+    str_ui_font_info:         byte "ui_font_info"
     str_wp_day:               byte "default:day"
     str_wp_night:             byte "default:night"
     str_wp_solid:             byte "default:solid"
@@ -339,6 +352,7 @@ region bss, write, nobits, align=16
     font_svc:     reserve u8[font.Service.SIZE]
     open_req:     reserve u8[proto.OpenRequest.SIZE]
     ev_rx_buf:    reserve u8[ipc.CHAN_MAX_MSG_BYTES]
+    rx_handle:    reserve u64[1]
     port_evs:     reserve u8[8 * ipc.PortEvent.SIZE]
     kahlua_vm:    reserve u8[klua.KAHLUA_VM_SIZE]
     kahlua_out:   reserve u8[KAHLUA_OUT_CAP]
@@ -1449,6 +1463,73 @@ region text, exec, align=16
             ret
         end
 
+    // os_set_font(path_ptr, path_len, role_hint) -> ret0 = 1 ok, 0 fail
+    // Requires granted system_settings / shell-control channel (rstate.settings_h).
+    // Validates via rcore.validate_font_path (rejects >= 128 B, NUL/control/DEL/'\"'/'\\', "..", slash-only).
+    // Empty string "" or "default" sends path_len = 0 to restore the bundled default system font.
+    align 4
+    os_set_font:
+        do
+            let p_ptr @ abi.s0, p_len @ abi.s1, r_hint @ abi.s2, ok @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(req: u8[proto.FontRequest.SIZE]), align 16
+                p_ptr := a0
+                p_len := a1
+                r_hint:32 := a2:32
+                ok = 0
+
+                addr @t0, rstate
+                t1 = mem64[t0 + RuntimeState.settings_h]
+                if t1 == 0 then
+                    goto .done
+                end
+
+                a0 := p_ptr
+                a1 := p_len
+                invoke rcore.validate_font_path
+                if r0 <s 0 then
+                    goto .done
+                end
+                p_len := r0
+
+                addr_stack @a0, frame.req
+                a1 = proto.FontRequest.SIZE
+                invoke mem.zero
+
+                addr_stack @t0, frame.req
+                t1 = proto.SHELL_SET_FONT
+                mem16[t0 + proto.Header.kind] = t1
+                t1 = proto.FontRequest.SIZE
+                mem32[t0 + proto.Header.size] = t1:32
+                mem32[t0 + proto.FontRequest.path_len] = p_len:32
+                mem32[t0 + proto.FontRequest.role_hint] = r_hint:32
+
+                if p_len ~= 0 then
+                    a0 := t0
+                    a0 += proto.FontRequest.path
+                    a1 := p_ptr
+                    a2 := p_len
+                    invoke mem.copy
+                end
+
+                addr @t0, rstate
+                a0 = mem64[t0 + RuntimeState.settings_h]
+                addr_stack @a1, frame.req
+                a2 = proto.FontRequest.SIZE
+                a3 = 0
+                invoke window.send_raw
+                if r0 == err.OK then
+                    ok = 1
+                end
+
+            .done:
+                r0 := ok
+            end
+            ret
+        end
+
     // sync_cursor_if_changed() — delegates to shared rt.sync_cursor
     align 4
     sync_cursor_if_changed:
@@ -1907,6 +1988,50 @@ region text, exec, align=16
                     invoke rcore.push_bool_result
                     nret := r0
 
+                elseif nid:32 == rcore.NAT_UI_SET_FONT then
+                    a0 := vmp
+                    a1 := nargs
+                    addr @a2, dir_path_buf
+                    a3 = 127
+                    invoke rcore.extract_font_path_arg
+                    if r0 <s 0 then
+                        a0 := vmp
+                        a1 := nargs
+                        a2 = 0
+                        invoke rcore.push_bool_result
+                        nret := r0
+                    else
+                        p1_l := r0
+                        a0 := vmp
+                        a1 := nargs
+                        a2 = 1
+                        a3 = 0xFF
+                        invoke rcore.extract_int_arg
+                        p2_l := r0
+                        addr @a0, dir_path_buf
+                        a1 := p1_l
+                        a2 := p2_l
+                        invoke os_set_font
+                        a2 := r0
+                        a0 := vmp
+                        a1 := nargs
+                        invoke rcore.push_bool_result
+                        nret := r0
+                    end
+
+                elseif nid:32 == rcore.NAT_UI_FONT_INFO then
+                    addr @t0, rstate
+                    t1:32 = mem32[t0 + RuntimeState.fonts_ready]
+                    if t1:32 ~= 0 then
+                        addr @a2, font_svc
+                    else
+                        a2 = 0
+                    end
+                    a0 := vmp
+                    a1 := nargs
+                    invoke rcore.push_font_info_result
+                    nret := r0
+
                 else
                     addr @a0, runner
                     a1 := vmp
@@ -2152,6 +2277,18 @@ region text, exec, align=16
                 addr @a1, str_ui_set_wallpaper
                 a2 = 16
                 a3 = rcore.NAT_UI_SET_WALLPAPER
+                invoke kvm.kahlua_vm_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_set_font
+                a2 = 11
+                a3 = rcore.NAT_UI_SET_FONT
+                invoke kvm.kahlua_vm_register_native
+
+                addr @a0, kahlua_vm
+                addr @a1, str_ui_font_info
+                a2 = 12
+                a3 = rcore.NAT_UI_FONT_INFO
                 invoke kvm.kahlua_vm_register_native
             end
             ret
@@ -2511,20 +2648,21 @@ region text, exec, align=16
             ret
         end
 
-    // handle_porygon_event(buf_ptr, blen)
+    // handle_porygon_event(buf_ptr, blen, rx_handle)
     align 4
     handle_porygon_event:
         do
-            let bufp @ abi.s0, blen @ abi.s1, kind @ abi.s2, lx @ abi.s3, ly @ abi.s4
+            let bufp @ abi.s0, blen @ abi.s1, kind @ abi.s2, lx @ abi.s3, ly @ abi.s4, rxh @ abi.s5
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            if a1 <u proto.Header.SIZE then
-                ret
-            end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(new_va: u64, new_mlen: u64), align 16
                 bufp := a0
                 blen := a1
+                rxh := a2
+                if blen <u proto.Header.SIZE then
+                    goto .done
+                end
                 kind = mem16[bufp + proto.Header.kind]
 
                 if kind == proto.EVENT_CONFIGURED then
@@ -2814,6 +2952,92 @@ region text, exec, align=16
                     end
                     invoke flush_ui_updates
 
+                elseif kind == proto.EVENT_FONT_CHANGED then
+                    if rxh ~= 0 then
+                        a0 := rxh
+                        movi @a1, rt.MAGIC_GFNT
+                        a2 = 48
+                        a3 = 1
+                        addr_stack @a4, frame.new_va
+                        addr_stack @a5, frame.new_mlen
+                        invoke rt.map_ro_vmo_ex
+                        if r0 ~= 0 then
+                            a2 := r1
+                            a1 := r0
+                            addr @a0, font_svc
+                            addr @t1, runner
+                            a3 = mem64[t1 + rcore.RunnerState.font_cache_ptr]
+                            movi @a4, rcore.FONT_CACHE_CAP
+                            invoke font.init
+                            if r0 == font.OK then
+                                addr @t0, rstate
+                                t1 = 1
+                                mem32[t0 + RuntimeState.fonts_ready] = t1:32
+
+                                // Always attach initial Slot 4 bundled pack as fallback
+                                a1 = mem64[t0 + RuntimeState.fonts_va]
+                                a2 = mem64[t0 + RuntimeState.fonts_map_len]
+                                if a1 ~= 0 then
+                                    if a2 ~= 0 then
+                                        addr @a0, font_svc
+                                        invoke font.set_fallback
+                                    end
+                                end
+
+                                // Unmap & close previous custom font VMO if any, then adopt new mapping
+                                addr @t0, rstate
+                                a0 = mem64[t0 + RuntimeState.custom_font_vmo]
+                                a1 = mem64[t0 + RuntimeState.custom_font_va]
+                                a2 = mem64[t0 + RuntimeState.custom_font_mlen]
+                                invoke rt.free_vmo
+
+                                addr @t0, rstate
+                                mem64[t0 + RuntimeState.custom_font_vmo] = rxh
+                                t1 = mem64[stack + frame.new_va]
+                                mem64[t0 + RuntimeState.custom_font_va] = t1
+                                t1 = mem64[stack + frame.new_mlen]
+                                mem64[t0 + RuntimeState.custom_font_mlen] = t1
+                                rxh = 0
+
+                                // Mark UI tree dirty for full relayout + repaint & notify Lua on_font_changed()
+                                addr @a0, runner
+                                invoke rcore.mark_font_dirty
+
+                                addr @t0, rstate
+                                t1 = mem64[t0 + RuntimeState.kheap_va]
+                                if t1 ~= 0 then
+                                    addr @a0, cb_buf
+                                    movi @a1, CALLBACK_BUF_CAP
+                                    invoke rcore.format_font_changed_callback
+                                    if r0 ~= 0 then
+                                        a2 := r0
+                                        addr @a0, kahlua_vm
+                                        addr @a1, cb_buf
+                                        movi @a3, rcore.KAHLUA_CALLBACK_FUEL
+                                        addr @a4, kahlua_out
+                                        movi @a5, KAHLUA_OUT_CAP
+                                        invoke kvm.kahlua_vm_eval
+                                    end
+                                end
+
+                                invoke flush_ui_updates
+                            else
+                                // Atomic font.init failed: unmap & close new VMO without mutating active font_svc
+                                a0 := rxh
+                                a1 = mem64[stack + frame.new_va]
+                                a2 = mem64[stack + frame.new_mlen]
+                                invoke rt.free_vmo
+                                rxh = 0
+                            end
+                        else
+                            a0 := rxh
+                            a1 = 0
+                            a2 = 0
+                            invoke rt.free_vmo
+                            rxh = 0
+                        end
+                    end
+
                 elseif kind == proto.EVENT_CLOSE_REQUESTED then
                     movi @a0, proto.HANDLE_WINDOW
                     invoke window.close
@@ -2822,6 +3046,12 @@ region text, exec, align=16
                     mem32[t0 + rcore.RunnerState.should_exit] = t1:32
                 end
             .done:
+                if rxh ~= 0 then
+                    a0 := rxh
+                    a1 = 0
+                    a2 = 0
+                    invoke rt.free_vmo
+                end
             end
             ret
         end
@@ -3197,7 +3427,7 @@ region text, exec, align=16
                     movi @a0, proto.HANDLE_WINDOW
                     addr @a1, ev_rx_buf
                     movi @a2, ipc.CHAN_MAX_MSG_BYTES
-                    a3 = 0
+                    addr @a3, rx_handle
                     invoke window.receive_event
                     t0 = err.ERR_AGAIN
                     if r1 == t0 then
@@ -3208,6 +3438,8 @@ region text, exec, align=16
                     end
                     a1 := r0
                     addr @a0, ev_rx_buf
+                    addr @t0, rx_handle
+                    a2 = mem64[t0]
                     invoke handle_porygon_event
                     addr @t0, runner
                     t1:32 = mem32[t0 + rcore.RunnerState.should_exit]
@@ -3265,6 +3497,12 @@ region text, exec, align=16
             a0 = mem64[t0 + RuntimeState.media_vmo_h]
             a1 = mem64[t0 + RuntimeState.media_va]
             movi @a2, rcore.MEDIA_VMO_BYTES
+            invoke rt.free_vmo
+
+            addr @t0, rstate
+            a0 = mem64[t0 + RuntimeState.custom_font_vmo]
+            a1 = mem64[t0 + RuntimeState.custom_font_va]
+            a2 = mem64[t0 + RuntimeState.custom_font_mlen]
             invoke rt.free_vmo
 
             a0 = sc.SYS_PROC_EXIT

@@ -130,6 +130,7 @@ EVENT_FRAME_SHOWN      = 106                    // FrameEvent (frame presented o
 EVENT_BUFFER_RELEASED  = 107                    // FrameEvent (buffer slot safe to reuse)
 EVENT_CLOSE_REQUESTED  = 108                    // Header (compositor/shell requests clean close)
 EVENT_CLIPBOARD_DATA   = 109                    // Header + UTF-8 clipboard bytes (focused surface ONLY)
+EVENT_FONT_CHANGED     = 110                    // Porygon -> Client: Header + duplicated RO GFNT VmObj handle
 
 // ---- Privileged Shell-Control Messages (Rayquaza / Wingull / Pelipper / Klink ONLY) ----
 SHELL_ADD_CLIENT       = 201                    // Rayquaza -> Porygon: Header + ChannelEnd handle (aux = flags)
@@ -151,6 +152,7 @@ SHELL_DOCK_SHORTCUT    = 216                    // Porygon -> Pelipper: Header (
 SHELL_TOGGLE_LAUNCHER  = 217                    // Porygon -> Rayquaza -> Wingull: Header (toggles Applications menu on bare Super / Super+Space)
 SHELL_REBOOT           = 218                    // Wingull -> Rayquaza -> Overseer: clean reboot via SYS_POWER_CONTROL
 SHELL_PIN_APP          = 219                    // Wingull -> Rayquaza -> Pelipper: LaunchRequest (pins app bundle path to dock)
+SHELL_SET_FONT         = 220                    // Klink -> Rayquaza: FontRequest (GFS path); Rayquaza -> Porygon: Header + RO GFNT VmObj handle
 
 // ---- Frozen Wire Structs ----
 
@@ -342,6 +344,14 @@ struct PrefsRequest, layout=c
     text_scale:        u32                      // +0x2C 0=Default, 1=Large, 2=Larger (0xFFFFFFFF = unchanged)
 end
 assert PrefsRequest.SIZE == 48
+
+struct FontRequest, layout=c
+    header:            Header                   // +0x00 (16 B)
+    path_len:          u32                      // +0x10 0..127 (0 = restore bundled default system font)
+    role_hint:         u32                      // +0x14 0xFF = auto-detect, 0 = sans, 2 = mono
+    path:              u8[128]                  // +0x18 UTF-8 GFS path (e.g. "Home/Fonts/Custom.ttf" or "Settings/Fonts/custom.gfnt")
+end
+assert FontRequest.SIZE == 152
 
 struct AppCatalogHeader, layout=c
     header:            Header                   // +0x00 (16 B)
