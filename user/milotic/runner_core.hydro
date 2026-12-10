@@ -233,6 +233,8 @@ export struct RunnerState
     prefs_onboarding_done: u32
     prefs_clock_24h:      u32
     prefs_dnd:            u32
+    prefs_dock_icon_size: u32
+    prefs_text_scale:     u32
     media_kind:           u32
     media_node_id:        i32
     media_w:              u32
@@ -242,8 +244,11 @@ export struct RunnerState
     live_night_light:     u32
     live_hot_corners:     u32
     live_dock_intellihide: u32
+    live_onboarding_done: u32
     live_clock_24h:       u32
     live_dnd:             u32
+    live_dock_icon_size:  u32
+    live_text_scale:      u32
     has_live_prefs:       u32
     has_configured:       u32
     last_cb_theme:        u32
@@ -507,6 +512,8 @@ region text
         runner.prefs_onboarding_done = 0xFFFFFFFF
         runner.prefs_clock_24h = 0xFFFFFFFF
         runner.prefs_dnd = 0xFFFFFFFF
+        runner.prefs_dock_icon_size = 0xFFFFFFFF
+        runner.prefs_text_scale = 0xFFFFFFFF
         runner.media_kind = mtypes.MEDIA_KIND_NONE
         runner.media_node_id = -1
         runner.media_w = 0
@@ -516,8 +523,11 @@ region text
         runner.live_night_light = 0
         runner.live_hot_corners = 0
         runner.live_dock_intellihide = 1
+        runner.live_onboarding_done = 0
         runner.live_clock_24h = 1
         runner.live_dnd = 0
+        runner.live_dock_icon_size = 48
+        runner.live_text_scale = 0
         runner.has_live_prefs = 0
         runner.has_configured = 0
         runner.last_cb_theme = color.THEME_LIGHT as u32
@@ -760,6 +770,14 @@ region text
                 changed = 1
             end
         end
+        if req.onboarding_done ~= 0xFFFFFFFF then
+            local v: u32 = 0
+            if req.onboarding_done ~= 0 then v = 1 end
+            if runner.live_onboarding_done ~= v then
+                runner.live_onboarding_done = v
+                changed = 1
+            end
+        end
         if req.clock_24h ~= 0xFFFFFFFF then
             local v: u32 = 0
             if req.clock_24h ~= 0 then v = 1 end
@@ -773,6 +791,23 @@ region text
             if req.dnd_enabled ~= 0 then v = 1 end
             if runner.live_dnd ~= v then
                 runner.live_dnd = v
+                changed = 1
+            end
+        end
+        if req.dock_icon_size ~= 0xFFFFFFFF then
+            local sz: u32 = req.dock_icon_size
+            if sz < 36 then sz = 36 end
+            if sz > 64 then sz = 64 end
+            if runner.live_dock_icon_size ~= sz then
+                runner.live_dock_icon_size = sz
+                changed = 1
+            end
+        end
+        if req.text_scale ~= 0xFFFFFFFF then
+            local ts: u32 = req.text_scale
+            if ts > 2 then ts = 2 end
+            if runner.live_text_scale ~= ts then
+                runner.live_text_scale = ts
                 changed = 1
             end
         end
@@ -1052,7 +1087,23 @@ region text
 
     export function format_prefs_callback(runner: *const RunnerState, out_buf: *u8, out_cap: u64): u64
         local p: u64 = 0
-        p = buf_append(out_buf, p, out_cap, "if type(on_prefs_changed) == \"function\" then on_prefs_changed() end", 67)
+        p = buf_append(out_buf, p, out_cap, "if type(on_prefs_changed) == \"function\" then on_prefs_changed(", 62)
+        p = buf_append_i64(out_buf, p, out_cap, runner.live_night_light as i64)
+        p = buf_append_byte(out_buf, p, out_cap, ',')
+        p = buf_append_i64(out_buf, p, out_cap, runner.live_hot_corners as i64)
+        p = buf_append_byte(out_buf, p, out_cap, ',')
+        p = buf_append_i64(out_buf, p, out_cap, runner.live_dock_intellihide as i64)
+        p = buf_append_byte(out_buf, p, out_cap, ',')
+        p = buf_append_i64(out_buf, p, out_cap, runner.live_onboarding_done as i64)
+        p = buf_append_byte(out_buf, p, out_cap, ',')
+        p = buf_append_i64(out_buf, p, out_cap, runner.live_clock_24h as i64)
+        p = buf_append_byte(out_buf, p, out_cap, ',')
+        p = buf_append_i64(out_buf, p, out_cap, runner.live_dnd as i64)
+        p = buf_append_byte(out_buf, p, out_cap, ',')
+        p = buf_append_i64(out_buf, p, out_cap, runner.live_dock_icon_size as i64)
+        p = buf_append_byte(out_buf, p, out_cap, ',')
+        p = buf_append_i64(out_buf, p, out_cap, runner.live_text_scale as i64)
+        p = buf_append(out_buf, p, out_cap, ") end", 5)
         return p
     end
 
@@ -1678,6 +1729,8 @@ region text
             set_table_int_field(vm_ptr, tbl, "dock_intellihide", 16, runner.live_dock_intellihide as i64)
             set_table_int_field(vm_ptr, tbl, "clock_24h", 9, runner.live_clock_24h as i64)
             set_table_int_field(vm_ptr, tbl, "dnd_enabled", 11, runner.live_dnd as i64)
+            set_table_int_field(vm_ptr, tbl, "dock_icon_size", 14, runner.live_dock_icon_size as i64)
+            set_table_int_field(vm_ptr, tbl, "text_scale", 10, runner.live_text_scale as i64)
             kcore.kval_set_table(arg_slot(vm, nargs, 0) as *u8, tbl)
             kcore.gc_pop_roots(vm_ptr, 1)
             return 1
@@ -2085,12 +2138,16 @@ region text
             runner.prefs_onboarding_done = 0xFFFFFFFF
             runner.prefs_clock_24h = 0xFFFFFFFF
             runner.prefs_dnd = 0xFFFFFFFF
+            runner.prefs_dock_icon_size = 0xFFFFFFFF
+            runner.prefs_text_scale = 0xFFFFFFFF
             if nargs >= 1 then runner.prefs_night_light = extract_pref_u32(arg_slot(vm, nargs, 0)) end
             if nargs >= 2 then runner.prefs_hot_corners = extract_pref_u32(arg_slot(vm, nargs, 1)) end
             if nargs >= 3 then runner.prefs_dock_intellihide = extract_pref_u32(arg_slot(vm, nargs, 2)) end
             if nargs >= 4 then runner.prefs_onboarding_done = extract_pref_u32(arg_slot(vm, nargs, 3)) end
             if nargs >= 5 then runner.prefs_clock_24h = extract_pref_u32(arg_slot(vm, nargs, 4)) end
             if nargs >= 6 then runner.prefs_dnd = extract_pref_u32(arg_slot(vm, nargs, 5)) end
+            if nargs >= 7 then runner.prefs_dock_icon_size = extract_pref_u32(arg_slot(vm, nargs, 6)) end
+            if nargs >= 8 then runner.prefs_text_scale = extract_pref_u32(arg_slot(vm, nargs, 7)) end
             runner.prefs_pending = 1
             return 0
 

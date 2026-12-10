@@ -328,8 +328,10 @@ struct PrefsRequest, layout=c
     onboarding_done:   u32                      // +0x1C 0/1 (0xFFFFFFFF = unchanged)
     clock_24h:         u32                      // +0x20 0/1 (0xFFFFFFFF = unchanged)
     dnd_enabled:       u32                      // +0x24 0/1 (0xFFFFFFFF = unchanged)
+    dock_icon_size:    u32                      // +0x28 36..64 pt (default 48; 0xFFFFFFFF = unchanged)
+    text_scale:        u32                      // +0x2C 0=Default, 1=Large, 2=Larger (0xFFFFFFFF = unchanged)
 end
-assert PrefsRequest.SIZE == 40
+assert PrefsRequest.SIZE == 48
 
 struct AppCatalogHeader, layout=c
     header:            Header                   // +0x00 (16 B)

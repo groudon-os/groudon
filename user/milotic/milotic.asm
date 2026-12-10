@@ -1627,6 +1627,10 @@ region text, exec, align=16
                     mem32[t0 + proto.PrefsRequest.clock_24h] = t1:32
                     t1:32 = mem32[a0 + rcore.RunnerState.prefs_dnd]
                     mem32[t0 + proto.PrefsRequest.dnd_enabled] = t1:32
+                    t1:32 = mem32[a0 + rcore.RunnerState.prefs_dock_icon_size]
+                    mem32[t0 + proto.PrefsRequest.dock_icon_size] = t1:32
+                    t1:32 = mem32[a0 + rcore.RunnerState.prefs_text_scale]
+                    mem32[t0 + proto.PrefsRequest.text_scale] = t1:32
 
                     addr @t0, rstate
                     a0 = mem64[t0 + RuntimeState.settings_h]
