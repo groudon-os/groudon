@@ -309,6 +309,88 @@ render_doc_helper:
     call vector.render
     ret
 
+// inspect_doc_helper(rdi=src_ptr, rsi=src_len, edx=flags, ecx=use_scratch) -> eax=err
+inspect_doc_helper:
+    lea r9, [rip + render_spec]
+    mov qword [r9 + vector.RenderSpec.src_ptr], rdi
+    mov qword [r9 + vector.RenderSpec.src_len], rsi
+    xor eax, eax
+    mov qword [r9 + vector.RenderSpec.scratch_ptr], rax
+    mov qword [r9 + vector.RenderSpec.scratch_len], rax
+    test ecx, ecx
+    jz .no_scr
+    lea rax, [rip + scratch_buf]
+    mov qword [r9 + vector.RenderSpec.scratch_ptr], rax
+    mov qword [r9 + vector.RenderSpec.scratch_len], SCRATCH_BYTES
+.no_scr:
+    mov dword [r9 + vector.RenderSpec.flags], edx
+    lea rax, [rip + diag_buf]
+    mov qword [r9 + vector.RenderSpec.out_diag], rax
+    mov rdi, r9
+    lea rsi, [rip + doc_info_buf]
+    call vector.inspect
+    ret
+
+// frame_at_helper(rdi=src_ptr, rsi=src_len, edx=time_ms) -> eax=err
+frame_at_helper:
+    lea r9, [rip + render_spec]
+    mov qword [r9 + vector.RenderSpec.src_ptr], rdi
+    mov qword [r9 + vector.RenderSpec.src_len], rsi
+    xor eax, eax
+    mov qword [r9 + vector.RenderSpec.scratch_ptr], rax
+    mov qword [r9 + vector.RenderSpec.scratch_len], rax
+    mov dword [r9 + vector.RenderSpec.flags], eax
+    lea rax, [rip + diag_buf]
+    mov qword [r9 + vector.RenderSpec.out_diag], rax
+    mov rdi, r9
+    mov esi, edx
+    lea rdx, [rip + frame_timing_buf]
+    call vector.frame_at
+    ret
+
+// render_at_helper(rdi=src_ptr, rsi=src_len, edx=size, ecx=time_ms, r8d=frame_idx) -> eax=err
+render_at_helper:
+    lea r9, [rip + render_spec]
+    mov qword [r9 + vector.RenderSpec.src_ptr], rdi
+    mov qword [r9 + vector.RenderSpec.src_len], rsi
+    lea rax, [rip + scratch_buf]
+    mov qword [r9 + vector.RenderSpec.scratch_ptr], rax
+    mov qword [r9 + vector.RenderSpec.scratch_len], SCRATCH_BYTES
+    mov dword [r9 + vector.RenderSpec.dst_x], 0
+    mov dword [r9 + vector.RenderSpec.dst_y], 0
+    mov dword [r9 + vector.RenderSpec.dst_width], edx
+    mov dword [r9 + vector.RenderSpec.dst_height], edx
+    mov dword [r9 + vector.RenderSpec.tint_argb], 0xFFFFFFFF
+    mov dword [r9 + vector.RenderSpec.flags], 0
+    lea rax, [rip + diag_buf]
+    mov qword [r9 + vector.RenderSpec.out_diag], rax
+
+    lea rdi, [rip + canvas_surf]
+    mov rsi, r9
+    mov edx, ecx
+    mov ecx, r8d
+    call vector.render_at
+    ret
+
+// check_tx_sentinel(edi=size) -> eax=1 all TX_SENTINEL, 0 corrupted
+check_tx_sentinel:
+    imul edi, edi
+    lea rsi, [rip + canvas_buf]
+.lp:
+    test edi, edi
+    jz .ok
+    cmp dword [rsi], TX_SENTINEL
+    jne .bad
+    add rsi, 4
+    dec edi
+    jmp .lp
+.ok:
+    mov eax, 1
+    ret
+.bad:
+    xor eax, eax
+    ret
+
 // ============================================================================
 // Built-In Unit Test Suite (Run when invoked with no CLI args)
 // ============================================================================
@@ -1146,6 +1228,915 @@ test_surface_bordered_box_ex:
     call record_fail
     ret
 
+// ============================================================================
+// Wave 1A: Animated GVEC (Spec 13 §13) Unit Tests
+// ============================================================================
+
+test_anim_hotspot_and_inspect:
+    // 11a. Valid hotspot 4.5 12.25 with scratch_ptr = 0 (uncompressed inspect!)
+    lea rdi, [rip + gvec_hotspot_ok]
+    mov rsi, gvec_hotspot_ok_e - gvec_hotspot_ok
+    xor edx, edx
+    xor ecx, ecx                    // scratch_ptr = 0!
+    call inspect_doc_helper
+    test eax, eax
+    jnz .fail
+
+    lea rbx, [rip + doc_info_buf]
+    mov rax, 64 << 16
+    cmp qword [rbx + vector.DocumentInfo.canvas_w_q16], rax
+    jne .fail
+    cmp qword [rbx + vector.DocumentInfo.canvas_h_q16], rax
+    jne .fail
+    mov rax, (4 << 16) + 32768      // 4.5 Q16
+    cmp qword [rbx + vector.DocumentInfo.hotspot_x_q16], rax
+    jne .fail
+    mov rax, (12 << 16) + 16384     // 12.25 Q16
+    cmp qword [rbx + vector.DocumentInfo.hotspot_y_q16], rax
+    jne .fail
+    cmp dword [rbx + vector.DocumentInfo.frame_count], 1
+    jne .fail
+    cmp dword [rbx + vector.DocumentInfo.total_duration_ms], 0
+    jne .fail
+    cmp word [rbx + vector.DocumentInfo.loop_mode], vector.LOOP_INFINITE
+    jne .fail
+    cmp word [rbx + vector.DocumentInfo.loop_count], 0
+    jne .fail
+    cmp dword [rbx + vector.DocumentInfo.flags], vector.DOC_FLAG_HAS_HOTSPOT
+    jne .fail
+
+    // 11b. Compressed RENDER_DEFLATE inspect round-trip
+    lea rdi, [rip + gvec_hotspot_ok]
+    mov rsi, gvec_hotspot_ok_e - gvec_hotspot_ok
+    lea rdx, [rip + file_buf]
+    mov ecx, FILE_BUF_CAP
+    lea r8, [rip + scratch_buf]
+    call deflate.compress
+    test rdx, rdx
+    jz .fail
+    mov rsi, rax
+    lea rdi, [rip + file_buf]
+    mov edx, vector.RENDER_DEFLATE
+    mov ecx, 1                      // provide scratch_buf for deflate
+    call inspect_doc_helper
+    test eax, eax
+    jnz .fail
+    lea rbx, [rip + doc_info_buf]
+    mov rax, (4 << 16) + 32768
+    cmp qword [rbx + vector.DocumentInfo.hotspot_x_q16], rax
+    jne .fail
+    cmp dword [rbx + vector.DocumentInfo.flags], vector.DOC_FLAG_HAS_HOTSPOT
+    jne .fail
+
+    // 11c. Duplicate hotspot -> ERR_SYNTAX in inspect, validate, and render_at
+    lea rdi, [rip + gvec_hotspot_dup]
+    mov rsi, gvec_hotspot_dup_e - gvec_hotspot_dup
+    xor edx, edx
+    xor ecx, ecx
+    call inspect_doc_helper
+    cmp eax, vector.ERR_SYNTAX
+    jne .fail
+    lea rdi, [rip + gvec_hotspot_dup]
+    mov rsi, gvec_hotspot_dup_e - gvec_hotspot_dup
+    lea rdx, [rip + diag_buf]
+    call vector.validate
+    cmp eax, vector.ERR_SYNTAX
+    jne .fail
+
+    // 11d. Out-of-range hotspot (2000000 > MAX_COORD) -> ERR_RANGE
+    lea rdi, [rip + gvec_hotspot_oor]
+    mov rsi, gvec_hotspot_oor_e - gvec_hotspot_oor
+    xor edx, edx
+    xor ecx, ecx
+    call inspect_doc_helper
+    cmp eax, vector.ERR_RANGE
+    jne .fail
+    lea rdi, [rip + gvec_hotspot_oor]
+    mov rsi, gvec_hotspot_oor_e - gvec_hotspot_oor
+    lea rdx, [rip + diag_buf]
+    call vector.validate
+    cmp eax, vector.ERR_RANGE
+    jne .fail
+
+    // 11e. Hotspot after drawing command -> ERR_SYNTAX
+    lea rdi, [rip + gvec_hotspot_late]
+    mov rsi, gvec_hotspot_late_e - gvec_hotspot_late
+    xor edx, edx
+    xor ecx, ecx
+    call inspect_doc_helper
+    cmp eax, vector.ERR_SYNTAX
+    jne .fail
+    lea rdi, [rip + gvec_hotspot_late]
+    mov rsi, gvec_hotspot_late_e - gvec_hotspot_late
+    lea rdx, [rip + diag_buf]
+    call vector.validate
+    cmp eax, vector.ERR_SYNTAX
+    jne .fail
+
+    lea rdi, [rip + tn_anim_hs]
+    mov rsi, tn_anim_hs_e - tn_anim_hs
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_anim_hs]
+    mov rsi, tn_anim_hs_e - tn_anim_hs
+    call record_fail
+    ret
+
+test_anim_frames_and_timing:
+    // 12a. Inspect 3-frame discrete animation (delays 40, 60, 100 = 200ms, shared define & gradient)
+    lea rdi, [rip + gvec_frames_inf]
+    mov rsi, gvec_frames_inf_e - gvec_frames_inf
+    xor edx, edx
+    xor ecx, ecx
+    call inspect_doc_helper
+    test eax, eax
+    jnz .fail
+    lea rbx, [rip + doc_info_buf]
+    cmp dword [rbx + vector.DocumentInfo.frame_count], 3
+    jne .fail
+    cmp dword [rbx + vector.DocumentInfo.total_duration_ms], 200
+    jne .fail
+    cmp word [rbx + vector.DocumentInfo.loop_mode], vector.LOOP_INFINITE
+    jne .fail
+    cmp dword [rbx + vector.DocumentInfo.flags], vector.DOC_FLAG_HAS_HOTSPOT | vector.DOC_FLAG_ANIM_FRAMES
+    jne .fail
+
+    // 12b. frame_at: LOOP_INFINITE boundaries ([40, 60, 100])
+    lea rbx, [rip + frame_timing_buf]
+    // t=0 -> idx=0, delay=40, next=40, fin=0
+    lea rdi, [rip + gvec_frames_inf]
+    mov rsi, gvec_frames_inf_e - gvec_frames_inf
+    mov edx, 0
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 0
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.delay_ms], 40
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 40
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.finished], 0
+    jne .fail
+
+    // t=39 -> idx=0, delay=40, next=1, fin=0
+    lea rdi, [rip + gvec_frames_inf]
+    mov rsi, gvec_frames_inf_e - gvec_frames_inf
+    mov edx, 39
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 0
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 1
+    jne .fail
+
+    // t=40 -> idx=1, delay=60, next=60, fin=0
+    lea rdi, [rip + gvec_frames_inf]
+    mov rsi, gvec_frames_inf_e - gvec_frames_inf
+    mov edx, 40
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 1
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.delay_ms], 60
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 60
+    jne .fail
+
+    // t=100 -> idx=2, delay=100, next=100, fin=0
+    lea rdi, [rip + gvec_frames_inf]
+    mov rsi, gvec_frames_inf_e - gvec_frames_inf
+    mov edx, 100
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 2
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.delay_ms], 100
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 100
+    jne .fail
+
+    // t=250 (wraps 250 % 200 = 50) -> idx=1, delay=60, next=50, fin=0
+    lea rdi, [rip + gvec_frames_inf]
+    mov rsi, gvec_frames_inf_e - gvec_frames_inf
+    mov edx, 250
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 1
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 50
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.finished], 0
+    jne .fail
+
+    // 12c. frame_at: LOOP_ONCE ([40, 60, 100])
+    // t=150 -> idx=2, delay=100, next=50, fin=0
+    lea rdi, [rip + gvec_frames_once]
+    mov rsi, gvec_frames_once_e - gvec_frames_once
+    mov edx, 150
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 2
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 50
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.finished], 0
+    jne .fail
+
+    // t=200 -> idx=2, delay=100, next=0xFFFFFFFF, fin=1
+    lea rdi, [rip + gvec_frames_once]
+    mov rsi, gvec_frames_once_e - gvec_frames_once
+    mov edx, 200
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 2
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.delay_ms], 100
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 0xFFFFFFFF
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.finished], 1
+    jne .fail
+
+    // 12d. frame_at: LOOP_PINGPONG ([40, 60, 100] -> F0(40), F1(60), F2(100), F1(60), period=260)
+    // t=200 -> idx=1 (reverse interior!), delay=60, next=60, fin=0
+    lea rdi, [rip + gvec_frames_pp]
+    mov rsi, gvec_frames_pp_e - gvec_frames_pp
+    mov edx, 200
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 1
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.delay_ms], 60
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 60
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.finished], 0
+    jne .fail
+
+    // t=259 -> idx=1, next=1, fin=0
+    lea rdi, [rip + gvec_frames_pp]
+    mov rsi, gvec_frames_pp_e - gvec_frames_pp
+    mov edx, 259
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 1
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 1
+    jne .fail
+
+    // t=260 -> wraps back to idx=0, delay=40, next=40, fin=0
+    lea rdi, [rip + gvec_frames_pp]
+    mov rsi, gvec_frames_pp_e - gvec_frames_pp
+    mov edx, 260
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 0
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 40
+    jne .fail
+
+    // 12e. frame_at & inspect: LOOP_COUNT (loop 2 -> total 400ms)
+    lea rdi, [rip + gvec_frames_cnt2]
+    mov rsi, gvec_frames_cnt2_e - gvec_frames_cnt2
+    xor edx, edx
+    xor ecx, ecx
+    call inspect_doc_helper
+    test eax, eax
+    jnz .fail
+    lea rax, [rip + doc_info_buf]
+    cmp word [rax + vector.DocumentInfo.loop_mode], vector.LOOP_COUNT
+    jne .fail
+    cmp word [rax + vector.DocumentInfo.loop_count], 2
+    jne .fail
+
+    // t=240 (2nd cycle, 240 % 200 = 40) -> idx=1, delay=60, next=60, fin=0
+    lea rdi, [rip + gvec_frames_cnt2]
+    mov rsi, gvec_frames_cnt2_e - gvec_frames_cnt2
+    mov edx, 240
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 1
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 60
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.finished], 0
+    jne .fail
+
+    // t=399 -> idx=2, next=1, fin=0
+    lea rdi, [rip + gvec_frames_cnt2]
+    mov rsi, gvec_frames_cnt2_e - gvec_frames_cnt2
+    mov edx, 399
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 2
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 1
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.finished], 0
+    jne .fail
+
+    // t=400 -> idx=2, next=0xFFFFFFFF, fin=1
+    lea rdi, [rip + gvec_frames_cnt2]
+    mov rsi, gvec_frames_cnt2_e - gvec_frames_cnt2
+    mov edx, 400
+    call frame_at_helper
+    test eax, eax
+    jnz .fail
+    cmp dword [rbx + vector.FrameTiming.frame_index], 2
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.next_change_ms], 0xFFFFFFFF
+    jne .fail
+    cmp dword [rbx + vector.FrameTiming.finished], 1
+    jne .fail
+
+    // 12f. render_at: frame 0 (t=10, FRAME_AUTO) draws left box via shared @dot (red) + shared @bg grad
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+    lea rdi, [rip + gvec_frames_inf]
+    mov rsi, gvec_frames_inf_e - gvec_frames_inf
+    mov edx, 64
+    mov ecx, 10
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    test eax, eax
+    jnz .fail
+    // Frame 0: @dot at (8, 32) is red 0xFFFF0000; frame 1 pos (32, 32) is NOT green (blue grad bg!)
+    mov edi, 8
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFFF0000
+    jne .fail
+    mov edi, 32
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF00FF00
+    je .fail
+
+    // 12g. render_at: frame 1 (t=50, FRAME_AUTO) draws center green box at (32, 32), NOT red at (8, 32)!
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+    lea rdi, [rip + gvec_frames_inf]
+    mov rsi, gvec_frames_inf_e - gvec_frames_inf
+    mov edx, 64
+    mov ecx, 50
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    test eax, eax
+    jnz .fail
+    mov edi, 32
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF00FF00
+    jne .fail
+    mov edi, 8
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFFF0000
+    je .fail
+
+    // 12h. render_at: explicit frame_idx=2 draws right yellow box at (52, 32); frame_idx=3 returns ERR_RANGE!
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+    lea rdi, [rip + gvec_frames_inf]
+    mov rsi, gvec_frames_inf_e - gvec_frames_inf
+    mov edx, 64
+    mov ecx, 0
+    mov r8d, 2
+    call render_at_helper
+    test eax, eax
+    jnz .fail
+    mov edi, 52
+    mov esi, 32
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFFFFF00
+    jne .fail
+
+    lea rdi, [rip + gvec_frames_inf]
+    mov rsi, gvec_frames_inf_e - gvec_frames_inf
+    mov edx, 64
+    mov ecx, 0
+    mov r8d, 3
+    call render_at_helper
+    cmp eax, vector.ERR_RANGE
+    jne .fail
+
+    lea rdi, [rip + tn_anim_fr]
+    mov rsi, tn_anim_fr_e - tn_anim_fr
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_anim_fr]
+    mov rsi, tn_anim_fr_e - tn_anim_fr
+    call record_fail
+    ret
+
+test_anim_continuous_transforms:
+    // 13a. inspect continuous doc: duration 1000, loop once, DOC_FLAG_ANIM_CONTINUOUS
+    lea rdi, [rip + gvec_cont_xform]
+    mov rsi, gvec_cont_xform_e - gvec_cont_xform
+    xor edx, edx
+    xor ecx, ecx
+    call inspect_doc_helper
+    test eax, eax
+    jnz .fail
+    lea rbx, [rip + doc_info_buf]
+    cmp dword [rbx + vector.DocumentInfo.frame_count], 1
+    jne .fail
+    cmp dword [rbx + vector.DocumentInfo.total_duration_ms], 1000
+    jne .fail
+    cmp word [rbx + vector.DocumentInfo.loop_mode], vector.LOOP_ONCE
+    jne .fail
+    cmp dword [rbx + vector.DocumentInfo.flags], vector.DOC_FLAG_ANIM_CONTINUOUS
+    jne .fail
+
+    // 13b. translate_to 0 0 32 0 (red 12x12 at y=4..16): t=0 -> x=6, t=500 -> x=22, t=1000 -> x=38
+    // Also rotate_to 0 90 around (32, 44) (green 8x8 at local +12, -4): t=0 -> (48, 44), t=1000 -> (32, 60)
+    // Also scale_to 1 1 2 2 (blue 8x8 at 0, 24 -> local 0..8): t=0 -> (6, 26), t=1000 -> (14, 30)
+    // --- t = 0 ---
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+    lea rdi, [rip + gvec_cont_xform]
+    mov rsi, gvec_cont_xform_e - gvec_cont_xform
+    mov edx, 64
+    mov ecx, 0
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    test eax, eax
+    jnz .fail
+    // Red translated rect at t=0: (6, 10) red, (22, 10) black, (38, 10) black
+    mov edi, 6
+    mov esi, 10
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFFF0000
+    jne .fail
+    mov edi, 22
+    mov esi, 10
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+    // Green rotated marker at t=0 (0 deg): (48, 44) green, (32, 60) black
+    mov edi, 48
+    mov esi, 44
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF00FF00
+    jne .fail
+    mov edi, 32
+    mov esi, 60
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+    // Blue scaled box at t=0 (scale 1 -> 8x8 at 4..12, 24..32): (8, 28) blue, (16, 36) black
+    mov edi, 8
+    mov esi, 28
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF0000FF
+    jne .fail
+    mov edi, 16
+    mov esi, 36
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+
+    // --- t = 500 ---
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+    lea rdi, [rip + gvec_cont_xform]
+    mov rsi, gvec_cont_xform_e - gvec_cont_xform
+    mov edx, 64
+    mov ecx, 500
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    test eax, eax
+    jnz .fail
+    // Red translated rect at t=500 (tx=16): (6, 10) black, (22, 10) red, (38, 10) black
+    mov edi, 6
+    mov esi, 10
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+    mov edi, 22
+    mov esi, 10
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFFF0000
+    jne .fail
+    mov edi, 38
+    mov esi, 10
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+    // Green rotated marker at t=500 (45 deg CW around (32,44), r=16 -> (32+11.3, 44+11.3) = (43, 55))
+    mov edi, 43
+    mov esi, 55
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF00FF00
+    jne .fail
+    mov edi, 48
+    mov esi, 44
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+    // Blue scaled box at t=500 (scale 1.5 -> 12x12 at 4..16, 24..36): (14, 34) blue, (18, 38) black
+    mov edi, 14
+    mov esi, 34
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF0000FF
+    jne .fail
+    mov edi, 18
+    mov esi, 38
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+
+    // --- t = 1000 ---
+    mov edi, 64
+    mov esi, 64
+    mov edx, 0xFF000000
+    call init_surf
+    lea rdi, [rip + gvec_cont_xform]
+    mov rsi, gvec_cont_xform_e - gvec_cont_xform
+    mov edx, 64
+    mov ecx, 1000
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    test eax, eax
+    jnz .fail
+    // Red translated rect at t=1000 (tx=32): (38, 10) red, (22, 10) black
+    mov edi, 38
+    mov esi, 10
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFFFF0000
+    jne .fail
+    mov edi, 22
+    mov esi, 10
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+    // Green rotated marker at t=1000 (90 deg CW -> (32, 60)): green!
+    mov edi, 32
+    mov esi, 60
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF00FF00
+    jne .fail
+    // Blue scaled box at t=1000 (scale 2.0 -> 16x16 at 4..20, 24..40): (18, 38) blue!
+    mov edi, 18
+    mov esi, 38
+    mov edx, 64
+    call get_px
+    cmp eax, 0xFF0000FF
+    jne .fail
+
+    // 13c. opacity_to 0 1 (white over black): t=0 -> 0, t=500 -> ~188 (180..196 linear), t=1000 -> 255
+    mov edi, 32
+    mov esi, 32
+    mov edx, 0xFF000000
+    call init_surf
+    lea rdi, [rip + gvec_cont_opac]
+    mov rsi, gvec_cont_opac_e - gvec_cont_opac
+    mov edx, 32
+    mov ecx, 0
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    test eax, eax
+    jnz .fail
+    mov edi, 16
+    mov esi, 16
+    mov edx, 32
+    call get_px
+    cmp eax, 0xFF000000
+    jne .fail
+
+    mov edi, 32
+    mov esi, 32
+    mov edx, 0xFF000000
+    call init_surf
+    lea rdi, [rip + gvec_cont_opac]
+    mov rsi, gvec_cont_opac_e - gvec_cont_opac
+    mov edx, 32
+    mov ecx, 500
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    test eax, eax
+    jnz .fail
+    mov edi, 16
+    mov esi, 16
+    mov edx, 32
+    call get_px
+    and eax, 0xFF
+    cmp eax, 180
+    jb .fail
+    cmp eax, 196
+    ja .fail
+
+    mov edi, 32
+    mov esi, 32
+    mov edx, 0xFF000000
+    call init_surf
+    lea rdi, [rip + gvec_cont_opac]
+    mov rsi, gvec_cont_opac_e - gvec_cont_opac
+    mov edx, 32
+    mov ecx, 1000
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    test eax, eax
+    jnz .fail
+    mov edi, 16
+    mov esi, 16
+    mov edx, 32
+    call get_px
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+
+    // 13d. Continuous pingpong at t=1500 (duration 1000, period 2000 -> t'=500): matches midpoint ~188!
+    mov edi, 32
+    mov esi, 32
+    mov edx, 0xFF000000
+    call init_surf
+    lea rdi, [rip + gvec_cont_opac_pp]
+    mov rsi, gvec_cont_opac_pp_e - gvec_cont_opac_pp
+    mov edx, 32
+    mov ecx, 1500
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    test eax, eax
+    jnz .fail
+    mov edi, 16
+    mov esi, 16
+    mov edx, 32
+    call get_px
+    and eax, 0xFF
+    cmp eax, 180
+    jb .fail
+    cmp eax, 196
+    ja .fail
+
+    lea rdi, [rip + tn_anim_cont]
+    mov rsi, tn_anim_cont_e - tn_anim_cont
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_anim_cont]
+    mov rsi, tn_anim_cont_e - tn_anim_cont
+    call record_fail
+    ret
+
+test_anim_errors_and_transactional:
+    // 14a. Nested frame inside frame -> ERR_SYNTAX
+    lea rdi, [rip + gvec_err_nest_fr]
+    mov rsi, gvec_err_nest_fr_e - gvec_err_nest_fr
+    xor edx, edx
+    xor ecx, ecx
+    call inspect_doc_helper
+    cmp eax, vector.ERR_SYNTAX
+    jne .fail
+    lea rdi, [rip + gvec_err_nest_fr]
+    mov rsi, gvec_err_nest_fr_e - gvec_err_nest_fr
+    lea rdx, [rip + diag_buf]
+    call vector.validate
+    cmp eax, vector.ERR_SYNTAX
+    jne .fail
+
+    // 14b. Delay < 16 ms (frame 15) -> ERR_RANGE
+    lea rdi, [rip + gvec_err_delay_lo]
+    mov rsi, gvec_err_delay_lo_e - gvec_err_delay_lo
+    xor edx, edx
+    xor ecx, ecx
+    call inspect_doc_helper
+    cmp eax, vector.ERR_RANGE
+    jne .fail
+    lea rdi, [rip + gvec_err_delay_lo]
+    mov rsi, gvec_err_delay_lo_e - gvec_err_delay_lo
+    lea rdx, [rip + diag_buf]
+    call vector.validate
+    cmp eax, vector.ERR_RANGE
+    jne .fail
+
+    // 14c. Transactional validation: syntax error in NON-ACTIVE frame #2 MUST fail render_at(frame=0) with 0 surface writes!
+    mov edi, 32
+    mov esi, 32
+    mov edx, TX_SENTINEL
+    call init_surf
+    lea rdi, [rip + gvec_err_bad_f2]
+    mov rsi, gvec_err_bad_f2_e - gvec_err_bad_f2
+    mov edx, 32
+    mov ecx, 0
+    mov r8d, 0                      // render frame 0 while frame 1 is malformed!
+    call render_at_helper
+    cmp eax, vector.ERR_SYNTAX
+    jne .fail
+    mov edi, 32
+    call check_tx_sentinel
+    test eax, eax
+    jz .fail
+
+    // 14d. Zero scale after scale_to lerp (`scale_to -1 1 1 1` at t=500 -> sx=0 -> ERR_RANGE & TX untouched; t=0 succeeds!)
+    mov edi, 32
+    mov esi, 32
+    mov edx, TX_SENTINEL
+    call init_surf
+    lea rdi, [rip + gvec_err_scale0]
+    mov rsi, gvec_err_scale0_e - gvec_err_scale0
+    mov edx, 32
+    mov ecx, 500
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    cmp eax, vector.ERR_RANGE
+    jne .fail
+    mov edi, 32
+    call check_tx_sentinel
+    test eax, eax
+    jz .fail
+
+    // Verify the exact same document SUCCEEDS at t=0 (sx = -1 != 0)!
+    mov edi, 32
+    mov esi, 32
+    mov edx, 0xFF000000
+    call init_surf
+    lea rdi, [rip + gvec_err_scale0]
+    mov rsi, gvec_err_scale0_e - gvec_err_scale0
+    mov edx, 32
+    mov ecx, 0
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    test eax, eax
+    jnz .fail
+
+    // 14e. Unbalanced push inside frame -> ERR_UNBALANCED (validate + render_at with TX intact!)
+    mov edi, 32
+    mov esi, 32
+    mov edx, TX_SENTINEL
+    call init_surf
+    lea rdi, [rip + gvec_err_unbal_fr]
+    mov rsi, gvec_err_unbal_fr_e - gvec_err_unbal_fr
+    lea rdx, [rip + diag_buf]
+    call vector.validate
+    cmp eax, vector.ERR_UNBALANCED
+    jne .fail
+    lea rdi, [rip + gvec_err_unbal_fr]
+    mov rsi, gvec_err_unbal_fr_e - gvec_err_unbal_fr
+    mov edx, 32
+    mov ecx, 0
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    cmp eax, vector.ERR_UNBALANCED
+    jne .fail
+    mov edi, 32
+    call check_tx_sentinel
+    test eax, eax
+    jz .fail
+
+    // 14f. Invalid opacity_to endpoint (> 1.0) -> ERR_RANGE
+    lea rdi, [rip + gvec_err_opac_oor]
+    mov rsi, gvec_err_opac_oor_e - gvec_err_opac_oor
+    lea rdx, [rip + diag_buf]
+    call vector.validate
+    cmp eax, vector.ERR_RANGE
+    jne .fail
+
+    lea rdi, [rip + tn_anim_err]
+    mov rsi, tn_anim_err_e - tn_anim_err
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_anim_err]
+    mov rsi, tn_anim_err_e - tn_anim_err
+    call record_fail
+    ret
+
+test_anim_review_regressions:
+    // 15a. `scale_to 1 1 0 0` MUST fail validate() AND render_at(t=0) with ERR_RANGE (0 surface writes)
+    lea rdi, [rip + gvec_err_scale_end0]
+    mov rsi, gvec_err_scale_end0_e - gvec_err_scale_end0
+    lea rdx, [rip + diag_buf]
+    call vector.validate
+    cmp eax, vector.ERR_RANGE
+    jne .fail
+
+    mov edi, 32
+    mov esi, 32
+    mov edx, TX_SENTINEL
+    call init_surf
+    lea rdi, [rip + gvec_err_scale_end0]
+    mov rsi, gvec_err_scale_end0_e - gvec_err_scale_end0
+    mov edx, 32
+    mov ecx, 0
+    mov r8d, vector.FRAME_AUTO
+    call render_at_helper
+    cmp eax, vector.ERR_RANGE
+    jne .fail
+    mov edi, 32
+    call check_tx_sentinel
+    test eax, eax
+    jz .fail
+
+    // 15b. `scale_to 1 1 5000 5000` (> MAX_CTM_LINEAR 4096) MUST fail validate() with ERR_RANGE
+    lea rdi, [rip + gvec_err_scale_hi]
+    mov rsi, gvec_err_scale_hi_e - gvec_err_scale_hi
+    lea rdx, [rip + diag_buf]
+    call vector.validate
+    cmp eax, vector.ERR_RANGE
+    jne .fail
+
+    // 15c. `inspect` & `frame_at` MUST reject `frame` inside `push` (ERR_SYNTAX) and inside open `clip` (ERR_UNBALANCED)
+    lea rdi, [rip + gvec_err_fr_in_push]
+    mov rsi, gvec_err_fr_in_push_e - gvec_err_fr_in_push
+    xor edx, edx
+    xor ecx, ecx
+    call inspect_doc_helper
+    cmp eax, vector.ERR_SYNTAX
+    jne .fail
+    lea rdi, [rip + gvec_err_fr_in_push]
+    mov rsi, gvec_err_fr_in_push_e - gvec_err_fr_in_push
+    mov edx, 0
+    call frame_at_helper
+    cmp eax, vector.ERR_SYNTAX
+    jne .fail
+
+    lea rdi, [rip + gvec_err_fr_in_clip]
+    mov rsi, gvec_err_fr_in_clip_e - gvec_err_fr_in_clip
+    xor edx, edx
+    xor ecx, ecx
+    call inspect_doc_helper
+    cmp eax, vector.ERR_UNBALANCED
+    jne .fail
+    lea rdi, [rip + gvec_err_fr_in_clip]
+    mov rsi, gvec_err_fr_in_clip_e - gvec_err_fr_in_clip
+    mov edx, 0
+    call frame_at_helper
+    cmp eax, vector.ERR_UNBALANCED
+    jne .fail
+
+    // 15d. Inactive-frame `draw @NAME` caller-CTM overflow MUST fail render_at(frame=0) transactionally (ERR_RANGE, TX intact!)
+    mov edi, 32
+    mov esi, 32
+    mov edx, TX_SENTINEL
+    call init_surf
+    lea rdi, [rip + gvec_err_inact_draw]
+    mov rsi, gvec_err_inact_draw_e - gvec_err_inact_draw
+    mov edx, 32
+    mov ecx, 0
+    mov r8d, 0                      // frame 0 is valid; inactive frame 1 overflows via draw @big_box!
+    call render_at_helper
+    cmp eax, vector.ERR_RANGE
+    jne .fail
+    mov edi, 32
+    call check_tx_sentinel
+    test eax, eax
+    jz .fail
+
+    lea rdi, [rip + tn_anim_rev]
+    mov rsi, tn_anim_rev_e - tn_anim_rev
+    call record_pass
+    ret
+.fail:
+    lea rdi, [rip + tn_anim_rev]
+    mov rsi, tn_anim_rev_e - tn_anim_rev
+    call record_fail
+    ret
+
 run_builtin_tests:
     lea rdi, [rip + s_banner]
     mov esi, s_banner_e - s_banner
@@ -1161,6 +2152,11 @@ run_builtin_tests:
     call test_cubic_and_small_det_invert
     call test_subpixel_blur_rounding
     call test_surface_bordered_box_ex
+    call test_anim_hotspot_and_inspect
+    call test_anim_frames_and_timing
+    call test_anim_continuous_transforms
+    call test_anim_errors_and_transactional
+    call test_anim_review_regressions
 
     mov rax, qword [rip + n_fail]
     test rax, rax
@@ -1808,6 +2804,272 @@ gvec_blur_half:
     byte "rect 16 16 32 32\n"
 gvec_blur_half_e:
 
+gvec_hotspot_ok:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "hotspot 4.5 12.25\n"
+    byte "fill #FFFFFF\n"
+    byte "rect 0 0 16 16\n"
+gvec_hotspot_ok_e:
+
+gvec_hotspot_dup:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "hotspot 1 2\n"
+    byte "hotspot 3 4\n"
+    byte "rect 0 0 10 10\n"
+gvec_hotspot_dup_e:
+
+gvec_hotspot_oor:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "hotspot 2000000 0\n"
+    byte "rect 0 0 10 10\n"
+gvec_hotspot_oor_e:
+
+gvec_hotspot_late:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "rect 0 0 10 10\n"
+    byte "hotspot 1 2\n"
+gvec_hotspot_late_e:
+
+gvec_frames_inf:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "hotspot 2 2\n"
+    byte "loop infinite\n"
+    byte "linear bg 0 0 0 64\n"
+    byte "    stop 0 #000080\n"
+    byte "    stop 1 #0000FF\n"
+    byte "end\n"
+    byte "define red_dot\n"
+    byte "    fill #FF0000\n"
+    byte "    rect 2 24 12 16\n"
+    byte "end\n"
+    byte "frame 40\n"
+    byte "    fill @bg\n"
+    byte "    rect 0 0 64 64\n"
+    byte "    draw @red_dot\n"
+    byte "end\n"
+    byte "frame 60\n"
+    byte "    fill @bg\n"
+    byte "    rect 0 0 64 64\n"
+    byte "    fill #00FF00\n"
+    byte "    rect 24 24 16 16\n"
+    byte "end\n"
+    byte "frame 100\n"
+    byte "    fill #FFFF00\n"
+    byte "    rect 44 24 16 16\n"
+    byte "end\n"
+gvec_frames_inf_e:
+
+gvec_frames_once:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "loop once\n"
+    byte "frame 40\n"
+    byte "    rect 0 0 8 8\n"
+    byte "end\n"
+    byte "frame 60\n"
+    byte "    rect 8 0 8 8\n"
+    byte "end\n"
+    byte "frame 100\n"
+    byte "    rect 16 0 8 8\n"
+    byte "end\n"
+gvec_frames_once_e:
+
+gvec_frames_pp:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "loop pingpong\n"
+    byte "frame 40\n"
+    byte "    rect 0 0 8 8\n"
+    byte "end\n"
+    byte "frame 60\n"
+    byte "    rect 8 0 8 8\n"
+    byte "end\n"
+    byte "frame 100\n"
+    byte "    rect 16 0 8 8\n"
+    byte "end\n"
+gvec_frames_pp_e:
+
+gvec_frames_cnt2:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "loop 2\n"
+    byte "frame 40\n"
+    byte "    rect 0 0 8 8\n"
+    byte "end\n"
+    byte "frame 60\n"
+    byte "    rect 8 0 8 8\n"
+    byte "end\n"
+    byte "frame 100\n"
+    byte "    rect 16 0 8 8\n"
+    byte "end\n"
+gvec_frames_cnt2_e:
+
+gvec_cont_xform:
+    byte "gvec 1\n"
+    byte "canvas 64 64\n"
+    byte "duration 1000\n"
+    byte "loop once\n"
+    byte "push\n"
+    byte "    translate_to 0 0 32 0\n"
+    byte "    fill #FF0000\n"
+    byte "    rect 0 4 12 12\n"
+    byte "pop\n"
+    byte "push\n"
+    byte "    translate 32 44\n"
+    byte "    rotate_to 0 90\n"
+    byte "    fill #00FF00\n"
+    byte "    rect 12 -4 8 8\n"
+    byte "pop\n"
+    byte "push\n"
+    byte "    translate 4 24\n"
+    byte "    scale_to 1 1 2 2\n"
+    byte "    fill #0000FF\n"
+    byte "    rect 0 0 8 8\n"
+    byte "pop\n"
+gvec_cont_xform_e:
+
+gvec_cont_opac:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "duration 1000\n"
+    byte "loop once\n"
+    byte "opacity_to 0 1\n"
+    byte "fill #FFFFFF\n"
+    byte "rect 0 0 32 32\n"
+gvec_cont_opac_e:
+
+gvec_cont_opac_pp:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "duration 1000\n"
+    byte "loop pingpong\n"
+    byte "opacity_to 0 1\n"
+    byte "fill #FFFFFF\n"
+    byte "rect 0 0 32 32\n"
+gvec_cont_opac_pp_e:
+
+gvec_err_nest_fr:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "frame 40\n"
+    byte "    frame 40\n"
+    byte "        rect 0 0 8 8\n"
+    byte "    end\n"
+    byte "end\n"
+gvec_err_nest_fr_e:
+
+gvec_err_delay_lo:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "frame 15\n"
+    byte "    rect 0 0 8 8\n"
+    byte "end\n"
+gvec_err_delay_lo_e:
+
+gvec_err_bad_f2:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "frame 40\n"
+    byte "    fill #FF0000\n"
+    byte "    rect 0 0 32 32\n"
+    byte "end\n"
+    byte "frame 40\n"
+    byte "    totally_invalid_opcode 1 2\n"
+    byte "end\n"
+gvec_err_bad_f2_e:
+
+gvec_err_scale0:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "duration 1000\n"
+    byte "loop once\n"
+    byte "translate 16 16\n"
+    byte "scale_to -1 1 1 1\n"
+    byte "fill #FF0000\n"
+    byte "rect -4 -4 8 8\n"
+gvec_err_scale0_e:
+
+gvec_err_unbal_fr:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "frame 40\n"
+    byte "    push\n"
+    byte "    rect 0 0 16 16\n"
+    byte "end\n"
+gvec_err_unbal_fr_e:
+
+gvec_err_opac_oor:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "duration 1000\n"
+    byte "opacity_to 0 1.5\n"
+    byte "rect 0 0 16 16\n"
+gvec_err_opac_oor_e:
+
+gvec_err_scale_end0:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "duration 1000\n"
+    byte "scale_to 1 1 0 0\n"
+    byte "fill #FF0000\n"
+    byte "rect 0 0 16 16\n"
+gvec_err_scale_end0_e:
+
+gvec_err_scale_hi:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "duration 1000\n"
+    byte "scale_to 1 1 5000 5000\n"
+    byte "rect 0 0 16 16\n"
+gvec_err_scale_hi_e:
+
+gvec_err_fr_in_push:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "push\n"
+    byte "frame 40\n"
+    byte "    rect 0 0 8 8\n"
+    byte "end\n"
+    byte "pop\n"
+gvec_err_fr_in_push_e:
+
+gvec_err_fr_in_clip:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "clip nonzero\n"
+    byte "    move 0 0\n"
+    byte "    line 16 0\n"
+    byte "    line 16 16\n"
+    byte "    close\n"
+    byte "end\n"
+    byte "frame 40\n"
+    byte "    rect 0 0 8 8\n"
+    byte "end\n"
+    byte "unclip\n"
+gvec_err_fr_in_clip_e:
+
+gvec_err_inact_draw:
+    byte "gvec 1\n"
+    byte "canvas 32 32\n"
+    byte "define big_box\n"
+    byte "    fill #FF0000\n"
+    byte "    rect 0 0 1000 1000\n"
+    byte "end\n"
+    byte "frame 40\n"
+    byte "    scale 0.01 0.01\n"
+    byte "    draw @big_box\n"
+    byte "end\n"
+    byte "frame 40\n"
+    byte "    scale 2000 2000\n"
+    byte "    draw @big_box\n"
+    byte "end\n"
+gvec_err_inact_draw_e:
+
 s_banner:       byte "=== GVEC v1 (user/lib/gfx/vector*.asm) Built-In Host Verification ===\n"
 s_banner_e:
 s_nl:           byte "\n"
@@ -1848,6 +3110,16 @@ tn_blur_sub:    byte "9. regression: sub-pixel blur rounding (<0.5px crisp, >=0.
 tn_blur_sub_e:
 tn_box_ex:      byte "10. regression: surface.draw_bordered_box_ex (per-corner radii, multi-px border, side mask)"
 tn_box_ex_e:
+tn_anim_hs:     byte "11. anim: hotspot metadata, vector.inspect (raw + deflate), duplicate/OOR/late rejection"
+tn_anim_hs_e:
+tn_anim_fr:     byte "12. anim: discrete frame sequences, frame_at (infinite/once/pingpong/count) & render_at"
+tn_anim_fr_e:
+tn_anim_cont:   byte "13. anim: continuous *_to transforms (translate_to/rotate_to/scale_to/opacity_to + pingpong)"
+tn_anim_cont_e:
+tn_anim_err:    byte "14. anim: errors & transactional rollback (nested frame, delay<16, bad inactive frame, scale->0, unbal push)"
+tn_anim_err_e:
+tn_anim_rev:    byte "15. anim: regressions (scale_to endpoint checks, inspect frame in push/clip, inactive-frame draw overflow)"
+tn_anim_rev_e:
 
 flag_pack:      byte "--pack", 0
 flag_icon:      byte "--icon", 0
@@ -1886,4 +3158,6 @@ opt_check_tx = opt_val_only + 8
 n_pass       = opt_check_tx + 8
 n_fail       = n_pass + 8
 corner_box_spec = n_fail + 8
-mem_end      = corner_box_spec + 4096
+doc_info_buf    = corner_box_spec + 128
+frame_timing_buf = doc_info_buf + 64
+mem_end         = frame_timing_buf + 4096

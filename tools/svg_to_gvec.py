@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import dataclasses
+import json
 import math
 import re
 import struct
@@ -22,6 +23,7 @@ from typing import Iterable
 
 IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,62}$")
 NUMBER_RE = re.compile(r"^-?[0-9]{1,10}(?:\.[0-9]{1,6})?$")
+INT_RE = re.compile(r"^[0-9]{1,10}$")
 COLOR_RE = re.compile(r"^#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$")
 
 MAX_CANVAS = 65536.0
@@ -33,6 +35,11 @@ MAX_STOPS = 256
 MAX_DASHES = 32
 MAX_BLUR_RADIUS = 128.0
 MAX_RASTER_PIXELS = 16_777_216
+MAX_FRAMES = 256
+MIN_FRAME_MS = 16
+MAX_DURATION_MS = 3_600_000
+MIN_LOOP_COUNT = 1
+MAX_LOOP_COUNT = 10_000
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 # Elementary / GTK symbolic foreground colors mapped to GVEC `current` in symbolic mode
@@ -836,7 +843,16 @@ class SvgStyle:
 
 
 class SvgToGvecConverter:
-    def __init__(self, symbolic: bool = False):
+    def __init__(
+        self,
+        symbolic: bool = False,
+        *,
+        shared_grads: dict[tuple, str] | None = None,
+        shared_grad_defs: list[str] | None = None,
+        shared_rasters: dict[bytes, str] | None = None,
+        shared_raster_defs: list[str] | None = None,
+        def_prefix: str = "",
+    ):
         self.symbolic = symbolic
         self.warnings: list[str] = []
         self.svg_grads: dict[str, SvgGradient] = {}
@@ -846,10 +862,13 @@ class SvgToGvecConverter:
         self.css_rules: dict[str, dict[str, str]] = {}
         self.clip_paths: dict[str, ET.Element] = {}
         self.id_map: dict[str, ET.Element] = {}
-        self.emitted_grads: dict[tuple, str] = {}
-        self.grad_defs: list[str] = []
-        self.emitted_rasters: dict[bytes, str] = {}
-        self.raster_defs: list[str] = []
+        self.emitted_grads: dict[tuple, str] = shared_grads if shared_grads is not None else {}
+        self.grad_defs: list[str] = shared_grad_defs if shared_grad_defs is not None else []
+        self.emitted_rasters: dict[bytes, str] = shared_rasters if shared_rasters is not None else {}
+        self.raster_defs: list[str] = shared_raster_defs if shared_raster_defs is not None else []
+        self._def_prefix = def_prefix
+        self._local_grad_idx = 0
+        self._local_raster_idx = 0
         self.body_lines: list[str] = []
         self.state_stack: list[DrawState] = [DrawState()]
         self.ctm_stack: list[Matrix] = [IDENTITY]
@@ -858,6 +877,16 @@ class SvgToGvecConverter:
         self._active_masks: set[str] = set()
         self.canvas_w = 16.0
         self.canvas_h = 16.0
+
+    def _alloc_grad_name(self) -> str:
+        name = f"{self._def_prefix}g{self._local_grad_idx}"
+        self._local_grad_idx += 1
+        return name
+
+    def _alloc_raster_name(self) -> str:
+        name = f"{self._def_prefix}r{self._local_raster_idx}"
+        self._local_raster_idx += 1
+        return name
 
     def warn(self, msg: str) -> None:
         if msg not in self.warnings:
@@ -995,7 +1024,7 @@ class SvgToGvecConverter:
         key = ("linear", fmt_num(bx0), fmt_num(by0), fmt_num(bx1), fmt_num(by1), stops_t)
         if key in self.emitted_grads:
             return f"@{self.emitted_grads[key]}"
-        name = f"g{len(self.emitted_grads)}"
+        name = self._alloc_grad_name()
         self.emitted_grads[key] = name
         lines = [f"linear {name} {key[1]} {key[2]} {key[3]} {key[4]}"]
         for o_s, col in key[5]:
@@ -1095,7 +1124,7 @@ class SvgToGvecConverter:
             key = ("linear", fmt_num(tx1), fmt_num(ty1), fmt_num(tx2), fmt_num(ty2), stops_tuple)
             if key in self.emitted_grads:
                 return ResolvedPaint(f"@{self.emitted_grads[key]}")
-            name = f"g{len(self.emitted_grads)}"
+            name = self._alloc_grad_name()
             self.emitted_grads[key] = name
             lines = [f"linear {name} {key[1]} {key[2]} {key[3]} {key[4]}"]
             for o_s, col in key[5]:
@@ -1143,7 +1172,7 @@ class SvgToGvecConverter:
                             if key in self.emitted_grads:
                                 name = self.emitted_grads[key]
                             else:
-                                name = f"g{len(self.emitted_grads)}"
+                                name = self._alloc_grad_name()
                                 self.emitted_grads[key] = name
                                 lines = [f"radial {name} 0 0 {key[3]}"]
                                 for o_s, col in key[4]:
@@ -1159,7 +1188,7 @@ class SvgToGvecConverter:
             key = ("radial", fmt_num(tcx), fmt_num(tcy), fmt_num(tr), stops_tuple)
             if key in self.emitted_grads:
                 return ResolvedPaint(f"@{self.emitted_grads[key]}")
-            name = f"g{len(self.emitted_grads)}"
+            name = self._alloc_grad_name()
             self.emitted_grads[key] = name
             lines = [f"radial {name} {key[1]} {key[2]} {key[3]}"]
             for o_s, col in key[4]:
@@ -1677,7 +1706,7 @@ class SvgToGvecConverter:
 
         rname = self.emitted_rasters.get(png_bytes)
         if rname is None:
-            rname = f"r{len(self.emitted_rasters)}"
+            rname = self._alloc_raster_name()
             self.emitted_rasters[png_bytes] = rname
             encoded = base64.b64encode(png_bytes).decode("ascii")
             self.raster_defs.append(f"raster {rname} png")
@@ -2058,7 +2087,8 @@ class SvgToGvecConverter:
             if need_push:
                 self._pop()
 
-    def convert(self, svg_text: str) -> str:
+    def convert_frame_body(self, svg_text: str) -> tuple[float, float, list[str]]:
+        """Convert an SVG document into (canvas_w, canvas_h, body_lines), populating grad_defs/raster_defs."""
         root = ET.fromstring(svg_text)
         if local_tag(root) != "svg":
             raise ValueError(f"Expected <svg> root element, got <{local_tag(root)}>")
@@ -2108,11 +2138,17 @@ class SvgToGvecConverter:
 
         # Trim empty push/pop pairs produced by invisible/degenerate groups
         cleaned = self._prune_empty_pushes(self.body_lines)
+        return self.canvas_w, self.canvas_h, cleaned
+
+    def convert(self, svg_text: str, *, hotspot: tuple[float, float] | None = None) -> str:
+        cw, ch, cleaned = self.convert_frame_body(svg_text)
 
         out_lines = [
             "gvec 1",
-            f"canvas {fmt_num(self.canvas_w)} {fmt_num(self.canvas_h)}",
+            f"canvas {fmt_num(cw)} {fmt_num(ch)}",
         ]
+        if hotspot is not None:
+            out_lines.append(f"hotspot {fmt_num(hotspot[0])} {fmt_num(hotspot[1])}")
         if self.grad_defs:
             out_lines.append("")
             out_lines.extend(self.grad_defs)
@@ -2171,6 +2207,12 @@ class GvecInfo:
     path_segments: int
     uses_current: bool
     rasters: int = 0
+    hotspot: tuple[float, float] | None = None
+    loop: str | None = None
+    duration_ms: int | None = None
+    frames: int = 0
+    total_frame_ms: int = 0
+    uses_continuous_anim: bool = False
 
 
 def _strip_comment(line: str) -> str:
@@ -2189,6 +2231,15 @@ def _check_num(tok: str, lineno: int) -> float:
     v = float(tok)
     if abs(v) > MAX_COORD:
         raise ValueError(f"line {lineno}: number out of range {tok!r}")
+    return v
+
+
+def _check_int(tok: str, lineno: int, lo: int, hi: int, label: str) -> int:
+    if not INT_RE.match(tok):
+        raise ValueError(f"line {lineno}: invalid {label} integer {tok!r}")
+    v = int(tok)
+    if not (lo <= v <= hi):
+        raise ValueError(f"line {lineno}: {label} out of [{lo},{hi}]: {v}")
     return v
 
 
@@ -2252,6 +2303,12 @@ def validate_gvec(text: str) -> GvecInfo:
     path_segments = 0
     uses_current = False
     cumulative_raster_pixels = 0
+    hotspot_xy: tuple[float, float] | None = None
+    loop_mode: str | None = None
+    duration_ms: int | None = None
+    frame_count = 0
+    total_frame_ms = 0
+    uses_continuous_anim = False
 
     def validate_path_block(start_lineno: int) -> int:
         segs = 0
@@ -2397,8 +2454,10 @@ def validate_gvec(text: str) -> GvecInfo:
 
     def validate_stream(top_level: bool, base_depth: int, stop_tokens: tuple[str, ...] = ()) -> str | None:
         nonlocal shapes, path_segments, uses_current
+        nonlocal hotspot_xy, loop_mode, duration_ms, frame_count, total_frame_ms, uses_continuous_anim
         push_depth = 0
         clip_depths: list[int] = [0]
+        seen_draw_or_frame = False
         while True:
             item = next_tokens()
             if item is None:
@@ -2419,7 +2478,59 @@ def validate_gvec(text: str) -> GvecInfo:
                 if clip_depths[-1] != 0:
                     raise ValueError(f"line {ln}: unclosed clip before {op!r}")
                 return op
-            if op in ("linear", "radial", "conic"):
+            if top_level and op not in ("hotspot", "loop", "duration", "linear", "radial", "conic", "raster", "define"):
+                seen_draw_or_frame = True
+            if op == "hotspot":
+                if not top_level or push_depth != 0 or clip_depths[-1] != 0:
+                    raise ValueError(f"line {ln}: hotspot must be declared at top level")
+                if seen_draw_or_frame:
+                    raise ValueError(f"line {ln}: hotspot must appear before any drawing or frame command")
+                if len(t) != 3:
+                    raise ValueError(f"line {ln}: hotspot expects 2 args (X Y)")
+                if hotspot_xy is not None:
+                    raise ValueError(f"line {ln}: duplicate hotspot directive")
+                hotspot_xy = (_check_num(t[1], ln), _check_num(t[2], ln))
+            elif op == "loop":
+                if not top_level or push_depth != 0 or clip_depths[-1] != 0:
+                    raise ValueError(f"line {ln}: loop must be declared at top level")
+                if seen_draw_or_frame:
+                    raise ValueError(f"line {ln}: loop must appear before any drawing or frame command")
+                if len(t) != 2:
+                    raise ValueError(f"line {ln}: loop expects 1 arg")
+                if loop_mode is not None:
+                    raise ValueError(f"line {ln}: duplicate loop directive")
+                val = t[1]
+                if val in ("infinite", "once", "pingpong"):
+                    loop_mode = val
+                else:
+                    _check_int(val, ln, MIN_LOOP_COUNT, MAX_LOOP_COUNT, "loop count")
+                    loop_mode = val
+            elif op == "duration":
+                if not top_level or push_depth != 0 or clip_depths[-1] != 0:
+                    raise ValueError(f"line {ln}: duration must be declared at top level")
+                if seen_draw_or_frame:
+                    raise ValueError(f"line {ln}: duration must appear before any drawing or frame command")
+                if len(t) != 2:
+                    raise ValueError(f"line {ln}: duration expects 1 arg")
+                if duration_ms is not None:
+                    raise ValueError(f"line {ln}: duplicate duration directive")
+                duration_ms = _check_int(t[1], ln, MIN_FRAME_MS, MAX_DURATION_MS, "duration")
+            elif op == "frame":
+                if not top_level or push_depth != 0 or clip_depths[-1] != 0:
+                    raise ValueError(f"line {ln}: frame must be declared at top level (cannot nest)")
+                if len(t) != 2:
+                    raise ValueError(f"line {ln}: frame expects 1 arg (duration ms)")
+                fms = _check_int(t[1], ln, MIN_FRAME_MS, MAX_DURATION_MS, "frame duration")
+                frame_count += 1
+                if frame_count > MAX_FRAMES:
+                    raise ValueError(f"line {ln}: exceeds max frames ({MAX_FRAMES})")
+                total_frame_ms += fms
+                if total_frame_ms > MAX_DURATION_MS:
+                    raise ValueError(f"line {ln}: cumulative frame duration exceeds {MAX_DURATION_MS} ms")
+                if base_depth + 1 > MAX_NESTING:
+                    raise ValueError(f"line {ln}: frame nesting depth exceeds {MAX_NESTING}")
+                validate_stream(top_level=False, base_depth=base_depth + 1, stop_tokens=("end",))
+            elif op in ("linear", "radial", "conic"):
                 if not top_level or push_depth != 0:
                     raise ValueError(f"line {ln}: gradient {op} must be declared at top level")
                 if op == "linear":
@@ -2567,6 +2678,28 @@ def validate_gvec(text: str) -> GvecInfo:
                     raise ValueError(f"line {ln}: singular matrix")
                 if max(abs(a), abs(b), abs(c), abs(d)) > MAX_CTM_LINEAR:
                     raise ValueError(f"line {ln}: matrix linear coeff exceeds {MAX_CTM_LINEAR}")
+            elif op == "rotate_to":
+                if len(t) != 3: raise ValueError(f"line {ln}: rotate_to expects 2 args (DEG0 DEG1)")
+                _check_num(t[1], ln); _check_num(t[2], ln)
+                uses_continuous_anim = True
+            elif op == "translate_to":
+                if len(t) != 5: raise ValueError(f"line {ln}: translate_to expects 4 args (X0 Y0 X1 Y1)")
+                for a in t[1:]: _check_num(a, ln)
+                uses_continuous_anim = True
+            elif op == "scale_to":
+                if len(t) != 5: raise ValueError(f"line {ln}: scale_to expects 4 args (SX0 SY0 SX1 SY1)")
+                sx0, sy0, sx1, sy1 = (_check_num(a, ln) for a in t[1:])
+                if sx0 == 0.0 or sy0 == 0.0 or sx1 == 0.0 or sy1 == 0.0:
+                    raise ValueError(f"line {ln}: scale_to factors must be nonzero")
+                if max(abs(sx0), abs(sy0), abs(sx1), abs(sy1)) > MAX_CTM_LINEAR:
+                    raise ValueError(f"line {ln}: scale_to factor exceeds {MAX_CTM_LINEAR}")
+                uses_continuous_anim = True
+            elif op == "opacity_to":
+                if len(t) != 3: raise ValueError(f"line {ln}: opacity_to expects 2 args (A0 A1)")
+                a0 = _check_num(t[1], ln); a1 = _check_num(t[2], ln)
+                if not (0.0 <= a0 <= 1.0 and 0.0 <= a1 <= 1.0):
+                    raise ValueError(f"line {ln}: opacity_to values must be in [0,1]")
+                uses_continuous_anim = True
             elif op == "push":
                 if len(t) != 1: raise ValueError(f"line {ln}: push takes no args")
                 push_depth += 1
@@ -2625,14 +2758,466 @@ def validate_gvec(text: str) -> GvecInfo:
         path_segments=path_segments,
         uses_current=uses_current,
         rasters=len(defined_rasters),
+        hotspot=hotspot_xy,
+        loop=loop_mode,
+        duration_ms=duration_ms,
+        frames=frame_count,
+        total_frame_ms=total_frame_ms,
+        uses_continuous_anim=uses_continuous_anim,
     )
 
 
-def convert_svg_file(src: Path, dst: Path | None = None, symbolic: bool | None = None) -> tuple[str, list[str], GvecInfo]:
+# ---- Multi-Frame & Upstream Cursor Directory Conversion ----
+
+_STATE_ATTR_MAP: dict[str, str] = {
+    "fill": "fill",
+    "stroke": "stroke",
+    "width": "width",
+    "cap": "cap",
+    "join": "join",
+    "miter": "miter",
+    "dash": "dash",
+    "winding": "winding",
+    "opacity": "opacity",
+    "blur": "blur",
+    "blend": "blend",
+}
+
+_STATE_FIELDS_ORDER: tuple[str, ...] = (
+    "fill", "stroke", "width", "cap", "join", "miter", "dash", "winding", "opacity", "blur", "blend"
+)
+
+_TRANSFORM_OPS = frozenset({"translate", "rotate", "scale", "matrix"})
+_SHAPE_OPS = frozenset({"rect", "roundrect", "circle", "ellipse", "polygon", "path", "squircle", "draw", "image", "mask", "layer"})
+
+
+def _apply_state_cmd(st: DrawState, line: str) -> bool:
+    parts = line.split(None, 1)
+    if len(parts) != 2:
+        return False
+    op, rest = parts[0], parts[1]
+    attr = _STATE_ATTR_MAP.get(op)
+    if attr is None:
+        return False
+    setattr(st, attr, rest)
+    return True
+
+
+def _state_diff_lines(from_st: DrawState, to_st: DrawState) -> list[str]:
+    out: list[str] = []
+    for field in _STATE_FIELDS_ORDER:
+        val = getattr(to_st, field)
+        if val != getattr(from_st, field):
+            out.append(f"{field} {val}")
+    return out
+
+
+def _prepend_required_state(lines: list[str], initial_state: DrawState) -> list[str]:
+    """Prepend only the non-default state lines from `initial_state` not immediately overwritten in `lines`."""
+    default_st = DrawState()
+    needed = {f: getattr(initial_state, f) for f in _STATE_FIELDS_ORDER if getattr(initial_state, f) != getattr(default_st, f)}
+    if not needed:
+        return list(lines)
+    overwritten: set[str] = set()
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        op = s.split(None, 1)[0]
+        if op in _STATE_ATTR_MAP:
+            overwritten.add(_STATE_ATTR_MAP[op])
+        else:
+            break
+    prefix = [f"{f} {needed[f]}" for f in _STATE_FIELDS_ORDER if f in needed and f not in overwritten]
+    return prefix + list(lines)
+
+
+def _is_balanced_body(lines: list[str]) -> bool:
+    push_d = 0
+    block_d = 0
+    clip_stack = [0]
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        op = s.split(None, 1)[0]
+        if block_d > 0:
+            if op in ("path", "clip", "layer", "mask"):
+                block_d += 1
+            elif op == "end":
+                block_d -= 1
+            continue
+        if op == "push":
+            push_d += 1
+            clip_stack.append(0)
+        elif op == "pop":
+            if push_d == 0 or clip_stack[-1] != 0:
+                return False
+            clip_stack.pop()
+            push_d -= 1
+        elif op == "clip":
+            block_d += 1
+            clip_stack[-1] += 1
+        elif op == "unclip":
+            if clip_stack[-1] == 0:
+                return False
+            clip_stack[-1] -= 1
+        elif op in ("path", "layer", "mask"):
+            block_d += 1
+        elif op == "end":
+            return False
+    return push_d == 0 and block_d == 0 and clip_stack == [0]
+
+
+def _unwrap_common_outer_push(frame_bodies: list[list[str]]) -> tuple[list[str], list[list[str]]]:
+    """If all frames start with identical `push` + transform line(s) and end with `pop`, peel that wrapper."""
+    if not frame_bodies or any(len(b) < 3 or b[0] != "push" or b[-1] != "pop" for b in frame_bodies):
+        return [], frame_bodies
+    # Ensure the opening `push` matches the final `pop` (doesn't close early) in every frame
+    for b in frame_bodies:
+        depth = 0
+        for idx, ln in enumerate(b):
+            op = ln.strip().split(None, 1)[0] if ln.strip() else ""
+            if op == "push":
+                depth += 1
+            elif op == "pop":
+                depth -= 1
+                if depth == 0 and idx != len(b) - 1:
+                    return [], frame_bodies
+        if depth != 0:
+            return [], frame_bodies
+
+    # Collect common leading transform commands immediately after `push`
+    lead: list[str] = []
+    pos = 1
+    min_len = min(len(b) for b in frame_bodies) - 1
+    while pos < min_len:
+        cand = frame_bodies[0][pos]
+        op = cand.split(None, 1)[0] if cand else ""
+        if op in _TRANSFORM_OPS and all(b[pos] == cand for b in frame_bodies):
+            lead.append(cand)
+            pos += 1
+        else:
+            break
+    if not lead:
+        return [], frame_bodies
+    return ["push", *lead], [b[pos:-1] for b in frame_bodies]
+
+
+def _dedup_frame_bodies(
+    frame_bodies: list[list[str]],
+    used_names: set[str],
+) -> tuple[list[str], list[list[str]]]:
+    """Hoist identical static prefixes & repeated per-frame sub-blocks into top-level `define`s.
+
+    Preserves exact CTM and DrawState semantics across every frame: every `draw @name` is
+    invoked at default DrawState, and hoisted bodies explicitly emit any non-default DrawState
+    they inherited at the split boundary.
+    """
+    if len(frame_bodies) < 2:
+        return [], frame_bodies
+
+    outer_open, inners = _unwrap_common_outer_push(frame_bodies)
+
+    # 1. Find longest state-safe common prefix across all inner bodies (depth=0, clip=0, no depth-0 transform)
+    min_len = min(len(b) for b in inners)
+    raw_common = 0
+    while raw_common < min_len and len({b[raw_common] for b in inners}) == 1:
+        raw_common += 1
+
+    st = DrawState()
+    push_d = 0
+    block_d = 0
+    clip_stack = [0]
+    has_shape = False
+    best_split = 0
+    best_state = DrawState()
+
+    for i in range(raw_common):
+        ln = inners[0][i]
+        s = ln.strip()
+        op = s.split(None, 1)[0] if s else ""
+        if block_d > 0:
+            if op in ("path", "clip", "layer", "mask"):
+                block_d += 1
+            elif op == "end":
+                block_d -= 1
+        else:
+            if op == "push":
+                push_d += 1
+                clip_stack.append(0)
+            elif op == "pop":
+                if push_d == 0 or clip_stack[-1] != 0:
+                    break
+                clip_stack.pop()
+                push_d -= 1
+            elif op == "clip":
+                block_d += 1
+                clip_stack[-1] += 1
+            elif op == "unclip":
+                if clip_stack[-1] == 0:
+                    break
+                clip_stack[-1] -= 1
+            elif op in ("path", "layer", "mask"):
+                block_d += 1
+                has_shape = True
+            elif op in _SHAPE_OPS:
+                has_shape = True
+            elif op in _TRANSFORM_OPS and push_d == 0:
+                # A bare depth-0 transform would be lost after `draw @base` restores caller state
+                break
+            elif push_d == 0:
+                _apply_state_cmd(st, s)
+
+        if push_d == 0 and block_d == 0 and clip_stack == [0] and has_shape:
+            best_split = i + 1
+            best_state = dataclasses.replace(st)
+
+    define_defs: list[str] = []
+
+    def alloc_define_name(base: str) -> str:
+        name = base
+        idx = 0
+        while name in used_names:
+            name = f"{base}_{idx}"
+            idx += 1
+        used_names.add(name)
+        return name
+
+    base_name: str | None = None
+    if best_split >= 8:
+        base_name = alloc_define_name("shared_base")
+        define_defs.append(f"define {base_name}")
+        for ln in inners[0][:best_split]:
+            define_defs.append(f"    {ln}")
+        define_defs.append("end")
+        rems = [b[best_split:] for b in inners]
+        rem_init_state = best_state
+    else:
+        rems = list(inners)
+        rem_init_state = DrawState()
+
+    # 2. For each frame's remainder, peel optional single outer `push` + transform + `pop` and count repeated cores
+    parsed_rems: list[tuple[str | None, list[str]]] = []
+    core_counts: dict[tuple[str, ...], int] = {}
+
+    for rem in rems:
+        t_line: str | None = None
+        core = rem
+        if (
+            len(rem) >= 4
+            and rem[0] == "push"
+            and rem[-1] == "pop"
+            and rem[1].split(None, 1)[0] in _TRANSFORM_OPS
+            and _is_balanced_body(rem[2:-1])
+        ):
+            t_line = rem[1]
+            core = rem[2:-1]
+        norm_core = _prepend_required_state(core, rem_init_state) if (base_name is not None or t_line is not None) else core
+        parsed_rems.append((t_line, norm_core))
+        if len(norm_core) >= 8 and _is_balanced_body(norm_core):
+            key = tuple(norm_core)
+            core_counts[key] = core_counts.get(key, 0) + 1
+
+    # Hoist cores shared by >= 2 frames into `define shared_k`
+    core_def_map: dict[tuple[str, ...], str] = {}
+    shared_idx = 0
+    for _t_line, norm_core in parsed_rems:
+        key = tuple(norm_core)
+        if core_counts.get(key, 0) >= 2 and key not in core_def_map:
+            dname = alloc_define_name(f"shared_{shared_idx}")
+            shared_idx += 1
+            core_def_map[key] = dname
+            define_defs.append(f"define {dname}")
+            for ln in norm_core:
+                define_defs.append(f"    {ln}")
+            define_defs.append("end")
+
+    if not define_defs:
+        return [], frame_bodies
+
+    out_frames: list[list[str]] = []
+    for t_line, norm_core in parsed_rems:
+        flines: list[str] = []
+        if outer_open:
+            flines.extend(outer_open)
+        if base_name is not None:
+            flines.append(f"draw @{base_name}")
+        key = tuple(norm_core)
+        if key in core_def_map:
+            dname = core_def_map[key]
+            if t_line is not None:
+                flines.append("push")
+                flines.append(t_line)
+                flines.append(f"draw @{dname}")
+                flines.append("pop")
+            else:
+                flines.append(f"draw @{dname}")
+        else:
+            if t_line is not None:
+                flines.append("push")
+                flines.append(t_line)
+                flines.extend(norm_core)
+                flines.append("pop")
+            else:
+                flines.extend(norm_core)
+        if outer_open:
+            flines.append("pop")
+        out_frames.append(flines)
+
+    return define_defs, out_frames
+
+
+def resolve_cursor_frame_path(cursor_dir: Path, filename: str) -> Path:
+    """Resolve an upstream cursor metadata.json filename, handling '-' vs '_' naming quirks."""
+    direct = cursor_dir / filename
+    if direct.is_file():
+        return direct
+    for alt_name in (filename.replace("-", "_"), filename.replace("_", "-")):
+        alt = cursor_dir / alt_name
+        if alt.is_file():
+            return alt
+    raise FileNotFoundError(f"Cursor frame SVG not found: {direct}")
+
+
+def convert_cursor_dir(
+    cursor_dir: Path,
+    dst: Path | None = None,
+    *,
+    symbolic: bool = False,
+    loop: str = "infinite",
+) -> tuple[str, list[str], GvecInfo]:
+    """Convert an upstream elementary/icons `cursors/cursors_scalable/<name>/` directory into GVEC v1.
+
+    Reads `metadata.json` for exact hotspot coordinates (scaled into the GVEC canvas space if
+    `nominal_size` differs from the SVG canvas) and frame delays. Single-frame cursors emit a
+    static `.gvec` with `hotspot X Y`; multi-frame cursors emit `hotspot X Y`, `loop infinite`,
+    hoisted deduplicated gradients/rasters/defines, and one `frame <delay> ... end` block per frame.
+    """
+    meta_path = cursor_dir / "metadata.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"Missing cursor metadata.json in {cursor_dir}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(meta, list) or not meta:
+        raise ValueError(f"{meta_path}: expected non-empty JSON frame list")
+
+    first = meta[0]
+    raw_hx = float(first["hotspot_x"])
+    raw_hy = float(first["hotspot_y"])
+    nominal = float(first.get("nominal_size", 0) or 0)
+
+    if len(meta) == 1:
+        svg_path = resolve_cursor_frame_path(cursor_dir, str(first["filename"]))
+        conv = SvgToGvecConverter(symbolic=symbolic)
+        cw, ch, cleaned = conv.convert_frame_body(svg_path.read_text(encoding="utf-8"))
+        hx = raw_hx * (cw / nominal) if nominal > 0.0 else raw_hx
+        hy = raw_hy * (ch / nominal) if nominal > 0.0 else raw_hy
+        out_lines = [
+            "gvec 1",
+            f"canvas {fmt_num(cw)} {fmt_num(ch)}",
+            f"hotspot {fmt_num(hx)} {fmt_num(hy)}",
+        ]
+        if conv.grad_defs:
+            out_lines.append("")
+            out_lines.extend(conv.grad_defs)
+        if conv.raster_defs:
+            out_lines.append("")
+            out_lines.extend(conv.raster_defs)
+        if cleaned:
+            out_lines.append("")
+            out_lines.extend(cleaned)
+        gvec_text = "\n".join(out_lines) + "\n"
+        info = validate_gvec(gvec_text)
+        if dst is not None:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(gvec_text, encoding="utf-8", newline="\n")
+        return gvec_text, conv.warnings, info
+
+    # Multi-frame animated cursor: hoist & deduplicate all gradients/rasters across frames
+    shared_grads: dict[tuple, str] = {}
+    shared_grad_defs: list[str] = []
+    shared_rasters: dict[bytes, str] = {}
+    shared_raster_defs: list[str] = []
+    warnings: list[str] = []
+    frame_bodies: list[list[str]] = []
+    frame_delays: list[int] = []
+    canvas_w: float | None = None
+    canvas_h: float | None = None
+
+    for fi, entry in enumerate(meta):
+        svg_path = resolve_cursor_frame_path(cursor_dir, str(entry["filename"]))
+        delay = int(entry.get("delay", 40))
+        if not (MIN_FRAME_MS <= delay <= MAX_DURATION_MS):
+            raise ValueError(f"{meta_path}: frame {fi} delay {delay} ms out of [{MIN_FRAME_MS},{MAX_DURATION_MS}]")
+        conv = SvgToGvecConverter(
+            symbolic=symbolic,
+            shared_grads=shared_grads,
+            shared_grad_defs=shared_grad_defs,
+            shared_rasters=shared_rasters,
+            shared_raster_defs=shared_raster_defs,
+            def_prefix=f"f{fi}_",
+        )
+        cw, ch, body = conv.convert_frame_body(svg_path.read_text(encoding="utf-8"))
+        if canvas_w is None or canvas_h is None:
+            canvas_w, canvas_h = cw, ch
+        elif abs(cw - canvas_w) > 1e-4 or abs(ch - canvas_h) > 1e-4:
+            raise ValueError(
+                f"{svg_path}: frame {fi} canvas {cw}x{ch} differs from frame 0 canvas {canvas_w}x{canvas_h}"
+            )
+        for w in conv.warnings:
+            if w not in warnings:
+                warnings.append(w)
+        frame_bodies.append(body)
+        frame_delays.append(delay)
+
+    assert canvas_w is not None and canvas_h is not None
+    hx = raw_hx * (canvas_w / nominal) if nominal > 0.0 else raw_hx
+    hy = raw_hy * (canvas_h / nominal) if nominal > 0.0 else raw_hy
+
+    used_names: set[str] = set(shared_grads.values()) | set(shared_rasters.values())
+    define_defs, final_frames = _dedup_frame_bodies(frame_bodies, used_names)
+
+    out_lines = [
+        "gvec 1",
+        f"canvas {fmt_num(canvas_w)} {fmt_num(canvas_h)}",
+        f"hotspot {fmt_num(hx)} {fmt_num(hy)}",
+        f"loop {loop}",
+    ]
+    if shared_grad_defs:
+        out_lines.append("")
+        out_lines.extend(shared_grad_defs)
+    if shared_raster_defs:
+        out_lines.append("")
+        out_lines.extend(shared_raster_defs)
+    if define_defs:
+        out_lines.append("")
+        out_lines.extend(define_defs)
+    for delay, flines in zip(frame_delays, final_frames):
+        out_lines.append("")
+        out_lines.append(f"frame {delay}")
+        for ln in flines:
+            out_lines.append(f"    {ln}")
+        out_lines.append("end")
+
+    gvec_text = "\n".join(out_lines) + "\n"
+    info = validate_gvec(gvec_text)
+    if dst is not None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(gvec_text, encoding="utf-8", newline="\n")
+    return gvec_text, warnings, info
+
+
+def convert_svg_file(
+    src: Path,
+    dst: Path | None = None,
+    symbolic: bool | None = None,
+    *,
+    hotspot: tuple[float, float] | None = None,
+) -> tuple[str, list[str], GvecInfo]:
     if symbolic is None:
         symbolic = src.stem.endswith(("-symbolic", "-symbolic-rtl"))
     conv = SvgToGvecConverter(symbolic=symbolic)
-    gvec_text = conv.convert(src.read_text(encoding="utf-8"))
+    gvec_text = conv.convert(src.read_text(encoding="utf-8"), hotspot=hotspot)
     info = validate_gvec(gvec_text)
     if dst is not None:
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -2641,20 +3226,44 @@ def convert_svg_file(src: Path, dst: Path | None = None, symbolic: bool | None =
 
 
 def main(argv: Iterable[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Convert SVG to GVEC v1 (`gvec 1`) and validate against Spec 13")
-    ap.add_argument("input", type=Path, help="Input .svg file (or .gvec file with --validate)")
+    ap = argparse.ArgumentParser(description="Convert SVG (or cursor dir) to GVEC v1 (`gvec 1`) and validate against Spec 13")
+    ap.add_argument("input", type=Path, help="Input .svg file, cursor directory (with metadata.json), or .gvec file with --validate")
     ap.add_argument("-o", "--output", type=Path, help="Output .gvec file (default: stdout)")
     ap.add_argument("--symbolic", action="store_true", help="Force symbolic mode (map monochrome fills to `current`)")
     ap.add_argument("--color", action="store_true", help="Force full-color mode (never map to `current`)")
+    ap.add_argument("--cursor-dir", action="store_true", help="Convert an upstream elementary/icons cursor directory (metadata.json + SVG frames)")
     ap.add_argument("--validate", action="store_true", help="Validate an existing .gvec file instead of converting SVG")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
     if args.validate:
         info = validate_gvec(args.input.read_text(encoding="utf-8"))
+        extra = ""
+        if info.hotspot is not None:
+            extra += f" hotspot=({fmt_num(info.hotspot[0])},{fmt_num(info.hotspot[1])})"
+        if info.frames > 0:
+            extra += f" frames={info.frames} ({info.total_frame_ms}ms)"
+        if info.loop is not None:
+            extra += f" loop={info.loop}"
         print(
             f"[GVEC1 OK] {args.input}: canvas={fmt_num(info.canvas_w)}x{fmt_num(info.canvas_h)} "
-            f"grads={info.gradients} shapes={info.shapes} segs={info.path_segments} current={info.uses_current}"
+            f"grads={info.gradients} shapes={info.shapes} segs={info.path_segments} current={info.uses_current}{extra}"
         )
+        return 0
+
+    if args.cursor_dir or args.input.is_dir():
+        text, warnings, info = convert_cursor_dir(args.input, args.output, symbolic=args.symbolic)
+        for w in warnings:
+            print(f"[svg_to_gvec WARN] {args.input.name}: {w}", file=sys.stderr)
+        if args.output is None:
+            sys.stdout.write(text)
+        else:
+            hs_s = f" hotspot=({fmt_num(info.hotspot[0])},{fmt_num(info.hotspot[1])})" if info.hotspot else ""
+            fr_s = f" {info.frames} frames" if info.frames else ""
+            print(
+                f"[svg_to_gvec] {args.input.name} -> {args.output} "
+                f"({len(text)} B, {fmt_num(info.canvas_w)}x{fmt_num(info.canvas_h)}, "
+                f"{info.gradients} grads, {info.shapes} shapes{hs_s}{fr_s})"
+            )
         return 0
 
     sym: bool | None = True if args.symbolic else (False if args.color else None)

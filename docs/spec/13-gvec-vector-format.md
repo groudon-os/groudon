@@ -1,16 +1,16 @@
 # 13 — GVEC v1: Native Vector Graphics Format
 
-**Status:** Normative specification, v1.0 (clean break — replaces all legacy vector bytecodes)  
-**Scope:** Standalone static vector graphics; authoritative text and optional binary encoding  
+**Status:** Normative specification, v1.1 (backwards-compatible animation & metadata extension)  
+**Scope:** Standalone static and declaratively animated vector graphics; authoritative text and optional binary encoding  
 **Implementation:** Pure dual-arch Kyogre assembly (`user/lib/gfx/vector*.asm`); Rayquaza / Milotic / Porygon are the primary targets
 
 ---
 
 ## 1. Purpose
 
-GVEC describes ordered graphical operations rather than a document object model. It is intended for application icons, symbolic UI icons, illustrations, interface graphics, diagrams, and scalable assets. A human can author a `.gvec` file and a renderer can execute it directly; offline compilation to binary `.gvecb` is optional, never a prerequisite for rendering.
+GVEC describes ordered graphical operations rather than a document object model. It is intended for application icons, symbolic UI icons, animated cursors and status spinners, illustrations, interface graphics, diagrams, and scalable assets. A human can author a `.gvec` file and a renderer can execute it directly; offline compilation to binary `.gvecb` is optional, never a prerequisite for rendering.
 
-The format prioritizes compact readable text, bounded resource usage, deterministic pure-integer numeric semantics, fast sequential decoding, and a shared CPU/GPU rendering model. It does not specify application layout, interactive behavior, animation, scripting, networking, font shaping, or an arbitrary filter graph language.
+The format prioritizes compact readable text, bounded resource usage, deterministic pure-integer numeric semantics, fast sequential decoding, and a shared CPU/GPU rendering model. It supports bounded declarative frame sequences and pure-integer parametric transforms (Section 13), while deliberately refusing application layout, interactive behavior, scripting, expression evaluators, networking, font shaping, or an arbitrary filter graph language.
 
 The words MUST, MUST NOT, SHOULD, and MAY denote requirements, prohibitions, recommendations, and optional behavior respectively.
 
@@ -218,6 +218,10 @@ Limits MUST be checked with overflow-safe arithmetic before allocation or dispat
 | Cumulative decoded raster pixels | 16,777,216 |
 | Live intermediate surface bytes / retained geometry | 128 MiB / 64 MiB |
 | Raster work units per render | 268,435,456 |
+| Animation frames per document (`MAX_FRAMES`) | 256 |
+| Frame delay / `duration` range | 16 ms to 3,600,000 ms |
+| Cumulative frame duration | 3,600,000 ms |
+| Finite repeat count (`loop N`) | 1 to 10,000 |
 
 No network access, external URIs, XML entities, scripting, recursive definitions, or runtime fonts. Malformed UTF-8, unknown opcodes, duplicate names, invalid references, unbalanced blocks, and out-of-range values MUST fail transactionally with line/column or binary-offset diagnostics and zero partial publication.
 
@@ -226,3 +230,98 @@ No network access, external URIs, XML entities, scripting, recursive definitions
 ## 12. SVG Interchange Policy
 
 SVG is strictly an offline interchange format (`tools/svg_to_gvec.py`), never a runtime dependency. Offline importers resolve SVG transforms/CSS into `.gvec` / `.gvecb`, preserve authored size variants and source licenses (e.g., upstream `elementary/icons` GPL-3.0 external data pack), and report unsupported SVG features explicitly rather than silently dropping visuals.
+
+---
+
+## 13. Animation & Cursor Metadata
+
+All animation and metadata constructs are **100% backwards-compatible** with static GVEC v1 documents. A static document contains no `frame` blocks and no `*_to` parametric commands, reports `frame_count = 1` and `total_duration_ms = 0`, and renders identically through `vector.render` and `vector.render_at(..., 0, FRAME_AUTO)`.
+
+### 13.1. Top-Level Metadata Commands
+
+Optional metadata declarations MAY appear at document top level (after `canvas W H` and before any drawing command or `frame` block). Metadata declarations MAY NOT appear inside `frame`, `layer`, `define`, `mask`, or `push`/`pop` blocks, and each metadata keyword MUST NOT be duplicated (`ERR_SYNTAX`).
+
+| Command | Arguments & Domain | Semantics |
+| :--- | :--- | :--- |
+| `hotspot X Y` | Q32.16 canvas coordinates in `[-1048576, 1048576]` (default `0 0`) | Cursor/anchor hotspot in canvas coordinates; sets `DOC_FLAG_HAS_HOTSPOT`. |
+| `loop MODE` | `infinite` (default), `once`, `pingpong`, or integer `1..10000` | Playback repeat policy (`LOOP_INFINITE=0`, `LOOP_ONCE=1`, `LOOP_PINGPONG=2`, `LOOP_COUNT=3`). |
+| `duration MS` | Integer milliseconds in `[16, 3600000]` | Explicit cycle duration for continuous parametric `*_to` transforms. |
+
+### 13.2. Discrete Frame Sequences (`frame DELAY_MS` … `end`)
+
+```text
+gvec 1
+canvas 24 24
+hotspot 4 4
+loop infinite
+
+define ring
+    stroke #3689E6
+    width 2
+    circle 12 12 8
+end
+
+frame 40
+    draw @ring
+    fill #3689E6
+    circle 12 4 2
+end
+
+frame 40
+    draw @ring
+    fill #3689E6
+    circle 20 12 2
+end
+```
+
+- `frame DELAY_MS` … `end` is valid at document top level ONLY; nesting `frame` inside `frame`, `layer`, `define`, `mask`, `push`, or an open `clip` MUST fail (`ERR_SYNTAX` / `ERR_UNBALANCED`).
+- `DELAY_MS` MUST be an integer in `[16, 3600000]` (`ERR_RANGE` if out of domain, `ERR_SYNTAX` if non-integer).
+- A document MAY contain at most `MAX_FRAMES = 256` frames, and cumulative frame duration `sum(DELAY_MS)` MUST NOT exceed `3,600,000` ms (`ERR_LIMIT`).
+- Top-level `define`, `linear`, `radial`, `conic`, `raster`, `hotspot`, `loop`, and `duration` declarations are shared across all frames.
+- Each `frame` block starts with a fresh default `DrawState` (Section 6). All `push`/`pop` and `clip`/`unclip` pairs MUST balance within the frame (`ERR_UNBALANCED`).
+- **Transactional Full-Document Validation:** `vector.validate`, `vector.render`, and `vector.render_at` MUST parse and validate **every** frame in the document while rasterizing only the selected target frame. A syntax, range, reference, or balance error in any non-active frame MUST fail the entire render transactionally with zero surface modification.
+
+#### Discrete Frame Timing Resolution (`frame_at`)
+
+For a document with `N >= 1` discrete frames having delays `d[0..N-1]` and total cycle `S = sum(d[i])`:
+
+- **`LOOP_INFINITE`:** `t = time_ms % S`. Select frame `i` where `acc <= t < acc + d[i]`; `next_change_ms = (acc + d[i]) - t`, `finished = 0`.
+- **`LOOP_ONCE`:** Equivalent to `LOOP_COUNT` with repeat count `R = 1`.
+- **`LOOP_COUNT (R)`:** Total playback span `P = (u64)R * (u64)S`. If `time_ms >= P`, select final frame `N - 1` with `delay_ms = d[N - 1]`, `next_change_ms = 0xFFFFFFFF`, `finished = 1`. Otherwise resolve `t = time_ms % S` as in `LOOP_INFINITE` (`finished = 0`).
+- **`LOOP_PINGPONG`:** Non-repeating bounce sequence `0, 1, ..., N-1, N-2, ..., 1` (so endpoints do not double-hold). For `N <= 2`, resolves identically to `LOOP_INFINITE`. For `N >= 3`, `period = S + sum(d[1..N-2])`, `t = time_ms % period`; if `t < S`, walk forward `0..N-1`, else walk reverse `N-2..1` using `t - S`; `next_change_ms` is the exact ms remaining in the active frame, `finished = 0`.
+
+For documents with 0 `frame` blocks: `frame_index = 0`, `delay_ms = 0`, `next_change_ms = 0xFFFFFFFF`, and `finished = 1` for static documents (or for continuous-only documents when `LOOP_ONCE` / `LOOP_COUNT` has reached `time_ms >= R * dur`).
+
+### 13.3. Pure-Integer Continuous Parametric Transforms (`*_to`)
+
+Continuous parametric transforms evaluate linearly using normalized integer phase `phase_q16 ∈ [0, 65536]` derived from `time_ms`, effective cycle duration `dur` (explicit `duration MS` if present, else sum of frame delays if `> 0`, else `1000` ms), and `loop` mode:
+
+- **`LOOP_INFINITE`:** `t = time_ms % dur`, `phase_q16 = (t << 16) / dur`
+- **`LOOP_ONCE`:** `t = min(time_ms, dur)`, `phase_q16 = (t << 16) / dur`
+- **`LOOP_PINGPONG`:** `period = 2 * dur`, `t = time_ms % period`, `t' = (t <= dur) ? t : (period - t)`, `phase_q16 = (t' << 16) / dur`
+- **`LOOP_COUNT (R)`:** if `time_ms >= (u64)R * (u64)dur` then `phase_q16 = 65536`, else `t = time_ms % dur`, `phase_q16 = (t << 16) / dur`
+
+Interpolation uses exact signed integer Q32.16 arithmetic (zero FPU/SIMD):
+
+```text
+lerp(v0, v1, phase_q16) = v0 + (((v1 - v0) * phase_q16 + 32768) >>> 16)
+```
+
+| Command | Semantics |
+| :--- | :--- |
+| `rotate_to DEG0 DEG1` | Appends `rotate lerp(DEG0, DEG1, phase_q16)` to the CTM. |
+| `translate_to X0 Y0 X1 Y1` | Appends `translate lerp(X0, X1, phase_q16) lerp(Y0, Y1, phase_q16)` to the CTM. |
+| `scale_to SX0 SY0 SX1 SY1` | Appends `scale lerp(SX0, SX1, phase_q16) lerp(SY0, SY1, phase_q16)`. All four endpoints (`SX0`, `SY0`, `SX1`, `SY1`) MUST be nonzero with `|s| <= 4096` (`ERR_RANGE`), AND the post-lerp scale factors MUST also be nonzero with `|s| <= 4096` (`ERR_RANGE`, catching zero-crossings such as `-1` to `1` at `phase_q16 = 32768`). |
+| `opacity_to A0 A1` | Sets `opacity` to `lerp(A0, A1, phase_q16)`; both `A0` and `A1` MUST lie in `[0, 1]` (`ERR_RANGE`). |
+
+When `time_ms = 0` (including legacy `vector.render`), `phase_q16 = 0` and every `*_to` command evaluates to its exact start parameter. When both `frame` blocks and `duration` are present, `DocumentInfo.total_duration_ms` reports the sum of frame delays while `*_to` transforms use the explicit `duration` cycle.
+
+### 13.4. Native Runtime API (`user/lib/gfx/vector.asm`)
+
+All existing ABI structs (`PackEntry`, `Diagnostic`, `RenderSpec`) and routines (`pack_find`, `validate`, `render`) remain 100% binary-compatible. Animation-aware callers use:
+
+- **`DocumentInfo` (48 B, align 8):** `canvas_w_q16: i64`, `canvas_h_q16: i64`, `hotspot_x_q16: i64`, `hotspot_y_q16: i64`, `frame_count: u32`, `total_duration_ms: u32`, `loop_mode: u16`, `loop_count: u16`, `flags: u32` (`DOC_FLAG_HAS_HOTSPOT=1`, `DOC_FLAG_ANIM_FRAMES=2`, `DOC_FLAG_ANIM_CONTINUOUS=4`).
+- **`FrameTiming` (16 B, align 4):** `frame_index: u32`, `delay_ms: u32`, `next_change_ms: u32`, `finished: u32`.
+- **`inspect(spec: *const RenderSpec, out_info: *DocumentInfo) -> err: u64`:** Extracts document metadata. For uncompressed sources `spec.scratch_ptr` may be `0`; when `RENDER_DEFLATE` is set in `spec.flags`, callers MUST provide at least `DEFLATE_SCRATCH_BYTES (8192) + raw_len` bytes (plus 8-byte alignment headroom, minimum `8192 + 64` bytes) in `spec.scratch_ptr/scratch_len`.
+- **`frame_at(spec: *const RenderSpec, time_ms: u32, out_timing: *FrameTiming) -> err: u64`:** Resolves active frame index and exact tickless wake delta `next_change_ms` for `time_ms` (same `RENDER_DEFLATE` scratch requirement as `inspect`).
+- **`render_at(surface: *BlitSurface, spec: *const RenderSpec, time_ms: u32, frame_idx: u32) -> err: u64`:** Renders transactionally at `time_ms`, selecting frame automatically when `frame_idx == FRAME_AUTO (0xFFFFFFFF)` or explicitly when `0 <= frame_idx < frame_count` (`ERR_RANGE` otherwise). Legacy `render(surface, spec)` delegates directly to `render_at(surface, spec, 0, FRAME_AUTO)`.

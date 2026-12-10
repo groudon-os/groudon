@@ -7,7 +7,7 @@ aliases from `assets/rayquaza/icons/aliases.toml` into deterministic,
 atomically-written, CRC32C-verified binary archives:
 
   - `assets/rayquaza/icons/core_icons.gvp` : Fast uncompressed (kind=1) boot
-    pack of the 90 core UI + desktop icons for initrd.
+    pack of the 108 core UI, desktop & cursor icons for initrd.
   - `assets/rayquaza/icons/icons.gvp`      : Complete hard-forked elementary
     catalog (all canonical icons + aliases, content-addressed deduplication,
     raw RFC1951 deflate kind=3 for payloads > 256 B).
@@ -72,7 +72,7 @@ DEFAULT_FULL_OUT = Path("assets/rayquaza/icons/icons.gvp")
 DEFAULT_CORE_OUT = Path("assets/rayquaza/icons/core_icons.gvp")
 DEFAULT_COMPRESS_THRESHOLD = 256
 
-# Core 103 UI + desktop boot icons packed uncompressed into core_icons.gvp for initrd
+# Core 108 UI + desktop + cursor boot icons packed uncompressed into core_icons.gvp for initrd
 CORE_ICONS: frozenset[str] = frozenset({
     # 70 Symbolic UI icons
     "application-x-executable-symbolic",
@@ -179,6 +179,12 @@ CORE_ICONS: frozenset[str] = frozenset({
     "user-trash-full",
     "utilities-terminal",
     "web-browser",
+    # 5 Core vector cursors (static + 16-frame animated progress/wait)
+    "cursor-default",
+    "cursor-pointer",
+    "cursor-progress",
+    "cursor-text",
+    "cursor-wait",
 })
 
 CRC32C_POLY = 0x82F63B78
@@ -552,7 +558,7 @@ def main() -> int:
     ap.add_argument("--src", type=Path, default=DEFAULT_SRC_DIR, help="Source directory containing symbolic/ and color/")
     ap.add_argument("--aliases", type=Path, default=DEFAULT_ALIASES_PATH, help="TOML file mapping alias names to canonical icons")
     ap.add_argument("-o", "--output", type=Path, default=None, help="Build/verify a single output .gvp file (default: build/verify both core_icons.gvp and icons.gvp)")
-    ap.add_argument("--core", action="store_true", help="When -o is specified, pack only the 90 core boot icons")
+    ap.add_argument("--core", action="store_true", help="When -o is specified, pack only the 108 core boot icons")
     ap.add_argument("--compress", action="store_true", help="When -o is specified, enable raw RFC1951 deflate (kind=3)")
     ap.add_argument("--threshold", type=int, default=DEFAULT_COMPRESS_THRESHOLD, help="Minimum raw size in bytes to deflate (default: 256)")
     ap.add_argument("--verify", action="store_true", help="Verify existing .gvp archive(s) without rebuilding")
