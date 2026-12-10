@@ -2557,22 +2557,44 @@ region text, exec, align=16
                             a2 = 0
                         end
                         invoke rcore.apply_configure
-                        if r0 ~= 0 then
+                        blen := r0
+                        if blen ~= 0 then
                             addr @t0, rstate
                             t1 = mem64[t0 + RuntimeState.kheap_va]
                             if t1 ~= 0 then
-                                addr @a0, runner
-                                addr @a1, cb_buf
-                                movi @a2, CALLBACK_BUF_CAP
-                                invoke rcore.format_appearance_callback
-                                if r0 ~= 0 then
-                                    a2 := r0
-                                    addr @a0, kahlua_vm
+                                t0 := blen
+                                t0 &= 1
+                                if t0 ~= 0 then
+                                    addr @a0, runner
                                     addr @a1, cb_buf
-                                    movi @a3, rcore.KAHLUA_CALLBACK_FUEL
-                                    addr @a4, kahlua_out
-                                    movi @a5, KAHLUA_OUT_CAP
-                                    invoke kvm.kahlua_vm_eval
+                                    movi @a2, CALLBACK_BUF_CAP
+                                    invoke rcore.format_appearance_callback
+                                    if r0 ~= 0 then
+                                        a2 := r0
+                                        addr @a0, kahlua_vm
+                                        addr @a1, cb_buf
+                                        movi @a3, rcore.KAHLUA_CALLBACK_FUEL
+                                        addr @a4, kahlua_out
+                                        movi @a5, KAHLUA_OUT_CAP
+                                        invoke kvm.kahlua_vm_eval
+                                    end
+                                end
+                                t0 := blen
+                                t0 &= 2
+                                if t0 ~= 0 then
+                                    addr @a0, runner
+                                    addr @a1, cb_buf
+                                    movi @a2, CALLBACK_BUF_CAP
+                                    invoke rcore.format_resize_callback
+                                    if r0 ~= 0 then
+                                        a2 := r0
+                                        addr @a0, kahlua_vm
+                                        addr @a1, cb_buf
+                                        movi @a3, rcore.KAHLUA_CALLBACK_FUEL
+                                        addr @a4, kahlua_out
+                                        movi @a5, KAHLUA_OUT_CAP
+                                        invoke kvm.kahlua_vm_eval
+                                    end
                                 end
                             end
                         end

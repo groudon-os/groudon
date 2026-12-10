@@ -72,10 +72,11 @@ DEFAULT_FULL_OUT = Path("assets/rayquaza/icons/icons.gvp")
 DEFAULT_CORE_OUT = Path("assets/rayquaza/icons/core_icons.gvp")
 DEFAULT_COMPRESS_THRESHOLD = 256
 
-# Core 90 UI + desktop boot icons packed uncompressed into core_icons.gvp for initrd
+# Core 103 UI + desktop boot icons packed uncompressed into core_icons.gvp for initrd
 CORE_ICONS: frozenset[str] = frozenset({
-    # 57 Symbolic UI icons
+    # 70 Symbolic UI icons
     "application-x-executable-symbolic",
+    "audio-speakers-symbolic",
     "audio-volume-high-symbolic",
     "audio-volume-muted-symbolic",
     "computer-symbolic",
@@ -84,19 +85,25 @@ CORE_ICONS: frozenset[str] = frozenset({
     "dialog-warning-symbolic",
     "display-brightness-symbolic",
     "document-new-symbolic",
+    "document-open-recent-symbolic",
     "document-open-symbolic",
     "document-save-symbolic",
     "drive-harddisk-symbolic",
     "edit-clear-symbolic",
+    "edit-copy-symbolic",
     "edit-find-symbolic",
+    "edit-paste-symbolic",
     "folder-documents-symbolic",
     "folder-download-symbolic",
     "folder-new-symbolic",
+    "folder-pictures-symbolic",
     "folder-symbolic",
+    "go-down-symbolic",
     "go-home-symbolic",
     "go-next-symbolic",
     "go-previous-symbolic",
     "go-up-symbolic",
+    "input-mouse-symbolic",
     "list-add-symbolic",
     "list-remove-symbolic",
     "multitasking-view-symbolic",
@@ -104,6 +111,7 @@ CORE_ICONS: frozenset[str] = frozenset({
     "network-wired-symbolic",
     "network-wireless-signal-excellent-symbolic",
     "notification-disabled-symbolic",
+    "notification-new-symbolic",
     "notification-symbolic",
     "object-select-symbolic",
     "open-menu-symbolic",
@@ -111,10 +119,13 @@ CORE_ICONS: frozenset[str] = frozenset({
     "pan-end-symbolic",
     "pan-start-symbolic",
     "pan-up-symbolic",
+    "pane-hide-symbolic",
+    "pane-show-symbolic",
     "preferences-system-symbolic",
     "process-stop-symbolic",
     "system-lock-screen-symbolic",
     "system-log-out-symbolic",
+    "system-reboot-symbolic",
     "system-restart-symbolic",
     "system-search-symbolic",
     "system-shutdown-symbolic",
@@ -132,6 +143,8 @@ CORE_ICONS: frozenset[str] = frozenset({
     "window-maximize-symbolic",
     "window-minimize-symbolic",
     "window-restore-symbolic",
+    "zoom-in-symbolic",
+    "zoom-out-symbolic",
     # 33 Full-color desktop & app icons
     "accessories-calculator",
     "accessories-text-editor",

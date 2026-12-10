@@ -693,6 +693,10 @@ region text
     // ========================================================================
 
     export function apply_configure(runner: *RunnerState, ev: *const proto.ConfigureEvent, fonts: *font.Service): u32
+        local prev_w: i32 = runner.log_w
+        local prev_h: i32 = runner.log_h
+        local was_cfg: u32 = runner.has_configured
+
         runner.log_w = ev.width as i32
         runner.log_h = ev.height as i32
         runner.scale_q16 = ev.scale_q16
@@ -704,7 +708,7 @@ region text
         runner.states = ev.states
 
         local notify_lua: u32 = 0
-        if runner.has_configured == 0 or
+        if was_cfg == 0 or
            runner.last_cb_theme ~= runner.theme or
            runner.last_cb_accent ~= runner.accent or
            runner.last_cb_scale ~= runner.scale_q16 then
@@ -712,7 +716,10 @@ region text
             runner.last_cb_theme = runner.theme
             runner.last_cb_accent = runner.accent
             runner.last_cb_scale = runner.scale_q16
-            notify_lua = 1
+            notify_lua |= 1
+        end
+        if was_cfg == 0 or prev_w ~= runner.log_w or prev_h ~= runner.log_h then
+            notify_lua |= 2
         end
 
         local is_backdrop: u32 = 0
@@ -1140,6 +1147,16 @@ region text
         p = buf_append_i64(out_buf, p, out_cap, runner.accent as i64)
         p = buf_append_byte(out_buf, p, out_cap, ',')
         p = buf_append_i64(out_buf, p, out_cap, runner.scale_q16 as i64)
+        p = buf_append(out_buf, p, out_cap, ") end", 5)
+        return p
+    end
+
+    export function format_resize_callback(runner: *const RunnerState, out_buf: *u8, out_cap: u64): u64
+        local p: u64 = 0
+        p = buf_append(out_buf, p, out_cap, "if type(on_resize) == \"function\" then on_resize(", 48)
+        p = buf_append_i64(out_buf, p, out_cap, runner.log_w as i64)
+        p = buf_append_byte(out_buf, p, out_cap, ',')
+        p = buf_append_i64(out_buf, p, out_cap, runner.log_h as i64)
         p = buf_append(out_buf, p, out_cap, ") end", 5)
         return p
     end
