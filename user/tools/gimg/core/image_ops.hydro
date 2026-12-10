@@ -1,0 +1,718 @@
+// user/tools/gimg/core/image_ops.hydro — Freestanding Dual-Arch Image Transcoder & Inspector Core
+// Reuses std/gfx/png.asm, std/gfx/qoi.asm, std/compress/deflate.asm, and user/lib/gfx/jpeg.asm.
+// Zero OS imports, zero global writable state, zero SIMD, strict bounds checking.
+// Compiled via: ../kyogre/hydro compile -t portable -I . user/tools/gimg/core/image_ops.hydro -o user/tools/gimg/core/image_ops.asm
+
+import "std/compress/deflate.asm" as deflate
+import "std/gfx/png.asm" as png
+import "std/gfx/qoi.asm" as qoi
+import "user/lib/gfx/jpeg.asm" as jpeg
+
+// ---- Format Codes ----
+export const FMT_UNKNOWN: u32 = 0
+export const FMT_PNG:     u32 = 1
+export const FMT_QOI:     u32 = 2
+export const FMT_JPEG:    u32 = 3
+export const FMT_BMP:     u32 = 4
+
+// ---- Strict Safety Bounds ----
+export const MAX_DIM:     u32 = 8192
+export const MAX_PIXELS:  u64 = 33554432    // 32M pixels (e.g. 8192 * 4096)
+export const PNG_MAX_DIM: u32 = 4096        // Matches std/gfx/png.asm PNG_MAX_DIM
+
+// ---- Error Codes ----
+export const OK:                     u64 = 0
+export const ERR_INVALID_ARG:        u64 = 1
+export const ERR_TRUNCATED:          u64 = 2
+export const ERR_UNKNOWN_FORMAT:     u64 = 3
+export const ERR_UNSUPPORTED_FORMAT: u64 = 4
+export const ERR_BAD_HEADER:         u64 = 5
+export const ERR_DIM_OUT_OF_RANGE:   u64 = 6
+export const ERR_SCRATCH_TOO_SMALL:  u64 = 7
+export const ERR_OUTPUT_TOO_SMALL:   u64 = 8
+export const ERR_DECODE_FAILED:      u64 = 9
+export const ERR_ENCODE_FAILED:      u64 = 10
+export const ERR_VERIFY_FAILED:      u64 = 11
+
+// ---- Public Metadata Struct (16 bytes, C layout) ----
+export struct ImageInfo
+    format:   u32
+    width:    u32
+    height:   u32
+    channels: u32
+end
+const assert(sizeof(ImageInfo) == 16)
+
+region text
+
+    // ========================================================================
+    // Internal & Shared Low-Level Helpers
+    // ========================================================================
+
+    export function zero_bytes(dst: *u8, len: u64)
+        local i: u64 = 0
+        while i < len do
+            dst[i] = 0
+            i += 1
+        end
+    end
+
+    export function copy_bytes(dst: *u8, src: *const u8, len: u64)
+        local i: u64 = 0
+        while i < len do
+            dst[i] = src[i]
+            i += 1
+        end
+    end
+
+    function read_be32(src: *const u8, off: u64): u32
+        local b0: u32 = src[off] as u32
+        local b1: u32 = src[off + 1] as u32
+        local b2: u32 = src[off + 2] as u32
+        local b3: u32 = src[off + 3] as u32
+        return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    end
+
+    function read_le16(src: *const u8, off: u64): u32
+        local b0: u32 = src[off] as u32
+        local b1: u32 = src[off + 1] as u32
+        return b0 | (b1 << 8)
+    end
+
+    function read_le32(src: *const u8, off: u64): u32
+        local b0: u32 = src[off] as u32
+        local b1: u32 = src[off + 1] as u32
+        local b2: u32 = src[off + 2] as u32
+        local b3: u32 = src[off + 3] as u32
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    end
+
+    function align_up_16(n: u64): u64
+        return (n + 15) & (~(15 as u64))
+    end
+
+    function dims_valid(w: u32, h: u32): bool
+        if w == 0 or h == 0 then
+            return false
+        end
+        if w > MAX_DIM or h > MAX_DIM then
+            return false
+        end
+        local px: u64 = (w as u64) * (h as u64)
+        if px > MAX_PIXELS then
+            return false
+        end
+        return true
+    end
+
+    // Compute output dimensions after JPEG downscaling (mirrors jpeg.hydro scale_shift <= 4096)
+    function jpeg_scaled_dims(w: u32, h: u32): (u32, u32)
+        local ow: u32 = w
+        local oh: u32 = h
+        if ow > jpeg.JPEG_MAX_OUT_DIM or oh > jpeg.JPEG_MAX_OUT_DIM then
+            ow = (w + 1) >> 1
+            oh = (h + 1) >> 1
+            if ow > jpeg.JPEG_MAX_OUT_DIM or oh > jpeg.JPEG_MAX_OUT_DIM then
+                ow = (w + 3) >> 2
+                oh = (h + 3) >> 2
+            end
+        end
+        return ow, oh
+    end
+
+    // ========================================================================
+    // Format Detection & Header Probing
+    // ========================================================================
+
+    export function detect_format(data: *const u8, len: u64): u32
+        if (data as u64) == 0 or len < 2 then
+            return FMT_UNKNOWN
+        end
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if len >= 8 then
+            if data[0] == 0x89 and data[1] == 0x50 and data[2] == 0x4E and data[3] == 0x47 and
+               data[4] == 0x0D and data[5] == 0x0A and data[6] == 0x1A and data[7] == 0x0A then
+                return FMT_PNG
+            end
+        end
+        // QOI: "qoif" (71 6F 69 66)
+        if len >= 4 then
+            if data[0] == 0x71 and data[1] == 0x6F and data[2] == 0x69 and data[3] == 0x66 then
+                return FMT_QOI
+            end
+        end
+        // JPEG: SOI + marker prefix (FF D8 FF)
+        if len >= 3 then
+            if data[0] == 0xFF and data[1] == 0xD8 and data[2] == 0xFF then
+                return FMT_JPEG
+            end
+        end
+        // BMP: "BM" (42 4D)
+        if data[0] == 0x42 and data[1] == 0x4D then
+            return FMT_BMP
+        end
+        return FMT_UNKNOWN
+    end
+
+    export function probe_image(data: *const u8, len: u64, out_info: *ImageInfo): u64
+        if (data as u64) == 0 or (out_info as u64) == 0 then
+            return ERR_INVALID_ARG
+        end
+        out_info.format = FMT_UNKNOWN
+        out_info.width = 0
+        out_info.height = 0
+        out_info.channels = 0
+
+        if len < 2 then
+            return ERR_TRUNCATED
+        end
+
+        local fmt: u32 = detect_format(data, len)
+        if fmt == FMT_UNKNOWN then
+            return ERR_UNKNOWN_FORMAT
+        end
+
+        if fmt == FMT_PNG then
+            // 8B signature + 4B len + 4B "IHDR" + 13B payload + 4B CRC = 33B minimum
+            if len < 33 then
+                return ERR_TRUNCATED
+            end
+            local ihdr_len: u32 = read_be32(data, 8)
+            local ihdr_tag: u32 = read_be32(data, 12)
+            if ihdr_len ~= 13 or ihdr_tag ~= 0x49484452 then
+                return ERR_BAD_HEADER
+            end
+            // Verify IHDR CRC-32 over ("IHDR" + 13B payload)
+            local calc_crc: u32 = deflate.crc32_ieee_update(0, ((data as usize) + 12) as *const u8, 17)
+            local file_crc: u32 = read_be32(data, 29)
+            if calc_crc ~= file_crc then
+                return ERR_BAD_HEADER
+            end
+
+            local w: u32 = read_be32(data, 16)
+            local h: u32 = read_be32(data, 20)
+            local bit_depth: u8 = data[24]
+            local color_type: u8 = data[25]
+            local comp: u8 = data[26]
+            local filt: u8 = data[27]
+            local interlace: u8 = data[28]
+
+            if bit_depth ~= 8 or comp ~= 0 or filt ~= 0 or interlace ~= 0 then
+                return ERR_BAD_HEADER
+            end
+
+            local ch: u32 = 0
+            if color_type == 0 then
+                ch = 1
+            elseif color_type == 2 then
+                ch = 3
+            elseif color_type == 3 then
+                ch = 3
+            elseif color_type == 4 then
+                ch = 2
+            elseif color_type == 6 then
+                ch = 4
+            else
+                return ERR_BAD_HEADER
+            end
+
+            if not dims_valid(w, h) then
+                return ERR_DIM_OUT_OF_RANGE
+            end
+
+            out_info.format = FMT_PNG
+            out_info.width = w
+            out_info.height = h
+            out_info.channels = ch
+            return OK
+        elseif fmt == FMT_QOI then
+            if len < 22 then
+                return ERR_TRUNCATED
+            end
+            local qinfo: qoi.QoiInfo
+            if not qoi.decode_header(data, len as usize, &qinfo) then
+                return ERR_BAD_HEADER
+            end
+            if not dims_valid(qinfo.width, qinfo.height) then
+                return ERR_DIM_OUT_OF_RANGE
+            end
+            out_info.format = FMT_QOI
+            out_info.width = qinfo.width
+            out_info.height = qinfo.height
+            out_info.channels = qinfo.channels as u32
+            return OK
+        elseif fmt == FMT_JPEG then
+            if len < 4 then
+                return ERR_TRUNCATED
+            end
+            local jinfo: jpeg.JpegInfo
+            if jpeg.probe(data, len, &jinfo) == 0 then
+                return ERR_BAD_HEADER
+            end
+            if not dims_valid(jinfo.width, jinfo.height) then
+                return ERR_DIM_OUT_OF_RANGE
+            end
+            out_info.format = FMT_JPEG
+            out_info.width = jinfo.width
+            out_info.height = jinfo.height
+            out_info.channels = jinfo.components
+            return OK
+        elseif fmt == FMT_BMP then
+            if len < 26 then
+                return ERR_TRUNCATED
+            end
+            local dib_size: u32 = read_le32(data, 14)
+            local w: u32 = 0
+            local h: u32 = 0
+            local bpp: u32 = 0
+            if dib_size == 12 then
+                w = read_le16(data, 18)
+                h = read_le16(data, 20)
+                bpp = read_le16(data, 24)
+            elseif dib_size >= 40 then
+                if len < 54 then
+                    return ERR_TRUNCATED
+                end
+                local sw: i32 = read_le32(data, 18) as i32
+                local sh: i32 = read_le32(data, 22) as i32
+                if sw <= 0 or sh == 0 then
+                    return ERR_BAD_HEADER
+                end
+                w = sw as u32
+                if sh < 0 then
+                    if sh == -2147483648 then
+                        return ERR_DIM_OUT_OF_RANGE
+                    end
+                    h = (-sh) as u32
+                else
+                    h = sh as u32
+                end
+                bpp = read_le16(data, 28)
+            else
+                return ERR_BAD_HEADER
+            end
+
+            local ch: u32 = 0
+            if bpp == 8 then
+                ch = 1
+            elseif bpp == 24 then
+                ch = 3
+            elseif bpp == 32 then
+                ch = 4
+            else
+                return ERR_BAD_HEADER
+            end
+
+            if not dims_valid(w, h) then
+                return ERR_DIM_OUT_OF_RANGE
+            end
+
+            out_info.format = FMT_BMP
+            out_info.width = w
+            out_info.height = h
+            out_info.channels = ch
+            return OK
+        end
+
+        return ERR_UNKNOWN_FORMAT
+    end
+
+    // ========================================================================
+    // Scratch & Output Capacity Estimators (for Host CLI & Confined Worker)
+    // ========================================================================
+
+    // Computes exact required scratch bytes for transcoding or verifying `data`.
+    // Returns 0 on invalid arguments, unsupported formats, oversized dimensions, or wraparound risk.
+    export function required_scratch_bytes(data: *const u8, len: u64, info: *const ImageInfo, for_png_encode: u32): u64
+        if (data as u64) == 0 or (info as u64) == 0 then
+            return 0
+        end
+        if len == 0 or len > 0x7FFFFFFF then
+            return 0
+        end
+        if not dims_valid(info.width, info.height) then
+            return 0
+        end
+        if info.format ~= FMT_PNG and info.format ~= FMT_QOI and info.format ~= FMT_JPEG then
+            return 0
+        end
+        if info.format == FMT_PNG then
+            if info.width > PNG_MAX_DIM or info.height > PNG_MAX_DIM then
+                return 0
+            end
+        end
+
+        local out_w: u32 = info.width
+        local out_h: u32 = info.height
+        if info.format == FMT_JPEG then
+            local jw, jh = jpeg_scaled_dims(info.width, info.height)
+            out_w = jw
+            out_h = jh
+        end
+        if for_png_encode ~= 0 then
+            if out_w > PNG_MAX_DIM or out_h > PNG_MAX_DIM then
+                return 0
+            end
+        end
+
+        local rgba_bytes: u64 = (out_w as u64) * (out_h as u64) * 4
+        local rgba_aligned: u64 = align_up_16(rgba_bytes)
+
+        local dec_scratch: u64 = 0
+        if info.format == FMT_PNG then
+            local bpp: u64 = info.channels as u64
+            if bpp == 0 or bpp > 4 then bpp = 4 end
+            local inf_len: u64 = (out_h as u64) * (1 + (out_w as u64) * bpp)
+            // Bounded: PNG_SCRATCH_DATA_OFF (9216) + inf_len (<= 64 MiB) + len (<= 2 GiB) + 4096 < 2.2 GiB
+            dec_scratch = (png.PNG_SCRATCH_DATA_OFF as u64) + inf_len + len + 4096
+        elseif info.format == FMT_JPEG then
+            local jinfo: jpeg.JpegInfo
+            if jpeg.probe(data, len, &jinfo) == 0 then
+                return 0
+            end
+            if jinfo.scratch_needed > 0x7FFFFFFF then
+                return 0
+            end
+            dec_scratch = jinfo.scratch_needed + 64
+        end
+
+        local enc_scratch: u64 = 0
+        if for_png_encode ~= 0 then
+            local raw_len: u64 = (out_h as u64) * (1 + (out_w as u64) * 4)
+            enc_scratch = 8192 + raw_len + 4096
+        end
+
+        local codec_scratch: u64 = dec_scratch
+        if enc_scratch > codec_scratch then
+            codec_scratch = enc_scratch
+        end
+        return rgba_aligned + codec_scratch
+    end
+
+    // Returns safe upper-bound byte capacity for encoding `info` into QOI or PNG.
+    export function max_output_bytes(info: *const ImageInfo, target_fmt: u32): u64
+        if (info as u64) == 0 or not dims_valid(info.width, info.height) then
+            return 0
+        end
+        local out_w: u32 = info.width
+        local out_h: u32 = info.height
+        if info.format == FMT_JPEG then
+            local jw, jh = jpeg_scaled_dims(info.width, info.height)
+            out_w = jw
+            out_h = jh
+        end
+        if target_fmt == FMT_QOI then
+            return qoi.max_encoded_size(out_w, out_h, 4) as u64
+        elseif target_fmt == FMT_PNG then
+            if out_w > PNG_MAX_DIM or out_h > PNG_MAX_DIM then
+                return 0
+            end
+            // deflate.zlib_compress uses RFC 1951 Fixed Huffman (BTYPE=1) where bytes 144..255
+            // take 9 bits/byte (1.125x expansion), plus zlib header/Adler32 and PNG chunk framing.
+            local raw_len: u64 = (out_h as u64) * (1 + (out_w as u64) * 4)
+            return raw_len + ((raw_len + 7) >> 3) + 4096
+        end
+        return 0
+    end
+
+    // ========================================================================
+    // Internal Decode-to-RGBA8 Dispatcher
+    // ========================================================================
+
+    // Decodes PNG, QOI, or JPEG into `rgba_scratch[0 .. out_w*out_h*4)` using the remainder
+    // of `rgba_scratch` as codec scratch. Updates `info.width` and `info.height` with actual
+    // decoded dimensions (important for downscaled >4096 JPEGs) and returns OK or ERR_*.
+    function decode_to_rgba8_internal(
+        in_ptr: *const u8,
+        in_len: u64,
+        info: *ImageInfo,
+        rgba_scratch: *u8,
+        rgba_cap: u64
+    ): u64
+        if info.format == FMT_PNG then
+            if info.width > PNG_MAX_DIM or info.height > PNG_MAX_DIM then
+                return ERR_DIM_OUT_OF_RANGE
+            end
+            local rgba_bytes: u64 = (info.width as u64) * (info.height as u64) * 4
+            local rgba_aligned: u64 = align_up_16(rgba_bytes)
+            local bpp: u64 = info.channels as u64
+            if bpp == 0 or bpp > 4 then bpp = 4 end
+            local min_scr: u64 = (png.PNG_SCRATCH_DATA_OFF as u64) + (info.height as u64) * (1 + (info.width as u64) * bpp)
+            if rgba_cap < rgba_aligned + min_scr then
+                return ERR_SCRATCH_TOO_SMALL
+            end
+
+            local pinfo: png.PngInfo
+            local pscr: png.PngScratch
+            pscr.buf = ((rgba_scratch as usize) + (rgba_aligned as usize)) as u64
+            pscr.cap = rgba_cap - rgba_aligned
+
+            if not png.decode(in_ptr, in_len as usize, rgba_scratch, rgba_bytes as usize, &pinfo, &pscr) then
+                return ERR_DECODE_FAILED
+            end
+            info.width = pinfo.width
+            info.height = pinfo.height
+            return OK
+        elseif info.format == FMT_QOI then
+            local rgba_bytes: u64 = (info.width as u64) * (info.height as u64) * 4
+            if rgba_cap < rgba_bytes then
+                return ERR_SCRATCH_TOO_SMALL
+            end
+            local qinfo: qoi.QoiInfo
+            if not qoi.decode_rgba8(in_ptr, in_len as usize, rgba_scratch, rgba_bytes as usize, &qinfo) then
+                return ERR_DECODE_FAILED
+            end
+            info.width = qinfo.width
+            info.height = qinfo.height
+            return OK
+        elseif info.format == FMT_JPEG then
+            local jinfo: jpeg.JpegInfo
+            if jpeg.probe(in_ptr, in_len, &jinfo) == 0 then
+                return ERR_BAD_HEADER
+            end
+            local out_w, out_h = jpeg_scaled_dims(jinfo.width, jinfo.height)
+            local rgba_bytes: u64 = (out_w as u64) * (out_h as u64) * 4
+            local rgba_aligned: u64 = align_up_16(rgba_bytes)
+            if rgba_cap < rgba_aligned + jinfo.scratch_needed then
+                return ERR_SCRATCH_TOO_SMALL
+            end
+            local jscr: jpeg.JpegScratch
+            jscr.buf = ((rgba_scratch as usize) + (rgba_aligned as usize)) as *u8
+            jscr.cap = rgba_cap - rgba_aligned
+
+            if jpeg.decode_rgba8(in_ptr, in_len, rgba_scratch, rgba_bytes, &jinfo, &jscr) == 0 then
+                return ERR_DECODE_FAILED
+            end
+            info.width = jinfo.width
+            info.height = jinfo.height
+            return OK
+        end
+        return ERR_UNSUPPORTED_FORMAT
+    end
+
+    // Encodes RGBA8 pixels at `rgba_pixels[0 .. w*h*4)` to QOI and verifies QOI header round-trip.
+    // Returns (err, written_bytes).
+    function encode_qoi_and_verify(
+        rgba_pixels: *const u8,
+        width: u32,
+        height: u32,
+        qoi_out: *u8,
+        qoi_cap: u64
+    ): (u64, u64)
+        local written, ok = qoi.encode_rgba8(rgba_pixels, width, height, qoi_out, qoi_cap as usize)
+        if not ok then
+            local max_sz: u64 = qoi.max_encoded_size(width, height, 4) as u64
+            if qoi_cap < max_sz then
+                return ERR_OUTPUT_TOO_SMALL, 0
+            end
+            return ERR_ENCODE_FAILED, 0
+        end
+
+        // Mandatory round-trip QOI header check
+        local qhdr: qoi.QoiInfo
+        if not qoi.decode_header(qoi_out as *const u8, written, &qhdr) then
+            return ERR_VERIFY_FAILED, 0
+        end
+        if qhdr.width ~= width or qhdr.height ~= height or qhdr.channels ~= 4 then
+            return ERR_VERIFY_FAILED, 0
+        end
+
+        return OK, written as u64
+    end
+
+    // Encodes RGBA8 pixels at `rgba_scratch[0 .. w*h*4)` to PNG using `[rgba_aligned .. rgba_cap)`
+    // as PNG encoder scratch, then verifies the produced PNG header + IHDR CRC-32.
+    // Returns (err, written_bytes).
+    function encode_png_and_verify(
+        rgba_scratch: *u8,
+        rgba_cap: u64,
+        width: u32,
+        height: u32,
+        png_out: *u8,
+        png_cap: u64
+    ): (u64, u64)
+        if width > PNG_MAX_DIM or height > PNG_MAX_DIM then
+            return ERR_DIM_OUT_OF_RANGE, 0
+        end
+        local rgba_bytes: u64 = (width as u64) * (height as u64) * 4
+        local rgba_aligned: u64 = align_up_16(rgba_bytes)
+        local enc_scr_need: u64 = 8192 + (height as u64) * (1 + (width as u64) * 4)
+        if rgba_cap < rgba_aligned + enc_scr_need then
+            return ERR_SCRATCH_TOO_SMALL, 0
+        end
+
+        local pscr: png.PngScratch
+        pscr.buf = ((rgba_scratch as usize) + (rgba_aligned as usize)) as u64
+        pscr.cap = rgba_cap - rgba_aligned
+
+        local raw_len: u64 = (height as u64) * (1 + (width as u64) * 4)
+        local max_png_bytes: u64 = raw_len + ((raw_len + 7) >> 3) + 4096
+
+        local written, ok = png.encode(rgba_scratch as *const u8, width, height, png_out, png_cap as usize, &pscr)
+        if not ok then
+            if png_cap < max_png_bytes then
+                return ERR_OUTPUT_TOO_SMALL, 0
+            end
+            return ERR_ENCODE_FAILED, 0
+        end
+
+        // Verify produced PNG header & IHDR CRC-32
+        local check: ImageInfo
+        local pst: u64 = probe_image(png_out as *const u8, written as u64, &check)
+        if pst ~= OK or check.format ~= FMT_PNG or check.width ~= width or check.height ~= height then
+            return ERR_VERIFY_FAILED, 0
+        end
+
+        return OK, written as u64
+    end
+
+    // ========================================================================
+    // Public Transcoding & Verification API
+    // All transcode_* functions take 6 register args and return (err, out_len).
+    // ========================================================================
+
+    export function transcode_png_to_qoi(
+        png_ptr: *const u8,
+        png_len: u64,
+        rgba_scratch: *u8,
+        rgba_cap: u64,
+        qoi_out: *u8,
+        qoi_cap: u64
+    ): (u64, u64)
+        if (png_ptr as u64) == 0 or (rgba_scratch as u64) == 0 or (qoi_out as u64) == 0 then
+            return ERR_INVALID_ARG, 0
+        end
+
+        local info: ImageInfo
+        local pst: u64 = probe_image(png_ptr, png_len, &info)
+        if pst ~= OK then
+            return pst, 0
+        end
+        if info.format ~= FMT_PNG then
+            return ERR_UNSUPPORTED_FORMAT, 0
+        end
+
+        local dst: u64 = decode_to_rgba8_internal(png_ptr, png_len, &info, rgba_scratch, rgba_cap)
+        if dst ~= OK then
+            return dst, 0
+        end
+        local err, out_len = encode_qoi_and_verify(rgba_scratch as *const u8, info.width, info.height, qoi_out, qoi_cap)
+        return err, out_len
+    end
+
+    export function transcode_qoi_to_png(
+        qoi_ptr: *const u8,
+        qoi_len: u64,
+        rgba_scratch: *u8,
+        rgba_cap: u64,
+        png_out: *u8,
+        png_cap: u64
+    ): (u64, u64)
+        if (qoi_ptr as u64) == 0 or (rgba_scratch as u64) == 0 or (png_out as u64) == 0 then
+            return ERR_INVALID_ARG, 0
+        end
+
+        local info: ImageInfo
+        local pst: u64 = probe_image(qoi_ptr, qoi_len, &info)
+        if pst ~= OK then
+            return pst, 0
+        end
+        if info.format ~= FMT_QOI then
+            return ERR_UNSUPPORTED_FORMAT, 0
+        end
+
+        local dst: u64 = decode_to_rgba8_internal(qoi_ptr, qoi_len, &info, rgba_scratch, rgba_cap)
+        if dst ~= OK then
+            return dst, 0
+        end
+        local err, out_len = encode_png_and_verify(rgba_scratch, rgba_cap, info.width, info.height, png_out, png_cap)
+        return err, out_len
+    end
+
+    export function transcode_to_qoi(
+        in_ptr: *const u8,
+        in_len: u64,
+        rgba_scratch: *u8,
+        rgba_cap: u64,
+        qoi_out: *u8,
+        qoi_cap: u64
+    ): (u64, u64)
+        if (in_ptr as u64) == 0 or (rgba_scratch as u64) == 0 or (qoi_out as u64) == 0 then
+            return ERR_INVALID_ARG, 0
+        end
+
+        local info: ImageInfo
+        local pst: u64 = probe_image(in_ptr, in_len, &info)
+        if pst ~= OK then
+            return pst, 0
+        end
+        if info.format ~= FMT_PNG and info.format ~= FMT_JPEG and info.format ~= FMT_QOI then
+            return ERR_UNSUPPORTED_FORMAT, 0
+        end
+
+        local dst: u64 = decode_to_rgba8_internal(in_ptr, in_len, &info, rgba_scratch, rgba_cap)
+        if dst ~= OK then
+            return dst, 0
+        end
+        local err, out_len = encode_qoi_and_verify(rgba_scratch as *const u8, info.width, info.height, qoi_out, qoi_cap)
+        return err, out_len
+    end
+
+    export function transcode_to_png(
+        in_ptr: *const u8,
+        in_len: u64,
+        rgba_scratch: *u8,
+        rgba_cap: u64,
+        png_out: *u8,
+        png_cap: u64
+    ): (u64, u64)
+        if (in_ptr as u64) == 0 or (rgba_scratch as u64) == 0 or (png_out as u64) == 0 then
+            return ERR_INVALID_ARG, 0
+        end
+
+        local info: ImageInfo
+        local pst: u64 = probe_image(in_ptr, in_len, &info)
+        if pst ~= OK then
+            return pst, 0
+        end
+        if info.format ~= FMT_PNG and info.format ~= FMT_JPEG and info.format ~= FMT_QOI then
+            return ERR_UNSUPPORTED_FORMAT, 0
+        end
+
+        local dst: u64 = decode_to_rgba8_internal(in_ptr, in_len, &info, rgba_scratch, rgba_cap)
+        if dst ~= OK then
+            return dst, 0
+        end
+        local err, out_len = encode_png_and_verify(rgba_scratch, rgba_cap, info.width, info.height, png_out, png_cap)
+        return err, out_len
+    end
+
+    // Full decode verification: validates header + full compressed payload + end markers.
+    export function verify_image(
+        in_ptr: *const u8,
+        in_len: u64,
+        rgba_scratch: *u8,
+        rgba_cap: u64,
+        out_info: *ImageInfo
+    ): u64
+        if (in_ptr as u64) == 0 or (rgba_scratch as u64) == 0 or (out_info as u64) == 0 then
+            return ERR_INVALID_ARG
+        end
+        local pst: u64 = probe_image(in_ptr, in_len, out_info)
+        if pst ~= OK then
+            return pst
+        end
+        if out_info.format ~= FMT_PNG and out_info.format ~= FMT_QOI and out_info.format ~= FMT_JPEG then
+            return ERR_UNSUPPORTED_FORMAT
+        end
+        local dst: u64 = decode_to_rgba8_internal(in_ptr, in_len, out_info, rgba_scratch, rgba_cap)
+        if dst ~= OK then
+            return dst
+        end
+        if out_info.width == 0 or out_info.height == 0 then
+            return ERR_VERIFY_FAILED
+        end
+        return OK
+    end
+
+end

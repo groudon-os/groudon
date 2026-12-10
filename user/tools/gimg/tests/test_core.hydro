@@ -1,0 +1,700 @@
+// user/tools/gimg/tests/test_core.hydro — Comprehensive Host Test Suite for gimg
+// Compiled via: .kyogre-pinned/hydro compile -t portable -I . user/tools/gimg/tests/test_core.hydro -o user/tools/gimg/tests/test_core.asm
+
+import "std/compress/deflate.asm" as deflate
+import "std/gfx/png.asm" as png
+import "std/gfx/qoi.asm" as qoi
+import "user/lib/gfx/jpeg.asm" as jpeg
+import "user/tools/gimg/core/image_ops.hydro" as img
+import "user/tools/gimg/cli/host_io.asm" as io
+
+export struct TestBuffers
+    in_buf:      *u8
+    in_cap:      u64
+    out_buf:     *u8
+    out_cap:     u64
+    scratch_buf: *u8
+    scratch_cap: u64
+    rgba1_buf:   *u8
+    rgba1_cap:   u64
+    rgba2_buf:   *u8
+    rgba2_cap:   u64
+    ref_buf:     *u8
+    ref_cap:     u64
+end
+const assert(sizeof(TestBuffers) == 96)
+
+region text
+
+    // ========================================================================
+    // Minimal Output Helpers
+    // ========================================================================
+
+    function cstr_len(s: *const u8): u64
+        if s == nil then return 0 end
+        local n: u64 = 0
+        while s[n] ~= 0 do
+            n += 1
+        end
+        return n
+    end
+
+    function out_cstr(fd: u64, s: *const u8)
+        local n: u64 = cstr_len(s)
+        if n > 0 then
+            io.write_fd(fd, s, n)
+        end
+    end
+
+    function divmod10_u64(v: u64): (u64, u64)
+        local n: u64 = v
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u32 = 64
+        while i > 0 do
+            i -= 1
+            r = (r << 1) | ((n >> 63) & 1)
+            n = n << 1
+            q = q << 1
+            if r >= 10 then
+                r -= 10
+                q = q | 1
+            end
+        end
+        return q, r
+    end
+
+    function out_u64(fd: u64, v: u64)
+        local buf: [32]u8
+        local pos: u64 = 32
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            buf[pos] = 48
+        else
+            while cur > 0 do
+                local q, r = divmod10_u64(cur)
+                pos -= 1
+                buf[pos] = (48 + r) as u8
+                cur = q
+            end
+        end
+        io.write_fd(fd, &buf[pos], 32 - pos)
+    end
+
+    function pass(name: *const u8)
+        out_cstr(1, "[PASS] ")
+        out_cstr(1, name)
+        out_cstr(1, "\n")
+    end
+
+    function fail(name: *const u8, detail: *const u8): u64
+        out_cstr(2, "[FAIL] ")
+        out_cstr(2, name)
+        out_cstr(2, ": ")
+        out_cstr(2, detail)
+        out_cstr(2, "\n")
+        return 1
+    end
+
+    function mem_eq(a: *const u8, b: *const u8, len: u64): bool
+        local i: u64 = 0
+        while i < len do
+            if a[i] ~= b[i] then
+                return false
+            end
+            i += 1
+        end
+        return true
+    end
+
+    function write_be32(dst: *u8, off: u64, val: u32)
+        dst[off] = ((val >> 24) & 0xFF) as u8
+        dst[off + 1] = ((val >> 16) & 0xFF) as u8
+        dst[off + 2] = ((val >> 8) & 0xFF) as u8
+        dst[off + 3] = (val & 0xFF) as u8
+    end
+
+    // Build a syntactically valid 33-byte PNG signature + IHDR with valid CRC-32
+    function build_png_ihdr_only(dst: *u8, w: u32, h: u32, bit_depth: u8, color_type: u8)
+        dst[0] = 0x89
+        dst[1] = 0x50
+        dst[2] = 0x4E
+        dst[3] = 0x47
+        dst[4] = 0x0D
+        dst[5] = 0x0A
+        dst[6] = 0x1A
+        dst[7] = 0x0A
+        write_be32(dst, 8, 13)
+        write_be32(dst, 12, 0x49484452) // "IHDR"
+        write_be32(dst, 16, w)
+        write_be32(dst, 20, h)
+        dst[24] = bit_depth
+        dst[25] = color_type
+        dst[26] = 0
+        dst[27] = 0
+        dst[28] = 0
+        local crc: u32 = deflate.crc32_ieee_update(0, ((dst as usize) + 12) as *const u8, 17)
+        write_be32(dst, 29, crc)
+    end
+
+    // ========================================================================
+    // Test 1 & 2: Real Wallpapers PNG -> QOI -> Decode Pixel-Exact Round-Trip
+    // ========================================================================
+
+    function test_wallpaper_roundtrip(
+        bufs: *TestBuffers,
+        png_path: *const u8,
+        ref_qoi_path: *const u8,
+        label: *const u8
+    ): u64
+        local rlen: i64 = io.read_entire_file(png_path, bufs.in_buf, bufs.in_cap)
+        if rlen <= 0 then
+            return fail(label, "failed to read wallpaper PNG")
+        end
+
+        local info: img.ImageInfo
+        local pst: u64 = img.probe_image(bufs.in_buf as *const u8, rlen as u64, &info)
+        if pst ~= img.OK then
+            return fail(label, "probe_image failed")
+        end
+        if info.format ~= img.FMT_PNG or info.width ~= 1920 or info.height ~= 1080 or info.channels ~= 3 then
+            return fail(label, "unexpected wallpaper PNG metadata")
+        end
+
+        // 1. Transcode PNG -> QOI via gimg core
+        local tst, qoi_len = img.transcode_png_to_qoi(
+            bufs.in_buf as *const u8, rlen as u64,
+            bufs.scratch_buf, bufs.scratch_cap,
+            bufs.out_buf, bufs.out_cap
+        )
+        if tst ~= img.OK or qoi_len <= 22 then
+            return fail(label, "transcode_png_to_qoi failed")
+        end
+
+        // 2. Decode original PNG directly into rgba1
+        local pinfo: png.PngInfo
+        local pscr: png.PngScratch
+        pscr.buf = bufs.scratch_buf as u64
+        pscr.cap = bufs.scratch_cap
+        local px_bytes: u64 = 1920 * 1080 * 4
+        if not png.decode(bufs.in_buf as *const u8, rlen as usize, bufs.rgba1_buf, bufs.rgba1_cap as usize, &pinfo, &pscr) then
+            return fail(label, "reference png.decode failed")
+        end
+
+        // 3. Decode produced QOI into rgba2 and compare every single pixel byte
+        local qinfo: qoi.QoiInfo
+        if not qoi.decode_rgba8(bufs.out_buf as *const u8, qoi_len as usize, bufs.rgba2_buf, bufs.rgba2_cap as usize, &qinfo) then
+            return fail(label, "qoi.decode_rgba8 failed on produced QOI")
+        end
+        if qinfo.width ~= 1920 or qinfo.height ~= 1080 or qinfo.channels ~= 4 then
+            return fail(label, "produced QOI header dimensions/channels mismatch")
+        end
+        if not mem_eq(bufs.rgba1_buf as *const u8, bufs.rgba2_buf as *const u8, px_bytes) then
+            return fail(label, "pixel mismatch between original PNG and produced QOI")
+        end
+
+        // 4. Verify verify_image accepts both original PNG and produced QOI
+        local vinfo: img.ImageInfo
+        if img.verify_image(bufs.in_buf as *const u8, rlen as u64, bufs.scratch_buf, bufs.scratch_cap, &vinfo) ~= img.OK then
+            return fail(label, "verify_image failed on original PNG")
+        end
+        if img.verify_image(bufs.out_buf as *const u8, qoi_len, bufs.scratch_buf, bufs.scratch_cap, &vinfo) ~= img.OK then
+            return fail(label, "verify_image failed on produced QOI")
+        end
+
+        // 5. If reference build/*.qoi exists, verify produced QOI decodes identically to it
+        if ref_qoi_path ~= nil then
+            local ref_len: i64 = io.read_entire_file(ref_qoi_path, bufs.ref_buf, bufs.ref_cap)
+            if ref_len > 0 then
+                local rqinfo: qoi.QoiInfo
+                if not qoi.decode_rgba8(bufs.ref_buf as *const u8, ref_len as usize, bufs.rgba1_buf, bufs.rgba1_cap as usize, &rqinfo) then
+                    return fail(label, "qoi.decode_rgba8 failed on reference build QOI")
+                end
+                if rqinfo.width ~= 1920 or rqinfo.height ~= 1080 then
+                    return fail(label, "reference build QOI dimension mismatch")
+                end
+                if not mem_eq(bufs.rgba1_buf as *const u8, bufs.rgba2_buf as *const u8, px_bytes) then
+                    return fail(label, "produced QOI decoded pixels differ from reference build QOI")
+                end
+            end
+        end
+
+        pass(label)
+        return 0
+    end
+
+    // ========================================================================
+    // Test 3: QOI -> PNG -> Decode Pixel-Exact Round-Trip (RGBA8 with Alpha)
+    // ========================================================================
+
+    function test_qoi_to_png_roundtrip(bufs: *TestBuffers): u64
+        local label: *const u8 = "qoi_to_png_roundtrip (64x48 RGBA8 with alpha)"
+        local w: u32 = 64
+        local h: u32 = 48
+        local px_bytes: u64 = (w as u64) * (h as u64) * 4
+
+        // Synthesize deterministic RGBA8 pattern exercising QOI runs, diffs, luma, index, alpha changes
+        local y: u32 = 0
+        while y < h do
+            local x: u32 = 0
+            while x < w do
+                local off: u64 = (((y * w) + x) as u64) * 4
+                local r: u8 = ((x * 4) & 0xFF) as u8
+                local g: u8 = ((y * 5) & 0xFF) as u8
+                local b: u8 = (((x + y) * 3) & 0xFF) as u8
+                local a: u8 = 255
+                if (x >= 8 and x < 24) and (y >= 8 and y < 24) then
+                    // Flat run region
+                    r = 42
+                    g = 120
+                    b = 200
+                    a = 128
+                elseif (y & 7) == 0 then
+                    a = 0
+                elseif (x & 3) == 0 then
+                    a = 192
+                end
+                bufs.rgba1_buf[off] = r
+                bufs.rgba1_buf[off + 1] = g
+                bufs.rgba1_buf[off + 2] = b
+                bufs.rgba1_buf[off + 3] = a
+                x += 1
+            end
+            y += 1
+        end
+
+        // Encode RGBA8 -> QOI
+        local qoi_len, qok = qoi.encode_rgba8(bufs.rgba1_buf as *const u8, w, h, bufs.in_buf, bufs.in_cap as usize)
+        if not qok or qoi_len <= 22 then
+            return fail(label, "initial qoi.encode_rgba8 failed")
+        end
+
+        // Transcode QOI -> PNG via gimg core
+        local st, png_len = img.transcode_qoi_to_png(
+            bufs.in_buf as *const u8, qoi_len as u64,
+            bufs.scratch_buf, bufs.scratch_cap,
+            bufs.out_buf, bufs.out_cap
+        )
+        if st ~= img.OK or png_len < 57 then
+            return fail(label, "transcode_qoi_to_png failed")
+        end
+
+        // Probe produced PNG
+        local pmeta: img.ImageInfo
+        if img.probe_image(bufs.out_buf as *const u8, png_len, &pmeta) ~= img.OK then
+            return fail(label, "probe_image failed on produced PNG")
+        end
+        if pmeta.format ~= img.FMT_PNG or pmeta.width ~= w or pmeta.height ~= h or pmeta.channels ~= 4 then
+            return fail(label, "produced PNG metadata mismatch")
+        end
+
+        // Decode produced PNG back to rgba2 and assert 100% pixel-exact match
+        local pinfo: png.PngInfo
+        local pscr: png.PngScratch
+        pscr.buf = bufs.scratch_buf as u64
+        pscr.cap = bufs.scratch_cap
+        if not png.decode(bufs.out_buf as *const u8, png_len as usize, bufs.rgba2_buf, bufs.rgba2_cap as usize, &pinfo, &pscr) then
+            return fail(label, "png.decode failed on produced PNG")
+        end
+        if not mem_eq(bufs.rgba1_buf as *const u8, bufs.rgba2_buf as *const u8, px_bytes) then
+            return fail(label, "pixel mismatch after QOI -> PNG -> decode")
+        end
+
+        // Also test transcode_to_qoi on QOI input (canonical QOI -> QOI)
+        local cst, qoi2_len = img.transcode_to_qoi(
+            bufs.in_buf as *const u8, qoi_len as u64,
+            bufs.scratch_buf, bufs.scratch_cap,
+            bufs.ref_buf, bufs.ref_cap
+        )
+        if cst ~= img.OK or qoi2_len <= 22 then
+            return fail(label, "transcode_to_qoi failed on QOI input")
+        end
+        local q2info: qoi.QoiInfo
+        if not qoi.decode_rgba8(bufs.ref_buf as *const u8, qoi2_len as usize, bufs.rgba2_buf, bufs.rgba2_cap as usize, &q2info) then
+            return fail(label, "qoi.decode_rgba8 failed on canonical QOI")
+        end
+        if not mem_eq(bufs.rgba1_buf as *const u8, bufs.rgba2_buf as *const u8, px_bytes) then
+            return fail(label, "pixel mismatch after QOI -> QOI canonicalization")
+        end
+
+        // Also test transcode_to_png on PNG input (canonical PNG -> PNG)
+        local pst2, png2_len = img.transcode_to_png(
+            bufs.out_buf as *const u8, png_len,
+            bufs.scratch_buf, bufs.scratch_cap,
+            bufs.ref_buf, bufs.ref_cap
+        )
+        if pst2 ~= img.OK or png2_len < 57 then
+            return fail(label, "transcode_to_png failed on PNG input")
+        end
+        if not png.decode(bufs.ref_buf as *const u8, png2_len as usize, bufs.rgba2_buf, bufs.rgba2_cap as usize, &pinfo, &pscr) then
+            return fail(label, "png.decode failed on re-encoded PNG")
+        end
+        if not mem_eq(bufs.rgba1_buf as *const u8, bufs.rgba2_buf as *const u8, px_bytes) then
+            return fail(label, "pixel mismatch after PNG -> PNG re-encode")
+        end
+
+        pass(label)
+        return 0
+    end
+
+    // ========================================================================
+    // Test 4: Real JPEG -> QOI (`to-qoi` + `probe_image` + `verify_image`)
+    // ========================================================================
+
+    function test_jpeg_to_qoi(bufs: *TestBuffers): u64
+        local label: *const u8 = "jpeg_to_qoi (assets/rayquaza/wallpapers/local/a4.jpg)"
+        local path: *const u8 = "assets/rayquaza/wallpapers/local/a4.jpg"
+        local rlen: i64 = io.read_entire_file(path, bufs.in_buf, bufs.in_cap)
+        if rlen <= 0 then
+            return fail(label, "failed to read a4.jpg")
+        end
+
+        local info: img.ImageInfo
+        if img.probe_image(bufs.in_buf as *const u8, rlen as u64, &info) ~= img.OK then
+            return fail(label, "probe_image failed on JPEG")
+        end
+        if info.format ~= img.FMT_JPEG or info.width ~= 1500 or info.height ~= 1000 or info.channels ~= 3 then
+            return fail(label, "unexpected JPEG metadata")
+        end
+
+        // Direct reference JPEG decode -> rgba1
+        local jinfo: jpeg.JpegInfo
+        local jscr: jpeg.JpegScratch
+        jscr.buf = bufs.scratch_buf
+        jscr.cap = bufs.scratch_cap
+        if jpeg.decode_rgba8(bufs.in_buf as *const u8, rlen as u64, bufs.rgba1_buf, bufs.rgba1_cap, &jinfo, &jscr) == 0 then
+            return fail(label, "reference jpeg.decode_rgba8 failed")
+        end
+
+        // Auto-detect transcode JPEG -> QOI
+        local tst, qoi_len = img.transcode_to_qoi(
+            bufs.in_buf as *const u8, rlen as u64,
+            bufs.scratch_buf, bufs.scratch_cap,
+            bufs.out_buf, bufs.out_cap
+        )
+        if tst ~= img.OK or qoi_len <= 22 then
+            return fail(label, "transcode_to_qoi failed on JPEG")
+        end
+
+        // Decode produced QOI -> rgba2 and compare pixel-for-pixel with reference JPEG decode
+        local qinfo: qoi.QoiInfo
+        if not qoi.decode_rgba8(bufs.out_buf as *const u8, qoi_len as usize, bufs.rgba2_buf, bufs.rgba2_cap as usize, &qinfo) then
+            return fail(label, "qoi.decode_rgba8 failed on JPEG->QOI output")
+        end
+        if qinfo.width ~= jinfo.width or qinfo.height ~= jinfo.height then
+            return fail(label, "JPEG->QOI dimension mismatch")
+        end
+        local px_bytes: u64 = (jinfo.width as u64) * (jinfo.height as u64) * 4
+        if not mem_eq(bufs.rgba1_buf as *const u8, bufs.rgba2_buf as *const u8, px_bytes) then
+            return fail(label, "pixel mismatch between JPEG decode and JPEG->QOI->decode")
+        end
+
+        pass(label)
+        return 0
+    end
+
+    // ========================================================================
+    // Test 5: Adversarial & Malformed Inputs
+    // ========================================================================
+
+    function test_adversarial(bufs: *TestBuffers): u64
+        local label: *const u8 = "adversarial_inputs"
+        local info: img.ImageInfo
+        local tiny: [64]u8
+
+        // 5a: Empty / 1-byte input
+        tiny[0] = 0x89
+        if img.probe_image(&tiny[0], 0, &info) ~= img.ERR_TRUNCATED then
+            return fail(label, "empty input not rejected with ERR_TRUNCATED")
+        end
+        if img.probe_image(&tiny[0], 1, &info) ~= img.ERR_TRUNCATED then
+            return fail(label, "1-byte input not rejected with ERR_TRUNCATED")
+        end
+
+        // 5b: Unknown format
+        tiny[0] = 0x4E; tiny[1] = 0x4F; tiny[2] = 0x54; tiny[3] = 0x41
+        tiny[4] = 0x4E; tiny[5] = 0x49; tiny[6] = 0x4D; tiny[7] = 0x47
+        if img.probe_image(&tiny[0], 8, &info) ~= img.ERR_UNKNOWN_FORMAT then
+            return fail(label, "unknown magic not rejected")
+        end
+
+        // 5c: Truncated PNG (signature only, and 20-byte truncated IHDR)
+        build_png_ihdr_only(&tiny[0], 16, 16, 8, 6)
+        if img.probe_image(&tiny[0], 8, &info) ~= img.ERR_TRUNCATED then
+            return fail(label, "8-byte PNG signature-only not rejected")
+        end
+        if img.probe_image(&tiny[0], 20, &info) ~= img.ERR_TRUNCATED then
+            return fail(label, "truncated IHDR PNG not rejected")
+        end
+
+        // 5d: Bad PNG IHDR CRC
+        build_png_ihdr_only(&tiny[0], 16, 16, 8, 6)
+        tiny[32] = tiny[32] ^ 1
+        if img.probe_image(&tiny[0], 33, &info) ~= img.ERR_BAD_HEADER then
+            return fail(label, "bad PNG IHDR CRC not rejected by probe_image")
+        end
+        local e_crc, _ = img.transcode_png_to_qoi(&tiny[0], 33, bufs.scratch_buf, bufs.scratch_cap, bufs.out_buf, bufs.out_cap)
+        if e_crc ~= img.ERR_BAD_HEADER then
+            return fail(label, "bad PNG IHDR CRC not rejected by transcode_png_to_qoi")
+        end
+
+        // 5e: Invalid PNG bit depth / color type (with valid CRC)
+        build_png_ihdr_only(&tiny[0], 16, 16, 16, 6)
+        if img.probe_image(&tiny[0], 33, &info) ~= img.ERR_BAD_HEADER then
+            return fail(label, "16-bit PNG not rejected")
+        end
+        build_png_ihdr_only(&tiny[0], 16, 16, 8, 5)
+        if img.probe_image(&tiny[0], 33, &info) ~= img.ERR_BAD_HEADER then
+            return fail(label, "invalid PNG color_type=5 not rejected")
+        end
+
+        // 5f: Oversized PNG dimensions (> 8192 and > 33,554,432 pixels)
+        build_png_ihdr_only(&tiny[0], 8193, 16, 8, 6)
+        if img.probe_image(&tiny[0], 33, &info) ~= img.ERR_DIM_OUT_OF_RANGE then
+            return fail(label, "PNG width=8193 not rejected with ERR_DIM_OUT_OF_RANGE")
+        end
+        build_png_ihdr_only(&tiny[0], 8000, 5000, 8, 6)
+        if img.probe_image(&tiny[0], 33, &info) ~= img.ERR_DIM_OUT_OF_RANGE then
+            return fail(label, "PNG 8000x5000 (>32M px) not rejected with ERR_DIM_OUT_OF_RANGE")
+        end
+        build_png_ihdr_only(&tiny[0], 0, 16, 8, 6)
+        if img.probe_image(&tiny[0], 33, &info) ~= img.ERR_DIM_OUT_OF_RANGE then
+            return fail(label, "PNG width=0 not rejected")
+        end
+
+        // 5g: Oversized QOI dimensions (> 8192)
+        img.zero_bytes(&tiny[0], 32)
+        tiny[0] = 0x71; tiny[1] = 0x6F; tiny[2] = 0x69; tiny[3] = 0x66 // "qoif"
+        write_be32(&tiny[0], 4, 8193)
+        write_be32(&tiny[0], 8, 1)
+        tiny[12] = 4
+        tiny[13] = 0
+        tiny[21] = 1
+        if img.probe_image(&tiny[0], 22, &info) ~= img.ERR_DIM_OUT_OF_RANGE then
+            return fail(label, "QOI width=8193 not rejected with ERR_DIM_OUT_OF_RANGE")
+        end
+
+        // 5h: Corrupted QOI header (invalid channels=5) & truncated QOI (< 22 bytes)
+        write_be32(&tiny[0], 4, 4)
+        write_be32(&tiny[0], 8, 4)
+        tiny[12] = 5
+        if img.probe_image(&tiny[0], 22, &info) ~= img.ERR_BAD_HEADER then
+            return fail(label, "QOI channels=5 not rejected")
+        end
+        tiny[12] = 4
+        if img.probe_image(&tiny[0], 18, &info) ~= img.ERR_TRUNCATED then
+            return fail(label, "truncated 18-byte QOI not rejected")
+        end
+
+        // 5i: Corrupted QOI payload / bad end marker (valid header, invalid stream)
+        local valid_px: [16]u8
+        img.zero_bytes(&valid_px[0], 16)
+        valid_px[3] = 255; valid_px[7] = 255; valid_px[11] = 255; valid_px[15] = 255
+        local qlen, qok = qoi.encode_rgba8(&valid_px[0], 2, 2, &tiny[0], 64)
+        if not qok or qlen <= 22 then
+            return fail(label, "setup 2x2 QOI encode failed")
+        end
+        // Flip last byte of QOI end marker (0x01 -> 0x00)
+        tiny[qlen - 1] = 0
+        local e_qbad, _ = img.transcode_qoi_to_png(&tiny[0], qlen as u64, bufs.scratch_buf, bufs.scratch_cap, bufs.out_buf, bufs.out_cap)
+        if e_qbad ~= img.ERR_DECODE_FAILED then
+            return fail(label, "corrupted QOI end marker not rejected by transcode_qoi_to_png")
+        end
+        if img.verify_image(&tiny[0], qlen as u64, bufs.scratch_buf, bufs.scratch_cap, &info) ~= img.ERR_DECODE_FAILED then
+            return fail(label, "corrupted QOI end marker not rejected by verify_image")
+        end
+
+        // 5j: Corrupted PNG IDAT (valid PNG encoded, then 1 byte inside IDAT flipped)
+        local pscr: png.PngScratch
+        pscr.buf = bufs.scratch_buf as u64
+        pscr.cap = bufs.scratch_cap
+        local plen, pok = png.encode(&valid_px[0], 2, 2, bufs.in_buf, bufs.in_cap as usize, &pscr)
+        if not pok or plen < 57 then
+            return fail(label, "setup 2x2 PNG encode failed")
+        end
+        // Flip a byte inside IDAT data (offset 42)
+        bufs.in_buf[42] = bufs.in_buf[42] ^ 0xFF
+        local e_pbad, _ = img.transcode_png_to_qoi(bufs.in_buf as *const u8, plen as u64, bufs.scratch_buf, bufs.scratch_cap, bufs.out_buf, bufs.out_cap)
+        if e_pbad ~= img.ERR_DECODE_FAILED then
+            return fail(label, "corrupted PNG IDAT not rejected by transcode_png_to_qoi")
+        end
+        if img.verify_image(bufs.in_buf as *const u8, plen as u64, bufs.scratch_buf, bufs.scratch_cap, &info) ~= img.ERR_DECODE_FAILED then
+            return fail(label, "corrupted PNG IDAT not rejected by verify_image")
+        end
+        // Restore byte and test insufficient scratch & output buffers
+        bufs.in_buf[42] = bufs.in_buf[42] ^ 0xFF
+        local e_scr, _ = img.transcode_png_to_qoi(bufs.in_buf as *const u8, plen as u64, bufs.scratch_buf, 128, bufs.out_buf, bufs.out_cap)
+        if e_scr ~= img.ERR_SCRATCH_TOO_SMALL then
+            return fail(label, "undersized scratch not rejected with ERR_SCRATCH_TOO_SMALL")
+        end
+        local e_out, _ = img.transcode_png_to_qoi(bufs.in_buf as *const u8, plen as u64, bufs.scratch_buf, bufs.scratch_cap, bufs.out_buf, 16)
+        if e_out ~= img.ERR_OUTPUT_TOO_SMALL then
+            return fail(label, "undersized output not rejected with ERR_OUTPUT_TOO_SMALL")
+        end
+
+        // 5k: read_entire_file EOF truncation guard (file > buffer cap must return -1, never silently truncate)
+        local trunc_res: i64 = io.read_entire_file("assets/rayquaza/wallpapers/default_light.png", &tiny[0], 64)
+        if trunc_res >= 0 then
+            return fail(label, "read_entire_file silently truncated oversized file")
+        end
+
+        pass(label)
+        return 0
+    end
+
+    // ========================================================================
+    // Test 6: Fixed-Huffman Worst-Case PNG Expansion & Scratch Bounds Guards
+    // ========================================================================
+
+    function test_sizing_and_wraparound_regressions(bufs: *TestBuffers): u64
+        local label: *const u8 = "sizing_and_wraparound_regressions"
+        local w: u32 = 256
+        local h: u32 = 256
+        local px_bytes: u64 = (w as u64) * (h as u64) * 4
+        local raw_scan_bytes: u64 = (h as u64) * (1 + (w as u64) * 4)
+
+        // 6a: Fill 256x256 RGBA8 with deterministic incompressible bytes in 144..255
+        // (every byte takes 9 bits under RFC 1951 Fixed Huffman -> >1.0x expansion up to ~1.125x)
+        local rng: u64 = 0x9E3779B97F4A7C15
+        local i: u64 = 0
+        while i < px_bytes do
+            rng = rng ^ (rng << 13)
+            rng = rng ^ (rng >> 7)
+            rng = rng ^ (rng << 17)
+            // Map to [144..255] (112 distinct values: 144 + (v % 112) via bitmask/fold)
+            local v: u64 = (rng >> 24) & 0x7F
+            if v >= 112 then v -= 112 end
+            bufs.rgba1_buf[i] = (144 + v) as u8
+            i += 1
+        end
+
+        // Encode incompressible RGBA8 -> QOI
+        local qoi_len, qok = qoi.encode_rgba8(bufs.rgba1_buf as *const u8, w, h, bufs.in_buf, bufs.in_cap as usize)
+        if not qok or qoi_len <= 22 then
+            return fail(label, "incompressible 256x256 QOI encode failed")
+        end
+
+        local qmeta: img.ImageInfo
+        if img.probe_image(bufs.in_buf as *const u8, qoi_len as u64, &qmeta) ~= img.OK then
+            return fail(label, "probe_image failed on incompressible QOI")
+        end
+
+        // Compute page-aligned max_output_bytes(&qmeta, FMT_PNG) exactly as gimg.gex worker does
+        local max_png: u64 = img.max_output_bytes(&qmeta, img.FMT_PNG)
+        local page_cap: u64 = (max_png + 4095) & (~(4095 as u64))
+        if max_png <= raw_scan_bytes + 4096 then
+            return fail(label, "max_output_bytes missing 9-bit Fixed Huffman headroom")
+        end
+
+        // Transcode with exact page_cap -> MUST succeed and actually exceed raw_scan_bytes!
+        local st, png_len = img.transcode_qoi_to_png(
+            bufs.in_buf as *const u8, qoi_len as u64,
+            bufs.scratch_buf, bufs.scratch_cap,
+            bufs.out_buf, page_cap
+        )
+        if st ~= img.OK then
+            return fail(label, "incompressible 256x256 QOI->PNG failed with max_output_bytes cap")
+        end
+        if png_len <= raw_scan_bytes or png_len > page_cap then
+            return fail(label, "unexpected incompressible PNG length bounds")
+        end
+
+        // Verify undersized output cap (raw_scan_bytes + 128) returns ERR_OUTPUT_TOO_SMALL (not ERR_ENCODE_FAILED)
+        local st_small, _ = img.transcode_qoi_to_png(
+            bufs.in_buf as *const u8, qoi_len as u64,
+            bufs.scratch_buf, bufs.scratch_cap,
+            bufs.ref_buf, raw_scan_bytes + 128
+        )
+        if st_small ~= img.ERR_OUTPUT_TOO_SMALL then
+            return fail(label, "Fixed-Huffman overflow did not return ERR_OUTPUT_TOO_SMALL")
+        end
+
+        // Decode produced PNG back and verify 100% pixel-exact round-trip
+        local pinfo: png.PngInfo
+        local pscr: png.PngScratch
+        pscr.buf = bufs.scratch_buf as u64
+        pscr.cap = bufs.scratch_cap
+        if not png.decode(bufs.out_buf as *const u8, png_len as usize, bufs.rgba2_buf, bufs.rgba2_cap as usize, &pinfo, &pscr) then
+            return fail(label, "png.decode failed on incompressible 256x256 PNG")
+        end
+        if not mem_eq(bufs.rgba1_buf as *const u8, bufs.rgba2_buf as *const u8, px_bytes) then
+            return fail(label, "pixel mismatch on incompressible 256x256 QOI->PNG round-trip")
+        end
+
+        // 6b: required_scratch_bytes wraparound guard (len = 0xFFFFFFFFFFFFD000 must return 0)
+        local fake_info: img.ImageInfo
+        fake_info.format = img.FMT_PNG
+        fake_info.width = 64
+        fake_info.height = 64
+        fake_info.channels = 4
+        if img.required_scratch_bytes(bufs.in_buf as *const u8, 0xFFFFFFFFFFFFD000, &fake_info, 0) ~= 0 then
+            return fail(label, "required_scratch_bytes did not reject wraparound len=0xFFFFFFFFFFFFD000")
+        end
+        if img.required_scratch_bytes(bufs.in_buf as *const u8, 0, &fake_info, 0) ~= 0 then
+            return fail(label, "required_scratch_bytes did not reject len=0")
+        end
+
+        // 6c: required_scratch_bytes rejects unsupported FMT_BMP & oversized PNG (4097x16) upfront
+        fake_info.format = img.FMT_BMP
+        fake_info.width = 64
+        fake_info.height = 64
+        fake_info.channels = 3
+        if img.required_scratch_bytes(bufs.in_buf as *const u8, 12288, &fake_info, 0) ~= 0 then
+            return fail(label, "required_scratch_bytes did not reject FMT_BMP")
+        end
+        fake_info.format = img.FMT_PNG
+        fake_info.width = 4097
+        fake_info.height = 16
+        fake_info.channels = 4
+        if img.required_scratch_bytes(bufs.in_buf as *const u8, 65536, &fake_info, 0) ~= 0 then
+            return fail(label, "required_scratch_bytes did not reject FMT_PNG 4097x16")
+        end
+        fake_info.format = img.FMT_QOI
+        fake_info.width = 4097
+        fake_info.height = 16
+        fake_info.channels = 4
+        if img.required_scratch_bytes(bufs.in_buf as *const u8, 65536, &fake_info, 1) ~= 0 then
+            return fail(label, "required_scratch_bytes did not reject QOI 4097x16 for_png_encode=1")
+        end
+
+        pass(label)
+        return 0
+    end
+
+    // ========================================================================
+    // Test Suite Entry Point
+    // ========================================================================
+
+    export function run_all_tests(bufs: *TestBuffers): u64
+        out_cstr(1, "=== gimg Host Test Suite ===\n")
+        local failures: u64 = 0
+
+        failures += test_wallpaper_roundtrip(
+            bufs,
+            "assets/rayquaza/wallpapers/default_light.png",
+            "build/default_light.qoi",
+            "wallpaper_default_light (PNG->QOI lossless + ref match)"
+        )
+        failures += test_wallpaper_roundtrip(
+            bufs,
+            "assets/rayquaza/wallpapers/default_dark.png",
+            "build/default_dark.qoi",
+            "wallpaper_default_dark (PNG->QOI lossless + ref match)"
+        )
+        failures += test_qoi_to_png_roundtrip(bufs)
+        failures += test_jpeg_to_qoi(bufs)
+        failures += test_adversarial(bufs)
+        failures += test_sizing_and_wraparound_regressions(bufs)
+
+        if failures == 0 then
+            out_cstr(1, "=== ALL 6 GIMG HOST TEST GROUPS PASSED ===\n")
+            return 0
+        end
+        out_cstr(2, "=== GIMG HOST TESTS FAILED: ")
+        out_u64(2, failures)
+        out_cstr(2, " ===\n")
+        return 1
+    end
+
+end
