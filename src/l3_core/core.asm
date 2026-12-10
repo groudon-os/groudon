@@ -900,21 +900,32 @@ region text
                 a0 = CORE_TLB_VEC
                 invoke timer.timer_send_ipi_all_others
 
-                // Wait for every online CPU to ack gen
+                // Wait for every online peer CPU (0..MAX_CPUS-1) to ack gen (safe under partial SMP bringup!)
                 invoke cpu_hal.cpu_get_table
                 tbl := r0
+                saved:32 = mem32[cpu + tt.CpuLocal.cpu_id]
                 i = 0
-                while i <u ncpu do
-                    a0 = i
-                    a0 <<= 8
-                    a0 += tbl
-                    a0 += tt.CpuLocal.tlb_gen
-                    invoke atom.load_acquire_u64
-                    if r0 <u gen then
-                        invoke atom.spin_hint
-                    else
-                        i += 1
+                while i <u tt.MAX_CPUS do
+                    if i ~= saved then
+                        t0 = i
+                        t0 <<= 8
+                        t0 += tbl
+                        t1:32 = mem32[t0 + tt.CpuLocal.online_flags]
+                        t1:32 &= tt.CPU_FLAG_ONLINE
+                        if t1:32 ~= 0 then
+                        .wait_peer_ack:
+                            a0 = i
+                            a0 <<= 8
+                            a0 += tbl
+                            a0 += tt.CpuLocal.tlb_gen
+                            invoke atom.load_acquire_u64
+                            if r0 <u gen then
+                                invoke atom.spin_hint
+                                goto .wait_peer_ack
+                            end
+                        end
                     end
+                    i += 1
                 end
 
                 addr @a0, core_tlb_busy
@@ -5394,7 +5405,9 @@ end
                             mem64[stack + frame.err_s] = a0
                             goto .rb_child_unlock
                         end
-                        a0:32 = mem32[a2 + st.HandleGrant.flags]
+                        a0:32 = mem32[t0 + st.HandleGrant.flags]
+                        a1:32 = mem32[a2 + st.HandleGrant.flags]
+                        a0 |= a1
                         a0 &= st.GRANT_MOVE
                         if a0 ~= 0 then
                             a0 = mem64[t0 + st.HandleGrant.src_handle]
@@ -7107,7 +7120,7 @@ end
         inputs    cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 320
+        stack_max 416
         stack_net 0
     end
     core_ipc_reap_zero_refs_locked:
@@ -7115,7 +7128,7 @@ end
             let idx @ abi.s0, prog @ abi.s1, saved @ abi.s2, aux0 @ abi.s3, aux1 @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(j_i: u64, ord: u64, pa0: u64, pa1: u64, extra: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(j_i: u64, ord: u64, pa0: u64, pa1: u64), align 16
                 prog = 1
                 while prog ~= 0 do
                     prog = 0
@@ -7364,18 +7377,57 @@ end
                                     a0:32 = mem32[aux1 + ipc.ChanMsgSlot.handles_len]
                                     mem64[stack + frame.ord] = a0
                                     t1 = 0
-                                    mem64[stack + frame.extra] = t1
+                                    mem64[stack + frame.pa1] = t1
                                     while t1 <u a0 do
                                         t0 = aux1
                                         t0 += ipc.ChanMsgSlot.h_meta
                                         t0 = mem64[t0 + t1 * 8]
+                                        mem64[stack + frame.pa0] = t0
                                         a0 = t0
                                         a0 &= 0xffff    // obj_kind
                                         a1 = t0
                                         a1 >>= 16
                                         a1 &= 0xffff    // obj_idx
-                                        mem64[stack + frame.pa0] = a0
-                                        mem64[stack + frame.pa1] = a1
+                                        if a0 == typ.OBJ_DEVICE then
+                                            goto .reap_dev_h
+                                        end
+                                        if a0 == typ.OBJ_DMABUF then
+                                        .reap_dev_h:
+                                            // ONLY core_lock(1) held (NO ipc_lock(5)!): strict 1 -> 2 lock order!
+                                            addr @t0, dev_cb_ptr
+                                            t1 = mem64[t0]
+                                            if t1 ~= 0 then
+                                                t0 = mem64[t1 + 16]
+                                                if t0 ~= 0 then
+                                                    a2 := a1
+                                                    a1 := a0
+                                                    a0 = 1
+                                                    invoke_ind @t0 // advise:contract lt.cb_dev_handle_fn
+                                                    a1 = r0
+                                                    a1 >>= 32
+                                                    a0 := r0
+                                                    movi @t1, 0xffffffff
+                                                    a0 &= t1
+                                                    if a0 <u st.MAX_VMOBJS then
+                                                        t0 := a0
+                                                        invoke vmo_slot
+                                                        if a1 ~= 0 then
+                                                            t1:32 = mem32[t0 + st.VmObjRec.write_maps]
+                                                            if t1:32 ~= 0 then
+                                                                t1:32 -= 1
+                                                                mem32[t0 + st.VmObjRec.write_maps] = t1:32
+                                                            end
+                                                        end
+                                                        t1:32 = mem32[t0 + st.VmObjRec.ref_count]
+                                                        if t1:32 ~= 0 then
+                                                            t1:32 -= 1
+                                                            mem32[t0 + st.VmObjRec.ref_count] = t1:32
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                            goto .reap_next_h
+                                        end
                                         invoke core_obj_ref_ptr
                                         if r0 ~= 0 then
                                             if r1 == 0 then
@@ -7394,8 +7446,12 @@ end
                                                     t0:32 -= 1
                                                     mem32[r0] = t0:32
                                                     if t0:32 == 0 then
-                                                        a0 = mem64[stack + frame.pa0]
-                                                        a1 = mem64[stack + frame.pa1]
+                                                        t0 = mem64[stack + frame.pa0]
+                                                        a0 = t0
+                                                        a0 &= 0xffff
+                                                        a1 = t0
+                                                        a1 >>= 16
+                                                        a1 &= 0xffff
                                                         if a0 == typ.OBJ_CHANNEL_END then
                                                             a1 ^= 1
                                                             t0 := a1
@@ -7408,7 +7464,9 @@ end
                                                                 invoke core_port_notify_ipc_locked
                                                             end
                                                             a0 = typ.OBJ_CHANNEL_END
-                                                            a1 = mem64[stack + frame.pa1]
+                                                            a1 = mem64[stack + frame.pa0]
+                                                            a1 >>= 16
+                                                            a1 &= 0xffff
                                                             invoke ipc_clear_binds_for_obj_locked
                                                         elseif a0 == typ.OBJ_BYTE_STREAM then
                                                             a1 ^= 1
@@ -7422,7 +7480,9 @@ end
                                                                 invoke core_port_notify_ipc_locked
                                                             end
                                                             a0 = typ.OBJ_BYTE_STREAM
-                                                            a1 = mem64[stack + frame.pa1]
+                                                            a1 = mem64[stack + frame.pa0]
+                                                            a1 >>= 16
+                                                            a1 &= 0xffff
                                                             invoke ipc_clear_binds_for_obj_locked
                                                         end
                                                     end
@@ -7431,9 +7491,10 @@ end
                                                 invoke ipc_lock_release
                                             end
                                         end
-                                        t1 = mem64[stack + frame.extra]
+                                    .reap_next_h:
+                                        t1 = mem64[stack + frame.pa1]
                                         t1 += 1
-                                        mem64[stack + frame.extra] = t1
+                                        mem64[stack + frame.pa1] = t1
                                         a0 = mem64[stack + frame.ord]
                                     end
 
@@ -7587,9 +7648,21 @@ end
                             a1 := ok
                             a2 := oidx
                             invoke_ind @t0 // advise:contract lt.cb_dev_handle_fn
-                            if r0 <u st.MAX_VMOBJS then
-                                t0 := r0
+                            a1 = r0
+                            a1 >>= 32
+                            a0 := r0
+                            movi @t1, 0xffffffff
+                            a0 &= t1
+                            if a0 <u st.MAX_VMOBJS then
+                                t0 := a0
                                 invoke vmo_slot
+                                if a1 ~= 0 then
+                                    t1:32 = mem32[t0 + st.VmObjRec.write_maps]
+                                    if t1:32 ~= 0 then
+                                        t1:32 -= 1
+                                        mem32[t0 + st.VmObjRec.write_maps] = t1:32
+                                    end
+                                end
                                 t1:32 = mem32[t0 + st.VmObjRec.ref_count]
                                 if t1:32 ~= 0 then
                                     t1:32 -= 1
@@ -11290,6 +11363,98 @@ end
                 if t1:32 ~= 0 then
                     t1:32 -= 1
                     mem32[t0 + st.VmObjRec.ref_count] = t1:32
+                end
+
+                a0 := saved
+                invoke core_lock_release
+            end
+            ret
+        end
+
+    // core_vmo_write_pin_inc(arg0=vmo_idx, cpu) -> ret0=OK or ERR_ACCESS/ERR_BUSY/ERR_BAD_HANDLE
+    // Atomically verifies VmObj is active and not sealed/FILE_RO under core_lock(1), then increments write_maps!
+    // Caller MUST NOT hold dev_lock(2)!
+    align 4
+    contract core_vmo_write_pin_inc
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    core_vmo_write_pin_inc:
+        do
+            let in_v @ abi.arg0, vidx @ abi.s0, saved @ abi.s1, res @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            if in_v >=u st.MAX_VMOBJS then
+                r0 = err.ERR_BAD_HANDLE
+                ret
+            end
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                vidx = in_v
+                res = err.ERR_BAD_HANDLE
+                invoke core_lock_take
+                saved := r0
+
+                t0 = vidx
+                invoke vmo_slot
+                t1:32 = mem32[t0 + st.VmObjRec.in_use]
+                if t1:32 == 1 then
+                    a0 = mem16[t0 + st.VmObjRec.flags]
+                    a0 &= mm.VMO_F_SEALED_EXEC | mm.VMO_F_SEALED_RO
+                    a1 = mem16[t0 + st.VmObjRec.kind]
+                    if a0 ~= 0 then
+                        res = err.ERR_ACCESS
+                    elseif a1 == mm.VMO_KIND_FILE_RO then
+                        res = err.ERR_ACCESS
+                    else
+                        t1:32 = mem32[t0 + st.VmObjRec.write_maps]
+                        movi @a0, 0xffffffff
+                        if t1:32 == a0:32 then
+                            res = err.ERR_BUSY
+                        else
+                            t1:32 += 1
+                            mem32[t0 + st.VmObjRec.write_maps] = t1:32
+                            res = err.OK
+                        end
+                    end
+                end
+
+                a0 := saved
+                invoke core_lock_release
+                r0 := res
+            end
+            ret
+        end
+
+    // core_vmo_write_pin_dec(arg0=vmo_idx, cpu) — L4 helper: takes core_lock(1), decrements VmObjRec.write_maps!
+    // Caller MUST NOT hold dev_lock(2)!
+    align 4
+    contract core_vmo_write_pin_dec
+        inputs    abi.arg0, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    core_vmo_write_pin_dec:
+        do
+            let in_v @ abi.arg0, vidx @ abi.s0, saved @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            if in_v >=u st.MAX_VMOBJS then
+                ret
+            end
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                vidx = in_v
+                invoke core_lock_take
+                saved := r0
+
+                t0 = vidx
+                invoke vmo_slot
+                t1:32 = mem32[t0 + st.VmObjRec.write_maps]
+                if t1:32 ~= 0 then
+                    t1:32 -= 1
+                    mem32[t0 + st.VmObjRec.write_maps] = t1:32
                 end
 
                 a0 := saved

@@ -682,6 +682,94 @@ region text
             ret
         end
 
+    // uefi_fdt_commit_uart(arg0=binfo, arg1=u_kind, arg2=u_base, arg3=need) -> ret0=new_need
+    align 4
+    contract uefi_fdt_commit_uart
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+        outputs   abi.ret0
+        clobbers  abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    uefi_fdt_commit_uart:
+        do
+            let binfo @ abi.arg0, ukind @ abi.arg1, ubase @ abi.arg2, need @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            t0 = need
+            t0 &= 1
+            if t0 ~= 0 then
+                if ukind ~= 0 then
+                    if ubase ~= 0 then
+                        mem64[binfo + bi.GroudonBootInfo.uart_addr] = ubase
+                        mem32[binfo + bi.GroudonBootInfo.uart_kind] = ukind:32
+                        t0 = mem64[binfo + bi.GroudonBootInfo.flags]
+                        t0 |= bi.BOOT_FLAG_UART_MMIO
+                        mem64[binfo + bi.GroudonBootInfo.flags] = t0
+                        t1 = ~1
+                        need &= t1
+                    end
+                end
+            end
+            r0 := need
+            ret
+        end
+
+    // uefi_protect_range(arg0=mmap, arg1=cnt, arg2=pa, arg3=len, arg4=kind) -> ret0=new_cnt
+    // Appends an outward-page-aligned protection entry (resolved by precedence in gl.mmap_normalize).
+    align 4
+    contract uefi_protect_range
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    uefi_protect_range:
+        do
+            let arr @ abi.arg0, cnt @ abi.arg1, pa @ abi.arg2, len @ abi.arg3, kind @ abi.arg4
+            let endp @ abi.arg5, m @ abi.t0, orig_cnt @ abi.t1, res @ abi.ret0
+            if len == 0 then
+                res := cnt
+                ret
+            end
+            if cnt >=u gl.BOOT_MMAP_CAP then
+                res := cnt
+                ret
+            end
+            endp = pa
+            endp += len
+            if endp <u pa then
+                res := cnt
+                ret
+            end
+            m = endp
+            endp += typ.PAGE_OFFSET_MASK
+            if endp <u m then
+                res := cnt
+                ret
+            end
+            movi @m, typ.PAGE_MASK
+            pa &= m
+            endp &= m
+            if endp <=u pa then
+                res := cnt
+                ret
+            end
+            endp -= pa
+            orig_cnt := cnt
+            m = bi.GroudonMemRegion.SIZE
+            cnt *= m
+            arr += cnt
+            mem64[arr + bi.GroudonMemRegion.base] = pa
+            mem64[arr + bi.GroudonMemRegion.len] = endp
+            mem32[arr + bi.GroudonMemRegion.kind] = kind:32
+            m = 0
+            mem32[arr + bi.GroudonMemRegion.flags] = m:32
+            res = orig_cnt
+            res += 1
+            ret
+        end
+
     // uefi_probe_fdt(arg0=dtb_pa, arg1=binfo, arg2=need_mask)
     // Portable bounds-checked FDT fallback scanner for UART (need bit 0) and /psci method (need bit 1).
     align 4
@@ -817,28 +905,14 @@ region text
                         if depth == 0 then
                             goto .done
                         end
-                        t0 = mem64[stack + frame.need]
-                        t0 &= 1
-                        if t0 ~= 0 then
-                            t0 = mem64[stack + frame.u_dis]
-                            if t0 == 0 then
-                                a0 = mem64[stack + frame.u_kind]
-                                a1 = mem64[stack + frame.u_base]
-                                if a0 ~= 0 then
-                                    if a1 ~= 0 then
-                                        a2 = mem64[stack + frame.binfo]
-                                        mem64[a2 + bi.GroudonBootInfo.uart_addr] = a1
-                                        mem32[a2 + bi.GroudonBootInfo.uart_kind] = a0:32
-                                        t0 = mem64[a2 + bi.GroudonBootInfo.flags]
-                                        t0 |= bi.BOOT_FLAG_UART_MMIO
-                                        mem64[a2 + bi.GroudonBootInfo.flags] = t0
-                                        t0 = mem64[stack + frame.need]
-                                        t1 = ~1
-                                        t0 &= t1
-                                        mem64[stack + frame.need] = t0
-                                    end
-                                end
-                            end
+                        t0 = mem64[stack + frame.u_dis]
+                        if t0 == 0 then
+                            a0 = mem64[stack + frame.binfo]
+                            a1 = mem64[stack + frame.u_kind]
+                            a2 = mem64[stack + frame.u_base]
+                            a3 = mem64[stack + frame.need]
+                            invoke uefi_fdt_commit_uart
+                            mem64[stack + frame.need] = r0
                         end
                         t0 = 0
                         mem64[stack + frame.u_kind] = t0
@@ -850,6 +924,21 @@ region text
                     end
 
                     if r0 == 1 then
+                        // Commit any pending parent UART node before entering a child node
+                        t0 = mem64[stack + frame.u_dis]
+                        if t0 == 0 then
+                            a0 = mem64[stack + frame.binfo]
+                            a1 = mem64[stack + frame.u_kind]
+                            a2 = mem64[stack + frame.u_base]
+                            a3 = mem64[stack + frame.need]
+                            invoke uefi_fdt_commit_uart
+                            mem64[stack + frame.need] = r0
+                        end
+                        t0 = 0
+                        mem64[stack + frame.u_kind] = t0
+                        mem64[stack + frame.u_base] = t0
+                        mem64[stack + frame.u_dis] = t0
+                        mem64[stack + frame.psci_hit] = t0
                         a0 := cur
                         a1 := cur
                         while a1 <u send do
@@ -869,11 +958,6 @@ region text
                             goto .done
                         end
                         depth += 1
-                        t0 = 0
-                        mem64[stack + frame.u_kind] = t0
-                        mem64[stack + frame.u_base] = t0
-                        mem64[stack + frame.u_dis] = t0
-                        mem64[stack + frame.psci_hit] = t0
                         if depth >=u 2 then
                             if depth <u UEFI_FDT_MAX_DEPTH then
                                 addr_stack @a2, frame.acells
@@ -1595,15 +1679,19 @@ region text
                     invoke gl.mmap_carve
                     mem64[stack + frame.mcnt] = r0
                 end
-                a4 = mem64[binfo + bi.GroudonBootInfo.dtb_size]
-                if a4 ~= 0 then
+                // Protect DTB as BOOT_RECLAIM without downgrading higher-precedence RESERVED/ACPI_NVS regions
+                a3 = mem64[binfo + bi.GroudonBootInfo.dtb_size]
+                if a3 ~= 0 then
                     movi @a0, SCRATCH_MMAP_OFF
                     a0 += scratch
                     a1 = mem64[stack + frame.mcnt]
-                    a2 = gl.BOOT_MMAP_CAP
-                    a3 = mem64[binfo + bi.GroudonBootInfo.dtb_phys]
-                    a5 = bi.MEM_REGION_BOOT_RECLAIM
-                    invoke gl.mmap_carve
+                    a2 = mem64[binfo + bi.GroudonBootInfo.dtb_phys]
+                    a4 = bi.MEM_REGION_BOOT_RECLAIM
+                    invoke uefi_protect_range
+                    a1 := r0
+                    movi @a0, SCRATCH_MMAP_OFF
+                    a0 += scratch
+                    invoke gl.mmap_normalize
                     mem64[stack + frame.mcnt] = r0
                 end
 

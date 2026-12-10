@@ -57,6 +57,7 @@ end
 
 VMM_KERN_TABLE      = 3
 VMM_ADDR_MASK       = 0x0000fffffffff000
+VMM_HUGE_ADDR_MASK  = 0x0000ffffffe00000
 VMM_PT_CACHE_CAP    = 2048
 
 region bss, nobits, align=16
@@ -227,13 +228,20 @@ region text
                     invoke vmm_alloc_pt_page
                     s_ent := ent
                     if s_ent ~= 0 then
-                        movi @m, VMM_ADDR_MASK
+                        movi @m, VMM_HUGE_ADDR_MASK
                         tbl_pa = s_raw
-                        tbl_pa &= m                     // 2 MiB aligned physical base
+                        tbl_pa &= m                     // 2 MiB aligned physical base (clears x86_64 bit 12 PAT)
                         movi @raw, VMM_SPLIT_AND
                         raw &= s_raw
                         movi @m, VMM_SPLIT_OR
                         raw |= m
+                        if_arch x86
+                            test @s_raw, (1 << 12)      // Preserve x86_64 2 MiB PAT (bit 12) -> 4 KiB PAT (bit 7)
+                            jz .x64_split_nopat
+                            or @raw, 0x80
+                        .x64_split_nopat:
+                        elseif_arch aarch64
+                        end
                         movi @va, typ.GROUDON_HHDM_BASE
                         va += s_ent
                         idx = 0
@@ -378,34 +386,39 @@ region text
                     end
                     l2_pa := r0
 
-                    // Try 2 MiB leaf when aligned & rem >= 2 MiB & slot empty
+                    // Try 2 MiB leaf when aligned & rem >= 2 MiB & slot empty (x86_64 only;
+                    // on aarch64 VMM_NEEDS_BBM != 0 maps at 4 KiB granularity like Linux rodata=full
+                    // so runtime vmm_hhdm_set_ro never performs a live SMP 2 MiB -> 4 KiB BBM split).
                     a1 = va
                     a1 >>= 21
                     a1 &= 0x1ff
-                    movi @m, 0x1fffff
-                    a0 = va
-                    a0 |= pa
-                    a0 &= m
-                    if a0 == 0 then
-                        movi @m, 0x200000
-                        if rem >=u m then
-                            movi @tbl_va, typ.GROUDON_HHDM_BASE
-                            tbl_va += l2_pa
-                            ent = mem64[tbl_va + a1 * 8]
-                            ent &= 1
-                            if ent == 0 then
-                                ent = flg
-                                if_arch x86
-                                    or @ent, 0x80
-                                elseif_arch aarch64
-                                    and @ent, @ent, -3
+                    m = VMM_NEEDS_BBM
+                    if m == 0 then
+                        movi @m, 0x1fffff
+                        a0 = va
+                        a0 |= pa
+                        a0 &= m
+                        if a0 == 0 then
+                            movi @m, 0x200000
+                            if rem >=u m then
+                                movi @tbl_va, typ.GROUDON_HHDM_BASE
+                                tbl_va += l2_pa
+                                ent = mem64[tbl_va + a1 * 8]
+                                ent &= 1
+                                if ent == 0 then
+                                    ent = flg
+                                    if_arch x86
+                                        or @ent, 0x80
+                                    elseif_arch aarch64
+                                        and @ent, @ent, -3
+                                    end
+                                    ent |= pa
+                                    mem64[tbl_va + a1 * 8] = ent
+                                    va += m
+                                    pa += m
+                                    rem -= m
+                                    continue
                                 end
-                                ent |= pa
-                                mem64[tbl_va + a1 * 8] = ent
-                                va += m
-                                pa += m
-                                rem -= m
-                                continue
                             end
                         end
                     end
@@ -661,11 +674,10 @@ region text
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(rx_sz: u64, ro_sz: u64, rw_sz: u64, pf_va: u64, pf_end: u64, bb_s: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(rx_sz: u64, ro_sz: u64, rw_sz: u64, pf_va: u64, pf_end: u64), align 16
                 boot = in_boot
                 mem64[stack + frame.rx_sz] = in_rx
                 mem64[stack + frame.ro_sz] = in_ro
-                mem64[stack + frame.bb_s] = in_bb
 
                 // Save rx/ro page counts for live G3 PTE alias auditor
                 addr @t0, vmm_rx_pages
@@ -921,34 +933,6 @@ region text
                     cnt -= 1
                 end
 
-                // 4b. On aarch64: pre-split any 2 MiB HHDM blocks overlapping boot-allocated PTs [bb_s, vmm_bump_cur)
-                // while root is still inactive so runtime ARMv8 BBM splits never self-fault on an L2 table page!
-                // Start at bb_s (always inside USABLE bump window, never overwriting adjacent kernel RX/RO RO aliases).
-                t0 = VMM_NEEDS_BBM
-                if t0 ~= 0 then
-                    cur = mem64[stack + frame.bb_s]
-                    addr @t0, vmm_bump_cur
-                    t1 = mem64[t0]
-                    while cur <u t1 do
-                        a0 := root
-                        movi @a1, typ.GROUDON_HHDM_BASE
-                        a1 += cur
-                        a2 := cur
-                        a3 = typ.PAGE_SIZE
-                        movi @a4, VMM_RW_NX_LEAF
-                        invoke vmm_map_raw
-                        if r0 ~= err.OK then
-                            goto .map_err
-                        end
-                        movi @t0, 0xffffffffffe00000
-                        cur &= t0
-                        movi @t0, 0x200000
-                        cur += t0
-                        addr @t0, vmm_bump_cur
-                        t1 = mem64[t0]
-                    end
-                end
-
                 // 5. Atomically activate canonical kernel page tables & unmap boot identity trampoline!
                 a0 := root
                 invoke tlb.tlb_switch_kernel_root
@@ -1134,25 +1118,26 @@ region text
             ret
         end
 
-    // vmm_map_cursor(arg0=cursor_ptr, arg1=pa, arg2=len, arg3=leaf_flags, cpu) -> (ret0=va, ret1=err)
-    // Shared bump-cursor mapper for vmm_map_fw_ro & vmm_map_mmio.
+    // vmm_map_cursor(arg0=cursor_ptr, arg1=pa, arg2=len, arg3=leaf_flags, arg4=limit_va, cpu) -> (ret0=va, ret1=err)
+    // Shared bump-cursor mapper for vmm_map_fw_ro & vmm_map_mmio with wraparound & upper-bound enforcement.
     align 4
     contract vmm_map_cursor
-        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 256
+        stack_max 272
         stack_net 0
     end
     vmm_map_cursor:
         do
-            let in_cur @ abi.arg0, in_pa @ abi.arg1, in_len @ abi.arg2, in_flg @ abi.arg3
+            let in_cur @ abi.arg0, in_pa @ abi.arg1, in_len @ abi.arg2, in_flg @ abi.arg3, in_lim @ abi.arg4
             let pa @ abi.s0, alen @ abi.s1, va_base @ abi.s2, off @ abi.s3, flg @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
-            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(cur_p: u64, saved: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(cur_p: u64, saved: u64, lim: u64), align 16
                 mem64[stack + frame.cur_p] = in_cur
+                mem64[stack + frame.lim] = in_lim
                 flg = in_flg
                 off = in_pa
                 off &= typ.PAGE_OFFSET_MASK
@@ -1161,8 +1146,24 @@ region text
                 pa &= t0
                 alen = in_len
                 alen += off
+                if alen <u in_len then
+                    r0 = 0
+                    r1 = err.ERR_INVAL
+                    goto .done
+                end
+                t1 = alen
                 alen += typ.PAGE_OFFSET_MASK
+                if alen <u t1 then
+                    r0 = 0
+                    r1 = err.ERR_INVAL
+                    goto .done
+                end
                 alen &= t0
+                if alen == 0 then
+                    r0 = 0
+                    r1 = err.ERR_INVAL
+                    goto .done
+                end
 
                 addr @a0, vmm_lock
                 a1 = lt.LOCK_RANK_VMSPACE
@@ -1173,6 +1174,15 @@ region text
                 va_base = mem64[t0]
                 a0 = va_base
                 a0 += alen
+                t1 = mem64[stack + frame.lim]
+                if a0 <u va_base then
+                    pa = err.ERR_OOM
+                    goto .rel
+                end
+                if a0 >=u t1 then
+                    pa = err.ERR_OOM
+                    goto .rel
+                end
                 mem64[t0] = a0
 
                 addr @t0, vmm_kern_root_pa
@@ -1184,6 +1194,7 @@ region text
                 invoke vmm_map_raw
                 pa := r0
 
+            .rel:
                 addr @a0, vmm_lock
                 a1 = mem64[stack + frame.saved]
                 a2 = lt.LOCK_RANK_VMSPACE
@@ -1197,6 +1208,7 @@ region text
                     r0 += off
                     r1 = err.OK
                 end
+            .done:
             end
             ret
         end
@@ -1208,13 +1220,13 @@ region text
         inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 272
+        stack_max 288
         stack_net 0
     end
     vmm_map_fw_ro:
         do
             let in_pa @ abi.arg0, in_len @ abi.arg1
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1
 
             if in_len == 0 then
@@ -1227,6 +1239,7 @@ region text
                 a1 := in_pa
                 addr @a0, vmm_fw_cursor
                 movi @a3, VMM_RO_NG_LEAF
+                movi @a4, typ.GROUDON_KSTACK_BASE
                 invoke vmm_map_cursor
             end
             ret
@@ -1356,13 +1369,13 @@ region text
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 272
+        stack_max 288
         stack_net 0
     end
     vmm_map_mmio:
         do
             let in_pa @ abi.arg0, in_len @ abi.arg1, in_attr @ abi.arg2
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1
 
             if in_len == 0 then
@@ -1385,6 +1398,7 @@ region text
                 a2 := in_len
                 a1 := in_pa
                 addr @a0, vmm_mmio_cursor
+                movi @a4, typ.GROUDON_PAGEFRAME_BASE
                 invoke vmm_map_cursor
             end
             ret
@@ -1614,7 +1628,7 @@ region text
                                 // If inside HHDM (L4_HHDM_START..L4_HHDM_END), verify ENTIRE 2 MiB leaf is Direct-Mappable RAM
                                 if i4 >=u L4_HHDM_START then
                                     if i4 <u L4_HHDM_END then
-                                        movi @t1, VMM_ADDR_MASK
+                                        movi @t1, VMM_HUGE_ADDR_MASK
                                         a1 = ent
                                         a1 &= t1
                                         movi @ent, 0x200000

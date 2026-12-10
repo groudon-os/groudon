@@ -2102,7 +2102,7 @@ region text
             let boot @ abi.s0, pdev @ abi.s1, vd @ abi.s2, bus_i @ abi.s3, fn_lim @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fn_i: u64, bdf_s: u64, bus_start: u64, bus_end: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fn_i: u64, bdf_s: u64, bus_start: u64, bus_end: u64, ecam_acpi: u64), align 16
                 boot = in_boot
                 addr @a0, dev_lock
                 invoke lck.lock_init
@@ -2117,6 +2117,8 @@ region text
                 addr @t1, pci_mmio_bump
                 mem64[t1] = a0
 
+                t1 = 0
+                mem64[stack + frame.ecam_acpi] = t1
                 a1 = mem64[t0 + pt.PlatformInfo.flags]
                 a1 &= pt.PLAT_F_ECAM
                 a2 = mem64[t0 + pt.PlatformInfo.ecam_pa]
@@ -2127,14 +2129,28 @@ region text
                         a0 = 1
                         addr @t1, pci_ecam_enabled
                         mem32[t1] = a0:32
+                        // ACPI MCFG BaseAddress is always Bus-0-relative (PCI Firmware Spec §4.1.2);
+                        // FDT pci-host-ecam-generic reg base starts at ecam_bus_start!
+                        a0 = mem64[t0 + pt.PlatformInfo.flags]
+                        a0 &= pt.PLAT_F_ACPI
+                        if a0 ~= 0 then
+                            a0 = 1
+                            mem64[stack + frame.ecam_acpi] = a0
+                        end
                         a0 = mem8[t0 + pt.PlatformInfo.ecam_bus_start]
                         a1 = mem8[t0 + pt.PlatformInfo.ecam_bus_end]
                         addr @t1, pci_ecam_bus_start
                         mem32[t1] = a0:32
                         addr @t1, pci_ecam_bus_end
                         mem32[t1] = a1:32
-                        if a1 >u 31 then
-                            a1 = 31
+                        // Cap scanned buses to min(ecam_bus_end, min(255, ecam_bus_start + 31))!
+                        t1 = a0
+                        t1 += 31
+                        if t1 >u 255 then
+                            t1 = 255
+                        end
+                        if a1 >u t1 then
+                            a1 := t1
                         end
                         mem64[stack + frame.bus_start] = a0
                         mem64[stack + frame.bus_end] = a1
@@ -2159,7 +2175,7 @@ region text
                 end
 
             .pci_scan_start:
-                // Scan PCIe buses [bus_start..min(bus_end, 31)], mapping 1 MiB ECAM window per bus lazily!
+                // Scan PCIe buses [bus_start..min(bus_end, min(255, bus_start + 31))], mapping 1 MiB ECAM window per bus lazily!
                 bus_i = mem64[stack + frame.bus_start]
                 t1 = mem64[stack + frame.bus_end]
                 while bus_i <=u t1 do
@@ -2167,9 +2183,12 @@ region text
                     t0:32 = mem32[t0]
                     if t0:32 ~= 0 then
                         a0 = bus_i
-                        t0 = mem64[stack + frame.bus_start]
-                        a0 -= t0
-                        a0 <<= 20                       // (bus - bus_start) * 1 MiB
+                        t0 = mem64[stack + frame.ecam_acpi]
+                        if t0 == 0 then
+                            t0 = mem64[stack + frame.bus_start]
+                            a0 -= t0                    // FDT: (bus - bus_start) * 1 MiB
+                        end
+                        a0 <<= 20                       // ACPI MCFG: bus * 1 MiB (Bus-0-relative)
                         addr @t0, pci_ecam_pa
                         t0 = mem64[t0]
                         a0 += t0
@@ -2623,6 +2642,11 @@ region text
                     a0 = err.ERR_UNSUPPORTED
                     goto .fail_all
                 end
+                t0:32 = mem32[drec + DmaBufRec.in_use]
+                if t0:32 ~= 1 then
+                    a0 = err.ERR_BAD_HANDLE
+                    goto .fail_all
+                end
                 t0:32 = mem32[drec + DmaBufRec.quarantined]
                 if t0:32 ~= 0 then
                     a0 = err.ERR_DEVICE_LOST
@@ -2648,6 +2672,21 @@ region text
                     mem64[stack + frame.dlen] = a3
                     movi @t0, 0x0000ffffffffffff
                     a2 &= t0                            // buf_off
+
+                    // Defense-in-depth: require 0 < dlen <= 4096 and single-page (buf_off & 0xfff) + dlen <= 4096!
+                    if a3 == 0 then
+                        goto .item_range
+                    end
+                    movi @t0, typ.PAGE_SIZE
+                    if a3 >u t0 then
+                        goto .item_range
+                    end
+                    t1 = a2
+                    t1 &= typ.PAGE_OFFSET_MASK
+                    t1 += a3
+                    if t1 >u t0 then
+                        goto .item_range
+                    end
 
                     t0 = mem64[stack + frame.ecap]
                     if a1 >u t0 then
@@ -2863,7 +2902,7 @@ region text
             ret
         end
 
-    // net_has_orphaned_dma_locked(arg0=dma_idx) -> ret0=1 if any orphaned NetRxSlot references dma_idx
+    // net_has_orphaned_dma_locked(arg0=dma_idx) -> ret0=1 if ANY live (in_use==1) or orphaned (in_use==2) NetRxSlot references dma_idx
     align 4
     contract net_has_orphaned_dma_locked
         inputs    abi.arg0
@@ -2880,7 +2919,7 @@ region text
             i = 0
             while i <u MAX_NET_RX_SLOTS do
                 t1:32 = mem32[rec + NetRxSlot.in_use]
-                if t1:32 == 2 then
+                if t1:32 ~= 0 then
                     t1:32 = mem32[t0 + i * 4]
                     if t1:32 == didx:32 then
                         r0 = 1
@@ -2974,7 +3013,7 @@ region text
                     i += 1
                 end
 
-                // 2. Unpin/quarantine/orphan DmaBufs owned by this dying process
+                // 2. Unpin/quarantine/orphan DmaBufs owned by this dying process (only reclaim if ref_count == 0!)
                 i = 1
                 while i <u MAX_DMABUFS do
                     t0 := i
@@ -2984,6 +3023,14 @@ region text
                     if t0:32 == 1 then
                         t0:32 = mem32[rec + DmaBufRec.owner_proc]
                         if t0:32 == pidx:32 then
+                            t0:32 = mem32[rec + DmaBufRec.ref_count]
+                            if t0:32 ~= 0 then
+                                // Surviving process still holds a handle: detach creator ownership only!
+                                t0 = 0
+                                mem32[rec + DmaBufRec.owner_proc] = t0:32
+                                i += 1
+                                continue
+                            end
                             a0 := i
                             invoke net_has_orphaned_dma_locked
                             if r0 ~= 0 then
@@ -3033,9 +3080,14 @@ region text
                             mem32[rec + DmaBufRec.pinned] = t0:32
                             mem32[rec + DmaBufRec.owner_proc] = t0:32
                             mem32[rec + DmaBufRec.in_use] = t0:32
-                            // Queue VmObj ref drop outside dev_lock!
+                            // Queue VmObj write_pin (bit 15 if DMA_DIR_FROM_DEV) + ref drop outside dev_lock!
                             a0 = mem64[stack + frame.ndrop]
                             t1:32 = mem32[rec + DmaBufRec.vmo_idx]
+                            t0:32 = mem32[rec + DmaBufRec.dir]
+                            t0 &= devt.DMA_DIR_FROM_DEV
+                            if t0 ~= 0 then
+                                t1 |= 0x8000
+                            end
                             addr_stack @a1, frame.vdrop
                             mem16[a1 + a0 * 2] = t1
                             a0 += 1
@@ -3094,7 +3146,7 @@ region text
                     i += 1
                 end
 
-                // 4. Recycle DevSession slots opened directly by dying non-PID-1 process!
+                // 4. Recycle DevSession slots opened directly by dying non-PID-1 process (only if ref_count == 0!)
                 if pidx >u 1 then
                     i = 1
                     while i <u MAX_DEV_SESSIONS do
@@ -3104,17 +3156,24 @@ region text
                         if t1:32 ~= 0 then
                             t1:32 = mem32[t0 + DevSession.owner_proc]
                             if t1:32 == pidx:32 then
-                                t1 = 0
-                                mem32[t0 + DevSession.in_use] = t1:32
-                                mem32[t0 + DevSession.has_lease] = t1:32
-                                mem32[t0 + DevSession.owner_proc] = t1:32
-                                mem64[t0 + DevSession.scope_base_bytes] = t1
-                                mem64[t0 + DevSession.scope_len_bytes] = t1
-                                addr @t1, in_lease_sidx
-                                a0:32 = mem32[t1]
-                                if a0:32 == i:32 then
-                                    a0 = 0
-                                    mem32[t1] = a0:32
+                                a0:32 = mem32[t0 + DevSession.ref_count]
+                                if a0:32 ~= 0 then
+                                    // Surviving process still holds a handle: detach creator ownership only!
+                                    t1 = 0
+                                    mem32[t0 + DevSession.owner_proc] = t1:32
+                                else
+                                    t1 = 0
+                                    mem32[t0 + DevSession.in_use] = t1:32
+                                    mem32[t0 + DevSession.has_lease] = t1:32
+                                    mem32[t0 + DevSession.owner_proc] = t1:32
+                                    mem64[t0 + DevSession.scope_base_bytes] = t1
+                                    mem64[t0 + DevSession.scope_len_bytes] = t1
+                                    addr @t1, in_lease_sidx
+                                    a0:32 = mem32[t1]
+                                    if a0:32 == i:32 then
+                                        a0 = 0
+                                        mem32[t1] = a0:32
+                                    end
                                 end
                             end
                         end
@@ -3125,12 +3184,20 @@ region text
                 a0 := saved
                 invoke dev_lock_release
 
-                // Drop queued VmObj refs strictly OUTSIDE dev_lock (lock rank: core_lock(1) < dev_lock(2)!)
+                // Drop queued VmObj write_maps (if bit 15) + refs strictly OUTSIDE dev_lock (core_lock(1) < dev_lock(2)!)
                 i = 0
                 pi = mem64[stack + frame.ndrop]
                 while i <u pi do
                     addr_stack @a1, frame.vdrop
                     a0 = mem16[a1 + i * 2]
+                    t0 = a0
+                    t0 &= 0x8000
+                    a0 &= 0x7fff
+                    if t0 ~= 0 then
+                        rec := a0
+                        invoke core.core_vmo_write_pin_dec
+                        a0 := rec
+                    end
                     invoke core.core_vmo_ref_dec
                     i += 1
                 end
@@ -3253,6 +3320,13 @@ region text
                                             invoke dmabuf_unpin_all_locked
                                         end
                                         t1:32 = mem32[rec + DmaBufRec.vmo_idx]
+                                        a0:32 = mem32[rec + DmaBufRec.dir]
+                                        a0 &= devt.DMA_DIR_FROM_DEV
+                                        if a0 ~= 0 then
+                                            a0 = 1
+                                            a0 <<= 32
+                                            t1 |= a0
+                                        end
                                         mem64[stack + frame.drop_vmo] = t1
                                         t0 = 0
                                         mem32[rec + DmaBufRec.pinned] = t0:32
@@ -3336,8 +3410,14 @@ region text
                 movi @t0, 0xffffffff
                 mem64[stack + frame.drop_vmo] = t0
                 t0 = 0
-                mem64[stack + frame.in_sidx] = t0
                 mem64[stack + frame.net_woke] = t0
+                // Pack try_only in bit 32 of frame.in_sidx (zero extra stack bytes; low 32 bits hold in_lease_sidx)
+                t0 = in_try
+                if t0 ~= 0 then
+                    t0 = 1
+                    t0 <<= 32
+                end
+                mem64[stack + frame.in_sidx] = t0
                 if in_try ~= 0 then
                     invoke dev_lock_try_take
                     if r0 == 0 then
@@ -3366,12 +3446,16 @@ region text
                     addr @t0, in_ring_tail
                     a1:32 = mem32[t0]
                     if t1:32 ~= a1:32 then
-                        mem64[stack + frame.in_sidx] = a0
+                        t1 = mem64[stack + frame.in_sidx]
+                        t1 |= a0
+                        mem64[stack + frame.in_sidx] = t1
                     else
                         addr @t0, in_ovf_pending
                         t1:32 = mem32[t0]
                         if t1:32 ~= 0 then
-                            mem64[stack + frame.in_sidx] = a0
+                            t1 = mem64[stack + frame.in_sidx]
+                            t1 |= a0
+                            mem64[stack + frame.in_sidx] = t1
                         end
                     end
                 end
@@ -3410,50 +3494,57 @@ region text
                             a2 := t1                    // save state (1=live, 2=orphaned)
                             t1 = 0
                             mem32[t0 + NetRxSlot.in_use] = t1:32
-                            if a2:32 == 2 then
-                                // Orphaned RX descriptor finally returned by NIC: unpin DmaBuf if last ref!
-                                addr @t1, net_rx_dma
-                                uid:32 = mem32[t1 + a0 * 4]
-                                t0 = 0
-                                mem32[t1 + a0 * 4] = t0:32
-                                if uid ~= 0 then
-                                    a0 := uid
-                                    invoke net_has_orphaned_dma_locked
-                                    if r0 == 0 then
-                                        t0 := uid
-                                        invoke dmabuf_slot
-                                        uid := t0
-                                        a1:32 = mem32[uid + DmaBufRec.in_use]
-                                        if a1:32 == 2 then
-                                            a0 := uid
-                                            a1 = 0
-                                            invoke dmabuf_unpin_all_locked
-                                            t1 = 0
-                                            mem32[uid + DmaBufRec.pinned] = t1:32
-                                            mem32[uid + DmaBufRec.in_use] = t1:32
-                                            t1:32 = mem32[uid + DmaBufRec.vmo_idx]
-                                            mem64[stack + frame.drop_vmo] = t1
+                            // Always capture & clear net_rx_dma[slot] so deferred DmaBuf reclaim runs for BOTH live (1) & orphaned (2) slots!
+                            addr @t1, net_rx_dma
+                            uid:32 = mem32[t1 + a0 * 4] // uid (s2) now holds db_idx across port_post_completion_ev!
+                            a1 = 0
+                            mem32[t1 + a0 * 4] = a1:32
+                            if a2:32 == 1 then
+                                // Post 64B PORT_EV_COMPLETE with payload len = max(0, ulen - 12)!
+                                // (Port rank 5 > dev_lock rank 2 -> strict ascending lock order!)
+                                t1 = 1
+                                mem64[stack + frame.net_woke] = t1
+                                a0:32 = mem32[t0 + NetRxSlot.port_idx]
+                                a1 = mem64[t0 + NetRxSlot.user_key]
+                                a2 = mem64[t0 + NetRxSlot.req_id]
+                                a3 = err.OK
+                                if ulen >=u 12 then
+                                    a4 = ulen
+                                    a4 -= 12
+                                else
+                                    a4 = 0
+                                end
+                                a5 = ipc.PORT_EV_COMPLETE
+                                invoke port_post_completion_ev
+                            end
+                            if uid ~= 0 then
+                                a0 := uid
+                                invoke net_has_orphaned_dma_locked
+                                if r0 == 0 then
+                                    t0 := uid
+                                    invoke dmabuf_slot
+                                    uid := t0
+                                    a1:32 = mem32[uid + DmaBufRec.in_use]
+                                    if a1:32 == 2 then
+                                        a0 := uid
+                                        a1 = 0
+                                        invoke dmabuf_unpin_all_locked
+                                        t1 = 0
+                                        mem32[uid + DmaBufRec.pinned] = t1:32
+                                        mem32[uid + DmaBufRec.in_use] = t1:32
+                                        t1:32 = mem32[uid + DmaBufRec.vmo_idx]
+                                        a1:32 = mem32[uid + DmaBufRec.dir]
+                                        a1 &= devt.DMA_DIR_FROM_DEV
+                                        if a1 ~= 0 then
+                                            a1 = 1
+                                            a1 <<= 32
+                                            t1 |= a1
                                         end
+                                        mem64[stack + frame.drop_vmo] = t1
+                                        goto .net_reclaim_drop
                                     end
                                 end
-                                break
                             end
-                            // Post 64B PORT_EV_COMPLETE with payload len = max(0, ulen - 12)!
-                            // (Port rank 5 > dev_lock rank 2 -> strict ascending lock order!)
-                            t1 = 1
-                            mem64[stack + frame.net_woke] = t1
-                            a0:32 = mem32[t0 + NetRxSlot.port_idx]
-                            a1 = mem64[t0 + NetRxSlot.user_key]
-                            a2 = mem64[t0 + NetRxSlot.req_id]
-                            a3 = err.OK
-                            if ulen >=u 12 then
-                                a4 = ulen
-                                a4 -= 12
-                            else
-                                a4 = 0
-                            end
-                            a5 = ipc.PORT_EV_COMPLETE
-                            invoke port_post_completion_ev
                             break
                         end
                     end
@@ -3461,17 +3552,48 @@ region text
                 end
                 goto .net_rx_loop
 
-            .net_done:
+            .net_reclaim_drop:
+                // Release dev_lock(2) before calling core_lock(1) helpers; then resume draining RX ring!
                 a0 := saved
                 invoke dev_lock_release
                 a0 = mem64[stack + frame.drop_vmo]
                 movi @t0, 0xffffffff
-                if a0 ~= t0 then
-                    invoke core.core_vmo_ref_dec
+                mem64[stack + frame.drop_vmo] = t0
+                t1 = a0
+                t1 >>= 32
+                a0 &= t0
+                if t1 ~= 0 then
+                    uid := a0
+                    invoke core.core_vmo_write_pin_dec
+                    a0 := uid
                 end
+                invoke core.core_vmo_ref_dec
+                t0 = mem64[stack + frame.in_sidx]
+                t0 >>= 32
+                if t0 ~= 0 then
+                    invoke dev_lock_try_take
+                    if r0 == 0 then
+                        addr @a0, dev_irq_pending
+                        a1 = 1
+                        invoke atom.store_release_u32
+                        goto .poll_pack_ret
+                    end
+                    saved := r1
+                else
+                    invoke dev_lock_take
+                    saved := r0
+                end
+                goto .net_rx_loop
+
+            .net_done:
+                a0 := saved
+                invoke dev_lock_release
+            .poll_pack_ret:
                 r0 = mem64[stack + frame.net_woke]
                 r0 <<= 32
                 t0 = mem64[stack + frame.in_sidx]
+                movi @t1, 0xffffffff
+                t0 &= t1
                 r0 |= t0
                 r1 = 1
             .poll_ret:
@@ -3657,7 +3779,7 @@ region text
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 448
+        stack_max 640
         stack_net 0
     end
     dev_sys_dmabuf_create:
@@ -3694,7 +3816,8 @@ region text
                 np = in_len
                 np >>= typ.PAGE_SHIFT
 
-                // Resolve VmObj handle with direction-appropriate rights!
+                // Resolve & atomically pin (+1 ref_count) VmObj handle with direction-appropriate rights!
+                // On success this +1 ref transfers to the new DmaBufRec; on any error we call core_obj_unpin_cur!
                 a0 := in_vh
                 a1 = typ.OBJ_VMOBJ
                 a2 = typ.RIGHT_READ
@@ -3703,7 +3826,7 @@ region text
                 if t0 ~= 0 then
                     a2 |= typ.RIGHT_WRITE
                 end
-                invoke core.core_handle_resolve_cur
+                invoke core.core_handle_resolve_pin_cur
                 if r1 ~= err.OK then
                     r0 = 0
                     goto .done
@@ -3716,54 +3839,42 @@ region text
                 movi @a2, typ.RIGHT_DMA
                 invoke core.core_handle_resolve_cur
                 if r1 ~= err.OK then
-                    r0 = 0
-                    goto .done
+                    mem64[stack + frame.slot_s] = r1
+                    goto .unpin_vmo_err
                 end
                 didx := r0                              // DevSession index
-
-                // Reject DMA_DIR_FROM_DEV (device-to-RAM write) targeting a sealed or RO VmObj!
-                t0 = mem64[stack + frame.dir_s]
-                t0 &= devt.DMA_DIR_FROM_DEV
-                if t0 ~= 0 then
-                    a0 := vidx
-                    invoke core.core_vmo_flags
-                    t0 = r0
-                    t0 &= mm.VMO_F_SEALED_EXEC | mm.VMO_F_SEALED_RO
-                    if t0 ~= 0 then
-                        r0 = 0
-                        r1 = err.ERR_ACCESS
-                        goto .done
-                    end
-                    if r1 == mm.VMO_KIND_FILE_RO then
-                        r0 = 0
-                        r1 = err.ERR_ACCESS
-                        goto .done
-                    end
-                end
 
                 // Inspect VmObj backing PA array & verify range [st_p, st_p+np) <= page_count!
                 a0 := vidx
                 invoke core.core_vmo_inspect
                 pva := r0
                 if pva == 0 then
-                    r0 = 0
-                    r1 = err.ERR_INVAL
-                    goto .done
+                    t0 = err.ERR_INVAL
+                    mem64[stack + frame.slot_s] = t0
+                    goto .unpin_vmo_err
                 end
                 t0 = st_p
                 t0 += np
                 if t0 >u r1 then
-                    r0 = 0
-                    r1 = err.ERR_RANGE
-                    goto .done
+                    t0 = err.ERR_RANGE
+                    mem64[stack + frame.slot_s] = t0
+                    goto .unpin_vmo_err
+                end
+
+                // Atomically verify not sealed/FILE_RO & take VmObj write_maps pin under core_lock(1) for DMA_DIR_FROM_DEV!
+                t0 = mem64[stack + frame.dir_s]
+                t0 &= devt.DMA_DIR_FROM_DEV
+                if t0 ~= 0 then
+                    a0 := vidx
+                    invoke core.core_vmo_write_pin_inc
+                    if r0 ~= err.OK then
+                        mem64[stack + frame.slot_s] = r0
+                        goto .unpin_vmo_err
+                    end
                 end
 
                 invoke core.core_cur_proc_job_idx
                 mem64[stack + frame.pidx_s] = r0
-
-                // Pin VmObj refcount BEFORE dev_lock(2) so VmObj PA array & frames stay valid while DmaBuf lives!
-                a0 := vidx
-                invoke core.core_vmo_ref_inc
 
                 invoke dev_lock_take
                 mem64[stack + frame.saved] = r0
@@ -3850,18 +3961,48 @@ region text
                 a0 = mem64[stack + frame.saved]
                 invoke dev_lock_release
 
-                // Allocate OBJ_DMABUF handle in caller's table (outside dev_lock!)
+                // Allocate OBJ_DMABUF handle in caller's table (outside dev_lock!); roll back cleanly on ERR_QUOTA!
                 a0 = typ.OBJ_DMABUF
                 a1 = mem64[stack + frame.slot_s]
                 movi @a2, typ.RIGHT_ALL
                 invoke core.core_handle_alloc_cur
-                goto .done
+                if r1 == err.OK then
+                    goto .done
+                end
+
+                // Roll back DmaBufRec + PMM pins + write_maps + VmObj ref on handle allocation failure!
+                mem64[stack + frame.pin_i] = r1
+                invoke dev_lock_take
+                mem64[stack + frame.saved] = r0
+                t0 = mem64[stack + frame.slot_s]
+                invoke dmabuf_slot
+                a0 := t0
+                a1 = 0
+                invoke dmabuf_unpin_all_locked
+                t0 = mem64[stack + frame.slot_s]
+                invoke dmabuf_slot
+                t1 = 0
+                mem32[t0 + DmaBufRec.pinned] = t1:32
+                mem32[t0 + DmaBufRec.ref_count] = t1:32
+                mem32[t0 + DmaBufRec.owner_proc] = t1:32
+                mem32[t0 + DmaBufRec.in_use] = t1:32
+                t0 = mem64[stack + frame.pin_i]
+                mem64[stack + frame.slot_s] = t0
 
             .rel_err:
                 a0 = mem64[stack + frame.saved]
                 invoke dev_lock_release
-                a0 := vidx
-                invoke core.core_vmo_ref_dec
+            .unpin_wr_err:
+                t0 = mem64[stack + frame.dir_s]
+                t0 &= devt.DMA_DIR_FROM_DEV
+                if t0 ~= 0 then
+                    a0 := vidx
+                    invoke core.core_vmo_write_pin_dec
+                end
+            .unpin_vmo_err:
+                a0 = typ.OBJ_VMOBJ
+                a1 := vidx
+                invoke core.core_obj_unpin_cur
                 r0 = 0
                 r1 = mem64[stack + frame.slot_s]
             .done:
@@ -4832,7 +4973,19 @@ region text
                                 if t1 ~= 0 then
                                     break
                                 end
-                                t1 = mem64[a3 + ipc.IoSubmitEntry.buf_off]
+                                a5 = mem64[a3 + ipc.IoSubmitEntry.buf_off]
+                                // Require buf_off < (1 << 48) and no buf_off + len wraparound before packing (len<<48)|buf_off!
+                                t1 = a5
+                                t1 >>= 48
+                                if t1 ~= 0 then
+                                    break
+                                end
+                                t1 = a5
+                                t1 += t0
+                                if t1 <u a5 then
+                                    break
+                                end
+                                t1 = a5
                                 t1 &= typ.PAGE_OFFSET_MASK
                                 t1 += t0
                                 if t1 >u a4 then
@@ -5142,6 +5295,11 @@ region text
                         t0 = mem64[stack + frame.dma_i]
                         invoke dmabuf_slot
                         a3 := t0
+                        t0:32 = mem32[a3 + DmaBufRec.in_use]
+                        if t0:32 ~= 1 then
+                            r0 = err.ERR_BAD_HANDLE
+                            goto .post_ev_r0
+                        end
                         t0:32 = mem32[a3 + DmaBufRec.quarantined]
                         if t0:32 ~= 0 then
                             r0 = err.ERR_DEVICE_LOST
@@ -7580,13 +7738,43 @@ region text
                     goto .tx_post_r0
                 end
                 mem64[stack + frame.dr_s] = r0
+                t1:32 = mem32[r0 + DevRec.kind]
+                if t1:32 ~= devt.DEV_KIND_NET then
+                    r0 = err.ERR_UNSUPPORTED
+                    goto .tx_post_r0
+                end
+                t0 := sidx
+                invoke session_slot
+                a3:32 = mem32[t0 + DevSession.dev_idx]  // bound net_dev_idx for this session
 
                 // Compute physical address of frame slice inside DmaBuf (single page <= 2048 B Ethernet frame)
                 t0 := dma_i
                 invoke dmabuf_slot
+                t1:32 = mem32[t0 + DmaBufRec.in_use]
+                if t1:32 ~= 1 then
+                    r0 = err.ERR_BAD_HANDLE
+                    goto .tx_post_r0
+                end
                 t1:32 = mem32[t0 + DmaBufRec.quarantined]
                 if t1:32 ~= 0 then
                     r0 = err.ERR_DEVICE_LOST
+                    goto .tx_post_r0
+                end
+                t1:32 = mem32[t0 + DmaBufRec.dev_idx]
+                if t1:32 ~= a3:32 then
+                    r0 = err.ERR_ACCESS
+                    goto .tx_post_r0
+                end
+                // Enforce DMA direction: IO_OP_NET_RX requires DMA_DIR_FROM_DEV, IO_OP_NET_TX requires DMA_DIR_TO_DEV!
+                a0 = mem16[ent + ipc.IoSubmitEntry.opcode]
+                t1:32 = mem32[t0 + DmaBufRec.dir]
+                if a0 == ipc.IO_OP_NET_RX then
+                    t1 &= devt.DMA_DIR_FROM_DEV
+                else
+                    t1 &= devt.DMA_DIR_TO_DEV
+                end
+                if t1 == 0 then
+                    r0 = err.ERR_ACCESS
                     goto .tx_post_r0
                 end
                 a0 = mem64[ent + ipc.IoSubmitEntry.buf_off]

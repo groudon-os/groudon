@@ -654,20 +654,33 @@ end
             if_arch x86
                 cli
                 mov r9, @tf
-                // Best-effort non-blocking PANIC_HALT IPI to all peer CPUs if LAPIC MMIO is active
+                // Best-effort non-blocking PANIC_HALT IPI to all peer CPUs if LAPIC is active (x2APIC or xAPIC)
                 lea rax, [rel timer_eoi_va]
                 mov rax, qword [rax]
                 test rax, rax
                 jz .x64_panic_no_ipi
+                mov r10, rax
+                mov ecx, 0x1b                           // IA32_APIC_BASE
+                rdmsr
+                test eax, (1 << 10)                     // x2APIC EXTD bit
+                jz .x64_panic_xapic
+                mfence
+                lfence
+                mov ecx, 0x830                          // IA32_X2APIC_ICR
+                xor edx, edx
+                mov eax, (0x000c4000 | tt.VEC_PANIC_HALT_X64)
+                wrmsr
+                jmp .x64_panic_no_ipi
+            .x64_panic_xapic:
                 mov ecx, 10000
             .x64_panic_icr_wait:
-                test dword [rax + 0x300], (1 << 12)
+                test dword [r10 + 0x300], (1 << 12)
                 jz .x64_panic_icr_send
                 pause
                 dec ecx
                 jnz .x64_panic_icr_wait
             .x64_panic_icr_send:
-                mov dword [rax + 0x300], 0x000c4000 | tt.VEC_PANIC_HALT_X64
+                mov dword [r10 + 0x300], 0x000c4000 | tt.VEC_PANIC_HALT_X64
             .x64_panic_no_ipi:
                 // Print "[KPANIC] vec=... err=... rip=... cr2=... cpu=..."
                 lea rsi, [rel kpanic_s_hdr]

@@ -22,7 +22,7 @@ FDT_PROP        = 3
 FDT_NOP         = 4
 FDT_END         = 9
 
-// Internal node kind tags for FDT platform walker
+// Internal node kind tags and per-node state for FDT platform walker
 FDT_NK_NONE     = 0
 FDT_NK_GICV3    = 1
 FDT_NK_GICV2    = 2
@@ -30,6 +30,24 @@ FDT_NK_ECAM     = 3
 FDT_NK_PSCI     = 4
 FDT_NK_PL011    = 5
 FDT_NK_NS16550  = 6
+FDT_MAX_DEPTH   = 16
+
+struct FdtNodeState, layout=c
+    dis:     u64
+    regp:    u64
+    regl:    u64
+    rngp:    u64
+    rngl:    u64
+    bstart:  u64
+    bend:    u64
+    has_br:  u64
+    rshift:  u64
+    pmethod: u64
+    pac:     u64
+    psc:     u64
+    nsc:     u64
+end
+assert FdtNodeState.SIZE == 104
 
 region rodata, align=16
 if_arch x86
@@ -1287,23 +1305,302 @@ region text
             ret
         end
 
+    // smp_fdt_commit_node(arg0=pinfo, arg1=nkind, arg2=state_ptr, arg3=depth, arg4=acells_ptr, arg5=scells_ptr)
+    // Commits a pending enabled FDT platform node to PlatformInfo using parent's #address-cells/#size-cells
+    // (and node's own #size-cells for PCIe ranges). Called on BOTH FDT_BEGIN_NODE (before entering a child
+    // node such as its@* inside intc@*) and FDT_END_NODE so child nodes never wipe parent discoveries.
+    align 4
+    contract smp_fdt_commit_node
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 112
+        stack_net 0
+    end
+    smp_fdt_commit_node:
+        do
+            let in_pinfo @ abi.arg0, in_nkind @ abi.arg1, in_st @ abi.arg2
+            let in_depth @ abi.arg3, in_ac @ abi.arg4, in_sc @ abi.arg5
+            let pinfo @ abi.s0, nkind @ abi.s1, nst @ abi.s2, r_end @ abi.s3, tmp_p @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            if in_nkind == FDT_NK_NONE then
+                ret
+            end
+            t0 = mem64[in_st + FdtNodeState.dis]
+            if t0 ~= 0 then
+                ret
+            end
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(space: u64, cpu_pa: u64), align 16
+                pinfo = in_pinfo
+                nkind = in_nkind
+                nst = in_st
+
+                // Resolve parent's #address-cells / #size-cells (depth - 1) and node's #size-cells (depth)
+                t0 = in_depth
+                if t0 ~= 0 then
+                    t0 -= 1
+                end
+                if t0 >=u FDT_MAX_DEPTH then
+                    t0 = 1
+                end
+                t1 = mem8[in_ac + t0]
+                mem64[nst + FdtNodeState.pac] = t1
+                t1 = mem8[in_sc + t0]
+                mem64[nst + FdtNodeState.psc] = t1
+                t0 = in_depth
+                if t0 >=u FDT_MAX_DEPTH then
+                    t0 = 1
+                end
+                t1 = mem8[in_sc + t0]
+                mem64[nst + FdtNodeState.nsc] = t1
+
+                if nkind == FDT_NK_GICV3 then
+                    a0 = mem64[nst + FdtNodeState.regp]
+                    a1 = a0
+                    t0 = mem64[nst + FdtNodeState.regl]
+                    a1 += t0
+                    r_end := a1
+                    a2 = mem64[nst + FdtNodeState.pac]
+                    invoke fdt_read_cells                   // tuple 0 addr = gicd_pa
+                    if r1 ~= 0 then
+                        mem64[pinfo + pt.PlatformInfo.gicd_pa] = r0
+                        a0 := r1
+                        a1 := r_end
+                        a2 = mem64[nst + FdtNodeState.psc]
+                        invoke fdt_read_cells               // tuple 0 size (skip)
+                        if r1 ~= 0 then
+                            a0 := r1
+                            a1 := r_end
+                            a2 = mem64[nst + FdtNodeState.pac]
+                            invoke fdt_read_cells           // tuple 1 addr = gicr_pa
+                            if r1 ~= 0 then
+                                mem64[pinfo + pt.PlatformInfo.gicr_pa] = r0
+                                a0 := r1
+                                a1 := r_end
+                                a2 = mem64[nst + FdtNodeState.psc]
+                                invoke fdt_read_cells       // tuple 1 size = gicr_size
+                                if r1 ~= 0 then
+                                    mem64[pinfo + pt.PlatformInfo.gicr_size] = r0
+                                end
+                                t0 = mem64[pinfo + pt.PlatformInfo.flags]
+                                t0 |= pt.PLAT_F_GICV3
+                                t1 = ~pt.PLAT_F_GICV2
+                                t0 &= t1
+                                mem64[pinfo + pt.PlatformInfo.flags] = t0
+                            end
+                        end
+                    end
+                elseif nkind == FDT_NK_GICV2 then
+                    t0 = mem64[pinfo + pt.PlatformInfo.flags]
+                    t0 &= pt.PLAT_F_GICV3
+                    if t0 == 0 then
+                        a0 = mem64[nst + FdtNodeState.regp]
+                        a1 = a0
+                        t0 = mem64[nst + FdtNodeState.regl]
+                        a1 += t0
+                        r_end := a1
+                        a2 = mem64[nst + FdtNodeState.pac]
+                        invoke fdt_read_cells               // tuple 0 = gicd_pa
+                        if r1 ~= 0 then
+                            mem64[pinfo + pt.PlatformInfo.gicd_pa] = r0
+                            a0 := r1
+                            a1 := r_end
+                            a2 = mem64[nst + FdtNodeState.psc]
+                            invoke fdt_read_cells           // skip gicd size
+                            if r1 ~= 0 then
+                                a0 := r1
+                                a1 := r_end
+                                a2 = mem64[nst + FdtNodeState.pac]
+                                invoke fdt_read_cells       // tuple 1 = gicc_pa
+                                if r1 ~= 0 then
+                                    mem64[pinfo + pt.PlatformInfo.gicc_pa] = r0
+                                    t0 = mem64[pinfo + pt.PlatformInfo.flags]
+                                    t0 |= pt.PLAT_F_GICV2
+                                    mem64[pinfo + pt.PlatformInfo.flags] = t0
+                                end
+                            end
+                        end
+                    end
+                elseif nkind == FDT_NK_ECAM then
+                    a0 = mem64[nst + FdtNodeState.regp]
+                    a1 = a0
+                    t0 = mem64[nst + FdtNodeState.regl]
+                    a1 += t0
+                    r_end := a1
+                    a2 = mem64[nst + FdtNodeState.pac]
+                    invoke fdt_read_cells                   // ecam_pa
+                    if r1 ~= 0 then
+                        if r0 ~= 0 then
+                            mem64[pinfo + pt.PlatformInfo.ecam_pa] = r0
+                            a0 := r1
+                            a1 := r_end
+                            a2 = mem64[nst + FdtNodeState.psc]
+                            invoke fdt_read_cells           // ecam_size
+                            tmp_p := r0
+                            t0 = mem64[nst + FdtNodeState.has_br]
+                            if t0 ~= 0 then
+                                t0 = mem64[nst + FdtNodeState.bstart]
+                                t1 = mem64[nst + FdtNodeState.bend]
+                            else
+                                t0 = 0
+                                t1 := tmp_p
+                                t1 >>= 20
+                                if t1 ~= 0 then
+                                    t1 -= 1
+                                end
+                                if t1 >u 255 then
+                                    t1 = 255
+                                end
+                            end
+                            mem8[pinfo + pt.PlatformInfo.ecam_bus_start] = t0
+                            mem8[pinfo + pt.PlatformInfo.ecam_bus_end] = t1
+                            t0 = 0
+                            mem16[pinfo + pt.PlatformInfo.ecam_seg] = t0
+                            t0 = mem64[pinfo + pt.PlatformInfo.flags]
+                            t0 |= pt.PLAT_F_ECAM
+                            mem64[pinfo + pt.PlatformInfo.flags] = t0
+
+                            // Parse PCI ranges for 32-bit (space=2) or 64-bit (space=3) MMIO window
+                            a0 = mem64[nst + FdtNodeState.rngp]
+                            t0 = mem64[nst + FdtNodeState.rngl]
+                            r_end = a0
+                            r_end += t0
+                            while a0 <u r_end do
+                                // Tuple: 3 child cells (12B) + parent addr (pac) + child size (nsc)
+                                t0 = r_end
+                                t0 -= a0
+                                if t0 <u 12 then
+                                    break
+                                end
+                                tmp_p := a0
+                                invoke fdt_read_be32        // phys.hi
+                                r0 >>= 24
+                                r0 &= 3                     // space: 1=IO, 2=MMIO32, 3=MMIO64
+                                mem64[stack + frame.space] = r0
+                                a0 = tmp_p
+                                a0 += 12                    // skip 3 child cells -> parent addr
+                                a1 := r_end
+                                a2 = mem64[nst + FdtNodeState.pac]
+                                invoke fdt_read_cells       // cpu_pa
+                                if r1 == 0 then
+                                    break
+                                end
+                                mem64[stack + frame.cpu_pa] = r0
+                                a0 := r1
+                                a1 := r_end
+                                a2 = mem64[nst + FdtNodeState.nsc]
+                                invoke fdt_read_cells       // mmio_size
+                                if r1 == 0 then
+                                    break
+                                end
+                                // Record MMIO32 (preferred) or first MMIO64 if pci_mmio_base == 0
+                                t0 = mem64[stack + frame.space]
+                                if t0 == 2 then
+                                    t1 = mem64[stack + frame.cpu_pa]
+                                    if t1 ~= 0 then
+                                        if r0 ~= 0 then
+                                            mem64[pinfo + pt.PlatformInfo.pci_mmio_base] = t1
+                                            mem64[pinfo + pt.PlatformInfo.pci_mmio_size] = r0
+                                        end
+                                    end
+                                elseif t0 == 3 then
+                                    t1 = mem64[pinfo + pt.PlatformInfo.pci_mmio_base]
+                                    if t1 == 0 then
+                                        t1 = mem64[stack + frame.cpu_pa]
+                                        if t1 ~= 0 then
+                                            if r0 ~= 0 then
+                                                mem64[pinfo + pt.PlatformInfo.pci_mmio_base] = t1
+                                                mem64[pinfo + pt.PlatformInfo.pci_mmio_size] = r0
+                                            end
+                                        end
+                                    end
+                                end
+                                a0 := r1
+                            end
+                        end
+                    end
+                elseif nkind == FDT_NK_PSCI then
+                    t0 = mem64[nst + FdtNodeState.pmethod]
+                    if t0 == 1 then
+                        t1 = mem64[pinfo + pt.PlatformInfo.flags]
+                        t1 |= pt.PLAT_F_PSCI_HVC
+                        mem64[pinfo + pt.PlatformInfo.flags] = t1
+                    elseif t0 == 2 then
+                        t1 = mem64[pinfo + pt.PlatformInfo.flags]
+                        a0 = ~pt.PLAT_F_PSCI_HVC
+                        t1 &= a0
+                        mem64[pinfo + pt.PlatformInfo.flags] = t1
+                    end
+                elseif nkind == FDT_NK_PL011 then
+                    t0 = mem64[pinfo + pt.PlatformInfo.uart_pa]
+                    if t0 == 0 then
+                        a0 = mem64[nst + FdtNodeState.regp]
+                        a1 = a0
+                        t0 = mem64[nst + FdtNodeState.regl]
+                        a1 += t0
+                        a2 = mem64[nst + FdtNodeState.pac]
+                        invoke fdt_read_cells
+                        if r1 ~= 0 then
+                            if r0 ~= 0 then
+                                mem64[pinfo + pt.PlatformInfo.uart_pa] = r0
+                                t0 = bi.UART_KIND_PL011
+                                mem32[pinfo + pt.PlatformInfo.uart_kind] = t0:32
+                                t0 = 4
+                                mem32[pinfo + pt.PlatformInfo.uart_stride] = t0:32
+                            end
+                        end
+                    end
+                elseif nkind == FDT_NK_NS16550 then
+                    t0 = mem64[pinfo + pt.PlatformInfo.uart_pa]
+                    if t0 == 0 then
+                        a0 = mem64[nst + FdtNodeState.regp]
+                        a1 = a0
+                        t0 = mem64[nst + FdtNodeState.regl]
+                        a1 += t0
+                        a2 = mem64[nst + FdtNodeState.pac]
+                        invoke fdt_read_cells
+                        if r1 ~= 0 then
+                            if r0 ~= 0 then
+                                mem64[pinfo + pt.PlatformInfo.uart_pa] = r0
+                                t0 = bi.UART_KIND_NS16550_MMIO
+                                mem32[pinfo + pt.PlatformInfo.uart_kind] = t0:32
+                                t0 = mem64[nst + FdtNodeState.rshift]
+                                t1 = 1
+                                if t0 == 1 then
+                                    t1 = 2
+                                elseif t0 >=u 2 then
+                                    t1 = 4
+                                end
+                                mem32[pinfo + pt.PlatformInfo.uart_stride] = t1:32
+                            end
+                        end
+                    end
+                end
+            end
+            ret
+        end
+
     // smp_probe_fdt_platform(arg0=dtb_va, arg1=dtb_size, arg2=plat_info_ptr) -> ret0=OK(0) or ERR_INVAL
     // Bounds-checked FDT platform walker extracting GICv3/GICv2, PCIe ECAM + MMIO ranges, PSCI method, and PL011/NS16550 UART.
     align 4
     contract smp_probe_fdt_platform
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 352
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 384
         stack_net 0
     end
     smp_probe_fdt_platform:
         do
             let in_dtb @ abi.arg0, in_sz @ abi.arg1, in_plat @ abi.arg2
             let cur_p @ abi.s0, sep @ abi.s1, pinfo @ abi.s2, depth @ abi.s3, nkind @ abi.s4
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(strs: u64[2], rac: u64, rsc: u64, dis: u64, regp: u64, regl: u64, rngp: u64, rngl: u64, bstart: u64, bend: u64, has_br: u64, rshift: u64, pmethod: u64, pname: u64, pval: u64, plen: u64, tmp_a: u64, tmp_b: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(strs: u64[2], nst: FdtNodeState, acells: u8[16], scells: u8[16], pname: u64, pval: u64, plen: u64), align 16
                 pinfo = in_plat
                 if in_dtb == 0 then
                     goto .bad
@@ -1326,11 +1623,25 @@ region text
                 t0 |= pt.PLAT_F_DTB
                 mem64[pinfo + pt.PlatformInfo.flags] = t0
 
+                // Initialize default per-depth #address-cells = 2, #size-cells = 2
+                addr_stack @a0, frame.acells
+                addr_stack @a1, frame.scells
                 t0 = 2
-                mem64[stack + frame.rac] = t0           // root #address-cells default = 2
-                mem64[stack + frame.rsc] = t0           // root #size-cells default = 2
+                mem8[a0 + 0] = t0
+                mem8[a0 + 1] = t0
+                mem8[a1 + 0] = t0
+                mem8[a1 + 1] = t0
                 depth = 0
                 nkind = FDT_NK_NONE
+                t0 = 0
+                mem64[stack + frame.nst + FdtNodeState.dis] = t0
+                mem64[stack + frame.nst + FdtNodeState.regp] = t0
+                mem64[stack + frame.nst + FdtNodeState.regl] = t0
+                mem64[stack + frame.nst + FdtNodeState.rngp] = t0
+                mem64[stack + frame.nst + FdtNodeState.rngl] = t0
+                mem64[stack + frame.nst + FdtNodeState.has_br] = t0
+                mem64[stack + frame.nst + FdtNodeState.rshift] = t0
+                mem64[stack + frame.nst + FdtNodeState.pmethod] = t0
 
                 while cur_p <u sep do
                     t0 = sep
@@ -1347,7 +1658,44 @@ region text
                     elseif r0 == FDT_NOP then
                         continue
                     elseif r0 == FDT_BEGIN_NODE then
+                        // Commit any pending parent node BEFORE entering child (e.g. its@* inside intc@*)
+                        if nkind ~= FDT_NK_NONE then
+                            a0 := pinfo
+                            a1 := nkind
+                            addr_stack @a2, frame.nst
+                            a3 := depth
+                            addr_stack @a4, frame.acells
+                            addr_stack @a5, frame.scells
+                            invoke smp_fdt_commit_node
+                            nkind = FDT_NK_NONE
+                        end
+
+                        // Reset per-node pending properties on node entry
+                        t0 = 0
+                        mem64[stack + frame.nst + FdtNodeState.dis] = t0
+                        mem64[stack + frame.nst + FdtNodeState.regp] = t0
+                        mem64[stack + frame.nst + FdtNodeState.regl] = t0
+                        mem64[stack + frame.nst + FdtNodeState.rngp] = t0
+                        mem64[stack + frame.nst + FdtNodeState.rngl] = t0
+                        mem64[stack + frame.nst + FdtNodeState.has_br] = t0
+                        mem64[stack + frame.nst + FdtNodeState.rshift] = t0
+                        mem64[stack + frame.nst + FdtNodeState.pmethod] = t0
+
                         depth += 1
+                        // Inherit parent #address-cells / #size-cells for depths 2..FDT_MAX_DEPTH-1
+                        if depth >=u 2 then
+                            if depth <u FDT_MAX_DEPTH then
+                                a1 = depth
+                                a1 -= 1
+                                addr_stack @a2, frame.acells
+                                t0 = mem8[a2 + a1]
+                                mem8[a2 + depth] = t0
+                                addr_stack @a2, frame.scells
+                                t0 = mem8[a2 + a1]
+                                mem8[a2 + depth] = t0
+                            end
+                        end
+
                         a0 := cur_p
                         while cur_p <u sep do
                             t0 = mem8[cur_p]
@@ -1373,18 +1721,6 @@ region text
                         end
                         cur_p := t0
 
-                        // Reset per-node pending properties on node entry
-                        nkind = FDT_NK_NONE
-                        t0 = 0
-                        mem64[stack + frame.dis] = t0
-                        mem64[stack + frame.regp] = t0
-                        mem64[stack + frame.regl] = t0
-                        mem64[stack + frame.rngp] = t0
-                        mem64[stack + frame.rngl] = t0
-                        mem64[stack + frame.has_br] = t0
-                        mem64[stack + frame.rshift] = t0
-                        mem64[stack + frame.pmethod] = t0
-
                         if depth == 2 then
                             a1 := sep
                             addr @a2, s_psci
@@ -1397,235 +1733,25 @@ region text
                         if depth == 0 then
                             break
                         end
-                        // Commit collected properties if node enabled and matched
-                        t0 = mem64[stack + frame.dis]
-                        if t0 == 0 then
-                            if nkind == FDT_NK_GICV3 then
-                                a0 = mem64[stack + frame.regp]
-                                a1 = a0
-                                t0 = mem64[stack + frame.regl]
-                                a1 += t0
-                                mem64[stack + frame.tmp_a] = a1     // reg_end
-                                a2 = mem64[stack + frame.rac]
-                                invoke fdt_read_cells               // tuple 0 addr = gicd_pa
-                                if r1 ~= 0 then
-                                    mem64[pinfo + pt.PlatformInfo.gicd_pa] = r0
-                                    a0 := r1
-                                    a1 = mem64[stack + frame.tmp_a]
-                                    a2 = mem64[stack + frame.rsc]
-                                    invoke fdt_read_cells           // tuple 0 size (skip)
-                                    if r1 ~= 0 then
-                                        a0 := r1
-                                        a1 = mem64[stack + frame.tmp_a]
-                                        a2 = mem64[stack + frame.rac]
-                                        invoke fdt_read_cells       // tuple 1 addr = gicr_pa
-                                        if r1 ~= 0 then
-                                            mem64[pinfo + pt.PlatformInfo.gicr_pa] = r0
-                                            a0 := r1
-                                            a1 = mem64[stack + frame.tmp_a]
-                                            a2 = mem64[stack + frame.rsc]
-                                            invoke fdt_read_cells   // tuple 1 size = gicr_size
-                                            if r1 ~= 0 then
-                                                mem64[pinfo + pt.PlatformInfo.gicr_size] = r0
-                                            end
-                                            t0 = mem64[pinfo + pt.PlatformInfo.flags]
-                                            t0 |= pt.PLAT_F_GICV3
-                                            t1 = ~pt.PLAT_F_GICV2
-                                            t0 &= t1
-                                            mem64[pinfo + pt.PlatformInfo.flags] = t0
-                                        end
-                                    end
-                                end
-                            elseif nkind == FDT_NK_GICV2 then
-                                t0 = mem64[pinfo + pt.PlatformInfo.flags]
-                                t0 &= pt.PLAT_F_GICV3
-                                if t0 == 0 then
-                                    a0 = mem64[stack + frame.regp]
-                                    a1 = a0
-                                    t0 = mem64[stack + frame.regl]
-                                    a1 += t0
-                                    mem64[stack + frame.tmp_a] = a1
-                                    a2 = mem64[stack + frame.rac]
-                                    invoke fdt_read_cells           // tuple 0 = gicd_pa
-                                    if r1 ~= 0 then
-                                        mem64[pinfo + pt.PlatformInfo.gicd_pa] = r0
-                                        a0 := r1
-                                        a1 = mem64[stack + frame.tmp_a]
-                                        a2 = mem64[stack + frame.rsc]
-                                        invoke fdt_read_cells       // skip gicd size
-                                        if r1 ~= 0 then
-                                            a0 := r1
-                                            a1 = mem64[stack + frame.tmp_a]
-                                            a2 = mem64[stack + frame.rac]
-                                            invoke fdt_read_cells   // tuple 1 = gicc_pa
-                                            if r1 ~= 0 then
-                                                mem64[pinfo + pt.PlatformInfo.gicc_pa] = r0
-                                                t0 = mem64[pinfo + pt.PlatformInfo.flags]
-                                                t0 |= pt.PLAT_F_GICV2
-                                                mem64[pinfo + pt.PlatformInfo.flags] = t0
-                                            end
-                                        end
-                                    end
-                                end
-                            elseif nkind == FDT_NK_ECAM then
-                                a0 = mem64[stack + frame.regp]
-                                a1 = a0
-                                t0 = mem64[stack + frame.regl]
-                                a1 += t0
-                                mem64[stack + frame.tmp_a] = a1
-                                a2 = mem64[stack + frame.rac]
-                                invoke fdt_read_cells               // ecam_pa
-                                if r1 ~= 0 then
-                                    if r0 ~= 0 then
-                                        mem64[pinfo + pt.PlatformInfo.ecam_pa] = r0
-                                        a0 := r1
-                                        a1 = mem64[stack + frame.tmp_a]
-                                        a2 = mem64[stack + frame.rsc]
-                                        invoke fdt_read_cells       // ecam_size
-                                        mem64[stack + frame.tmp_b] = r0
-                                        t0 = mem64[stack + frame.has_br]
-                                        if t0 ~= 0 then
-                                            t0 = mem64[stack + frame.bstart]
-                                            t1 = mem64[stack + frame.bend]
-                                        else
-                                            t0 = 0
-                                            t1 = mem64[stack + frame.tmp_b]
-                                            t1 >>= 20
-                                            if t1 ~= 0 then
-                                                t1 -= 1
-                                            end
-                                            if t1 >u 255 then
-                                                t1 = 255
-                                            end
-                                        end
-                                        mem8[pinfo + pt.PlatformInfo.ecam_bus_start] = t0
-                                        mem8[pinfo + pt.PlatformInfo.ecam_bus_end] = t1
-                                        t0 = 0
-                                        mem16[pinfo + pt.PlatformInfo.ecam_seg] = t0
-                                        t0 = mem64[pinfo + pt.PlatformInfo.flags]
-                                        t0 |= pt.PLAT_F_ECAM
-                                        mem64[pinfo + pt.PlatformInfo.flags] = t0
-
-                                        // Parse PCI ranges for 32-bit (space=2) or 64-bit (space=3) MMIO window
-                                        a0 = mem64[stack + frame.rngp]
-                                        t0 = mem64[stack + frame.rngl]
-                                        a1 = a0
-                                        a1 += t0
-                                        mem64[stack + frame.tmp_a] = a1 // ranges_end
-                                        while a0 <u a1 do
-                                            // Tuple: 3 child cells (12B) + rac parent addr + rsc size
-                                            t0 = a1
-                                            t0 -= a0
-                                            if t0 <u 12 then
-                                                break
-                                            end
-                                            mem64[stack + frame.tmp_b] = a0
-                                            invoke fdt_read_be32        // phys.hi
-                                            r0 >>= 24
-                                            r0 &= 3                     // space: 1=IO, 2=MMIO32, 3=MMIO64
-                                            mem64[stack + frame.pname] = r0
-                                            a0 = mem64[stack + frame.tmp_b]
-                                            a0 += 12                    // skip 3 child cells -> parent addr
-                                            a1 = mem64[stack + frame.tmp_a]
-                                            a2 = mem64[stack + frame.rac]
-                                            invoke fdt_read_cells       // cpu_pa
-                                            if r1 == 0 then
-                                                break
-                                            end
-                                            mem64[stack + frame.pval] = r0
-                                            a0 := r1
-                                            a1 = mem64[stack + frame.tmp_a]
-                                            a2 = mem64[stack + frame.rsc]
-                                            invoke fdt_read_cells       // mmio_size
-                                            if r1 == 0 then
-                                                break
-                                            end
-                                            // Record MMIO32 (preferred) or first MMIO64 if pci_mmio_base == 0
-                                            t0 = mem64[stack + frame.pname]
-                                            if t0 == 2 then
-                                                t1 = mem64[stack + frame.pval]
-                                                if t1 ~= 0 then
-                                                    if r0 ~= 0 then
-                                                        mem64[pinfo + pt.PlatformInfo.pci_mmio_base] = t1
-                                                        mem64[pinfo + pt.PlatformInfo.pci_mmio_size] = r0
-                                                    end
-                                                end
-                                            elseif t0 == 3 then
-                                                t1 = mem64[pinfo + pt.PlatformInfo.pci_mmio_base]
-                                                if t1 == 0 then
-                                                    t1 = mem64[stack + frame.pval]
-                                                    if t1 ~= 0 then
-                                                        if r0 ~= 0 then
-                                                            mem64[pinfo + pt.PlatformInfo.pci_mmio_base] = t1
-                                                            mem64[pinfo + pt.PlatformInfo.pci_mmio_size] = r0
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                            a0 := r1
-                                            a1 = mem64[stack + frame.tmp_a]
-                                        end
-                                    end
-                                end
-                            elseif nkind == FDT_NK_PSCI then
-                                t0 = mem64[stack + frame.pmethod]
-                                if t0 == 1 then
-                                    t1 = mem64[pinfo + pt.PlatformInfo.flags]
-                                    t1 |= pt.PLAT_F_PSCI_HVC
-                                    mem64[pinfo + pt.PlatformInfo.flags] = t1
-                                elseif t0 == 2 then
-                                    t1 = mem64[pinfo + pt.PlatformInfo.flags]
-                                    a0 = ~pt.PLAT_F_PSCI_HVC
-                                    t1 &= a0
-                                    mem64[pinfo + pt.PlatformInfo.flags] = t1
-                                end
-                            elseif nkind == FDT_NK_PL011 then
-                                t0 = mem64[pinfo + pt.PlatformInfo.uart_pa]
-                                if t0 == 0 then
-                                    a0 = mem64[stack + frame.regp]
-                                    a1 = a0
-                                    t0 = mem64[stack + frame.regl]
-                                    a1 += t0
-                                    a2 = mem64[stack + frame.rac]
-                                    invoke fdt_read_cells
-                                    if r1 ~= 0 then
-                                        if r0 ~= 0 then
-                                            mem64[pinfo + pt.PlatformInfo.uart_pa] = r0
-                                            t0 = bi.UART_KIND_PL011
-                                            mem32[pinfo + pt.PlatformInfo.uart_kind] = t0:32
-                                            t0 = 4
-                                            mem32[pinfo + pt.PlatformInfo.uart_stride] = t0:32
-                                        end
-                                    end
-                                end
-                            elseif nkind == FDT_NK_NS16550 then
-                                t0 = mem64[pinfo + pt.PlatformInfo.uart_pa]
-                                if t0 == 0 then
-                                    a0 = mem64[stack + frame.regp]
-                                    a1 = a0
-                                    t0 = mem64[stack + frame.regl]
-                                    a1 += t0
-                                    a2 = mem64[stack + frame.rac]
-                                    invoke fdt_read_cells
-                                    if r1 ~= 0 then
-                                        if r0 ~= 0 then
-                                            mem64[pinfo + pt.PlatformInfo.uart_pa] = r0
-                                            t0 = bi.UART_KIND_NS16550_MMIO
-                                            mem32[pinfo + pt.PlatformInfo.uart_kind] = t0:32
-                                            t0 = mem64[stack + frame.rshift]
-                                            t1 = 1
-                                            if t0 == 1 then
-                                                t1 = 2
-                                            elseif t0 >=u 2 then
-                                                t1 = 4
-                                            end
-                                            mem32[pinfo + pt.PlatformInfo.uart_stride] = t1:32
-                                        end
-                                    end
-                                end
-                            end
+                        if nkind ~= FDT_NK_NONE then
+                            a0 := pinfo
+                            a1 := nkind
+                            addr_stack @a2, frame.nst
+                            a3 := depth
+                            addr_stack @a4, frame.acells
+                            addr_stack @a5, frame.scells
+                            invoke smp_fdt_commit_node
+                            nkind = FDT_NK_NONE
                         end
-                        nkind = FDT_NK_NONE
+                        t0 = 0
+                        mem64[stack + frame.nst + FdtNodeState.dis] = t0
+                        mem64[stack + frame.nst + FdtNodeState.regp] = t0
+                        mem64[stack + frame.nst + FdtNodeState.regl] = t0
+                        mem64[stack + frame.nst + FdtNodeState.rngp] = t0
+                        mem64[stack + frame.nst + FdtNodeState.rngl] = t0
+                        mem64[stack + frame.nst + FdtNodeState.has_br] = t0
+                        mem64[stack + frame.nst + FdtNodeState.rshift] = t0
+                        mem64[stack + frame.nst + FdtNodeState.pmethod] = t0
                         depth -= 1
                     elseif r0 == FDT_PROP then
                         t0 = sep
@@ -1666,41 +1792,45 @@ region text
                         t0 += a1
                         mem64[stack + frame.pname] = t0
 
-                        // Root node (depth == 1): read #address-cells and #size-cells
-                        if depth == 1 then
-                            a0 = mem64[stack + frame.pname]
-                            a1 = mem64[stack + frame.strs + 8]
-                            addr @a2, s_addr_cells
-                            invoke fdt_cstr_eq
-                            if r0 ~= 0 then
+                        // Track #address-cells and #size-cells at ANY depth (root, /soc, bus bridges)
+                        if depth >=u 1 then
+                            if depth <u FDT_MAX_DEPTH then
                                 t0 = mem64[stack + frame.plen]
                                 if t0 == 4 then
-                                    a0 = mem64[stack + frame.pval]
-                                    invoke fdt_read_be32
-                                    if r0 >=u 1 then
-                                        if r0 <=u 2 then
-                                            mem64[stack + frame.rac] = r0
+                                    a0 = mem64[stack + frame.pname]
+                                    a1 = mem64[stack + frame.strs + 8]
+                                    addr @a2, s_addr_cells
+                                    invoke fdt_cstr_eq
+                                    if r0 ~= 0 then
+                                        a0 = mem64[stack + frame.pval]
+                                        invoke fdt_read_be32
+                                        if r0 >=u 1 then
+                                            if r0 <=u 2 then
+                                                addr_stack @a1, frame.acells
+                                                mem8[a1 + depth] = r0
+                                            end
                                         end
+                                        continue
+                                    end
+                                    a0 = mem64[stack + frame.pname]
+                                    a1 = mem64[stack + frame.strs + 8]
+                                    addr @a2, s_size_cells
+                                    invoke fdt_cstr_eq
+                                    if r0 ~= 0 then
+                                        a0 = mem64[stack + frame.pval]
+                                        invoke fdt_read_be32
+                                        if r0 >=u 1 then
+                                            if r0 <=u 2 then
+                                                addr_stack @a1, frame.scells
+                                                mem8[a1 + depth] = r0
+                                            end
+                                        end
+                                        continue
                                     end
                                 end
-                                continue
                             end
-                            a0 = mem64[stack + frame.pname]
-                            a1 = mem64[stack + frame.strs + 8]
-                            addr @a2, s_size_cells
-                            invoke fdt_cstr_eq
-                            if r0 ~= 0 then
-                                t0 = mem64[stack + frame.plen]
-                                if t0 == 4 then
-                                    a0 = mem64[stack + frame.pval]
-                                    invoke fdt_read_be32
-                                    if r0 >=u 1 then
-                                        if r0 <=u 2 then
-                                            mem64[stack + frame.rsc] = r0
-                                        end
-                                    end
-                                end
-                            end
+                        end
+                        if depth <=u 1 then
                             continue
                         end
 
@@ -1798,9 +1928,9 @@ region text
                         invoke fdt_cstr_eq
                         if r0 ~= 0 then
                             t0 = mem64[stack + frame.pval]
-                            mem64[stack + frame.regp] = t0
+                            mem64[stack + frame.nst + FdtNodeState.regp] = t0
                             t0 = mem64[stack + frame.plen]
-                            mem64[stack + frame.regl] = t0
+                            mem64[stack + frame.nst + FdtNodeState.regl] = t0
                             continue
                         end
 
@@ -1810,9 +1940,9 @@ region text
                         invoke fdt_cstr_eq
                         if r0 ~= 0 then
                             t0 = mem64[stack + frame.pval]
-                            mem64[stack + frame.rngp] = t0
+                            mem64[stack + frame.nst + FdtNodeState.rngp] = t0
                             t0 = mem64[stack + frame.plen]
-                            mem64[stack + frame.rngl] = t0
+                            mem64[stack + frame.nst + FdtNodeState.rngl] = t0
                             continue
                         end
 
@@ -1825,16 +1955,16 @@ region text
                             if t0 == 8 then
                                 a0 = mem64[stack + frame.pval]
                                 invoke fdt_read_be32
-                                mem64[stack + frame.bstart] = r0
+                                mem64[stack + frame.nst + FdtNodeState.bstart] = r0
                                 a0 = mem64[stack + frame.pval]
                                 a0 += 4
                                 invoke fdt_read_be32
                                 if r0 >u 255 then
                                     r0 = 255
                                 end
-                                mem64[stack + frame.bend] = r0
+                                mem64[stack + frame.nst + FdtNodeState.bend] = r0
                                 t0 = 1
-                                mem64[stack + frame.has_br] = t0
+                                mem64[stack + frame.nst + FdtNodeState.has_br] = t0
                             end
                             continue
                         end
@@ -1852,7 +1982,7 @@ region text
                             invoke fdt_cstr_eq
                             if r0 ~= 0 then
                                 t0 = 1
-                                mem64[stack + frame.pmethod] = t0
+                                mem64[stack + frame.nst + FdtNodeState.pmethod] = t0
                                 continue
                             end
                             a0 = mem64[stack + frame.pval]
@@ -1863,7 +1993,7 @@ region text
                             invoke fdt_cstr_eq
                             if r0 ~= 0 then
                                 t0 = 2
-                                mem64[stack + frame.pmethod] = t0
+                                mem64[stack + frame.nst + FdtNodeState.pmethod] = t0
                             end
                             continue
                         end
@@ -1877,7 +2007,7 @@ region text
                             if t0 == 4 then
                                 a0 = mem64[stack + frame.pval]
                                 invoke fdt_read_be32
-                                mem64[stack + frame.rshift] = r0
+                                mem64[stack + frame.nst + FdtNodeState.rshift] = r0
                             end
                             continue
                         end
@@ -1890,17 +2020,17 @@ region text
                             t0 = mem64[stack + frame.plen]
                             if t0 <u 2 then
                                 t1 = 1
-                                mem64[stack + frame.dis] = t1
+                                mem64[stack + frame.nst + FdtNodeState.dis] = t1
                             else
                                 a0 = mem64[stack + frame.pval]
                                 t0 = mem8[a0]
                                 t1 = mem8[a0 + 1]
                                 if t0 ~= 'o' then
                                     t1 = 1
-                                    mem64[stack + frame.dis] = t1
+                                    mem64[stack + frame.nst + FdtNodeState.dis] = t1
                                 elseif t1 ~= 'k' then
                                     t1 = 1
-                                    mem64[stack + frame.dis] = t1
+                                    mem64[stack + frame.nst + FdtNodeState.dis] = t1
                                 end
                             end
                         end
@@ -2037,6 +2167,10 @@ if_arch aarch64
         mov x1, 0x80000000
         msr hcr_el2, x1
         isb
+        mrs x1, midr_el1
+        msr s3_4_c0_c0_0, x1                                // VPIDR_EL2
+        mrs x1, mpidr_el1
+        msr s3_4_c0_c0_5, x1                                // VMPIDR_EL2
         // Enable GICv3 system register interface at EL2 if ID_AA64PFR0_EL1.GIC != 0
         mrs x1, id_aa64pfr0_el1
         ubfx x1, x1, 24, 4

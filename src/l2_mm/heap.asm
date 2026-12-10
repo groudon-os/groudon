@@ -47,7 +47,7 @@ region text
         end
 
     // karena_alloc(arg0=size_bytes, arg1=align_pow2) -> (ret0=ptr, ret1=err)
-    // Serialized by inline atomic spinlock `karena_lock` for 100% SMP safety!
+    // Serialized by IRQ-safe atomic spinlock `karena_lock` for 100% SMP & single-CPU preemption safety!
     align 4
 if_arch aarch64
     contract karena_alloc
@@ -69,12 +69,22 @@ end
     karena_alloc:
         do
             let in_sz @ abi.arg0, in_al @ abi.arg1
-            let s_sz @ abi.s0, s_al @ abi.s1
+            let s_sz @ abi.s0, s_al @ abi.s1, saved_irq @ abi.s2
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
             let r0 @ abi.ret0, r1 @ abi.ret1
-            frame save abi.lr, abi.s0, abi.s1, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 s_sz = in_sz
                 s_al = in_al
+
+                // Save and mask local CPU IRQs before spinning on karena_lock
+                if_arch x86
+                    pushfq
+                    pop @saved_irq
+                    cli
+                elseif_arch aarch64
+                    mrs @saved_irq, daif
+                    msr daifset, 2
+                end
 
             .spin_arena:
                 addr @a0, karena_lock
@@ -95,6 +105,16 @@ end
                 addr @a0, karena_lock
                 a1 = 0
                 invoke atom.store_release_u32
+
+                // Restore caller's local CPU IRQ state immediately after releasing karena_lock
+                if_arch x86
+                    test @saved_irq, 0x200
+                    jz .karena_no_sti
+                    sti
+                .karena_no_sti:
+                elseif_arch aarch64
+                    msr daif, @saved_irq
+                end
 
                 if s_al == 0 then
                     r0 = 0

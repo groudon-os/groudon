@@ -150,10 +150,27 @@ handoff_trampoline:
     ubfx x9, x9, 2, 2
     cmp x9, 2
     b.ne .at_el1
-    // EL2 -> EL1h handoff with new kernel tables active on eret
+    // EL2 -> EL1h handoff with new kernel tables active on eret.
+    // Under ARMv8.1+ VHE (HCR_EL2.E2H == 1) with EL2 MMU enabled (SCTLR_EL2.M == 1),
+    // clearing E2H while M == 1 switches translation regime live and can cause an EL2 Instruction Abort.
+    // handoff_trampoline_page is identity-mapped and cleaned to PoC, so disable SCTLR_EL2.M first.
+    mrs x9, hcr_el2
+    tbnz x9, 34, .el2_vhe_chk
+    b .el2_set_hcr
+.el2_vhe_chk:
+    mrs x9, sctlr_el2
+    tbz x9, 0, .el2_set_hcr
+    bic x9, x9, 1
+    msr sctlr_el2, x9
+    isb
+.el2_set_hcr:
     mov x9, 0x80000000
     msr hcr_el2, x9
     isb
+    mrs x9, midr_el1
+    msr s3_4_c0_c0_0, x9                    // VPIDR_EL2
+    mrs x9, mpidr_el1
+    msr s3_4_c0_c0_5, x9                    // VMPIDR_EL2
     mrs x9, id_aa64pfr0_el1
     ubfx x9, x9, 24, 4
     cbz x9, .no_gicv3

@@ -45,6 +45,10 @@ a64_entry:
     mov x1, 0x80000000
     msr hcr_el2, x1
     isb
+    mrs x1, midr_el1
+    msr s3_4_c0_c0_0, x1                    // VPIDR_EL2
+    mrs x1, mpidr_el1
+    msr s3_4_c0_c0_5, x1                    // VMPIDR_EL2
     mrs x1, id_aa64pfr0_el1
     ubfx x1, x1, 24, 4
     cbz x1, .no_gicv3
@@ -318,6 +322,43 @@ fdt_path_eq:
         ret
     end
 
+// fdt_commit_uart(arg0=u_kind, arg1=u_base, arg2=is_stdout, arg3=pass)
+// Commits a pending non-disabled UART candidate (called on both FDT_BEGIN_NODE and FDT_END_NODE).
+align 4
+contract fdt_commit_uart
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   none
+    clobbers  abi.arg4, abi.arg5, abi.t0, flags
+    stack_max 0
+    stack_net 0
+end
+fdt_commit_uart:
+    do
+        let ukind @ abi.arg0, ubase @ abi.arg1, is_so @ abi.arg2, pass @ abi.arg3
+        let p1 @ abi.arg4, p2 @ abi.arg5, t0 @ abi.t0
+        if ukind == 0 then
+            ret
+        end
+        if ubase == 0 then
+            ret
+        end
+        if is_so ~= 0 then
+            addr @p1, fdt_stdout_uart_kind
+            mem64[p1] = ukind
+            addr @p1, fdt_stdout_uart_base
+            mem64[p1] = ubase
+        elseif pass == 0 then
+            addr @p1, fdt_fb_uart_base
+            t0 = mem64[p1]
+            if t0 == 0 then
+                addr @p2, fdt_fb_uart_kind
+                mem64[p2] = ukind
+                mem64[p1] = ubase
+            end
+        end
+        ret
+    end
+
 // fdt_walk(arg0=dtb_pa, arg1=mmap_arr, arg2=pass_mode) -> ret0=mmap_cnt (pass 0) or 1/0 (pass 1/2)
 // pass_mode: 0 = main pass (memory, chosen, psci, fallback UART, inline stdout-path UART)
 //            1 = resolve alias in /aliases/<stdout_buf> -> stdout_buf
@@ -464,28 +505,9 @@ fdt_walk:
                     if t0 == 0 then
                         a0 = mem64[stack + frame.u_kind]
                         a1 = mem64[stack + frame.u_base]
-                        if a0 ~= 0 then
-                            if a1 ~= 0 then
-                                t0 = mem64[stack + frame.is_stdout]
-                                if t0 ~= 0 then
-                                    addr @a2, fdt_stdout_uart_kind
-                                    mem64[a2] = a0
-                                    addr @a2, fdt_stdout_uart_base
-                                    mem64[a2] = a1
-                                else
-                                    a2 = mem64[stack + frame.pass]
-                                    if a2 == 0 then
-                                        addr @a3, fdt_fb_uart_base
-                                        t1 = mem64[a3]
-                                        if t1 == 0 then
-                                            addr @a4, fdt_fb_uart_kind
-                                            mem64[a4] = a0
-                                            mem64[a3] = a1
-                                        end
-                                    end
-                                end
-                            end
-                        end
+                        a2 = mem64[stack + frame.is_stdout]
+                        a3 = mem64[stack + frame.pass]
+                        invoke fdt_commit_uart
                     end
                     t0 = 0
                     mem64[stack + frame.u_kind] = t0
@@ -501,6 +523,22 @@ fdt_walk:
                 end
 
                 if r0 == FDT_BEGIN_NODE then
+                    // Commit any pending parent UART candidate before entering a child node
+                    t0 = mem64[stack + frame.u_dis]
+                    if t0 == 0 then
+                        a0 = mem64[stack + frame.u_kind]
+                        a1 = mem64[stack + frame.u_base]
+                        a2 = mem64[stack + frame.is_stdout]
+                        a3 = mem64[stack + frame.pass]
+                        invoke fdt_commit_uart
+                    end
+                    t0 = 0
+                    mem64[stack + frame.u_kind] = t0
+                    mem64[stack + frame.u_base] = t0
+                    mem64[stack + frame.u_dis] = t0
+                    mem64[stack + frame.is_stdout] = t0
+                    mem64[stack + frame.psci_hit] = t0
+
                     // Locate NUL terminator of node name within [cur, send)
                     a1 := cur                   // name_start
                     a2 := cur
@@ -522,13 +560,7 @@ fdt_walk:
                         goto .fail
                     end
                     depth += 1
-                    // Reset per-node UART/psci state & inherit parent #address-cells/#size-cells
-                    t0 = 0
-                    mem64[stack + frame.u_kind] = t0
-                    mem64[stack + frame.u_base] = t0
-                    mem64[stack + frame.u_dis] = t0
-                    mem64[stack + frame.is_stdout] = t0
-                    mem64[stack + frame.psci_hit] = t0
+                    // Inherit parent #address-cells/#size-cells
                     if depth >=u 2 then
                         if depth <u FDT_MAX_DEPTH then
                             a3 = depth

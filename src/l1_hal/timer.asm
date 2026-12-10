@@ -140,22 +140,14 @@ if_arch x86
         mov rsi, rax                                    // rsi = cur_lo
         lea r10, [rel hpet_last_64]
     .hpet_cas:
-        mov rax, qword [r10]                            // old = hi | old_lo
-        mov rdx, rax
-        mov edx, edx                                    // old_lo
+        mov rax, qword [r10]                            // old_64 = (hi << 32) | old_lo
+        mov edx, esi                                    // cur_lo
+        sub edx, eax                                    // diff = (cur_lo - old_lo) & 0xffffffff
+        jz .hpet_64_ret                                 // equal -> return old_64
+        test edx, 0x80000000                            // diff >= 2^31 -> stale pre-wrap or behind SMP read
+        jnz .hpet_64_ret                                // return old_64 without advancing high 32 bits
         mov r11, rax
-        shr r11, 32
-        cmp rsi, rdx
-        jae .hpet_no_wrap
-        sub edx, esi                                    // old_lo - cur_lo (1..0xffffffff)
-        test edx, 0x80000000                            // genuine wrap iff diff >= 2^31
-        jz .hpet_64_ret                                 // tiny SMP read skew -> return old
-        inc r11
-    .hpet_no_wrap:
-        shl r11, 32
-        or r11, rsi                                     // new_64
-        cmp r11, rax
-        jbe .hpet_64_ret
+        add r11, rdx                                    // new_64 = old_64 + diff (adds 1<<32 iff cur_lo < old_lo && diff < 2^31)
         lock cmpxchg qword [r10], r11
         jne .hpet_cas
         mov rax, r11
@@ -256,6 +248,14 @@ end
                 mov rax, qword [@aux + 0x10]
                 or rax, 1
                 mov qword [@aux + 0x10], rax
+                // Seed 32-bit HPET accumulator with live counter so warm-reboot counters >= 2^31 never stall
+                lea @p, [rel timer_hpet_32bit]
+                cmp dword [@p], 0
+                je .hpet_seed_done
+                mov eax, dword [@aux + 0xf0]
+                lea @p, [rel hpet_last_64]
+                mov qword [@p], rax
+            .hpet_seed_done:
 
                 // 4. Calibrate LAPIC timer (DIV=16, LVT masked) over exact 5 ms (5e12 / period_fs ticks)
                 lea @p, [rel timer_x2apic_en]

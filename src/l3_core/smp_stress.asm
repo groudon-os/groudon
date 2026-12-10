@@ -207,22 +207,24 @@ region text
                 a0 = SMP_TLB_VEC
                 invoke timer.timer_send_ipi_all_others
 
-                // Wait for every online peer i (0..online-1) to acknowledge target_gen
+                // Wait for every online peer i (0..MAX_CPUS-1) to acknowledge target_gen
                 op = 0
-                while op <u online do
+                while op <u tt.MAX_CPUS do
                     a0 := op
                     invoke cpu_hal.cpu_get_local
                     va := r0
-                    t0:32 = mem32[va + tt.CpuLocal.online_flags]
-                    t0:32 &= tt.CPU_FLAG_ONLINE
-                    if t0:32 ~= 0 then
-                    .wait_ack:
-                        a0 = va
-                        a0 += tt.CpuLocal.tlb_gen
-                        invoke atom.load_acquire_u64
-                        if r0 <u target_gen then
-                            invoke atom.spin_hint
-                            goto .wait_ack
+                    if va ~= cpu then
+                        t0:32 = mem32[va + tt.CpuLocal.online_flags]
+                        t0:32 &= tt.CPU_FLAG_ONLINE
+                        if t0:32 ~= 0 then
+                        .wait_ack:
+                            a0 = va
+                            a0 += tt.CpuLocal.tlb_gen
+                            invoke atom.load_acquire_u64
+                            if r0 <u target_gen then
+                                invoke atom.spin_hint
+                                goto .wait_ack
+                            end
                         end
                     end
                     op += 1
