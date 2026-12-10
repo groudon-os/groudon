@@ -173,3 +173,130 @@ struct TrapCallbacks, layout=c
 end
 assert TrapCallbacks.SIZE == 40
 assert TrapCallbacks.on_ext_irq == 32
+
+// ---- Verified L4 -> L4 Bare-Metal Hardware Driver Callback Contracts (via L5 HwDriversTable) ----
+contract cb_hw_nvme_probe_fn
+    callback
+    inputs    abi.arg0, cpu
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 320
+    stack_net 0
+end
+contract cb_hw_nvme_rw_fn
+    callback
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+    stack_max 256
+    stack_net 0
+end
+contract cb_hw_nvme_flush_fn
+    callback
+    inputs    none
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+    stack_max 144
+    stack_net 0
+end
+contract cb_hw_nvme_discard_fn
+    callback
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+    stack_max 176
+    stack_net 0
+end
+contract cb_hw_nvme_irq_fn
+    callback
+    inputs    none
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+    stack_max 64
+    stack_net 0
+end
+contract cb_hw_xhci_probe_fn
+    callback
+    inputs    abi.arg0, cpu
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 368
+    stack_net 0
+end
+contract cb_hw_xhci_irq_fn
+    callback
+    inputs    none
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+    stack_max 192
+    stack_net 0
+end
+contract cb_hw_xhci_poll_fn
+    callback
+    inputs    abi.arg0
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+    stack_max 192
+    stack_net 0
+end
+contract cb_hw_e1000e_probe_fn
+    callback
+    inputs    abi.arg0, cpu
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 384
+    stack_net 0
+end
+contract cb_hw_e1000e_mac_fn
+    callback
+    inputs    abi.arg0
+    outputs   none
+    clobbers  abi.t0, abi.t1, flags
+    stack_max 0
+    stack_net 0
+end
+contract cb_hw_e1000e_tx_fn
+    callback
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+    stack_max 128
+    stack_net 0
+end
+contract cb_hw_e1000e_rx_fn
+    callback
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 96
+    stack_net 0
+end
+contract cb_hw_e1000e_irq_fn
+    callback
+    inputs    none
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.ret0, abi.t0, flags
+    stack_max 16
+    stack_net 0
+end
+
+struct HwDriversTable, layout=c
+    nvme_probe:        u64  // +0x00 advise:callback cb_hw_nvme_probe_fn
+    nvme_rw:           u64  // +0x08 advise:callback cb_hw_nvme_rw_fn
+    nvme_flush:        u64  // +0x10 advise:callback cb_hw_nvme_flush_fn
+    nvme_discard:      u64  // +0x18 advise:callback cb_hw_nvme_discard_fn
+    nvme_handle_irq:   u64  // +0x20 advise:callback cb_hw_nvme_irq_fn
+    xhci_probe:        u64  // +0x28 advise:callback cb_hw_xhci_probe_fn
+    xhci_handle_irq:   u64  // +0x30 advise:callback cb_hw_xhci_irq_fn
+    xhci_poll_report:  u64  // +0x38 advise:callback cb_hw_xhci_poll_fn
+    e1000e_probe:      u64  // +0x40 advise:callback cb_hw_e1000e_probe_fn
+    e1000e_get_mac:    u64  // +0x48 advise:callback cb_hw_e1000e_mac_fn
+    e1000e_tx:         u64  // +0x50 advise:callback cb_hw_e1000e_tx_fn
+    e1000e_rx_pop:     u64  // +0x58 advise:callback cb_hw_e1000e_rx_fn
+    e1000e_handle_irq: u64  // +0x60 advise:callback cb_hw_e1000e_irq_fn
+end
+assert HwDriversTable.SIZE == 104
+assert HwDriversTable.nvme_probe == 0x00
+assert HwDriversTable.xhci_probe == 0x28
+assert HwDriversTable.e1000e_probe == 0x40
+assert HwDriversTable.e1000e_handle_irq == 0x60

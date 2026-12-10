@@ -922,7 +922,7 @@ end
                 mrs x0, mpidr_el1
                 movz x9, 0xffff
                 movk x9, 0x00ff, lsl 16
-                movk x9, 0xff00, lsl 32
+                movk x9, 0x00ff, lsl 32
                 and x0, x0, x9
             end
             ret

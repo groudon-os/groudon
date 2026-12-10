@@ -8,8 +8,14 @@ import "l0/lock_types.asm" as lt
 import "l0/dev_types.asm" as devt
 import "l1/traps.asm" as traps
 import "l1/timer.asm" as timer
+import "l1/platform.asm" as plat
+import "l1/uaccess.asm" as uacc
+import "l1/rtc_rng.asm" as rtc_rng
 import "l3/core.asm" as core
 import "l4/devices.asm" as dev
+import "l4/nvme.asm" as nvme
+import "l4/xhci.asm" as xhci
+import "l4/e1000e.asm" as e1000e
 
 region rodata
     align 8
@@ -23,10 +29,24 @@ dev_callbacks_tbl:
     qword dev.dev_on_proc_teardown  // advise:callback lt.cb_dev_teardown_fn
     qword dev.dev_poll_all          // advise:callback lt.cb_dev_poll_fn
     qword dev.dev_on_handle_event   // advise:callback lt.cb_dev_handle_fn
+hw_drivers_tbl:
+    qword nvme.nvme_probe           // advise:callback lt.cb_hw_nvme_probe_fn
+    qword nvme.nvme_rw              // advise:callback lt.cb_hw_nvme_rw_fn
+    qword nvme.nvme_flush           // advise:callback lt.cb_hw_nvme_flush_fn
+    qword nvme.nvme_discard         // advise:callback lt.cb_hw_nvme_discard_fn
+    qword nvme.nvme_handle_irq      // advise:callback lt.cb_hw_nvme_irq_fn
+    qword xhci.xhci_probe           // advise:callback lt.cb_hw_xhci_probe_fn
+    qword xhci.xhci_handle_irq      // advise:callback lt.cb_hw_xhci_irq_fn
+    qword xhci.xhci_poll_report     // advise:callback lt.cb_hw_xhci_poll_fn
+    qword e1000e.e1000e_probe       // advise:callback lt.cb_hw_e1000e_probe_fn
+    qword e1000e.e1000e_get_mac     // advise:callback lt.cb_hw_e1000e_mac_fn
+    qword e1000e.e1000e_tx          // advise:callback lt.cb_hw_e1000e_tx_fn
+    qword e1000e.e1000e_rx_pop      // advise:callback lt.cb_hw_e1000e_rx_fn
+    qword e1000e.e1000e_handle_irq  // advise:callback lt.cb_hw_e1000e_irq_fn
 end
 
 region text
-    // syscall_install_callbacks() — register verified TrapCallbacks & DevCallbacks tables
+    // syscall_install_callbacks() — register verified TrapCallbacks, DevCallbacks & HwDriversTable
     align 4
     contract syscall_install_callbacks
         inputs    none
@@ -43,6 +63,104 @@ region text
                 invoke traps.traps_set_callbacks
                 addr @a0, dev_callbacks_tbl
                 invoke core.core_set_dev_callbacks
+                addr @a0, hw_drivers_tbl
+                invoke dev.dev_set_hw_drivers
+            end
+            ret
+        end
+
+    // sys_getrandom_impl(arg0=dst_user_va, arg1=len, arg2=flags) -> (ret0=bytes_written, ret1=err)
+    // Validates flags==0, len<=4096, fills 256-byte stack chunks via ChaCha20 CSPRNG, copies to user, scrubs stack.
+    align 4
+if_arch aarch64
+    contract sys_getrandom_impl
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 704
+        stack_net 0
+    end
+elseif_arch x86
+    contract sys_getrandom_impl
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 704
+        stack_net 0
+    end
+end
+    sys_getrandom_impl:
+        do
+            let in_dst @ abi.arg0, in_len @ abi.arg1, in_flg @ abi.arg2
+            let dst @ abi.s0, total @ abi.s1, done @ abi.s2, chunk @ abi.s3, res_e @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+
+            if in_flg ~= 0 then
+                r0 = 0
+                r1 = err.ERR_INVAL
+                ret
+            end
+            movi @t0, 4096
+            if in_len >u t0 then
+                r0 = 0
+                r1 = err.ERR_INVAL
+                ret
+            end
+            if in_len == 0 then
+                r0 = 0
+                r1 = err.OK
+                ret
+            end
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(buf: u8[256]), align 16
+                dst = in_dst
+                total = in_len
+                done = 0
+                res_e = err.OK
+
+                while done <u total do
+                    chunk = total
+                    chunk -= done
+                    if chunk >u 256 then
+                        chunk = 256
+                    end
+                    invoke timer.timer_now_ns
+                    a2 := r0
+                    addr_stack @a0, frame.buf
+                    a1 := chunk
+                    invoke rtc_rng.rng_fill_bytes
+                    if r0 ~= err.OK then
+                        res_e := r0
+                        break
+                    end
+                    a0 = dst
+                    a0 += done
+                    addr_stack @a1, frame.buf
+                    a2 := chunk
+                    invoke uacc.copy_to_user
+                    if r0 ~= err.OK then
+                        res_e := r0
+                        break
+                    end
+                    done += chunk
+                end
+
+                // Scrub 256-byte kernel stack buffer before returning
+                addr_stack @a0, frame.buf
+                t0 = 0
+                a1 = 0
+                while a1 <u 256 do
+                    mem64[a0 + a1] = t0
+                    a1 += 8
+                end
+
+                if res_e == err.OK then
+                    r0 := total
+                    r1 = err.OK
+                else
+                    r0 = 0
+                    r1 := res_e
+                end
             end
             ret
         end
@@ -103,6 +221,31 @@ end
                 when sc.SYS_CLOCK_MONOTONIC then
                     invoke timer.timer_now_ns
                     r1 = err.OK
+                when sc.SYS_CLOCK_REALTIME then
+                    invoke timer.timer_now_ns
+                    a0 := r0
+                    invoke rtc_rng.rtc_now_ns
+                when sc.SYS_GETRANDOM then
+                    invoke sys_getrandom_impl
+                when sc.SYS_POWER_CONTROL then
+                    if a1 ~= 0 then
+                        r0 = 0
+                        r1 = err.ERR_INVAL
+                    else
+                        tf := a0                        // save power op across core_cur_proc_idx
+                        invoke core.core_cur_proc_idx
+                        if r0 ~= 1 then
+                            r0 = 0
+                            r1 = err.ERR_ACCESS
+                        elseif tf == sc.POWER_OP_SHUTDOWN then
+                            invoke plat.plat_shutdown
+                        elseif tf == sc.POWER_OP_REBOOT then
+                            invoke plat.plat_reboot
+                        else
+                            r0 = 0
+                            r1 = err.ERR_INVAL
+                        end
+                    end
 
                 // Jobs, Procs & Threads (0x10..0x1F)
                 when sc.SYS_JOB_CREATE then

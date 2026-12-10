@@ -16,6 +16,7 @@ import "l1/timer.asm" as timer
 import "l1/irq.asm" as irq_hal
 import "l1/smp.asm" as smp_hal
 import "l1/fpu.asm" as fpu_hal
+import "l1/rtc_rng.asm" as rtc_rng
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
@@ -234,6 +235,15 @@ region text
     // builds canonical W^X VMM + sparse PageFrame[], seeds PMM buddy & all 4 kslab pools, probes ACPI/FDT
     // platform hardware, brings up timer & SMP, and publishes RO SysPage.
     align 4
+if_arch aarch64
+    contract kmain_init
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0, abi.ret1, cpu
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 1024
+        stack_net 0
+    end
+elseif_arch x86
     contract kmain_init
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   abi.ret0, abi.ret1, cpu
@@ -241,6 +251,7 @@ region text
         stack_max 1024
         stack_net 0
     end
+end
     kmain_init:
         do
             let boot_in @ abi.arg0, rx_in @ abi.arg1, ro_in @ abi.arg2
@@ -611,6 +622,34 @@ region text
                     end
                 end
 
+                // 12c. Initialize Wall-Clock RTC (CMOS MC146818 / PL031) & Hardware Entropy ChaCha20 CSPRNG
+                a0 = 0
+                mem64[stack + frame.p0] = a0            // pl031_va = 0 by default
+                t0 = KMAIN_IS_ARM64
+                if t0 ~= 0 then
+                    invoke plat.plat_get_info
+                    t0 = mem64[r0 + pt.PlatformInfo.flags]
+                    t0 &= pt.PLAT_F_RTC_PL031
+                    if t0 ~= 0 then
+                        a0 = mem64[r0 + pt.PlatformInfo.rtc_pa]
+                        if a0 ~= 0 then
+                            a1 = typ.PAGE_SIZE
+                            a2 = typ.MEM_ATTR_UC
+                            invoke vmm.vmm_map_mmio
+                            if r1 == err.OK then
+                                mem64[stack + frame.p0] = r0
+                            end
+                        end
+                    end
+                end
+                invoke timer.timer_now_ns
+                a1 := r0
+                a0 = mem64[stack + frame.p0]
+                invoke rtc_rng.rtc_init
+                invoke timer.timer_now_ns
+                a0 := r0
+                invoke rtc_rng.rng_init
+
                 // 13. Discover & bring up secondary CPUs; check return value and warn if partial
                 a0 := boot
                 invoke smp_core.smp_bringup_all
@@ -634,9 +673,11 @@ region text
                 r0 <<= 12
                 mem64[stack + frame.p1] = r0
                 invoke smp_core.smp_online_count
-                a1 := r0
+                mem64[stack + frame.p2] = r0
+                invoke fpu_hal.fpu_probe_features
+                a2 := r0
                 a0 = mem64[stack + frame.p0]
-                a2 = 0
+                a1 = mem64[stack + frame.p2]
                 a3 = mem64[stack + frame.p1]
                 invoke sysp.syspage_init
 

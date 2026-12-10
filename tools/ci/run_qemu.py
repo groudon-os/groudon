@@ -37,6 +37,9 @@ def main() -> int:
     ap.add_argument("--mem", default=None)
     ap.add_argument("--timeout", type=float, default=None)
     ap.add_argument("--disk", type=Path, default=None)
+    ap.add_argument("--nvme", type=Path, default=None)
+    ap.add_argument("--xhci", action="store_true")
+    ap.add_argument("--e1000e", action="store_true")
     ap.add_argument("--rng", action="store_true")
     ap.add_argument("--gpu", action="store_true")
     ap.add_argument("--net-listen", default=None)
@@ -147,6 +150,22 @@ def main() -> int:
             cmd += [
                 "-drive", f"if=none,id=gfs0,format=raw,file={args.disk},cache=writeback",
                 "-device", "virtio-blk-pci,drive=gfs0,disable-legacy=on,serial=GFS-M6",
+            ]
+        if args.nvme:
+            cmd += [
+                "-drive", f"if=none,id=nvme0,format=raw,file={args.nvme}",
+                "-device", "nvme,drive=nvme0,serial=NVME-K4",
+            ]
+        if args.xhci:
+            cmd += [
+                "-device", "qemu-xhci",
+                "-device", "usb-kbd",
+                "-device", "usb-mouse",
+            ]
+        if args.e1000e:
+            cmd += [
+                "-netdev", "user,id=e0",
+                "-device", "e1000e,netdev=e0",
             ]
         if args.rng:
             cmd += [

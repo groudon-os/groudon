@@ -2418,6 +2418,9 @@ end
             // Release sched_lock held across sched_switch_ctx (IF=0 until enter_user_first iretq/eret!)
             a0 = 0
             invoke core_sched_finish_switch
+            // Clear outer core_sched_resched() preempt_count guard before entering Ring-3/EL0
+            t0 = 0
+            mem32[cpu + tt.CpuLocal.preempt_count] = t0:32
             t0:32 = mem32[cpu + tt.CpuLocal.cpu_id]
             addr @t1, cpu_cur_tid
             t0:32 = mem32[t1 + t0 * 4]
@@ -2460,12 +2463,18 @@ end
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(prev_ptr: u64, next_ptr: u64, best_tvr: u64, cpu_bit: u64, saved_irq: u64, earliest_dl: u64, min_jvr: u64, best_home: u64), align 16
 
+            .resched_top:
                 // Skip if scheduler not yet started (during M1/M3 early boot)
                 addr @t0, core_sched_active
                 t0:32 = mem32[t0]
                 if t0:32 == 0 then
-                    goto .done
+                    goto .early_done
                 end
+
+                // Guard against IRQ-driven re-entry into core_sched_resched() while polling timers/waiters
+                t0:32 = mem32[cpu + tt.CpuLocal.preempt_count]
+                t0:32 += 1
+                mem32[cpu + tt.CpuLocal.preempt_count] = t0:32
 
                 // Clear need_resched BEFORE polling timers/waiters so any concurrent RESCHED IPI arriving
                 // after core_ipc_poll_timers stays visible to the idle loop (closes lost-deadline IPI race!).
@@ -2889,6 +2898,18 @@ end
                 a0 = mem64[stack + frame.saved_irq]
                 invoke core_sched_finish_switch
             .done:
+                t0:32 = mem32[cpu + tt.CpuLocal.preempt_count]
+                if t0:32 ~= 0 then
+                    t0:32 -= 1
+                    mem32[cpu + tt.CpuLocal.preempt_count] = t0:32
+                end
+                if t0:32 == 0 then
+                    t1:32 = mem32[cpu + tt.CpuLocal.need_resched]
+                    if t1:32 ~= 0 then
+                        goto .resched_top
+                    end
+                end
+            .early_done:
             end
             ret
         end
@@ -3028,6 +3049,8 @@ end
                 end
                 // Nothing pending: atomically enable IRQs & halt with ZERO lost-wakeup window!
                 invoke timer.timer_wait_irq_from_masked
+                // Drain any deferred dev_irq_pending / UART RX after real hardware IRQ or IPI wakeup (still 0% idle CPU!)
+                invoke core_call_dev_poll
                 goto .bsp_loop
 
             .pid1_done:

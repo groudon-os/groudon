@@ -1,6 +1,15 @@
-// src/l1_hal/fpu.asm — L1 HAL: Eager FPU/SIMD Context Save/Restore & I-Cache Sync
+// src/l1_hal/fpu.asm — L1 HAL: Eager FPU/SIMD Context Save/Restore, CPU Feature Probe & I-Cache Sync
 // Spec: docs/spec/04-arch-hal-traps-and-scheduling.md §3, 03-memory-and-vmm.md §2
 // Note: Vector/FPU instructions live exclusively inside `region fpu_simd, exec, allow_simd` (G0 --no-simd).
+
+// Portable CPU feature bitmask for GroudonSysPage.cpu_features
+CPU_FEAT_SSE2_NEON   = 1 << 0
+CPU_FEAT_XSAVE       = 1 << 1
+CPU_FEAT_AVX         = 1 << 2
+CPU_FEAT_RDRAND      = 1 << 3
+CPU_FEAT_SMEP_PAN    = 1 << 4
+CPU_FEAT_SMAP        = 1 << 5
+CPU_FEAT_PCID_ASID16 = 1 << 6
 
 region text
     // fpu_init_cpu() — enable user/kernel FPU/SSE (x64) or FP/AdvSIMD CPACR_EL1.FPEN=11 (arm64)
@@ -76,6 +85,113 @@ region text
                 isb
                 ldp x10, x11, [sp], 16
             .ic_ret:
+            end
+            ret
+        end
+
+    // fpu_probe_features() -> ret0=portable cpu_features bitmask for GroudonSysPage.cpu_features
+    // bit0=SSE2/NEON, bit1=XSAVE, bit2=AVX, bit3=RDRAND/RNDR, bit4=SMEP/PAN, bit5=SMAP, bit6=PCID/ASID16
+    align 4
+    contract fpu_probe_features
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 16
+        stack_net 0
+    end
+    fpu_probe_features:
+        do
+            if_arch x86
+                push rbx
+                xor r11d, r11d
+                xor eax, eax
+                cpuid
+                mov r10d, eax
+                cmp r10d, 1
+                jb .x64_feat_done
+                mov eax, 1
+                xor ecx, ecx
+                cpuid
+                test edx, (1 << 26)                     // SSE2
+                jz .x64_no_sse2
+                or r11d, CPU_FEAT_SSE2_NEON
+            .x64_no_sse2:
+                // Only advertise XSAVE/AVX if CR4.OSXSAVE (bit 18) is actually enabled
+                mov rax, cr4
+                test eax, (1 << 18)                     // CR4.OSXSAVE
+                jz .x64_no_avx
+                test ecx, (1 << 26)                     // XSAVE
+                jz .x64_no_xsave
+                or r11d, CPU_FEAT_XSAVE
+            .x64_no_xsave:
+                test ecx, (1 << 28)                     // AVX
+                jz .x64_no_avx
+                or r11d, CPU_FEAT_AVX
+            .x64_no_avx:
+                test ecx, (1 << 30)                     // RDRAND
+                jz .x64_no_rdrand
+                or r11d, CPU_FEAT_RDRAND
+            .x64_no_rdrand:
+                test ecx, (1 << 17)                     // PCID
+                jz .x64_no_pcid
+                or r11d, CPU_FEAT_PCID_ASID16
+            .x64_no_pcid:
+                cmp r10d, 7
+                jb .x64_feat_done
+                mov eax, 7
+                xor ecx, ecx
+                cpuid
+                test ebx, (1 << 7)                      // SMEP
+                jz .x64_no_smep
+                or r11d, CPU_FEAT_SMEP_PAN
+            .x64_no_smep:
+                test ebx, (1 << 20)                     // SMAP
+                jz .x64_feat_done
+                or r11d, CPU_FEAT_SMAP
+            .x64_feat_done:
+                mov eax, r11d
+                pop rbx
+            elseif_arch aarch64
+                mov x0, 0
+                mrs x9, id_aa64pfr0_el1
+                ubfx x10, x9, 20, 4                     // AdvSIMD [23:20]: 0xF = absent
+                cmp x10, 0xf
+                b.eq .a64_no_neon
+                orr x0, x0, CPU_FEAT_SSE2_NEON
+            .a64_no_neon:
+                mrs x9, id_aa64isar0_el1
+                lsr x10, x9, 60                         // RNDR [63:60] >= 1
+                cbz x10, .a64_no_rndr
+                orr x0, x0, CPU_FEAT_RDRAND
+            .a64_no_rndr:
+                mrs x9, id_aa64mmfr1_el1
+                ubfx x10, x9, 20, 4                     // PAN [23:20] >= 1
+                cbz x10, .a64_no_pan
+                orr x0, x0, CPU_FEAT_SMEP_PAN
+            .a64_no_pan:
+                mrs x9, id_aa64mmfr0_el1
+                ubfx x10, x9, 4, 4                      // ASIDBits [7:4]: 2 = 16-bit ASID
+                cmp x10, 2
+                b.ne .a64_no_asid16
+                orr x0, x0, CPU_FEAT_PCID_ASID16
+            .a64_no_asid16:
+            end
+            ret
+        end
+
+    // fpu_get_cpu_features() -> ret0=portable cpu_features bitmask (alias for fpu_probe_features)
+    align 4
+    contract fpu_get_cpu_features
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 32
+        stack_net 0
+    end
+    fpu_get_cpu_features:
+        do
+            frame save abi.lr, align 16
+                invoke fpu_probe_features
             end
             ret
         end
@@ -168,6 +284,10 @@ end
     fpu_restore:
         do
             if_arch x86
+                // CVE-2006-1056 mitigation: AMD/Intel FXRSTOR skips restoring FIP/FDP/FOP when FSW.ES==0.
+                // Clear x87 exception state and zero FIP/FDP/FOP before fxrstor64 (zero kernel-VA leakage).
+                fnclex
+                fninit
                 fxrstor64 [rdi]
             elseif_arch aarch64
                 ldp q0, q1, [x0, 0]

@@ -30,6 +30,7 @@ FDT_NK_ECAM     = 3
 FDT_NK_PSCI     = 4
 FDT_NK_PL011    = 5
 FDT_NK_NS16550  = 6
+FDT_NK_RTC      = 7
 FDT_MAX_DEPTH   = 16
 
 struct FdtNodeState, layout=c
@@ -81,6 +82,7 @@ end
     s_pl011:       byte "arm,pl011", 0
     s_ns16550a:    byte "ns16550a", 0
     s_ns16550:     byte "ns16550", 0
+    s_pl031:       byte "arm,pl031", 0
 end
 
 region text
@@ -1578,6 +1580,24 @@ region text
                             end
                         end
                     end
+                elseif nkind == FDT_NK_RTC then
+                    t0 = mem64[pinfo + pt.PlatformInfo.rtc_pa]
+                    if t0 == 0 then
+                        a0 = mem64[nst + FdtNodeState.regp]
+                        a1 = a0
+                        t0 = mem64[nst + FdtNodeState.regl]
+                        a1 += t0
+                        a2 = mem64[nst + FdtNodeState.pac]
+                        invoke fdt_read_cells
+                        if r1 ~= 0 then
+                            if r0 ~= 0 then
+                                mem64[pinfo + pt.PlatformInfo.rtc_pa] = r0
+                                t0 = mem64[pinfo + pt.PlatformInfo.flags]
+                                t0 |= pt.PLAT_F_RTC_PL031
+                                mem64[pinfo + pt.PlatformInfo.flags] = t0
+                            end
+                        end
+                    end
                 end
             end
             ret
@@ -1918,6 +1938,14 @@ region text
                             invoke fdt_compat_has
                             if r0 ~= 0 then
                                 nkind = FDT_NK_NS16550
+                                continue
+                            end
+                            a0 = mem64[stack + frame.pval]
+                            a1 = mem64[stack + frame.plen]
+                            addr @a2, s_pl031
+                            invoke fdt_compat_has
+                            if r0 ~= 0 then
+                                nkind = FDT_NK_RTC
                             end
                             continue
                         end

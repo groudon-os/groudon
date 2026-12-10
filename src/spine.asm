@@ -26,6 +26,7 @@ import "l1/lock.asm" as lock_hal
 import "l1/smp.asm" as smp_hal
 import "l1/fpu.asm" as fpu_hal
 import "l1/context.asm" as ctx_hal
+import "l1/rtc_rng.asm" as rtc_rng
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
@@ -35,6 +36,9 @@ import "l3/smp_stress.asm" as smp_core
 import "l3/core.asm" as core_mod
 import "l4/initrd.asm" as initrd_mod
 import "l4/devices.asm" as devices_mod
+import "l4/nvme.asm" as nvme_mod
+import "l4/xhci.asm" as xhci_mod
+import "l4/e1000e.asm" as e1000e_mod
 import "l5/kmain.asm" as kmain_mod
 import "l5/ktest.asm" as ktest_mod
 import "l5/syscall.asm" as sys_mod
@@ -97,6 +101,9 @@ emit ktest_mod.text
 emit sys_mod.text
 emit initrd_mod.text
 emit devices_mod.text
+emit nvme_mod.text
+emit xhci_mod.text
+emit e1000e_mod.text
 emit smp_core.text
 emit core_mod.text
 emit pmm.text
@@ -124,6 +131,7 @@ emit smp_hal.text
 emit fpu_hal.text
 emit fpu_hal.fpu_simd
 emit ctx_hal.text
+emit rtc_rng.text
 emit mmio.text
 end
 
@@ -134,6 +142,7 @@ emit kmain_mod.rodata
 emit ktest_mod.rodata
 emit sys_mod.rodata
 emit devices_mod.rodata
+emit xhci_mod.rodata
 emit std_crc.rodata
 emit serial.rodata
 emit uacc.rodata
@@ -158,6 +167,7 @@ emit traps.bss
 emit timer.bss
 emit irq_hal.bss
 emit lock_hal.bss
+emit rtc_rng.bss
 emit pmm.bss
 emit vmm.bss
 emit sysp.bss
@@ -166,4 +176,7 @@ emit smp_core.bss
 emit core_mod.bss
 emit initrd_mod.bss
 emit devices_mod.bss
+emit nvme_mod.bss
+emit xhci_mod.bss
+emit e1000e_mod.bss
 end

@@ -1,11 +1,18 @@
 // src/l0_abi/syscalls.asm — L0 ABI: 54 frozen unified dual-arch syscall numbers (0 bytes emitted)
 // Spec: docs/spec/05-syscall-abi-ports-and-ipc.md §3
 
-// Handles & Clock (0x00..0x0F)
+// Handles, Clock, Entropy & Power (0x00..0x0F)
 SYS_HANDLE_CLOSE     = 0x00
 SYS_HANDLE_DUP       = 0x01
 SYS_HANDLE_INSPECT   = 0x02
 SYS_CLOCK_MONOTONIC  = 0x03
+SYS_CLOCK_REALTIME   = 0x04
+SYS_GETRANDOM        = 0x05
+SYS_POWER_CONTROL    = 0x06
+
+// Power Control Operations (SYS_POWER_CONTROL arg0)
+POWER_OP_SHUTDOWN    = 0
+POWER_OP_REBOOT      = 1
 
 // Jobs, Procs & Threads (0x10..0x1F)
 SYS_JOB_CREATE       = 0x10
@@ -62,4 +69,4 @@ SYS_DEV_LEASE_ACQUIRE = 0x63
 SYS_DEV_LEASE_REVOKE = 0x64
 
 SYS_TABLE_SIZE       = 0x70
-SYS_COUNT_V1         = 45
+SYS_COUNT_V1         = 48

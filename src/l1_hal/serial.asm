@@ -38,9 +38,9 @@ region bss, nobits, align=8
     uart_base_cur:   reserve u64
     uart_kind_cur:   reserve u32
     uart_stride_cur: reserve u32
-    serial_lock:     reserve u32
-    uart_pad:        reserve u32
-    bss_canary:      reserve u64
+    serial_lock:      reserve u32
+    serial_rx_irq_en: reserve u32
+    bss_canary:       reserve u64
 end
 
 region text
@@ -467,6 +467,21 @@ region text
                     r1 = 1
                     ret
                 end
+                // RX FIFO empty: re-enable PL011 RXIM|RTIM if RX IRQs are enabled (level-triggered GIC SPI 33 storm guard)
+                addr.near @base, serial_rx_irq_en
+                r0:32 = mem32[base]
+                if r0:32 ~= 0 then
+                    r0 = PL011_RX_IRQ_MASK
+                    if_arch aarch64
+                        dmb oshst
+                    elseif_arch x86
+                    end
+                    mem32[ptr + PL011_IMSC_OFF] = r0:32
+                    if_arch aarch64
+                        dmb oshst
+                    elseif_arch x86
+                    end
+                end
             when bi.UART_KIND_NS16550_MMIO then
                 addr.near @base, uart_stride_cur
                 base:32 = mem32[base]
@@ -775,6 +790,10 @@ region text
                 ret
             end
 
+            addr.near @tmp, serial_rx_irq_en
+            st = 1
+            mem32[tmp] = st:32
+
             match kind
             when bi.UART_KIND_NS16550_PIO then
                 if_arch x86
@@ -857,11 +876,15 @@ region text
 
             match kind
             when bi.UART_KIND_PL011 then
-                tmp = PL011_RX_IRQ_MASK
+                // Mask RXIM|RTIM while bytes remain unread in RX FIFO so level-triggered GIC SPI 33 cannot storm;
+                // try_read_byte() re-enables PL011_IMSC once PL011_FR_RXFE confirms the FIFO is drained.
                 if_arch aarch64
                     dmb oshst
                 elseif_arch x86
                 end
+                tmp = 0
+                mem32[base + PL011_IMSC_OFF] = tmp:32
+                tmp = PL011_RX_IRQ_MASK
                 mem32[base + PL011_ICR_OFF] = tmp:32
                 if_arch aarch64
                     dmb oshst

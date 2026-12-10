@@ -20,6 +20,7 @@ import "l1/irq.asm" as irq
 import "l1/uaccess.asm" as uacc
 import "l1/lock.asm" as lck
 import "l1/serial.asm" as serial
+import "l1/rtc_rng.asm" as rtc_rng
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l3/core.asm" as core
@@ -38,8 +39,9 @@ elseif_arch aarch64
     DEV_UART_IRQ_ID    = tt.SPI_PL011_A64
 end
 
-// ---- PCI & Modern VirtIO 1.x Constants ----
+// ---- PCI & Modern VirtIO 1.x / Bare-Metal Constants ----
 PCI_VENDOR_VIRTIO        = 0x1af4
+PCI_VENDOR_INTEL         = 0x8086
 PCI_DEV_NET_LEGACY       = 0x1000
 PCI_DEV_BLK_LEGACY       = 0x1001
 PCI_DEV_RNG_LEGACY       = 0x1005
@@ -48,6 +50,13 @@ PCI_DEV_BLK_MODERN       = 0x1042
 PCI_DEV_RNG_MODERN       = 0x1044
 PCI_DEV_GPU_MODERN       = 0x1050
 PCI_DEV_INPUT_MODERN     = 0x1052
+
+BLK_BACKEND_VIRTIO       = 0
+BLK_BACKEND_NVME         = 1
+NET_BACKEND_VIRTIO       = 0
+NET_BACKEND_E1000E       = 1
+RNG_BACKEND_VIRTIO       = 0
+RNG_BACKEND_HW           = 1
 
 VIRTIO_INPUT_CFG_EV_BITS  = 0x11
 VIRTIO_INPUT_CFG_ABS_INFO = 0x12
@@ -135,8 +144,10 @@ struct DevRec, layout=c
     scratch_va:   u64                       // +0xA8 4 KiB scratch page HHDM VA
     fb_pa:        u64                       // +0xB0 GOP framebuffer PA
     fb_va:        u64                       // +0xB8 GOP framebuffer WC VA
+    backend:      u32                       // +0xC0 BLK/NET/RNG_BACKEND_*
+    pad_c4:       u32                       // +0xC4 alignment padding
 end
-assert DevRec.SIZE == 192
+assert DevRec.SIZE == 200
 
 // ---- Per-Open Device Session (56 bytes, OBJ_DEVICE handle points here!) ----
 struct DevSession, layout=c
@@ -190,8 +201,10 @@ struct NetRxSlot, layout=c
     head_desc:    u32                       // +0x0C (slot * 2)
     user_key:     u64                       // +0x10
     req_id:       u64                       // +0x18
+    dev_idx:      u32                       // +0x20 bound DevRec index
+    pad:          u32                       // +0x24 alignment padding
 end
-assert NetRxSlot.SIZE == 32
+assert NetRxSlot.SIZE == 40
 
 region rodata
     str_dev_blk:  byte "[DEV] Modern VirtIO-Blk online (cap_sectors=", 0
@@ -202,6 +215,11 @@ region rodata
     str_dev_vin:  byte "[DEV] Modern VirtIO-Input keyboard online\n", 0
     str_dev_vptr: byte "[DEV] Modern VirtIO-Input pointer online\n", 0
     str_dev_ps2:  byte "[DEV] PS/2 i8042 keyboard online\n", 0
+    str_dev_ps2_aux: byte "[DEV] PS/2 i8042 AUX mouse online\n", 0
+    str_dev_nvme: byte "[DEV] Bare-metal NVMe online (cap_sectors=", 0
+    str_dev_xhci: byte "[DEV] Bare-metal xHCI USB 3.0 online (hid_devs=", 0
+    str_dev_e1000e: byte "[DEV] Bare-metal Intel e1000e online\n", 0
+    str_dev_hw_rng: byte "[DEV] Bare-metal CSPRNG RNG online\n", 0
     str_rparen:   byte ")\n", 0
 
     // Linux evdev keycode (0..127) -> USB HID Keyboard/Keypad Usage Page 0x07 (0 = unmapped)
@@ -306,19 +324,50 @@ region bss, nobits, align=64
     in_key_bitmap:     reserve u32[7]
     in_src_bm0:        reserve u32[7]       // per-source held HID bitmap: VirtIO-Input
     in_src_bm1:        reserve u32[7]       // per-source held HID bitmap: PS/2 i8042
+    in_src_bm2:        reserve u32[7]       // per-source held HID bitmap: xHCI USB HID
     in_ring:           reserve u8[IN_RING_CAP * devt.InputEvent.SIZE]
     disp_backings:     reserve u8[MAX_DISP_BACKINGS * DispBacking.SIZE]
     disp_backing_own:  reserve u32[MAX_DISP_BACKINGS]
     net_rx_slots:      reserve u8[MAX_NET_RX_SLOTS * NetRxSlot.SIZE]
     net_rx_dma:        reserve u32[MAX_NET_RX_SLOTS]
+    net_rx_fpa:        reserve u64[MAX_NET_RX_SLOTS]
+    net_rx_flen:       reserve u32[MAX_NET_RX_SLOTS]
     dev_ext_irq_total: reserve u64          // total external hardware IRQs handled by dev_on_ext_irq
     dev_irq_pending:   reserve u32          // atomic flag set when dev_on_ext_irq saw dev_lock contended
     dev_irq_enabled:   reserve u32          // 1 once any hardware device IRQ is active
     pci_next_msi_vec:  reserve u32          // next x86_64 PCI MSI/MSI-X vector (64..127)
     pci_irq_pad:       reserve u32
+    hw_drivers_ptr:    reserve u64          // L5-registered HwDriversTable* (NVMe, xHCI, e1000e)
+    nvme_online:       reserve u32          // 1 when bare-metal NVMe controller is online
+    xhci_online:       reserve u32          // 1 when bare-metal xHCI USB 3.0 controller is online
+    e1000e_online:     reserve u32          // 1 when bare-metal Intel e1000e NIC is online
+    ps2_aux_present:   reserve u32          // 1 when x86 PS/2 AUX mouse is online
+    ps2_aux_idx:       reserve u32          // current byte index (0..2) in 3-byte PS/2 mouse packet
+    ps2_aux_btn:       reserve u32          // previous PS/2 mouse button state (bits 0..2)
+    ps2_aux_pkt:       reserve u8[4]        // 3-byte PS/2 mouse packet accumulator
+    xhci_prev_btn:     reserve u32          // previous xHCI USB boot mouse button state (bits 0..2)
+    xhci_prev_kbd:     reserve u8[8]        // previous 8-byte xHCI USB boot keyboard report
+    xhci_rep_buf:      reserve u8[16]       // scratch 16-byte xHCI report buffer (guarded by dev_lock)
 end
 
 region text
+    // dev_set_hw_drivers(arg0=tbl_ptr) — L5 registers HwDriversTable* (NVMe, xHCI, e1000e) at boot
+    align 4
+    contract dev_set_hw_drivers
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.t0
+        stack_max 0
+        stack_net 0
+    end
+    dev_set_hw_drivers:
+        do
+            let ptr @ abi.arg0, t0 @ abi.t0
+            addr @t0, hw_drivers_ptr
+            mem64[t0] = ptr
+            ret
+        end
+
     // ---- Compact Leaf Pool-Slot & Lock Helpers ----
     // Pool-slot leaf helpers take index in abi.t0, return pointer in abi.t0, clobbering only {abi.t0, abi.t1, flags}.
     align 4
@@ -494,13 +543,15 @@ region text
                 addr @a0, dev_lock
                 a2 = lt.LOCK_RANK_PROC
                 invoke lck.lock_release
-                // If an external IRQ arrived while dev_lock was held, schedule immediate drain!
+                // If an external IRQ arrived while dev_lock was held, schedule immediate drain & wake peer CPUs!
                 addr @a0, dev_irq_pending
                 t0:32 = mem32[a0]
                 if t0:32 ~= 0 then
                     t0:32 = mem32[cpu + tt.CpuLocal.need_resched]
                     t0:32 += 1
                     mem32[cpu + tt.CpuLocal.need_resched] = t0:32
+                    a0 = DEV_RESCHED_VEC
+                    invoke timer.timer_send_ipi_all_others
                 end
             end
             ret
@@ -2087,6 +2138,307 @@ region text
             ret
         end
 
+    // baremetal_probe_pci(arg0=bdf, arg1=vd, cpu) — probes NVMe, xHCI USB 3.0 & Intel e1000e via L5 HwDriversTable
+    align 4
+    contract baremetal_probe_pci
+        inputs    abi.arg0, abi.arg1, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 640
+        stack_net 0
+    end
+    baremetal_probe_pci:
+        do
+            let in_bdf @ abi.arg0, in_vd @ abi.arg1
+            let bdf @ abi.s0, vd @ abi.s1, hw @ abi.s2, bar0 @ abi.s3, saved_irq @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            addr @t0, hw_drivers_ptr
+            t0 = mem64[t0]
+            if t0 == 0 then
+                ret
+            end
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(irq_m: u64, cap_s: u64, kind_s: u64, mac_buf: u8[8]), align 16
+                bdf = in_bdf
+                vd = in_vd
+                hw = t0
+
+                // Classify device: 1=NVMe (0x010802), 2=xHCI (0x0C0330), 3=Intel e1000e (0x8086)
+                t0 = 0
+                mem64[stack + frame.kind_s] = t0
+                a0 := bdf
+                a1 = 0x08
+                invoke pci_cfg_read32
+                r0 >>= 8
+                movi @t0, 0x010802
+                if r0 == t0 then
+                    addr @t1, nvme_online
+                    t1:32 = mem32[t1]
+                    if t1:32 == 0 then
+                        t0 = 1
+                        mem64[stack + frame.kind_s] = t0
+                    end
+                else
+                    movi @t0, 0x0c0330
+                    if r0 == t0 then
+                        addr @t1, xhci_online
+                        t1:32 = mem32[t1]
+                        if t1:32 == 0 then
+                            t0 = 2
+                            mem64[stack + frame.kind_s] = t0
+                        end
+                    else
+                        t0 = vd
+                        t0 &= 0xffff
+                        movi @t1, PCI_VENDOR_INTEL
+                        if t0 == t1 then
+                            addr @t1, e1000e_online
+                            t1:32 = mem32[t1]
+                            if t1:32 == 0 then
+                                t0 = vd
+                                t0 >>= 16
+                                t0 &= 0xffff
+                                movi @t1, 0x10d3
+                                if t0 == t1 then
+                                    goto .is_e1000e
+                                end
+                                movi @t1, 0x10ea
+                                if t0 == t1 then
+                                    goto .is_e1000e
+                                end
+                                movi @t1, 0x153a
+                                if t0 == t1 then
+                                    goto .is_e1000e
+                                end
+                                movi @t1, 0x15b7
+                                if t0 == t1 then
+                                    goto .is_e1000e
+                                end
+                                movi @t1, 0x15b8
+                                if t0 == t1 then
+                                .is_e1000e:
+                                    t0 = 3
+                                    mem64[stack + frame.kind_s] = t0
+                                end
+                            end
+                        end
+                    end
+                end
+
+                t0 = mem64[stack + frame.kind_s]
+                if t0 == 0 then
+                    goto .done
+                end
+
+                // Clear per-device BAR VA cache & map BAR0 (enables MEM_SPACE + BUS_MASTER)
+                addr @a0, probe_bar_va
+                a1 = 48
+                invoke smem.zero
+
+                a0 := bdf
+                a1 = 0
+                invoke pci_map_bar
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                bar0 := r0
+
+                // Mask local CPU IRQs across pci_setup_interrupt + polled hardware probe + online publish
+                if_arch x86
+                    pushfq
+                    pop @saved_irq
+                    cli
+                elseif_arch aarch64
+                    mrs @saved_irq, daif
+                    msr daifset, 2
+                end
+
+                // Allocate next x86 MSI vector and wire PCI interrupt (MSI-X / MSI / aarch64 GIC SPI)
+                addr @t0, pci_next_msi_vec
+                a1:32 = mem32[t0]
+                if a1 <u tt.VEC_PCI_MSI_BASE_X64 then
+                    a1 = tt.VEC_PCI_MSI_BASE_X64
+                end
+                t1 = a1
+                t1 += 1
+                if t1 >u tt.VEC_EXT_MAX_X64 then
+                    t1 = tt.VEC_PCI_MSI_BASE_X64
+                end
+                mem32[t0] = t1:32
+                a0 := bdf
+                a2 = 0
+                a3 = 0
+                invoke pci_setup_interrupt
+                mem64[stack + frame.irq_m] = r0
+
+                t0 = mem64[stack + frame.kind_s]
+                if t0 == 1 then
+                    // ---- Bare-Metal NVMe ----
+                    a0 := bar0
+                    t0 = mem64[hw + lt.HwDriversTable.nvme_probe]
+                    if t0 == 0 then
+                        goto .restore_irq
+                    end
+                    invoke_ind @t0 // advise:contract lt.cb_hw_nvme_probe_fn
+                    if r1 ~= err.OK then
+                        goto .probe_fail
+                    end
+                    mem64[stack + frame.cap_s] = r0
+                    addr @t0, nvme_online
+                    t1 = 1
+                    mem32[t0] = t1:32
+
+                    // Restore IRQs once driver is online and interrupt-ready
+                    if_arch x86
+                        test @saved_irq, (1 << 9)
+                        jz .nvme_irq_restored
+                        sti
+                    .nvme_irq_restored:
+                    elseif_arch aarch64
+                        msr daif, @saved_irq
+                    end
+
+                    a0 = devt.DEV_KIND_BLK
+                    invoke dev_alloc_static_slot
+                    if r0 ~= 0 then
+                        mem32[r1 + DevRec.vendor_dev] = vd:32
+                        mem32[r1 + DevRec.bdf] = bdf:32
+                        t0 = BLK_BACKEND_NVME
+                        mem32[r1 + DevRec.backend] = t0:32
+                        t0 = mem64[stack + frame.irq_m]
+                        mem32[r1 + DevRec.irq_mode] = t0:32
+                        t0 = mem64[stack + frame.cap_s]
+                        t0 <<= 9
+                        mem64[r1 + DevRec.cap_bytes] = t0
+                        t0 = devt.BLOCK_SECTOR_BYTES
+                        mem32[r1 + DevRec.block_bytes] = t0:32
+                        addr @t0, dev_blk_idx
+                        t1:32 = mem32[t0]
+                        if t1:32 == 0 then
+                            mem32[t0] = r0:32
+                        end
+                    end
+                    addr @a0, str_dev_nvme
+                    invoke serial.write_cstr
+                    a0 = mem64[stack + frame.cap_s]
+                    invoke serial.write_i64_dec
+                    addr @a0, str_rparen
+                    invoke serial.write_cstr
+                    goto .done
+                elseif t0 == 2 then
+                    // ---- Bare-Metal xHCI USB 3.0 ----
+                    a0 := bar0
+                    t0 = mem64[hw + lt.HwDriversTable.xhci_probe]
+                    if t0 == 0 then
+                        goto .restore_irq
+                    end
+                    invoke_ind @t0 // advise:contract lt.cb_hw_xhci_probe_fn
+                    if r1 ~= err.OK then
+                        goto .probe_fail
+                    end
+                    mem64[stack + frame.cap_s] = r0
+                    addr @t0, xhci_online
+                    t1 = 1
+                    mem32[t0] = t1:32
+
+                    if_arch x86
+                        test @saved_irq, (1 << 9)
+                        jz .xhci_irq_restored
+                        sti
+                    .xhci_irq_restored:
+                    elseif_arch aarch64
+                        msr daif, @saved_irq
+                    end
+
+                    addr @a0, str_dev_xhci
+                    invoke serial.write_cstr
+                    a0 = mem64[stack + frame.cap_s]
+                    invoke serial.write_i64_dec
+                    addr @a0, str_rparen
+                    invoke serial.write_cstr
+                    goto .done
+                else
+                    // ---- Bare-Metal Intel e1000e ----
+                    a0 := bar0
+                    t0 = mem64[hw + lt.HwDriversTable.e1000e_probe]
+                    if t0 == 0 then
+                        goto .restore_irq
+                    end
+                    invoke_ind @t0 // advise:contract lt.cb_hw_e1000e_probe_fn
+                    if r0 ~= err.OK then
+                        goto .probe_fail
+                    end
+                    addr @t0, e1000e_online
+                    t1 = 1
+                    mem32[t0] = t1:32
+
+                    if_arch x86
+                        test @saved_irq, (1 << 9)
+                        jz .e1000_irq_restored
+                        sti
+                    .e1000_irq_restored:
+                    elseif_arch aarch64
+                        msr daif, @saved_irq
+                    end
+
+                    t0 = 0
+                    mem64[stack + frame.mac_buf] = t0
+                    addr_stack @a0, frame.mac_buf
+                    t0 = mem64[hw + lt.HwDriversTable.e1000e_get_mac]
+                    if t0 ~= 0 then
+                        invoke_ind @t0 // advise:contract lt.cb_hw_e1000e_mac_fn
+                    end
+                    a0 = devt.DEV_KIND_NET
+                    invoke dev_alloc_static_slot
+                    if r0 ~= 0 then
+                        mem32[r1 + DevRec.vendor_dev] = vd:32
+                        mem32[r1 + DevRec.bdf] = bdf:32
+                        t0 = NET_BACKEND_E1000E
+                        mem32[r1 + DevRec.backend] = t0:32
+                        t0 = mem64[stack + frame.irq_m]
+                        mem32[r1 + DevRec.irq_mode] = t0:32
+                        t0 = 1500
+                        mem64[r1 + DevRec.cap_bytes] = t0
+                        addr_stack @a3, frame.mac_buf
+                        t0:32 = mem32[a3 + 0]
+                        mem32[r1 + DevRec.aux1] = t0:32
+                        t0 = mem16[a3 + 4]
+                        mem32[r1 + DevRec.aux2] = t0:32
+                        addr @t0, dev_net_idx
+                        t1:32 = mem32[t0]
+                        if t1:32 == 0 then
+                            mem32[t0] = r0:32
+                        end
+                    end
+                    addr @a0, str_dev_e1000e
+                    invoke serial.write_cstr
+                    goto .done
+                end
+
+            .probe_fail:
+                // Re-mask INTx on failed probe so a non-online device cannot assert level INTx
+                a0 := bdf
+                a1 = 0x04
+                invoke pci_cfg_read32
+                a2 := r0
+                a2 |= (1 << 10)
+                a0 := bdf
+                a1 = 0x04
+                invoke pci_cfg_write32
+            .restore_irq:
+                if_arch x86
+                    test @saved_irq, (1 << 9)
+                    jz .done
+                    sti
+                elseif_arch aarch64
+                    msr daif, @saved_irq
+                end
+            .done:
+            end
+            ret
+        end
+
     // ---- dev_init(arg0=boot_va, cpu) — called once from kmain_init after VMM+PMM+Core ----
     align 4
     contract dev_init
@@ -2269,6 +2621,10 @@ region text
                                     a2 := vd
                                     invoke virtio_probe_pci
                                 end
+                            else
+                                a0 = mem64[stack + frame.bdf_s]
+                                a1 := vd
+                                invoke baremetal_probe_pci
                             end
                         .next_fn:
                             t0 = mem64[stack + frame.fn_i]
@@ -2329,7 +2685,23 @@ region text
                     mem32[t0] = r0:32
                 end
 
-                // Probe & initialize x86 PS/2 i8042 keyboard safely (no-op on aarch64 or when i8042=off!)
+                // Expose bare-metal CSPRNG fallback as DEV_KIND_RNG when no VirtIO-Rng is present
+                addr @t0, dev_rng_idx
+                t0:32 = mem32[t0]
+                if t0:32 == 0 then
+                    a0 = devt.DEV_KIND_RNG
+                    invoke dev_alloc_static_slot
+                    if r0 ~= 0 then
+                        t1 = RNG_BACKEND_HW
+                        mem32[r1 + DevRec.backend] = t1:32
+                        addr @t0, dev_rng_idx
+                        mem32[t0] = r0:32
+                        addr @a0, str_dev_hw_rng
+                        invoke serial.write_cstr
+                    end
+                end
+
+                // Probe & initialize x86 PS/2 i8042 keyboard & AUX mouse safely (no-op on aarch64 or when i8042=off!)
                 invoke ps2_kbd_init
             end
             ret
@@ -2652,6 +3024,13 @@ region text
                     a0 = err.ERR_DEVICE_LOST
                     goto .fail_all
                 end
+                // Enforce DmaBuf device binding: dev_slot(DmaBufRec.dev_idx) == dr <==> DmaBufRec.dev_idx == DevSession.dev_idx
+                t0:32 = mem32[drec + DmaBufRec.dev_idx]
+                invoke dev_slot
+                if t0 ~= dr then
+                    a0 = err.ERR_ACCESS
+                    goto .fail_all
+                end
                 t0:32 = mem32[drec + DmaBufRec.dir]
                 t0 &= devt.DMA_DIR_FROM_DEV
                 if t0 == 0 then
@@ -2828,6 +3207,155 @@ region text
                         end
                         i += 1
                     end
+                end
+                goto .done
+
+            .fail_all:
+                i = 0
+                while i <u cnt do
+                    a1 = i
+                    a1 <<= 5
+                    a1 += bat
+                    mem64[a1 + 0x18] = a0
+                    i += 1
+                end
+            .done:
+            end
+            ret
+        end
+
+    // ---- nvme_blk_read_batch_locked(arg0=DevRec*, arg1=bat_ptr (32B*N), arg2=count (1..16), arg3=dma_i, arg4=scope_base, arg5=scope_len) ----
+    // Dispatches SQ-ring batched single-page IO_OP_READ items to bare-metal NVMe via HwDriversTable.nvme_rw.
+    align 4
+    contract nvme_blk_read_batch_locked
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 352
+        stack_net 0
+    end
+    nvme_blk_read_batch_locked:
+        do
+            let dr @ abi.s0, bat @ abi.s1, cnt @ abi.s2, drec @ abi.s3, i @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(sbase: u64, ecap: u64, rw_fn: u64), align 16
+                dr = a0
+                bat = a1
+                cnt = a2
+                mem64[stack + frame.sbase] = a4
+                if a5 == 0 then
+                    t0 = mem64[dr + DevRec.cap_bytes]
+                else
+                    t0 := a5
+                end
+                mem64[stack + frame.ecap] = t0
+                drec = a3
+                movi @t0, DmaBufRec.SIZE
+                drec *= t0
+                addr @t0, dmabufs_pool
+                drec += t0
+
+                addr @t0, hw_drivers_ptr
+                t0 = mem64[t0]
+                if t0 == 0 then
+                    a0 = err.ERR_UNSUPPORTED
+                    goto .fail_all
+                end
+                t0 = mem64[t0 + lt.HwDriversTable.nvme_rw]
+                if t0 == 0 then
+                    a0 = err.ERR_UNSUPPORTED
+                    goto .fail_all
+                end
+                mem64[stack + frame.rw_fn] = t0
+
+                t0:32 = mem32[dr + DevRec.kind]
+                if t0:32 ~= devt.DEV_KIND_BLK then
+                    a0 = err.ERR_UNSUPPORTED
+                    goto .fail_all
+                end
+                t0:32 = mem32[drec + DmaBufRec.in_use]
+                if t0:32 ~= 1 then
+                    a0 = err.ERR_BAD_HANDLE
+                    goto .fail_all
+                end
+                t0:32 = mem32[drec + DmaBufRec.quarantined]
+                if t0:32 ~= 0 then
+                    a0 = err.ERR_DEVICE_LOST
+                    goto .fail_all
+                end
+                // Enforce DmaBuf device binding: dev_slot(DmaBufRec.dev_idx) == dr <==> DmaBufRec.dev_idx == DevSession.dev_idx
+                t0:32 = mem32[drec + DmaBufRec.dev_idx]
+                invoke dev_slot
+                if t0 ~= dr then
+                    a0 = err.ERR_ACCESS
+                    goto .fail_all
+                end
+                t0:32 = mem32[drec + DmaBufRec.dir]
+                t0 &= devt.DMA_DIR_FROM_DEV
+                if t0 == 0 then
+                    a0 = err.ERR_ACCESS
+                    goto .fail_all
+                end
+
+                i = 0
+                while i <u cnt do
+                    a0 = i
+                    a0 <<= 5
+                    a0 += bat
+                    a1 = mem64[a0 + 0x10]               // target_off
+                    a2 = mem64[a0 + 0x18]               // (len<<48) | buf_off
+                    a3 = a2
+                    a3 >>= 48                           // len
+                    mem64[a0 + 0x10] = a3
+                    movi @t0, 0x0000ffffffffffff
+                    a2 &= t0                            // buf_off
+
+                    if a3 == 0 then
+                        goto .item_range
+                    end
+                    t0 = mem64[stack + frame.ecap]
+                    if a1 >u t0 then
+                        goto .item_range
+                    end
+                    t0 -= a1
+                    if a3 >u t0 then
+                        goto .item_range
+                    end
+                    t0 = mem64[drec + DmaBufRec.len_bytes]
+                    if a2 >u t0 then
+                        goto .item_range
+                    end
+                    t0 -= a2
+                    if a3 >u t0 then
+                    .item_range:
+                        t1 = err.ERR_RANGE
+                        mem64[a0 + 0x18] = t1
+                        goto .next_i
+                    end
+
+                    t0 = mem64[stack + frame.sbase]
+                    a1 += t0
+                    a1 >>= 9                            // lba_512
+                    a5 = a2
+                    a5 &= typ.PAGE_OFFSET_MASK          // page_off
+                    a4 = a2
+                    a4 >>= typ.PAGE_SHIFT
+                    t0 = mem64[drec + DmaBufRec.start_page]
+                    a4 += t0                            // start_page
+                    a2 := a3
+                    a2 >>= 9                            // nsectors_512
+                    a3 = mem64[drec + DmaBufRec.pages_pa_va]
+                    a0 = 0                              // is_write = 0 (READ)
+                    t0 = mem64[stack + frame.rw_fn]
+                    invoke_ind @t0 // advise:contract lt.cb_hw_nvme_rw_fn
+                    a1 = i
+                    a1 <<= 5
+                    a1 += bat
+                    mem64[a1 + 0x18] = r0
+                .next_i:
+                    i += 1
                 end
                 goto .done
 
@@ -3436,7 +3964,7 @@ region text
                 a1 = 0
                 invoke atom.store_release_u32
 
-                // 1. Poll physical input sources (all VirtIO-Input devices + x86 PS/2 i8042)
+                // 1. Poll physical input sources (VirtIO-Input + PS/2 i8042 + xHCI USB HID via xhci_poll_report)
                 invoke dev_poll_input_locked
                 addr @t0, in_lease_sidx
                 a0:32 = mem32[t0]
@@ -3460,63 +3988,140 @@ region text
                     end
                 end
 
-                // 2. Poll VirtIO-Net async RX queue if NIC is present
-                addr @t0, dev_net_idx
-                t0:32 = mem32[t0]
-                if t0:32 == 0 then
+                // 2. Poll ALL active Network devices (1..dev_count) with kind == DEV_KIND_NET (VirtIO-Net + Intel e1000e)
+                // Pack cur_dev_idx in high 32 bits of frame.net_woke (bit 0 holds net_woke flag; zero extra stack bytes!)
+                t0 = 1
+                t0 <<= 32
+                mem64[stack + frame.net_woke] = t0
+
+            .net_dev_loop:
+                a0 = mem64[stack + frame.net_woke]
+                a0 >>= 32
+                addr @t0, dev_count
+                t1:32 = mem32[t0]
+                if t1 >=u MAX_DEV_SLOTS then
+                    t1 = MAX_DEV_SLOTS - 1
+                end
+                if a0 >u t1 then
                     goto .net_done
                 end
+                t0 := a0
                 invoke dev_slot
                 dr := t0
+                t1:32 = mem32[dr + DevRec.in_use]
+                if t1:32 == 0 then
+                    goto .net_dev_next
+                end
+                t1:32 = mem32[dr + DevRec.kind]
+                if t1:32 ~= devt.DEV_KIND_NET then
+                    goto .net_dev_next
+                end
+                t1:32 = mem32[dr + DevRec.offlined]
+                if t1:32 ~= 0 then
+                    goto .net_dev_next
+                end
 
             .net_rx_loop:
-                a0 := dr
-                a1 = 0
-                invoke virtio_vq_pop_used
-                movi @t0, 0xffffffff
-                if r0 == t0 then
-                    goto .net_done
-                end
-                uid := r0
-                ulen := r1
-
-                // Match NetRxSlot with head_desc == uid
-                a0 = 0
-                while a0 <u MAX_NET_RX_SLOTS do
-                    t0 = a0
-                    t0 <<= 5
-                    addr @t1, net_rx_slots
-                    t0 += t1
-                    t1:32 = mem32[t0 + NetRxSlot.in_use]
-                    if t1:32 ~= 0 then
-                        a2:32 = mem32[t0 + NetRxSlot.head_desc]
-                        if a2:32 == uid:32 then
-                            a2 := t1                    // save state (1=live, 2=orphaned)
-                            t1 = 0
-                            mem32[t0 + NetRxSlot.in_use] = t1:32
-                            // Always capture & clear net_rx_dma[slot] so deferred DmaBuf reclaim runs for BOTH live (1) & orphaned (2) slots!
-                            addr @t1, net_rx_dma
-                            uid:32 = mem32[t1 + a0 * 4] // uid (s2) now holds db_idx across port_post_completion_ev!
-                            a1 = 0
-                            mem32[t1 + a0 * 4] = a1:32
-                            if a2:32 == 1 then
-                                // Post 64B PORT_EV_COMPLETE with payload len = max(0, ulen - 12)!
-                                // (Port rank 5 > dev_lock rank 2 -> strict ascending lock order!)
-                                t1 = 1
-                                mem64[stack + frame.net_woke] = t1
-                                a0:32 = mem32[t0 + NetRxSlot.port_idx]
-                                a1 = mem64[t0 + NetRxSlot.user_key]
-                                a2 = mem64[t0 + NetRxSlot.req_id]
-                                a3 = err.OK
-                                if ulen >=u 12 then
-                                    a4 = ulen
-                                    a4 -= 12
-                                else
-                                    a4 = 0
-                                end
-                                a5 = ipc.PORT_EV_COMPLETE
-                                invoke port_post_completion_ev
+                t0:32 = mem32[dr + DevRec.backend]
+                if t0:32 == NET_BACKEND_E1000E then
+                    // Bare-metal Intel e1000e RX drain into pending NetRxSlots bound to cur_dev_idx
+                    uid = 0
+                    while uid <u MAX_NET_RX_SLOTS do
+                        t0 = uid
+                        movi @t1, NetRxSlot.SIZE
+                        t0 *= t1
+                        addr @t1, net_rx_slots
+                        t0 += t1
+                        t1:32 = mem32[t0 + NetRxSlot.in_use]
+                        if t1:32 ~= 0 then
+                            a0 = mem64[stack + frame.net_woke]
+                            a0 >>= 32
+                            a1:32 = mem32[t0 + NetRxSlot.dev_idx]
+                            if a1:32 ~= a0:32 then
+                                uid += 1
+                                continue
                             end
+                        end
+                        if t1:32 == 2 then
+                            // Reclaim orphaned e1000e RX slot immediately (NIC uses internal RX ring buffers)
+                            a1 = 0
+                            mem32[t0 + NetRxSlot.in_use] = a1:32
+                            addr @t1, net_rx_dma
+                            a2:32 = mem32[t1 + uid * 4]
+                            mem32[t1 + uid * 4] = a1:32
+                            if a2 ~= 0 then
+                                uid := a2
+                                a0 := uid
+                                invoke net_has_orphaned_dma_locked
+                                if r0 == 0 then
+                                    t0 := uid
+                                    invoke dmabuf_slot
+                                    uid := t0
+                                    a1:32 = mem32[uid + DmaBufRec.in_use]
+                                    if a1:32 == 2 then
+                                        a0 := uid
+                                        a1 = 0
+                                        invoke dmabuf_unpin_all_locked
+                                        t1 = 0
+                                        mem32[uid + DmaBufRec.pinned] = t1:32
+                                        mem32[uid + DmaBufRec.in_use] = t1:32
+                                        t1:32 = mem32[uid + DmaBufRec.vmo_idx]
+                                        a1:32 = mem32[uid + DmaBufRec.dir]
+                                        a1 &= devt.DMA_DIR_FROM_DEV
+                                        if a1 ~= 0 then
+                                            a1 = 1
+                                            a1 <<= 32
+                                            t1 |= a1
+                                        end
+                                        mem64[stack + frame.drop_vmo] = t1
+                                        goto .net_reclaim_drop
+                                    end
+                                end
+                            end
+                            goto .net_rx_loop
+                        elseif t1:32 == 1 then
+                            addr @t1, hw_drivers_ptr
+                            t1 = mem64[t1]
+                            if t1 == 0 then
+                                goto .net_dev_next
+                            end
+                            t1 = mem64[t1 + lt.HwDriversTable.e1000e_rx_pop]
+                            if t1 == 0 then
+                                goto .net_dev_next
+                            end
+                            addr @a2, net_rx_fpa
+                            a0 = mem64[a2 + uid * 8]
+                            movi @a2, typ.GROUDON_HHDM_BASE
+                            a0 += a2
+                            addr @a2, net_rx_flen
+                            a1:32 = mem32[a2 + uid * 4]
+                            t0 := t1
+                            invoke_ind @t0 // advise:contract lt.cb_hw_e1000e_rx_fn
+                            if r1 ~= err.OK then
+                                goto .net_dev_next
+                            end
+                            ulen := r0
+                            t0 = uid
+                            movi @t1, NetRxSlot.SIZE
+                            t0 *= t1
+                            addr @t1, net_rx_slots
+                            t0 += t1
+                            a1 = 0
+                            mem32[t0 + NetRxSlot.in_use] = a1:32
+                            addr @t1, net_rx_dma
+                            a2:32 = mem32[t1 + uid * 4]
+                            mem32[t1 + uid * 4] = a1:32
+                            uid := a2
+                            t1 = mem64[stack + frame.net_woke]
+                            t1 |= 1
+                            mem64[stack + frame.net_woke] = t1
+                            a0:32 = mem32[t0 + NetRxSlot.port_idx]
+                            a1 = mem64[t0 + NetRxSlot.user_key]
+                            a2 = mem64[t0 + NetRxSlot.req_id]
+                            a3 = err.OK
+                            a4 := ulen
+                            a5 = ipc.PORT_EV_COMPLETE
+                            invoke port_post_completion_ev
                             if uid ~= 0 then
                                 a0 := uid
                                 invoke net_has_orphaned_dma_locked
@@ -3545,12 +4150,109 @@ region text
                                     end
                                 end
                             end
-                            break
+                            goto .net_rx_loop
+                        end
+                        uid += 1
+                    end
+                    goto .net_dev_next
+                end
+
+                a0 := dr
+                a1 = 0
+                invoke virtio_vq_pop_used
+                movi @t0, 0xffffffff
+                if r0 == t0 then
+                    goto .net_dev_next
+                end
+                uid := r0
+                ulen := r1
+
+                // Match NetRxSlot with dev_idx == cur_dev_idx AND head_desc == uid
+                a0 = 0
+                while a0 <u MAX_NET_RX_SLOTS do
+                    t0 = a0
+                    movi @t1, NetRxSlot.SIZE
+                    t0 *= t1
+                    addr @t1, net_rx_slots
+                    t0 += t1
+                    t1:32 = mem32[t0 + NetRxSlot.in_use]
+                    if t1:32 ~= 0 then
+                        a1 = mem64[stack + frame.net_woke]
+                        a1 >>= 32
+                        a2:32 = mem32[t0 + NetRxSlot.dev_idx]
+                        if a2:32 == a1:32 then
+                            a2:32 = mem32[t0 + NetRxSlot.head_desc]
+                            if a2:32 == uid:32 then
+                                a2 := t1                // save state (1=live, 2=orphaned)
+                                t1 = 0
+                                mem32[t0 + NetRxSlot.in_use] = t1:32
+                                // Always capture & clear net_rx_dma[slot] so deferred DmaBuf reclaim runs for BOTH live (1) & orphaned (2) slots!
+                                addr @t1, net_rx_dma
+                                uid:32 = mem32[t1 + a0 * 4] // uid (s2) now holds db_idx across port_post_completion_ev!
+                                a1 = 0
+                                mem32[t1 + a0 * 4] = a1:32
+                                if a2:32 == 1 then
+                                    // Post 64B PORT_EV_COMPLETE with payload len = max(0, ulen - 12)!
+                                    // (Port rank 5 > dev_lock rank 2 -> strict ascending lock order!)
+                                    t1 = mem64[stack + frame.net_woke]
+                                    t1 |= 1
+                                    mem64[stack + frame.net_woke] = t1
+                                    a0:32 = mem32[t0 + NetRxSlot.port_idx]
+                                    a1 = mem64[t0 + NetRxSlot.user_key]
+                                    a2 = mem64[t0 + NetRxSlot.req_id]
+                                    a3 = err.OK
+                                    if ulen >=u 12 then
+                                        a4 = ulen
+                                        a4 -= 12
+                                    else
+                                        a4 = 0
+                                    end
+                                    a5 = ipc.PORT_EV_COMPLETE
+                                    invoke port_post_completion_ev
+                                end
+                                if uid ~= 0 then
+                                    a0 := uid
+                                    invoke net_has_orphaned_dma_locked
+                                    if r0 == 0 then
+                                        t0 := uid
+                                        invoke dmabuf_slot
+                                        uid := t0
+                                        a1:32 = mem32[uid + DmaBufRec.in_use]
+                                        if a1:32 == 2 then
+                                            a0 := uid
+                                            a1 = 0
+                                            invoke dmabuf_unpin_all_locked
+                                            t1 = 0
+                                            mem32[uid + DmaBufRec.pinned] = t1:32
+                                            mem32[uid + DmaBufRec.in_use] = t1:32
+                                            t1:32 = mem32[uid + DmaBufRec.vmo_idx]
+                                            a1:32 = mem32[uid + DmaBufRec.dir]
+                                            a1 &= devt.DMA_DIR_FROM_DEV
+                                            if a1 ~= 0 then
+                                                a1 = 1
+                                                a1 <<= 32
+                                                t1 |= a1
+                                            end
+                                            mem64[stack + frame.drop_vmo] = t1
+                                            goto .net_reclaim_drop
+                                        end
+                                    end
+                                end
+                                break
+                            end
                         end
                     end
                     a0 += 1
                 end
                 goto .net_rx_loop
+
+            .net_dev_next:
+                t0 = 1
+                t0 <<= 32
+                t1 = mem64[stack + frame.net_woke]
+                t1 += t0
+                mem64[stack + frame.net_woke] = t1
+                goto .net_dev_loop
 
             .net_reclaim_drop:
                 // Release dev_lock(2) before calling core_lock(1) helpers; then resume draining RX ring!
@@ -3590,6 +4292,7 @@ region text
                 invoke dev_lock_release
             .poll_pack_ret:
                 r0 = mem64[stack + frame.net_woke]
+                r0 &= 1
                 r0 <<= 32
                 t0 = mem64[stack + frame.in_sidx]
                 movi @t1, 0xffffffff
@@ -3613,13 +4316,16 @@ region text
     dev_poll_all:
         do
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0
-            // Fast exit only when NEITHER VirtIO-Net NOR VirtIO-Input NOR PS/2 NOR deferred IRQ work is active!
+            // Fast exit only when NEITHER Net NOR VirtIO-Input NOR PS/2 NOR xHCI NOR deferred IRQ work is active!
             addr @t0, dev_net_idx
             a0:32 = mem32[t0]
             addr @t0, dev_vin_cnt
             a1:32 = mem32[t0]
             a0 |= a1
             addr @t0, ps2_present
+            a1:32 = mem32[t0]
+            a0 |= a1
+            addr @t0, xhci_online
             a1:32 = mem32[t0]
             a0 |= a1
             addr @t0, dev_irq_pending
@@ -3698,6 +4404,36 @@ region text
                         end
                     end
                     idx += 1
+                end
+
+                // 2b. Acknowledge bare-metal NVMe, xHCI & Intel e1000e hardware IRQs before EOI (lock-free MMIO)
+                addr @t0, hw_drivers_ptr
+                cnt = mem64[t0]
+                if cnt ~= 0 then
+                    addr @t0, nvme_online
+                    t0:32 = mem32[t0]
+                    if t0:32 ~= 0 then
+                        t0 = mem64[cnt + lt.HwDriversTable.nvme_handle_irq]
+                        if t0 ~= 0 then
+                            invoke_ind @t0 // advise:contract lt.cb_hw_nvme_irq_fn
+                        end
+                    end
+                    addr @t0, xhci_online
+                    t0:32 = mem32[t0]
+                    if t0:32 ~= 0 then
+                        t0 = mem64[cnt + lt.HwDriversTable.xhci_handle_irq]
+                        if t0 ~= 0 then
+                            invoke_ind @t0 // advise:contract lt.cb_hw_xhci_irq_fn
+                        end
+                    end
+                    addr @t0, e1000e_online
+                    t0:32 = mem32[t0]
+                    if t0:32 ~= 0 then
+                        t0 = mem64[cnt + lt.HwDriversTable.e1000e_handle_irq]
+                        if t0 ~= 0 then
+                            invoke_ind @t0 // advise:contract lt.cb_hw_e1000e_irq_fn
+                        end
+                    end
                 end
 
                 // 3. Hardware UART RX IRQ (COM1 IRQ4 vec 52 on x86_64; PL011 SPI 33 on aarch64)
@@ -4132,24 +4868,48 @@ region text
                 invoke dev_lock_take
                 saved := r0
 
-                // Look up device index by DEV_KIND_*
+                // Look up device index by DEV_KIND_* (flags & 0xff == 0 -> primary; ordinal > 0 -> ordinal-th active match)
                 a0 = 0
-                match dk
-                when devt.DEV_KIND_BLK then
-                    addr @t0, dev_blk_idx
-                    a0:32 = mem32[t0]
-                when devt.DEV_KIND_RNG then
-                    addr @t0, dev_rng_idx
-                    a0:32 = mem32[t0]
-                when devt.DEV_KIND_NET then
-                    addr @t0, dev_net_idx
-                    a0:32 = mem32[t0]
-                when devt.DEV_KIND_DISPLAY then
-                    addr @t0, dev_disp_idx
-                    a0:32 = mem32[t0]
-                when devt.DEV_KIND_INPUT then
-                    addr @t0, dev_in_idx
-                    a0:32 = mem32[t0]
+                a1 = flg
+                a1 &= 0xff
+                if a1 == 0 then
+                    match dk
+                    when devt.DEV_KIND_BLK then
+                        addr @t0, dev_blk_idx
+                        a0:32 = mem32[t0]
+                    when devt.DEV_KIND_RNG then
+                        addr @t0, dev_rng_idx
+                        a0:32 = mem32[t0]
+                    when devt.DEV_KIND_NET then
+                        addr @t0, dev_net_idx
+                        a0:32 = mem32[t0]
+                    when devt.DEV_KIND_DISPLAY then
+                        addr @t0, dev_disp_idx
+                        a0:32 = mem32[t0]
+                    when devt.DEV_KIND_INPUT then
+                        addr @t0, dev_in_idx
+                        a0:32 = mem32[t0]
+                    end
+                else
+                    // Scan devs_pool[1..MAX_DEV_SLOTS-1] for 0-based ordinal-th active device matching dk
+                    a2 = 0                              // matched count
+                    sidx = 1
+                    while sidx <u MAX_DEV_SLOTS do
+                        t0 := sidx
+                        invoke dev_slot
+                        t1:32 = mem32[t0 + DevRec.in_use]
+                        if t1:32 ~= 0 then
+                            t1:32 = mem32[t0 + DevRec.kind]
+                            if t1:32 == dk:32 then
+                                if a2 == a1 then
+                                    a0 := sidx
+                                    break
+                                end
+                                a2 += 1
+                            end
+                        end
+                        sidx += 1
+                    end
                 end
 
                 if a0 == 0 then
@@ -4304,6 +5064,15 @@ region text
 
     // dev_sys_control(arg0=dev_h, arg1=op, arg2=arg0, arg3=arg1, cpu) -> (ret0=val, ret1=err)
     align 4
+if_arch aarch64
+    contract dev_sys_control
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 1440
+        stack_net 0
+    end
+elseif_arch x86
     contract dev_sys_control
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
         outputs   abi.ret0, abi.ret1
@@ -4311,6 +5080,7 @@ region text
         stack_max 1440
         stack_net 0
     end
+end
     dev_sys_control:
         do
             let in_dh @ abi.arg0, in_op @ abi.arg1, in_a0 @ abi.arg2, in_a1 @ abi.arg3
@@ -4410,17 +5180,30 @@ region text
                     if ca1 >u 64 then
                         ca1 = 64
                     end
-                    a0 := t1
-                    a1 := ca1
-                    invoke virtio_rng_read_locked
-                    mem64[stack + frame.res_v] = r0
-                    mem64[stack + frame.res_e] = r1
-                    if r1 == err.OK then
-                        t1 = mem64[stack + frame.dr_s]
+                    t0:32 = mem32[t1 + DevRec.backend]
+                    if t0:32 == RNG_BACKEND_HW then
+                        invoke timer.timer_now_ns
+                        a2 := r0
                         addr_stack @a0, frame.tmp
-                        a1 = mem64[t1 + DevRec.scratch_va]
-                        a2 := ca1
-                        invoke smem.copy
+                        a1 := ca1
+                        invoke rtc_rng.rng_fill_bytes
+                        mem64[stack + frame.res_e] = r0
+                        if r0 == err.OK then
+                            mem64[stack + frame.res_v] = ca1
+                        end
+                    else
+                        a0 := t1
+                        a1 := ca1
+                        invoke virtio_rng_read_locked
+                        mem64[stack + frame.res_v] = r0
+                        mem64[stack + frame.res_e] = r1
+                        if r1 == err.OK then
+                            t1 = mem64[stack + frame.dr_s]
+                            addr_stack @a0, frame.tmp
+                            a1 = mem64[t1 + DevRec.scratch_va]
+                            a2 := ca1
+                            invoke smem.copy
+                        end
                     end
                 when devt.DEV_OP_FI_WEDGE then
                     // B5 fault-injection: ca0 = 0(off) / 1(slow) / 2(permanent)
@@ -5079,7 +5862,12 @@ region text
                                     addr_stack @a1, frame.bat
                                     a2 = mem64[stack + frame.bn]
                                     a3 = mem64[stack + frame.dma_i]
-                                    invoke virtio_blk_read_batch_locked
+                                    t0:32 = mem32[a0 + DevRec.backend]
+                                    if t0:32 == BLK_BACKEND_NVME then
+                                        invoke nvme_blk_read_batch_locked
+                                    else
+                                        invoke virtio_blk_read_batch_locked
+                                    end
                                 end
 
                                 a0 = mem64[stack + frame.saved]
@@ -5248,12 +6036,28 @@ region text
                     t1 = mem16[t0 + ipc.IoSubmitEntry.opcode]
                     if t1 == ipc.IO_OP_FLUSH then
                         a0 = mem64[stack + frame.dr_s]
-                        a1 = VIRTIO_BLK_T_FLUSH
-                        a2 = 0
-                        a3 = 0
-                        a4 = 0
-                        a5 = 0
-                        invoke virtio_blk_rw_locked
+                        t0:32 = mem32[a0 + DevRec.backend]
+                        if t0:32 == BLK_BACKEND_NVME then
+                            addr @t0, hw_drivers_ptr
+                            t0 = mem64[t0]
+                            if t0 == 0 then
+                                r0 = err.ERR_UNSUPPORTED
+                            else
+                                t0 = mem64[t0 + lt.HwDriversTable.nvme_flush]
+                                if t0 == 0 then
+                                    r0 = err.ERR_UNSUPPORTED
+                                else
+                                    invoke_ind @t0 // advise:contract lt.cb_hw_nvme_flush_fn
+                                end
+                            end
+                        else
+                            a1 = VIRTIO_BLK_T_FLUSH
+                            a2 = 0
+                            a3 = 0
+                            a4 = 0
+                            a5 = 0
+                            invoke virtio_blk_rw_locked
+                        end
                     else
                         // Validate sector alignment (512B), non-zero len, and scoped volume bounds!
                         a2 = mem64[t0 + ipc.IoSubmitEntry.target_off]
@@ -5287,7 +6091,25 @@ region text
                             a1 >>= 9                    // start 512B sector LBA
                             a2 := a5
                             a2 >>= 9                    // num_sectors
-                            invoke virtio_blk_discard_locked
+                            t0:32 = mem32[a0 + DevRec.backend]
+                            if t0:32 == BLK_BACKEND_NVME then
+                                a0 := a1                // lba_512
+                                a1 := a2                // nsectors_512
+                                addr @t0, hw_drivers_ptr
+                                t0 = mem64[t0]
+                                if t0 == 0 then
+                                    r0 = err.ERR_UNSUPPORTED
+                                else
+                                    t0 = mem64[t0 + lt.HwDriversTable.nvme_discard]
+                                    if t0 == 0 then
+                                        r0 = err.ERR_UNSUPPORTED
+                                    else
+                                        invoke_ind @t0 // advise:contract lt.cb_hw_nvme_discard_fn
+                                    end
+                                end
+                            else
+                                invoke virtio_blk_discard_locked
+                            end
                             goto .post_ev_r0
                         end
 
@@ -5303,6 +6125,15 @@ region text
                         t0:32 = mem32[a3 + DmaBufRec.quarantined]
                         if t0:32 ~= 0 then
                             r0 = err.ERR_DEVICE_LOST
+                            goto .post_ev_r0
+                        end
+                        // Enforce DmaBuf device binding: DmaBufRec.dev_idx == DevSession.dev_idx
+                        t0 := sidx
+                        invoke session_slot
+                        t1:32 = mem32[t0 + DevSession.dev_idx]
+                        t0:32 = mem32[a3 + DmaBufRec.dev_idx]
+                        if t0:32 ~= t1:32 then
+                            r0 = err.ERR_ACCESS
                             goto .post_ev_r0
                         end
                         r1 = mem64[a3 + DmaBufRec.len_bytes]
@@ -5329,23 +6160,57 @@ region text
                             goto .post_ev_r0
                         end
 
-                        // Compute PA array pointer starting at start_page + (buf_off >> 12)
-                        t1 = mem64[a3 + DmaBufRec.start_page]
-                        t0 = a4
-                        t0 >>= typ.PAGE_SHIFT
-                        t1 += t0
-                        t1 <<= 3
-                        t0 = mem64[a3 + DmaBufRec.pages_pa_va]
-                        a3 = t0
-                        a3 += t1
-                        a4 &= typ.PAGE_OFFSET_MASK
                         a0 = mem64[stack + frame.dr_s]
-                        addr_stack @t0, frame.ent
-                        a2 = mem64[t0 + ipc.IoSubmitEntry.target_off]
-                        t1 = mem64[stack + frame.sbase]
-                        a2 += t1                        // physical byte offset = target_off + scope_base
-                        a2 >>= 9                        // byte offset -> 512B sector LBA
-                        invoke virtio_blk_rw_locked
+                        t0:32 = mem32[a0 + DevRec.backend]
+                        if t0:32 == BLK_BACKEND_NVME then
+                            // Dispatch to bare-metal NVMe: nvme_rw(is_write, lba_512, nsec_512, pages_pa_ptr, start_page, page_off)
+                            a0 := a1                    // is_write (0=READ, 1=WRITE)
+                            a2 := a5
+                            a2 >>= 9                    // nsectors_512
+                            t1 = mem64[a3 + DmaBufRec.start_page]
+                            t0 = a4
+                            t0 >>= typ.PAGE_SHIFT
+                            t1 += t0                    // start_page
+                            a5 = a4
+                            a5 &= typ.PAGE_OFFSET_MASK  // page_off
+                            a4 := t1                    // start_page
+                            a3 = mem64[a3 + DmaBufRec.pages_pa_va]
+                            addr_stack @t0, frame.ent
+                            a1 = mem64[t0 + ipc.IoSubmitEntry.target_off]
+                            t1 = mem64[stack + frame.sbase]
+                            a1 += t1
+                            a1 >>= 9                    // lba_512
+                            addr @t0, hw_drivers_ptr
+                            t0 = mem64[t0]
+                            if t0 == 0 then
+                                r0 = err.ERR_UNSUPPORTED
+                            else
+                                t0 = mem64[t0 + lt.HwDriversTable.nvme_rw]
+                                if t0 == 0 then
+                                    r0 = err.ERR_UNSUPPORTED
+                                else
+                                    invoke_ind @t0 // advise:contract lt.cb_hw_nvme_rw_fn
+                                end
+                            end
+                        else
+                            // Compute PA array pointer starting at start_page + (buf_off >> 12)
+                            t1 = mem64[a3 + DmaBufRec.start_page]
+                            t0 = a4
+                            t0 >>= typ.PAGE_SHIFT
+                            t1 += t0
+                            t1 <<= 3
+                            t0 = mem64[a3 + DmaBufRec.pages_pa_va]
+                            a3 = t0
+                            a3 += t1
+                            a4 &= typ.PAGE_OFFSET_MASK
+                            a0 = mem64[stack + frame.dr_s]
+                            addr_stack @t0, frame.ent
+                            a2 = mem64[t0 + ipc.IoSubmitEntry.target_off]
+                            t1 = mem64[stack + frame.sbase]
+                            a2 += t1                    // physical byte offset = target_off + scope_base
+                            a2 >>= 9                    // byte offset -> 512B sector LBA
+                            invoke virtio_blk_rw_locked
+                        end
 
                         // If WRITE + BLOCK_F_FUA succeeded, follow with synchronous FLUSH!
                         if r0 == err.OK then
@@ -5355,15 +6220,25 @@ region text
                                 t1 = mem16[t0 + ipc.IoSubmitEntry.flags]
                                 t1 &= devt.BLOCK_F_FUA
                                 if t1 ~= 0 then
-                                    a0 := sidx
-                                    invoke dev_resolve_session_locked
-                                    a0 := r0
-                                    a1 = VIRTIO_BLK_T_FLUSH
-                                    a2 = 0
-                                    a3 = 0
-                                    a4 = 0
-                                    a5 = 0
-                                    invoke virtio_blk_rw_locked
+                                    a0 = mem64[stack + frame.dr_s]
+                                    t0:32 = mem32[a0 + DevRec.backend]
+                                    if t0:32 == BLK_BACKEND_NVME then
+                                        addr @t0, hw_drivers_ptr
+                                        t0 = mem64[t0]
+                                        if t0 ~= 0 then
+                                            t0 = mem64[t0 + lt.HwDriversTable.nvme_flush]
+                                            if t0 ~= 0 then
+                                                invoke_ind @t0 // advise:contract lt.cb_hw_nvme_flush_fn
+                                            end
+                                        end
+                                    else
+                                        a1 = VIRTIO_BLK_T_FLUSH
+                                        a2 = 0
+                                        a3 = 0
+                                        a4 = 0
+                                        a5 = 0
+                                        invoke virtio_blk_rw_locked
+                                    end
                                 end
                             end
                         end
@@ -6536,7 +7411,7 @@ region text
             ret
         end
 
-    // ps2_kbd_init() — Safe x86 PS/2 i8042 keyboard probe & init (no-op on aarch64 or when i8042=off!)
+    // ps2_kbd_init() — Safe x86 PS/2 i8042 keyboard + AUX mouse probe & init (no-op on aarch64 or when i8042=off!)
     align 4
     contract ps2_kbd_init
         inputs    none
@@ -6547,8 +7422,9 @@ region text
     end
     ps2_kbd_init:
         do
+            let cfg @ abi.s0
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, align 16
+            frame save abi.lr, abi.s0, align 16
                 a0 = 0
                 a1 = 0
                 invoke ps2_io
@@ -6556,7 +7432,7 @@ region text
                     goto .done
                 end
                 a0 = 1
-                a1 = 0xa7                               // disable AUX mouse port
+                a1 = 0xa7                               // disable AUX mouse port during kbd init
                 invoke ps2_io
                 if r0 ~= 0 then
                     goto .done
@@ -6580,10 +7456,10 @@ region text
                 if r0 == t1 then
                     goto .done
                 end
-                t0 := r0
-                t0 &= 0xfc                              // clear IRQ12
-                t0 |= 0x40                              // ensure Set-1 scancode translation (bit 6)
-                t0 |= 0x01                              // enable IRQ1 (bit 0)
+                cfg := r0
+                cfg &= 0xfc                             // clear IRQ12 for now
+                cfg |= 0x40                             // ensure Set-1 scancode translation (bit 6)
+                cfg |= 0x01                             // enable IRQ1 (bit 0)
                 a0 = 1
                 a1 = 0x60
                 invoke ps2_io
@@ -6591,7 +7467,7 @@ region text
                     goto .done
                 end
                 a0 = 2
-                a1 := t0
+                a1 := cfg
                 invoke ps2_io
                 if r0 ~= 0 then
                     goto .done
@@ -6616,6 +7492,89 @@ region text
                 end
                 addr @a0, str_dev_ps2
                 invoke serial.write_cstr
+
+                // Best-effort PS/2 AUX mouse init (bounded timeouts so keyboard-only hardware never hangs)
+                a0 = 1
+                a1 = 0xa8                               // enable AUX mouse port
+                invoke ps2_io
+                if r0 ~= 0 then
+                    goto .done
+                end
+                t0 = cfg
+                movi @t1, 0xdf
+                t0 &= t1                                // clear bit 5 (enable AUX clock)
+                t0 |= 0x02                              // enable IRQ12 (bit 1)
+                a0 = 1
+                a1 = 0x60
+                invoke ps2_io
+                if r0 ~= 0 then
+                    goto .aux_disable
+                end
+                a0 = 2
+                a1 := t0
+                invoke ps2_io
+                if r0 ~= 0 then
+                    goto .aux_disable
+                end
+                // Send 0xD4 (write to AUX) + 0xF4 (Enable Data Reporting) & await 0xFA ACK
+                a0 = 1
+                a1 = 0xd4
+                invoke ps2_io
+                if r0 ~= 0 then
+                    goto .aux_disable
+                end
+                a0 = 2
+                a1 = 0xf4
+                invoke ps2_io
+                if r0 ~= 0 then
+                    goto .aux_disable
+                end
+                a0 = 3
+                a1 = 0
+                invoke ps2_io
+                if r0 == 0xfa then
+                    addr @t0, ps2_aux_present
+                    t1 = 1
+                    mem32[t0] = t1:32
+                    t1 = 0
+                    addr @t0, ps2_aux_idx
+                    mem32[t0] = t1:32
+                    addr @t0, ps2_aux_btn
+                    mem32[t0] = t1:32
+                    invoke irq.irq_get_bsp_hw_id
+                    a3 := r0
+                    a0 = 12
+                    a1 = tt.VEC_PS2_AUX_X64
+                    a2 = 0
+                    invoke irq.irq_route_ioapic
+                    if r0 == err.OK then
+                        addr @t0, dev_irq_enabled
+                        t1 = 1
+                        mem32[t0] = t1:32
+                    end
+                    a0 = 0
+                    a1 = 0
+                    invoke ps2_io
+                    addr @a0, str_dev_ps2_aux
+                    invoke serial.write_cstr
+                    goto .done
+                end
+            .aux_disable:
+                // Cleanly disable AUX port & IRQ12 on keyboard-only hardware
+                a0 = 1
+                a1 = 0xa7
+                invoke ps2_io
+                a0 = 1
+                a1 = 0x60
+                invoke ps2_io
+                if r0 == 0 then
+                    a0 = 2
+                    a1 := cfg
+                    invoke ps2_io
+                end
+                a0 = 0
+                a1 = 0
+                invoke ps2_io
             .done:
             end
             ret
@@ -6867,33 +7826,28 @@ region text
             ret
         end
 
-    // input_post_evdev_locked(arg0=src_id(0=virtio,1=ps2), arg1=evdev_code, arg2=val(0=up,1=down,2=rep))
+    // input_post_hid_locked(arg0=src_id(0=virtio,1=ps2,2=xhci), arg1=hid_usage, arg2=val(0=up,1=down,2=rep))
     align 4
-    contract input_post_evdev_locked
+    contract input_post_hid_locked
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
         stack_max 96
         stack_net 0
     end
-    input_post_evdev_locked:
+    input_post_hid_locked:
         do
-            let in_src @ abi.arg0, in_ev @ abi.arg1, in_val @ abi.arg2
+            let in_src @ abi.arg0, in_hid @ abi.arg1, in_val @ abi.arg2
             let src @ abi.s0, hid @ abi.s1, flg @ abi.s2, val_s @ abi.s3
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
-            if in_ev >=u 128 then
-                ret
-            end
-            addr @t0, evdev_to_hid_tbl
-            t1 = mem8[t0 + in_ev]
-            if t1 == 0 then
+            if in_hid == 0 then
                 ret
             end
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
                 src = in_src
-                hid = t1
+                hid = in_hid
                 val_s = in_val
                 flg = 0
 
@@ -6930,6 +7884,10 @@ region text
                     goto .done
                 end
 
+                if hid >=u 224 then
+                    goto .done
+                end
+
                 // Case 2: Regular key (USB HID usage 1..223) — track per-source + merged 224-bit bitmap!
                 t0 = hid
                 t0 >>= 5                                // word idx 0..6
@@ -6939,8 +7897,10 @@ region text
                 a2:32 = mem32[a2 + t1 * 4]
                 if src == 0 then
                     addr @a0, in_src_bm0
-                else
+                elseif src == 1 then
                     addr @a0, in_src_bm1
+                else
+                    addr @a0, in_src_bm2
                 end
                 a1:32 = mem32[a0 + t0 * 4]
                 t1 = a1
@@ -6968,12 +7928,15 @@ region text
                         end
                     end
                 end
-                // Recompute merged authoritative word in_key_bitmap[w] = in_src_bm0[w] | in_src_bm1[w]
+                // Recompute merged authoritative word in_key_bitmap[w] = in_src_bm0[w] | in_src_bm1[w] | in_src_bm2[w]
                 t0 = hid
                 t0 >>= 5
                 addr @a0, in_src_bm0
                 a1:32 = mem32[a0 + t0 * 4]
                 addr @a0, in_src_bm1
+                t1:32 = mem32[a0 + t0 * 4]
+                a1 |= t1
+                addr @a0, in_src_bm2
                 t1:32 = mem32[a0 + t0 * 4]
                 a1 |= t1
                 addr @a0, in_key_bitmap
@@ -6994,7 +7957,7 @@ region text
                 a0 = devt.IN_KEY
                 a1 := flg
                 a2 = src
-                a2 += 1                                 // device_id: 1=virtio-kbd, 2=ps2
+                a2 += 1                                 // device_id: 1=virtio-kbd, 2=ps2, 3=xhci-kbd
                 a3 = devt.HID_PAGE_KEYBOARD
                 a3 <<= 16
                 a3 |= hid                               // canonical USB HID (page << 16) | usage!
@@ -7007,6 +7970,30 @@ region text
             .done:
             end
             ret
+        end
+
+    // input_post_evdev_locked(arg0=src_id(0=virtio,1=ps2), arg1=evdev_code, arg2=val(0=up,1=down,2=rep))
+    align 4
+    contract input_post_evdev_locked
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 96
+        stack_net 0
+    end
+    input_post_evdev_locked:
+        do
+            let in_ev @ abi.arg1, t0 @ abi.t0, t1 @ abi.t1
+            if in_ev >=u 128 then
+                ret
+            end
+            addr @t0, evdev_to_hid_tbl
+            t1 = mem8[t0 + in_ev]
+            if t1 == 0 then
+                ret
+            end
+            in_ev := t1
+            tail_invoke input_post_hid_locked
         end
 
     // input_peek_ring_locked(arg0=dst_buf, arg1=max_cnt) -> ret0=copied_cnt (does NOT advance tail!)
@@ -7118,6 +8105,9 @@ region text
                 addr @t0, in_src_bm0
                 t1:32 = mem32[t0 + i * 4]
                 addr @t0, in_src_bm1
+                a2:32 = mem32[t0 + i * 4]
+                t1 |= a2
+                addr @t0, in_src_bm2
                 a2:32 = mem32[t0 + i * 4]
                 t1 |= a2
                 addr @t0, in_key_bitmap
@@ -7314,13 +8304,13 @@ region text
             ret
         end
 
-    // dev_poll_input_locked() — drains ALL probed VirtIO-Input devices (kbd + tablet/mouse) + x86 PS/2 i8042 under dev_lock
+    // dev_poll_input_locked() — drains ALL probed VirtIO-Input devices + x86 PS/2 (kbd + AUX mouse) + xHCI USB HID under dev_lock
     align 4
     contract dev_poll_input_locked
         inputs    none
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 192
+        stack_max 272
         stack_net 0
     end
     dev_poll_input_locked:
@@ -7529,11 +8519,115 @@ region text
                             break
                         end
                         cnt += 1
-                        // Discard AUX (mouse) bytes (status bit 5) so they never wedge keyboard FIFO!
+                        // Handle AUX (mouse) bytes (status bit 5) as 3-byte PS/2 mouse packets
                         t0 = a0
                         t0 &= 0x20
                         if t0 ~= 0 then
-                            continue
+                            addr @t0, ps2_aux_present
+                            t0:32 = mem32[t0]
+                            if t0:32 == 0 then
+                                continue
+                            end
+                            addr @t0, ps2_aux_idx
+                            t1:32 = mem32[t0]
+                            if t1:32 == 0 then
+                                a2 = a1
+                                a2 &= 0x08              // bit 3 must be 1 on PS/2 packet byte 0
+                                if a2 == 0 then
+                                    continue
+                                end
+                                addr @a2, ps2_aux_pkt
+                                mem8[a2 + 0] = a1
+                                t1 = 1
+                                mem32[t0] = t1:32
+                                continue
+                            elseif t1:32 == 1 then
+                                addr @a2, ps2_aux_pkt
+                                mem8[a2 + 1] = a1
+                                t1 = 2
+                                mem32[t0] = t1:32
+                                continue
+                            else
+                                addr @a2, ps2_aux_pkt
+                                mem8[a2 + 2] = a1
+                                t1 = 0
+                                mem32[t0] = t1:32
+                                dr = mem8[a2 + 0]       // packet byte 0
+                                a3 = mem8[a2 + 2]       // raw dy
+                                a2 = mem8[a2 + 1]       // raw dx
+                                t0 = dr
+                                t0 &= 0xc0              // skip motion on X/Y overflow
+                                if t0 == 0 then
+                                    t0 = dr
+                                    t0 &= 0x10          // X sign bit
+                                    if t0 ~= 0 then
+                                        movi @t0, 0xffffff00
+                                        a2 |= t0
+                                    end
+                                    t0 = dr
+                                    t0 &= 0x20          // Y sign bit
+                                    if t0 ~= 0 then
+                                        movi @t0, 0xffffff00
+                                        a3 |= t0
+                                    end
+                                    // PS/2 Y axis is up-positive -> negate for screen down-positive
+                                    t0 = 0
+                                    t0:32 -= a3:32
+                                    a3:32 := t0:32
+                                    t0 = a2
+                                    t0 |= a3
+                                    if t0:32 ~= 0 then
+                                        addr @t0, ptr_dx
+                                        t1:32 = mem32[t0]
+                                        t1:32 += a2:32
+                                        mem32[t0] = t1:32
+                                        addr @t0, ptr_dy
+                                        t1:32 = mem32[t0]
+                                        t1:32 += a3:32
+                                        mem32[t0] = t1:32
+                                        addr @t0, ptr_has_rel
+                                        t1 = 1
+                                        mem32[t0] = t1:32
+                                    end
+                                end
+                                // Decode PS/2 buttons (bits 0..2: left, right, middle)
+                                a2 = dr
+                                a2 &= 7
+                                addr @t0, ps2_aux_btn
+                                a3:32 = mem32[t0]
+                                mem32[t0] = a2:32
+                                qva = a2
+                                qva ^= a3
+                                vslot = 0
+                                while vslot <u 3 do
+                                    addr @t0, bit32_lut
+                                    t0:32 = mem32[t0 + vslot * 4]
+                                    t1 = qva
+                                    t1 &= t0
+                                    if t1 ~= 0 then
+                                        addr @a0, ptr_btn_cnt
+                                        a1:32 = mem32[a0]
+                                        if a1 <u 4 then
+                                            a3 = vslot
+                                            a3 += 1
+                                            addr @t1, ptr_btn_code
+                                            mem8[t1 + a1] = a3
+                                            t1 = a2
+                                            t1 &= t0
+                                            if t1 ~= 0 then
+                                                t1 = 1
+                                            end
+                                            addr @a3, ptr_btn_down
+                                            mem8[a3 + a1] = t1
+                                            a1 += 1
+                                            mem32[a0] = a1:32
+                                        end
+                                    end
+                                    vslot += 1
+                                end
+                                invoke input_post_ptr_sync_locked
+                                continue
+                            end
                         end
                         // Swallow remaining bytes of 6-byte Pause (0xE1) sequence
                         addr @t0, ps2_e1_rem
@@ -7585,6 +8679,190 @@ region text
                                     a0 = 1              // src 1 = PS/2 i8042
                                     invoke input_post_evdev_locked
                                 end
+                            end
+                        end
+                    end
+                end
+
+                // 3. Drain bare-metal xHCI USB 3.0 HID Boot Keyboard & Boot Mouse reports (bounded to 16 per poll)
+                addr @t0, xhci_online
+                t0:32 = mem32[t0]
+                if t0:32 ~= 0 then
+                    addr @t0, hw_drivers_ptr
+                    t0 = mem64[t0]
+                    if t0 ~= 0 then
+                        dr = mem64[t0 + lt.HwDriversTable.xhci_poll_report]
+                        if dr ~= 0 then
+                            cnt = 0
+                            while cnt <u 16 do
+                                addr @a0, xhci_rep_buf
+                                t0 := dr
+                                invoke_ind @t0 // advise:contract lt.cb_hw_xhci_poll_fn
+                                if r0 == 0 then
+                                    break
+                                end
+                                if r0 == 1 then
+                                    // 8-byte USB HID Boot Keyboard report: byte0=mods, byte2..7=6 usages
+                                    addr @qva, xhci_rep_buf
+                                    t0 = mem8[qva + 2]
+                                    if t0 ~= 1 then         // ignore Phantom/RollOver (0x01)
+                                        // Diff modifier bits 0..7 -> HID 0xE0..0xE7
+                                        vslot = 0
+                                        while vslot <u 8 do
+                                            addr @t0, bit32_lut
+                                            t1:32 = mem32[t0 + vslot * 4]
+                                            a0 = mem8[qva + 0]
+                                            addr @a1, xhci_prev_kbd
+                                            a1 = mem8[a1 + 0]
+                                            a2 = a0
+                                            a2 ^= a1
+                                            a2 &= t1
+                                            if a2 ~= 0 then
+                                                a2 = a0
+                                                a2 &= t1
+                                                if a2 ~= 0 then
+                                                    a2 = 1
+                                                end
+                                                a0 = 2      // src 2 = xHCI USB HID
+                                                a1 = vslot
+                                                a1 += 0xe0
+                                                invoke input_post_hid_locked
+                                            end
+                                            vslot += 1
+                                        end
+                                        // Emit key-ups for usages present in prev[2..7] but absent from rep[2..7]
+                                        vslot = 2
+                                        while vslot <u 8 do
+                                            addr @t0, xhci_prev_kbd
+                                            a1 = mem8[t0 + vslot]
+                                            if a1 >=u 4 then
+                                                if a1 <u 224 then
+                                                    a3 = 0
+                                                    aidx = 2
+                                                    while aidx <u 8 do
+                                                        t1 = mem8[qva + aidx]
+                                                        if t1 == a1 then
+                                                            a3 = 1
+                                                            break
+                                                        end
+                                                        aidx += 1
+                                                    end
+                                                    if a3 == 0 then
+                                                        a0 = 2
+                                                        a2 = 0
+                                                        invoke input_post_hid_locked
+                                                    end
+                                                end
+                                            end
+                                            vslot += 1
+                                        end
+                                        // Emit key-downs for usages present in rep[2..7] but absent from prev[2..7]
+                                        vslot = 2
+                                        while vslot <u 8 do
+                                            a1 = mem8[qva + vslot]
+                                            if a1 >=u 4 then
+                                                if a1 <u 224 then
+                                                    addr @t0, xhci_prev_kbd
+                                                    a3 = 0
+                                                    aidx = 2
+                                                    while aidx <u 8 do
+                                                        t1 = mem8[t0 + aidx]
+                                                        if t1 == a1 then
+                                                            a3 = 1
+                                                            break
+                                                        end
+                                                        aidx += 1
+                                                    end
+                                                    if a3 == 0 then
+                                                        a0 = 2
+                                                        a2 = 1
+                                                        invoke input_post_hid_locked
+                                                    end
+                                                end
+                                            end
+                                            vslot += 1
+                                        end
+                                        t0 = mem64[qva]
+                                        addr @t1, xhci_prev_kbd
+                                        mem64[t1] = t0
+                                    end
+                                elseif r0 == 2 then
+                                    // 4-byte USB HID Boot Mouse report: byte0=btns, byte1=dx, byte2=dy, byte3=wheel
+                                    addr @qva, xhci_rep_buf
+                                    a1 = mem8[qva + 1]
+                                    if a1 >=u 128 then
+                                        movi @t0, 0xffffff00
+                                        a1 |= t0
+                                    end
+                                    a2 = mem8[qva + 2]
+                                    if a2 >=u 128 then
+                                        movi @t0, 0xffffff00
+                                        a2 |= t0
+                                    end
+                                    a3 = mem8[qva + 3]
+                                    if a3 >=u 128 then
+                                        movi @t0, 0xffffff00
+                                        a3 |= t0
+                                    end
+                                    t0 = a1
+                                    t0 |= a2
+                                    if t0:32 ~= 0 then
+                                        addr @t0, ptr_dx
+                                        t1:32 = mem32[t0]
+                                        t1:32 += a1:32
+                                        mem32[t0] = t1:32
+                                        addr @t0, ptr_dy
+                                        t1:32 = mem32[t0]
+                                        t1:32 += a2:32
+                                        mem32[t0] = t1:32
+                                        addr @t0, ptr_has_rel
+                                        t1 = 1
+                                        mem32[t0] = t1:32
+                                    end
+                                    if a3:32 ~= 0 then
+                                        addr @t0, ptr_wheel
+                                        t1:32 = mem32[t0]
+                                        t1:32 += a3:32
+                                        mem32[t0] = t1:32
+                                    end
+                                    // Diff mouse buttons (bits 0..2: left, right, middle)
+                                    a2 = mem8[qva + 0]
+                                    a2 &= 7
+                                    addr @t0, xhci_prev_btn
+                                    a3:32 = mem32[t0]
+                                    mem32[t0] = a2:32
+                                    aidx = a2
+                                    aidx ^= a3
+                                    vslot = 0
+                                    while vslot <u 3 do
+                                        addr @t0, bit32_lut
+                                        t0:32 = mem32[t0 + vslot * 4]
+                                        t1 = aidx
+                                        t1 &= t0
+                                        if t1 ~= 0 then
+                                            addr @a0, ptr_btn_cnt
+                                            a1:32 = mem32[a0]
+                                            if a1 <u 4 then
+                                                a3 = vslot
+                                                a3 += 1
+                                                addr @t1, ptr_btn_code
+                                                mem8[t1 + a1] = a3
+                                                t1 = a2
+                                                t1 &= t0
+                                                if t1 ~= 0 then
+                                                    t1 = 1
+                                                end
+                                                addr @a3, ptr_btn_down
+                                                mem8[a3 + a1] = t1
+                                                a1 += 1
+                                                mem32[a0] = a1:32
+                                            end
+                                        end
+                                        vslot += 1
+                                    end
+                                    invoke input_post_ptr_sync_locked
+                                end
+                                cnt += 1
                             end
                         end
                     end
@@ -7821,8 +9099,29 @@ region text
                     goto .do_net_rx
                 end
 
-                // ---- IO_OP_NET_TX: Submit 2-desc chain on VirtIO-Net Q1 (TX) & wait used.idx ----
+                // ---- IO_OP_NET_TX: Dispatch to Intel e1000e or VirtIO-Net Q1 ----
                 t0 = mem64[stack + frame.dr_s]
+                t1:32 = mem32[t0 + DevRec.backend]
+                if t1:32 == NET_BACKEND_E1000E then
+                    addr @t0, hw_drivers_ptr
+                    t0 = mem64[t0]
+                    if t0 == 0 then
+                        r0 = err.ERR_UNSUPPORTED
+                    else
+                        t0 = mem64[t0 + lt.HwDriversTable.e1000e_tx]
+                        if t0 == 0 then
+                            r0 = err.ERR_UNSUPPORTED
+                        else
+                            a0 = mem64[stack + frame.fpa]
+                            movi @t1, typ.GROUDON_HHDM_BASE
+                            a0 += t1
+                            a1 = mem64[stack + frame.flen]
+                            invoke_ind @t0 // advise:contract lt.cb_hw_e1000e_tx_fn
+                        end
+                    end
+                    goto .tx_post_r0
+                end
+
                 // Zero 12-byte virtio_net_hdr at scratch_va[0..16) and clean to PoC for non-coherent ARM64 DMA
                 t1 = mem64[t0 + DevRec.scratch_va]
                 a0 = 0
@@ -7882,6 +9181,9 @@ region text
 
             .do_net_rx:
                 // ---- IO_OP_NET_RX: Post async 2-desc buffer on Q0 (completed by dev_poll_all!) ----
+                t0 := sidx
+                invoke session_slot
+                a3:32 = mem32[t0 + DevSession.dev_idx]
                 addr @t0, net_rx_slots
                 a0 = 0
                 while a0 <u MAX_NET_RX_SLOTS do
@@ -7889,8 +9191,15 @@ region text
                     if t1:32 == 0 then
                         t1 = 1
                         mem32[t0 + NetRxSlot.in_use] = t1:32
+                        mem32[t0 + NetRxSlot.dev_idx] = a3:32
                         addr @t1, net_rx_dma
                         mem32[t1 + a0 * 4] = dma_i:32
+                        addr @t1, net_rx_fpa
+                        a1 = mem64[stack + frame.fpa]
+                        mem64[t1 + a0 * 8] = a1
+                        addr @t1, net_rx_flen
+                        a1 = mem64[stack + frame.flen]
+                        mem32[t1 + a0 * 4] = a1:32
                         t1 = mem64[stack + frame.pidx_s]
                         mem32[t0 + NetRxSlot.owner_proc] = t1:32
                         mem32[t0 + NetRxSlot.port_idx] = pt_i:32
@@ -7900,6 +9209,16 @@ region text
                         a1 = mem64[ent + ipc.IoSubmitEntry.user_key]
                         mem64[t0 + NetRxSlot.user_key] = a1
                         mem64[t0 + NetRxSlot.req_id] = rid
+
+                        // For Intel e1000e, dev_poll_all_body drains hardware RX ring into this slot!
+                        a1 = mem64[stack + frame.dr_s]
+                        a2:32 = mem32[a1 + DevRec.backend]
+                        if a2:32 == NET_BACKEND_E1000E then
+                            a0 = mem64[stack + frame.saved]
+                            invoke dev_lock_release
+                            r0 = err.OK
+                            goto .done
+                        end
 
                         // Populate desc[head_desc] (12B hdr) & desc[head_desc+1] (DmaBuf) on Q0!
                         a4 = a0

@@ -14,6 +14,7 @@ PLAT_F_GICV2      = 1 << 8
 PLAT_F_FADT_RESET = 1 << 9
 PLAT_F_FADT_S5    = 1 << 10
 PLAT_F_SPCR_UART  = 1 << 11
+PLAT_F_RTC_PL031  = 1 << 12
 
 // ---- ACPI Generic Address Structure (GAS) Address Space IDs ----
 ACPI_GAS_MMIO     = 0
@@ -47,9 +48,10 @@ struct PlatformInfo, layout=c
     fadt_slp_typa:    u8        // +0x8a ACPI S5 SLP_TYPa value
     fadt_slp_typb:    u8        // +0x8b ACPI S5 SLP_TYPb value
     pad0:             u32       // +0x8c Reserved alignment padding
+    rtc_pa:           u64       // +0x90 Probed PL031 RTC MMIO PA (aarch64 FDT arm,pl031)
 end
 
-assert PlatformInfo.SIZE             == 144
+assert PlatformInfo.SIZE             == 152
 assert PlatformInfo.flags            == 0x00
 assert PlatformInfo.lapic_pa         == 0x08
 assert PlatformInfo.ioapic_pa        == 0x10
@@ -76,3 +78,4 @@ assert PlatformInfo.fadt_reset_space == 0x89
 assert PlatformInfo.fadt_slp_typa    == 0x8a
 assert PlatformInfo.fadt_slp_typb    == 0x8b
 assert PlatformInfo.pad0             == 0x8c
+assert PlatformInfo.rtc_pa           == 0x90

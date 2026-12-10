@@ -13,6 +13,8 @@ import "l1/cpu.asm" as cpu_hal
 import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
 import "l1/timer.asm" as timer
+import "l1/fpu.asm" as fpu_hal
+import "l1/rtc_rng.asm" as rtc_rng
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
@@ -21,6 +23,9 @@ import "l3/smp_stress.asm" as smp_core
 import "l3/core.asm" as core
 import "l4/initrd.asm" as initrd
 import "l4/devices.asm" as dev
+import "l4/nvme.asm" as nvme
+import "l4/xhci.asm" as xhci
+import "l4/e1000e.asm" as e1000e
 
 if_arch x86
     bits 64
@@ -30,6 +35,7 @@ end
 KTEST_ID_BOOT_INFO_SANITY = 1
 KTEST_SUITE_SEC           = 10
 KTEST_SUITE_K3            = 11
+KTEST_SUITE_K4            = 12
 
 region rodata
     align 8
@@ -106,6 +112,8 @@ name_k2_sec:
     byte "k2_security_heap_ringmath_and_vmm_hardening", 0
 name_k3_tickless:
     byte "k3_tickless_idle_and_ext_irq", 0
+name_k4_baremetal:
+    byte "k4_baremetal_triad_nvme_xhci_e1000e_rtc_rng", 0
 str_overseer_gex:
     byte "overseer.gex", 0
 str_m4check_gex:
@@ -197,7 +205,7 @@ region text
                                 end
                             end
                         end
-                        // Check for "=k3" (K3 tickless 0% idle CPU & external IRQ suite)
+                        // Check for "=k3" (K3 tickless 0% idle CPU) or "=k4" (K4 bare-metal hardware triad)
                         c2 = c1
                         c2 += 2
                         if c2 <u clen then
@@ -210,6 +218,10 @@ region text
                                 c2 = mem8[cmd + c2]
                                 if c2:32 == '3' then
                                     r0 = KTEST_SUITE_K3
+                                    ret
+                                end
+                                if c2:32 == '4' then
+                                    r0 = KTEST_SUITE_K4
                                     ret
                                 end
                             end
@@ -1122,6 +1134,342 @@ end
             ret
         end
 
+    // test_k4_baremetal_triad(arg0=boot_va, cpu) -> ret0=OK(0) or negative error code
+    // Verifies LIVE bare-metal hardware triad on real emulated PCIe + platform hardware:
+    //  1. Wall-clock RTC >= 2025-01-01 UTC and advancing monotonically
+    //  2. ChaCha20 CSPRNG produces two distinct non-zero 32-byte random blocks
+    //  3. fpu_probe_features() != 0
+    //  4. NVMe online, cap_sectors == 8192, live 4 KiB write -> flush -> read bit-for-bit match
+    //  5. xHCI USB 3.0 online with >= 2 HID devices (usb-kbd + usb-mouse)
+    //  6. Intel e1000e online, non-zero MAC, link up, live 60-byte broadcast ARP TX OK
+    align 4
+if_arch aarch64
+    contract test_k4_baremetal_triad
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 1088
+        stack_net 0
+    end
+elseif_arch x86
+    contract test_k4_baremetal_triad
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 1088
+        stack_net 0
+    end
+end
+    test_k4_baremetal_triad:
+        do
+            let in_boot @ abi.arg0
+            let ep0 @ abi.s0, wva @ abi.s1, rva @ abi.s2, i @ abi.s3, res @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(wr_pa: u64, rd_pa: u64, pa_arr: u64[1], rng_a: u8[32], rng_b: u8[32], mac: u8[8], pkt: u8[64]), align 16
+                t0 = 0
+                mem64[stack + frame.wr_pa] = t0
+                mem64[stack + frame.rd_pa] = t0
+                res = err.ERR_INVAL
+
+                // Probe PCIe & bare-metal hardware drivers (NVMe, xHCI, Intel e1000e)
+                a0 := in_boot
+                invoke dev.dev_init
+
+                // 1. Wall-Clock RTC >= 2025-01-01 UTC (1735689600_000_000_000 ns) & advancing monotonically
+                invoke timer.timer_now_ns
+                a0 := r0
+                invoke rtc_rng.rtc_now_ns
+                if r1 ~= err.OK then
+                    res = -101
+                    goto .cleanup
+                end
+                ep0 := r0
+                movi @t0, 1735689600000000000
+                if ep0 <u t0 then
+                    res = -102
+                    goto .cleanup
+                end
+                a0 = 100
+                invoke timer.timer_busy_wait_us
+                invoke timer.timer_now_ns
+                a0 := r0
+                invoke rtc_rng.rtc_now_ns
+                if r1 ~= err.OK then
+                    res = -103
+                    goto .cleanup
+                end
+                if r0 <=u ep0 then
+                    res = -104
+                    goto .cleanup
+                end
+
+                // 2. ChaCha20 CSPRNG produces two distinct non-zero 32-byte blocks
+                invoke timer.timer_now_ns
+                a2 := r0
+                addr_stack @a0, frame.rng_a
+                a1 = 32
+                invoke rtc_rng.rng_fill_bytes
+                if r0 ~= err.OK then
+                    res = -201
+                    goto .cleanup
+                end
+                invoke timer.timer_now_ns
+                a2 := r0
+                addr_stack @a0, frame.rng_b
+                a1 = 32
+                invoke rtc_rng.rng_fill_bytes
+                if r0 ~= err.OK then
+                    res = -202
+                    goto .cleanup
+                end
+                addr_stack @wva, frame.rng_a
+                addr_stack @rva, frame.rng_b
+                t0 = mem64[wva + 0]
+                t1 = mem64[wva + 8]
+                t0 |= t1
+                t1 = mem64[wva + 16]
+                t0 |= t1
+                t1 = mem64[wva + 24]
+                t0 |= t1
+                if t0 == 0 then
+                    res = -203
+                    goto .cleanup
+                end
+                t0 = mem64[rva + 0]
+                t1 = mem64[rva + 8]
+                t0 |= t1
+                t1 = mem64[rva + 16]
+                t0 |= t1
+                t1 = mem64[rva + 24]
+                t0 |= t1
+                if t0 == 0 then
+                    res = -204
+                    goto .cleanup
+                end
+                t1 = 0
+                i = 0
+                while i <u 32 do
+                    t0 = mem64[wva + i]
+                    a0 = mem64[rva + i]
+                    t0 ^= a0
+                    t1 |= t0
+                    i += 8
+                end
+                if t1 == 0 then
+                    res = -205
+                    goto .cleanup
+                end
+
+                // 3. CPU feature probe returns non-zero feature bitmask
+                invoke fpu_hal.fpu_probe_features
+                if r0 == 0 then
+                    res = -301
+                    goto .cleanup
+                end
+
+                // 4. Bare-metal NVMe live I/O: online, cap == 8192 sectors, 4 KiB write -> flush -> read -> bit-for-bit compare
+                invoke nvme.nvme_is_online
+                if r0 ~= 1 then
+                    res = -401
+                    goto .cleanup
+                end
+                invoke nvme.nvme_cap_sectors_get
+                movi @t0, 8192
+                if r0 ~= t0 then
+                    res = -402
+                    goto .cleanup
+                end
+
+                a0 = 1
+                invoke pmm.pmm_alloc_zero_page
+                if r1 ~= err.OK then
+                    res = -403
+                    goto .cleanup
+                end
+                mem64[stack + frame.wr_pa] = r0
+                movi @wva, typ.GROUDON_HHDM_BASE
+                wva += r0
+
+                a0 = 1
+                invoke pmm.pmm_alloc_zero_page
+                if r1 ~= err.OK then
+                    res = -404
+                    goto .cleanup
+                end
+                mem64[stack + frame.rd_pa] = r0
+                movi @rva, typ.GROUDON_HHDM_BASE
+                rva += r0
+
+                // Fill write page with deterministic non-zero 4096-byte pattern
+                i = 0
+                movi @a0, typ.PAGE_SIZE
+                while i <u a0 do
+                    movi @t0, 0x9e3779b97f4a7c15
+                    t0 *= i
+                    movi @t1, 0x4b344e564d455453
+                    t0 ^= t1
+                    mem64[wva + i] = t0
+                    i += 8
+                end
+
+                t0 = mem64[stack + frame.wr_pa]
+                mem64[stack + frame.pa_arr] = t0
+                a0 = 1                                  // is_write = 1
+                a1 = 16                                 // lba_512 = 16
+                a2 = 8                                  // nsectors_512 = 8 (4096 bytes)
+                addr_stack @a3, frame.pa_arr
+                a4 = 0                                  // start_page = 0
+                a5 = 0                                  // page_off = 0
+                invoke nvme.nvme_rw
+                if r0 ~= err.OK then
+                    res = -405
+                    goto .cleanup
+                end
+
+                invoke nvme.nvme_flush
+                if r0 ~= err.OK then
+                    res = -406
+                    goto .cleanup
+                end
+
+                t0 = mem64[stack + frame.rd_pa]
+                mem64[stack + frame.pa_arr] = t0
+                a0 = 0                                  // is_write = 0 (READ)
+                a1 = 16                                 // lba_512 = 16
+                a2 = 8                                  // nsectors_512 = 8 (4096 bytes)
+                addr_stack @a3, frame.pa_arr
+                a4 = 0
+                a5 = 0
+                invoke nvme.nvme_rw
+                if r0 ~= err.OK then
+                    res = -407
+                    goto .cleanup
+                end
+
+                // Bit-for-bit compare all 4,096 bytes
+                i = 0
+                movi @a0, typ.PAGE_SIZE
+                while i <u a0 do
+                    t0 = mem64[wva + i]
+                    t1 = mem64[rva + i]
+                    if t0 ~= t1 then
+                        res = -408
+                        goto .cleanup
+                    end
+                    i += 8
+                end
+
+                // 5. Bare-metal xHCI USB 3.0 + HID live enumeration (usb-kbd + usb-mouse => >= 2 HID devices)
+                invoke xhci.xhci_is_online
+                if r0 ~= 1 then
+                    res = -501
+                    goto .cleanup
+                end
+                invoke xhci.xhci_hid_count
+                if r0 <u 2 then
+                    res = -502
+                    goto .cleanup
+                end
+
+                // 6. Bare-metal Intel e1000e NIC: online, non-zero MAC, link up, live 60-byte broadcast ARP TX
+                invoke e1000e.e1000e_is_online
+                if r0 ~= 1 then
+                    res = -601
+                    goto .cleanup
+                end
+                t0 = 0
+                mem64[stack + frame.mac] = t0
+                addr_stack @a0, frame.mac
+                invoke e1000e.e1000e_get_mac
+                t0 = mem64[stack + frame.mac]
+                if t0 == 0 then
+                    res = -602
+                    goto .cleanup
+                end
+                invoke e1000e.e1000e_link_up
+                if r0 ~= 1 then
+                    res = -603
+                    goto .cleanup
+                end
+
+                // Construct 60-byte Ethernet broadcast ARP probe in stack frame.pkt
+                addr_stack @wva, frame.pkt
+                t0 = 0
+                i = 0
+                while i <u 64 do
+                    mem64[wva + i] = t0
+                    i += 8
+                end
+                // Dst MAC = FF:FF:FF:FF:FF:FF
+                t0 = 0xff
+                i = 0
+                while i <u 6 do
+                    mem8[wva + i] = t0
+                    i += 1
+                end
+                // Src MAC & ARP SHA = our 6-byte MAC
+                addr_stack @rva, frame.mac
+                a0 = wva
+                a0 += 6
+                a1 = wva
+                a1 += 22
+                i = 0
+                while i <u 6 do
+                    t0 = mem8[rva + i]
+                    mem8[a0 + i] = t0
+                    mem8[a1 + i] = t0
+                    i += 1
+                end
+                // EtherType = 0x0806 (ARP)
+                t0 = 0x08
+                mem8[wva + 12] = t0
+                t0 = 0x06
+                mem8[wva + 13] = t0
+                // ARP: HTYPE=1 (00 01), PTYPE=0x0800 (08 00), HLEN=6, PLEN=4, OPER=1 (00 01)
+                t0 = 0x01
+                mem8[wva + 15] = t0
+                t0 = 0x08
+                mem8[wva + 16] = t0
+                t0 = 0x06
+                mem8[wva + 18] = t0
+                t0 = 0x04
+                mem8[wva + 19] = t0
+                t0 = 0x01
+                mem8[wva + 21] = t0
+                // ARP TPA = 10.0.2.2
+                t0 = 10
+                mem8[wva + 38] = t0
+                t0 = 2
+                mem8[wva + 40] = t0
+                mem8[wva + 41] = t0
+
+                a0 := wva
+                a1 = 60
+                invoke e1000e.e1000e_tx
+                if r0 ~= err.OK then
+                    res = -604
+                    goto .cleanup
+                end
+
+                res = err.OK
+            .cleanup:
+                a0 = mem64[stack + frame.wr_pa]
+                if a0 ~= 0 then
+                    a1 = 0
+                    invoke pmm.pmm_free_order
+                end
+                a0 = mem64[stack + frame.rd_pa]
+                if a0 ~= 0 then
+                    a1 = 0
+                    invoke pmm.pmm_free_order
+                end
+                r0 := res
+            end
+            ret
+        end
+
     // test_timer_irq_accuracy() -> ret0=OK(0) or ERR_TIMED_OUT/ERR_INVAL
     // Arms 5 consecutive 2 ms one-shot timer IRQs, verifies exact tick count, irq_depth == 0,
     // and +/- 1 ms accuracy against monotonic HPET / CNTVCT_EL0.
@@ -1814,6 +2162,13 @@ end
                     invoke test_k3_tickless_idle_and_ext_irq
                     a1 := r0
                     addr @a0, name_k3_tickless
+                    a2 := sum_p
+                    invoke run_one_case
+                elseif suite == KTEST_SUITE_K4 then
+                    a0 := boot
+                    invoke test_k4_baremetal_triad
+                    a1 := r0
+                    addr @a0, name_k4_baremetal
                     a2 := sum_p
                     invoke run_one_case
                 end
