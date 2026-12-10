@@ -234,7 +234,7 @@ if_arch aarch64
         inputs    abi.arg0, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
-        stack_max 768
+        stack_max 896
         stack_net 0
     end
 elseif_arch x86
@@ -242,7 +242,7 @@ elseif_arch x86
         inputs    abi.arg0, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 768
+        stack_max 896
         stack_net 0
     end
 end
@@ -321,6 +321,16 @@ end
                     cmp @t0, tt.VEC_PANIC_HALT_X64
                     jne .x64_irq_eoi
                 .x64_do_halt:
+                    mov ecx, 0x1b
+                    rdmsr
+                    test eax, (1 << 10)
+                    jz .x64_halt_xapic
+                    mov ecx, 0x80b
+                    xor eax, eax
+                    xor edx, edx
+                    wrmsr
+                    jmp .x64_halt_spin
+                .x64_halt_xapic:
                     lea @tbl, [rel timer_eoi_va]
                     mov @tbl, qword [@tbl]
                     test @tbl, @tbl
@@ -331,6 +341,16 @@ end
                     hlt
                     jmp .x64_halt_spin
                 .x64_irq_eoi:
+                    mov ecx, 0x1b
+                    rdmsr
+                    test eax, (1 << 10)
+                    jz .x64_eoi_xapic
+                    mov ecx, 0x80b
+                    xor eax, eax
+                    xor edx, edx
+                    wrmsr
+                    jmp .x64_irq_done
+                .x64_eoi_xapic:
                     lea @tbl, [rel timer_eoi_va]
                     mov @tbl, qword [@tbl]
                     test @tbl, @tbl
@@ -790,7 +810,7 @@ if_arch x86
         inputs    none
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, flags
-        stack_max 1024
+        stack_max 1152
         stack_net -24
         naked
     end
@@ -1467,7 +1487,7 @@ elseif_arch aarch64
         inputs    none
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, cpu, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
-        stack_max 1152
+        stack_max 1280
         stack_net 0
         naked
     end

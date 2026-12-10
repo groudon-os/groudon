@@ -137,6 +137,7 @@ emit serial.rodata
 emit uacc.rodata
 emit traps.rodata
 emit smp_hal.rodata
+emit smp_core.rodata
 end
 
 // ---- Segment 2 (SEG_RW): Initialized .data + zero-file-cost nobits .bss ----
@@ -149,6 +150,7 @@ end
 region bss, write, nobits, align=16
 emit kmain_mod.bss
 emit serial.bss
+emit plat.bss
 emit cpu_hal.bss
 emit traps.bss
 emit timer.bss

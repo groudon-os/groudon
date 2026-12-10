@@ -21,6 +21,7 @@ trap_callbacks_tbl:
 dev_callbacks_tbl:
     qword dev.dev_on_proc_teardown  // advise:callback lt.cb_dev_teardown_fn
     qword dev.dev_poll_all          // advise:callback lt.cb_dev_poll_fn
+    qword dev.dev_on_handle_event   // advise:callback lt.cb_dev_handle_fn
 end
 
 region text

@@ -11,7 +11,9 @@ import "l0/lock_types.asm" as lt
 import "l0/sys_types.asm" as st
 import "l0/ipc_types.asm" as ipc
 import "l0/dev_types.asm" as devt
+import "l0/platform_types.asm" as pt
 import "l1/mmio.asm" as mmio
+import "l1/platform.asm" as plat
 import "l1/timer.asm" as timer
 import "l1/uaccess.asm" as uacc
 import "l1/lock.asm" as lck
@@ -22,10 +24,10 @@ import "l3/core.asm" as core
 
 if_arch x86
     PCI_MMIO_BUMP_INIT = 0xc0000000
-    A64_ECAM_BASE_PA   = 0
+    PCI_HAS_LEGACY_PIO = 1
 elseif_arch aarch64
     PCI_MMIO_BUMP_INIT = 0x10000000
-    A64_ECAM_BASE_PA   = 0x4010000000
+    PCI_HAS_LEGACY_PIO = 0
 end
 
 // ---- PCI & Modern VirtIO 1.x Constants ----
@@ -128,20 +130,22 @@ struct DevRec, layout=c
 end
 assert DevRec.SIZE == 192
 
-// ---- Per-Open Device Session (48 bytes, OBJ_DEVICE handle points here!) ----
+// ---- Per-Open Device Session (56 bytes, OBJ_DEVICE handle points here!) ----
 struct DevSession, layout=c
     in_use:           u32                   // +0x00
-    dev_idx:          u32                   // +0x04 index into devs_pool (1..7)
+    dev_idx:          u32                   // +0x04 index into devs_pool (1..31)
     owner_proc:       u32                   // +0x08
     has_lease:        u32                   // +0x0C 1 if lease-bound
     lease_epoch:      u64                   // +0x10 captured lease epoch
     flags:            u64                   // +0x18
     scope_base_bytes: u64                   // +0x20 partition LBA scope base (0 = full device)
     scope_len_bytes:  u64                   // +0x28 partition LBA scope len (0 = full device)
+    ref_count:        u32                   // +0x30 handle reference count
+    pad_34:           u32                   // +0x34 reserved alignment pad
 end
-assert DevSession.SIZE == 48
+assert DevSession.SIZE == 56
 
-// ---- Kernel DmaBuf Record (64 bytes, OBJ_DMABUF handle points here!) ----
+// ---- Kernel DmaBuf Record (72 bytes, OBJ_DMABUF handle points here!) ----
 struct DmaBufRec, layout=c
     in_use:       u32                       // +0x00
     owner_proc:   u32                       // +0x04
@@ -155,8 +159,10 @@ struct DmaBufRec, layout=c
     len_bytes:    u64                       // +0x28
     pages_pa_va:  u64                       // +0x30 HHDM VA of VmObj's u64[] PA array
     first_pa:     u64                       // +0x38 cached first backing PA (for inspection)
+    ref_count:    u32                       // +0x40 handle reference count
+    pad_44:       u32                       // +0x44 reserved alignment pad
 end
-assert DmaBufRec.SIZE == 64
+assert DmaBufRec.SIZE == 72
 
 MAX_DISP_BACKINGS        = 64
 struct DispBacking, layout=c
@@ -232,9 +238,14 @@ region rodata
 end
 
 region bss, nobits, align=64
-    dev_lock:          reserve u8[lt.SpinLock.SIZE]
-    pci_ecam_va:       reserve u64
-    pci_mmio_bump:     reserve u64
+    dev_lock:           reserve u8[lt.SpinLock.SIZE]
+    pci_ecam_enabled:   reserve u32
+    pci_ecam_bus_start: reserve u32
+    pci_ecam_bus_end:   reserve u32
+    pci_ecam_pad:       reserve u32
+    pci_ecam_pa:        reserve u64
+    pci_ecam_bus_va:    reserve u64[256]
+    pci_mmio_bump:      reserve u64
     dev_count:         reserve u32
     dev_blk_idx:       reserve u32
     dev_rng_idx:       reserve u32
@@ -326,7 +337,8 @@ region text
     dmabuf_slot:
         do
             let t0 @ abi.t0, t1 @ abi.t1
-            t0 <<= 6
+            movi @t1, DmaBufRec.SIZE
+            t0 *= t1
             addr @t1, dmabufs_pool
             t0 += t1
             ret
@@ -426,7 +438,7 @@ region text
             ret
         end
 
-    // ---- PCI Config Space Access (arg0 = bdf = (bus<<8)|(dev<<3)|fn; x86_64 0xCF8/0xCFC, aarch64 ECAM) ----
+    // ---- PCIe Config Space Access (Unified ECAM 4 KiB + x86_64 0xCF8/0xCFC PIO fallback) ----
     // pci_cfg_read32(arg0=bdf, arg1=reg) -> ret0=u32
     align 4
     contract pci_cfg_read32
@@ -437,44 +449,51 @@ region text
         stack_net 0
     end
     pci_cfg_read32:
-if_arch x86
         do
-            let a0 @ abi.arg0, a1 @ abi.arg1, t0 @ abi.t0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0
             frame save abi.lr, align 16
-                t0 = a0
-                t0 <<= 8
-                a1 &= 0xfc
-                t0 |= a1
-                movi @a1, 0x80000000
-                t0 |= a1
-                a0 = 0xcf8
-                a1 := t0
-                invoke mmio.pio_write32
-                a0 = 0xcfc
-                invoke mmio.pio_read32
-            end
-            ret
-        end
-elseif_arch aarch64
-        do
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0
-            frame save abi.lr, align 16
-                addr @t0, pci_ecam_va
-                t0 = mem64[t0]
-                if t0 == 0 then
-                    movi @r0, 0xffffffff
+                addr @t0, pci_ecam_enabled
+                t0:32 = mem32[t0]
+                if t0:32 ~= 0 then
+                    t0 = a0
+                    t0 >>= 8
+                    t0 &= 0xff                          // bus
+                    addr @a2, pci_ecam_bus_va
+                    t0 = mem64[a2 + t0 * 8]
+                    if t0 == 0 then
+                        movi @r0, 0xffffffff
+                    else
+                        a0 &= 0xff                      // (dev<<3)|fn
+                        a0 <<= 12
+                        a1 &= 0xffc                     // full 4 KiB PCIe config space
+                        t0 += a0
+                        t0 += a1
+                        a0 := t0
+                        invoke mmio.mmio_read32
+                    end
                 else
-                    a0 <<= 12
-                    a1 &= 0xffc
-                    t0 += a0
-                    t0 += a1
-                    a0 := t0
-                    invoke mmio.mmio_read32
+                    t0 = PCI_HAS_LEGACY_PIO
+                    if t0 == 0 then
+                        movi @r0, 0xffffffff
+                    elseif a1 >=u 256 then
+                        movi @r0, 0xffffffff
+                    else
+                        t0 = a0
+                        t0 <<= 8
+                        a1 &= 0xfc
+                        t0 |= a1
+                        movi @a1, 0x80000000
+                        t0 |= a1
+                        a0 = 0xcf8
+                        a1 := t0
+                        invoke mmio.pio_write32
+                        a0 = 0xcfc
+                        invoke mmio.pio_read32
+                    end
                 end
             end
             ret
         end
-end
 
     // pci_cfg_write32(arg0=bdf, arg1=reg, arg2=val)
     align 4
@@ -486,54 +505,59 @@ end
         stack_net 0
     end
     pci_cfg_write32:
-if_arch x86
         do
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, align 16
-                t1 := a2
-                t0 = a0
-                t0 <<= 8
-                a1 &= 0xfc
-                t0 |= a1
-                movi @a1, 0x80000000
-                t0 |= a1
-                a0 = 0xcf8
-                a1 := t0
-                invoke mmio.pio_write32
-                a0 = 0xcfc
-                a1 := t1
-                invoke mmio.pio_write32
-            end
-            ret
-        end
-elseif_arch aarch64
-        do
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0
-            frame save abi.lr, align 16
-                addr @t0, pci_ecam_va
-                t0 = mem64[t0]
-                if t0 ~= 0 then
-                    a0 <<= 12
-                    a1 &= 0xffc
-                    t0 += a0
-                    t0 += a1
-                    a0 := t0
-                    a1 := a2
-                    invoke mmio.mmio_write32
+                addr @t0, pci_ecam_enabled
+                t0:32 = mem32[t0]
+                if t0:32 ~= 0 then
+                    t0 = a0
+                    t0 >>= 8
+                    t0 &= 0xff                          // bus
+                    addr @t1, pci_ecam_bus_va
+                    t0 = mem64[t1 + t0 * 8]
+                    if t0 ~= 0 then
+                        a0 &= 0xff                      // (dev<<3)|fn
+                        a0 <<= 12
+                        a1 &= 0xffc                     // full 4 KiB PCIe config space
+                        t0 += a0
+                        t0 += a1
+                        a0 := t0
+                        a1 := a2
+                        invoke mmio.mmio_write32
+                    end
+                else
+                    t0 = PCI_HAS_LEGACY_PIO
+                    if t0 ~= 0 then
+                        if a1 <u 256 then
+                            t1 := a2
+                            t0 = a0
+                            t0 <<= 8
+                            a1 &= 0xfc
+                            t0 |= a1
+                            movi @a1, 0x80000000
+                            t0 |= a1
+                            a0 = 0xcf8
+                            a1 := t0
+                            invoke mmio.pio_write32
+                            a0 = 0xcfc
+                            a1 := t1
+                            invoke mmio.pio_write32
+                        end
+                    end
                 end
             end
             ret
         end
-end
 
     // pci_map_bar(arg0=dev, arg1=bar_idx, cpu) -> (ret0=va, ret1=err)
-    // Assigns naturally-aligned MMIO address if BAR is 0 (direct boot), enables MEM|BUS_MASTER, maps UC!
+    // True 32-bit and 64-bit BAR sizing; uses probed pci_mmio_bump ONLY when BAR is unassigned (0).
     align 4
     contract pci_map_bar
         inputs    abi.arg0, abi.arg1, cpu
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 352
+        stack_max 384
         stack_net 0
     end
     pci_map_bar:
@@ -547,7 +571,7 @@ end
                 r1 = err.ERR_INVAL
                 ret
             end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(orig_cmd: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(orig_cmd: u64, is_64: u64, sz_lo: u64), align 16
                 dev = in_d
                 bidx = in_b
                 addr @t0, probe_bar_va
@@ -565,7 +589,7 @@ end
                 a0 := dev
                 a1 := breg
                 invoke pci_cfg_read32
-                t0 := r0                                // low 32 of BAR
+                t0 := r0                                // orig_lo
                 t1 = t0
                 t1 &= 1
                 if t1 ~= 0 then                         // I/O BAR unsupported for modern MMIO caps
@@ -578,7 +602,16 @@ end
                 pa &= t1
                 t1 = t0
                 t1 &= 6                                 // bits 2:1 == 4 -> 64-bit BAR
+                a0 = 0
+                mem64[stack + frame.is_64] = a0
                 if t1 == 4 then
+                    if bidx >=u 5 then
+                        r0 = 0
+                        r1 = err.ERR_INVAL
+                        goto .done
+                    end
+                    a0 = 1
+                    mem64[stack + frame.is_64] = a0
                     a0 := dev
                     a1 = breg
                     a1 += 4
@@ -600,37 +633,66 @@ end
                 a1 = 0x04
                 invoke pci_cfg_write32
 
-                // Probe BAR size
+                // Probe BAR size (both low & high 32-bit registers for 64-bit BARs!)
                 a0 := dev
                 a1 := breg
                 movi @a2, 0xffffffff
                 invoke pci_cfg_write32
+                t0 = mem64[stack + frame.is_64]
+                if t0 ~= 0 then
+                    a0 := dev
+                    a1 = breg
+                    a1 += 4
+                    movi @a2, 0xffffffff
+                    invoke pci_cfg_write32
+                end
+
                 a0 := dev
                 a1 := breg
                 invoke pci_cfg_read32
-                bsz = r0
+                t0 := r0
                 movi @t1, 0xfffffff0
-                bsz &= t1
-                if bsz == 0 then
-                    bsz = 0x4000
+                t0 &= t1
+                mem64[stack + frame.sz_lo] = t0
+
+                t1 = mem64[stack + frame.is_64]
+                if t1 ~= 0 then
+                    a0 := dev
+                    a1 = breg
+                    a1 += 4
+                    invoke pci_cfg_read32
+                    bsz = r0
+                    bsz <<= 32
+                    t0 = mem64[stack + frame.sz_lo]
+                    bsz |= t0
+                    if bsz == 0 then
+                        bsz = 0x4000
+                    else
+                        bsz = ~bsz
+                        bsz += 1                        // true 64-bit size = (~mask64) + 1
+                    end
                 else
-                    // size = (~mask_32) + 1
-                    movi @t0, 0xffffffff
-                    t0 -= bsz
-                    t0 += 1
-                    bsz := t0
-                    movi @t0, typ.PAGE_SIZE
-                    if bsz <u t0 then
+                    bsz = mem64[stack + frame.sz_lo]
+                    if bsz == 0 then
+                        bsz = 0x4000
+                    else
+                        movi @t0, 0xffffffff
+                        t0 -= bsz
+                        t0 += 1                         // 32-bit size = (~mask32) + 1
                         bsz := t0
                     end
-                    movi @t0, 0x04000000
-                    if bsz >u t0 then
-                        bsz = t0                        // cap single BAR MMIO window at 64 MiB
-                    end
+                end
+                movi @t0, typ.PAGE_SIZE
+                if bsz <u t0 then
+                    bsz := t0
+                end
+                movi @t0, 0x04000000
+                if bsz >u t0 then
+                    bsz = t0                            // cap single BAR MMIO window at 64 MiB
                 end
 
                 if pa == 0 then
-                    // Direct boot: assign naturally-aligned MMIO PA from bump cursor!
+                    // Unassigned BAR: assign naturally-aligned MMIO PA from firmware-probed bump cursor
                     addr @t0, pci_mmio_bump
                     pa = mem64[t0]
                     t1 = bsz
@@ -644,7 +706,7 @@ end
                     mem64[t0] = t1
                 end
 
-                // Write BAR low (and high 32 if 64-bit)
+                // Restore/write BAR low (and high 32 if 64-bit)
                 a0 := dev
                 a1 := breg
                 a2 = pa
@@ -652,12 +714,8 @@ end
                 a2 &= t0
                 invoke pci_cfg_write32
 
-                a0 := dev
-                a1 := breg
-                invoke pci_cfg_read32
-                t0 = r0
-                t0 &= 6
-                if t0 == 4 then
+                t0 = mem64[stack + frame.is_64]
+                if t0 ~= 0 then
                     a0 := dev
                     a1 = breg
                     a1 += 4
@@ -739,19 +797,23 @@ end
             ret
         end
 
-    // virtio_vq_commit_kick(arg0=dr, arg1=q_idx, arg2=delta) — wmb, advance avail.idx by delta, ring doorbell
+    // virtio_vq_commit_kick(arg0=dr, arg1=q_idx, arg2=delta) — wmb, advance avail.idx by delta, DMA-sync ring, ring doorbell
     align 4
     contract virtio_vq_commit_kick
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.t0, abi.t1, flags
-        stack_max 16
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.t0, abi.t1, flags
+        stack_max 48
         stack_net 0
     end
     virtio_vq_commit_kick:
         do
-            let dr @ abi.arg0, qi @ abi.arg1, delta @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, align 16
+            let in_dr @ abi.arg0, in_qi @ abi.arg1, delta @ abi.arg2
+            let dr @ abi.s0, qi @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                dr = in_dr
+                qi = in_qi
                 invoke mmio.wmb
                 t0 = qi
                 t0 <<= 5
@@ -761,8 +823,12 @@ end
                 t1 += delta
                 t1 &= 0xffff
                 mem32[t0 + VirtqState.avail_idx] = t1:32
-                t0 = mem64[t0 + VirtqState.va]
-                mem16[t0 + VIRTQ_AVAIL_IDX_OFF] = t1
+                a0 = mem64[t0 + VirtqState.va]
+                mem16[a0 + VIRTQ_AVAIL_IDX_OFF] = t1
+                // Non-coherent ARM64 DMA sync: clean desc + avail ring (2 KiB) to PoC before doorbell!
+                a1 = VIRTQ_USED_OFF
+                a2 = 1                                  // FOR_DEV
+                invoke mmio.dma_cache_sync
                 // Ring notify doorbell: notify_va + vq[qi].notify * notify_mult
                 t0 = qi
                 t0 <<= 5
@@ -773,7 +839,8 @@ end
                 t0 *= t1
                 t1 = mem64[dr + DevRec.notify_va]
                 t0 += t1
-                dr := t0
+                a0 := t0
+                a1 := qi
                 invoke mmio.mmio_write16
             end
             ret
@@ -785,7 +852,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.t0, abi.t1, flags
-        stack_max 32
+        stack_max 64
         stack_net 0
     end
     virtio_vq_push_kick:
@@ -813,38 +880,46 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 16
+        stack_max 80
         stack_net 0
     end
     virtio_vq_wait_used:
         do
-            let dr @ abi.arg0, qi @ abi.arg1, cnt @ abi.arg2, lim @ abi.arg3, it @ abi.arg4
-            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, align 16
-                t0 = qi
+            let in_dr @ abi.arg0, in_qi @ abi.arg1, in_cnt @ abi.arg2, in_lim @ abi.arg3
+            let vqs @ abi.s0, qva @ abi.s1, exp @ abi.s2, cnt @ abi.s3, lim @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, it @ abi.arg4
+            let r0 @ abi.ret0, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                t0 = in_qi
                 t0 <<= 5
                 t0 += DevRec.vq
-                t0 += dr                                // &dr.vq[qi]
-                dr := t0
-                qi = mem64[dr + VirtqState.va]          // qva
-                t1:32 = mem32[dr + VirtqState.last_used]
+                t0 += in_dr                             // &dr.vq[qi]
+                vqs := t0
+                qva = mem64[vqs + VirtqState.va]
+                cnt = in_cnt
+                lim = in_lim
+                exp:32 = mem32[vqs + VirtqState.last_used]
                 if cnt ~= 0 then
-                    t1 += cnt
-                    t1 &= 0xffff                        // expected used.idx
+                    exp += cnt
+                    exp &= 0xffff                       // expected used.idx
                 end
                 it = 0
                 while it <u lim do
-                    invoke mmio.rmb
-                    t0 = mem16[qi + VIRTQ_USED_IDX_OFF]
+                    a0 = qva
+                    a0 += VIRTQ_USED_OFF
+                    a1 = 0x800
+                    a2 = 2                              // FOR_CPU (clean+invalidate used ring on ARM64)
+                    invoke mmio.dma_cache_sync
+                    t0 = mem16[qva + VIRTQ_USED_IDX_OFF]
                     if cnt == 0 then
-                        if t0 ~= t1 then
-                            mem32[dr + VirtqState.last_used] = t0:32
+                        if t0 ~= exp then
+                            mem32[vqs + VirtqState.last_used] = t0:32
                             r0 = err.OK
                             goto .done
                         end
                     else
-                        if t0 == t1 then
-                            mem32[dr + VirtqState.last_used] = t1:32
+                        if t0 == exp then
+                            mem32[vqs + VirtqState.last_used] = exp:32
                             r0 = err.OK
                             goto .done
                         end
@@ -863,7 +938,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 64
+        stack_max 128
         stack_net 0
     end
     virtio_vq_kick_and_wait:
@@ -888,36 +963,44 @@ end
     contract virtio_vq_pop_used
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.arg1, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 16
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 64
         stack_net 0
     end
     virtio_vq_pop_used:
         do
-            let dr @ abi.arg0, qi @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
-            frame save abi.lr, align 16
-                invoke mmio.rmb
-                t0 = qi
+            let in_dr @ abi.arg0, in_qi @ abi.arg1
+            let vqs @ abi.s0, qva @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                t0 = in_qi
                 t0 <<= 5
                 t0 += DevRec.vq
-                t0 += dr                                // &dr.vq[qi]
-                qi = mem64[t0 + VirtqState.va]          // qva
-                dr = mem16[qi + VIRTQ_USED_IDX_OFF]
-                t1:32 = mem32[t0 + VirtqState.last_used]
-                if dr == t1 then
+                t0 += in_dr                             // &dr.vq[qi]
+                vqs := t0
+                qva = mem64[vqs + VirtqState.va]
+                a0 = qva
+                a0 += VIRTQ_USED_OFF
+                a1 = 0x800
+                a2 = 2                                  // FOR_CPU
+                invoke mmio.dma_cache_sync
+                t0 = mem16[qva + VIRTQ_USED_IDX_OFF]
+                t1:32 = mem32[vqs + VirtqState.last_used]
+                if t0 == t1 then
                     movi @r0, 0xffffffff
                     r1 = 0
                 else
-                    dr = t1
-                    dr &= (VIRTQ_SIZE - 1)
-                    dr <<= 3
+                    t0 = t1
+                    t0 &= (VIRTQ_SIZE - 1)
+                    t0 <<= 3
                     t1 += 1
                     t1 &= 0xffff
-                    mem32[t0 + VirtqState.last_used] = t1:32
-                    qi += VIRTQ_USED_RING_OFF
-                    qi += dr
-                    r0:32 = mem32[qi + 0]
-                    r1:32 = mem32[qi + 4]
+                    mem32[vqs + VirtqState.last_used] = t1:32
+                    qva += VIRTQ_USED_RING_OFF
+                    qva += t0
+                    r0:32 = mem32[qva + 0]
+                    r1:32 = mem32[qva + 4]
                 end
             end
             ret
@@ -1090,7 +1173,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 448
+        stack_max 512
         stack_net 0
     end
     virtio_probe_pci:
@@ -1583,7 +1666,7 @@ end
         inputs    abi.arg0, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 576
+        stack_max 640
         stack_net 0
     end
     dev_init:
@@ -1592,30 +1675,87 @@ end
             let boot @ abi.s0, pdev @ abi.s1, vd @ abi.s2, bus_i @ abi.s3, fn_lim @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fn_i: u64, bdf_s: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fn_i: u64, bdf_s: u64, bus_start: u64, bus_end: u64), align 16
                 boot = in_boot
                 addr @a0, dev_lock
                 invoke lck.lock_init
 
-                movi @t0, PCI_MMIO_BUMP_INIT
+                // Configure PCIe ECAM & MMIO bump base from firmware-probed PlatformInfo (MCFG / FDT)
+                invoke plat.plat_get_info
+                t0 := r0
+                a0 = mem64[t0 + pt.PlatformInfo.pci_mmio_base]
+                if a0 == 0 then
+                    movi @a0, PCI_MMIO_BUMP_INIT
+                end
                 addr @t1, pci_mmio_bump
-                mem64[t1] = t0
+                mem64[t1] = a0
 
-                // On aarch64 virt, map ECAM buses 0..7 (8 MiB @ 0x40_1000_0000) UC (uses 4x 2 MiB leaves!)
-                movi @a0, A64_ECAM_BASE_PA
-                if a0 ~= 0 then
-                    movi @a1, 0x800000
-                    a2 = typ.MEM_ATTR_UC
-                    invoke vmm.vmm_map_mmio
-                    if r1 == err.OK then
-                        addr @t0, pci_ecam_va
-                        mem64[t0] = r0
+                a1 = mem64[t0 + pt.PlatformInfo.flags]
+                a1 &= pt.PLAT_F_ECAM
+                a2 = mem64[t0 + pt.PlatformInfo.ecam_pa]
+                if a1 ~= 0 then
+                    if a2 ~= 0 then
+                        addr @t1, pci_ecam_pa
+                        mem64[t1] = a2
+                        a0 = 1
+                        addr @t1, pci_ecam_enabled
+                        mem32[t1] = a0:32
+                        a0 = mem8[t0 + pt.PlatformInfo.ecam_bus_start]
+                        a1 = mem8[t0 + pt.PlatformInfo.ecam_bus_end]
+                        addr @t1, pci_ecam_bus_start
+                        mem32[t1] = a0:32
+                        addr @t1, pci_ecam_bus_end
+                        mem32[t1] = a1:32
+                        if a1 >u 31 then
+                            a1 = 31
+                        end
+                        mem64[stack + frame.bus_start] = a0
+                        mem64[stack + frame.bus_end] = a1
+                        goto .pci_scan_start
                     end
                 end
 
-                // Scan PCI buses 0..7, devices 0..31, functions 0..7 (checking Header Type multi-function bit 7)
-                bus_i = 0
-                while bus_i <u 8 do
+                // No ECAM from firmware: fallback to legacy 0xCF8/0xCFC PIO on x86_64, skip PCI on aarch64
+                a0 = 0
+                addr @t1, pci_ecam_enabled
+                mem32[t1] = a0:32
+                t0 = PCI_HAS_LEGACY_PIO
+                if t0 ~= 0 then
+                    mem64[stack + frame.bus_start] = a0
+                    a1 = 31
+                    mem64[stack + frame.bus_end] = a1
+                else
+                    a0 = 1
+                    mem64[stack + frame.bus_start] = a0
+                    a1 = 0
+                    mem64[stack + frame.bus_end] = a1
+                end
+
+            .pci_scan_start:
+                // Scan PCIe buses [bus_start..min(bus_end, 31)], mapping 1 MiB ECAM window per bus lazily!
+                bus_i = mem64[stack + frame.bus_start]
+                t1 = mem64[stack + frame.bus_end]
+                while bus_i <=u t1 do
+                    addr @t0, pci_ecam_enabled
+                    t0:32 = mem32[t0]
+                    if t0:32 ~= 0 then
+                        a0 = bus_i
+                        t0 = mem64[stack + frame.bus_start]
+                        a0 -= t0
+                        a0 <<= 20                       // (bus - bus_start) * 1 MiB
+                        addr @t0, pci_ecam_pa
+                        t0 = mem64[t0]
+                        a0 += t0
+                        movi @a1, 0x100000              // 1 MiB per bus
+                        a2 = typ.MEM_ATTR_UC
+                        invoke vmm.vmm_map_mmio
+                        if r1 ~= err.OK then
+                            break
+                        end
+                        addr @t0, pci_ecam_bus_va
+                        mem64[t0 + bus_i * 8] = r0
+                    end
+
                     pdev = 0
                     while pdev <u 32 do
                         fn_lim = 1
@@ -1692,6 +1832,7 @@ end
                         pdev += 1
                     end
                     bus_i += 1
+                    t1 = mem64[stack + frame.bus_end]
                 end
 
                 // Register UEFI GOP linear framebuffer as DEV_KIND_DISPLAY if present & no VirtIO-GPU
@@ -1755,7 +1896,7 @@ end
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 112
+        stack_max 160
         stack_net 0
     end
     virtio_rng_read_locked:
@@ -1768,6 +1909,11 @@ end
             frame save abi.lr, abi.s0, abi.s1, align 16
                 dr = in_dr
                 nlen = in_len
+                a0 = mem64[dr + DevRec.scratch_va]
+                a1 := nlen
+                a2 = 2                                  // clean+invalidate before device DMA write
+                invoke mmio.dma_cache_sync
+
                 a0 = mem64[dr + DevRec.vq + VirtqState.va]
                 a1 = 0
                 a2 = mem64[dr + DevRec.scratch_pa]
@@ -1784,6 +1930,10 @@ end
                     r1 := r0
                     r0 = 0
                 else
+                    a0 = mem64[dr + DevRec.scratch_va]
+                    a1 := nlen
+                    a2 = 2                              // FOR_CPU after device DMA write
+                    invoke mmio.dma_cache_sync
                     r0 := nlen
                     r1 = err.OK
                 end
@@ -1799,7 +1949,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 192
+        stack_max 256
         stack_net 0
     end
     virtio_blk_rw_locked:
@@ -1831,6 +1981,11 @@ end
                 mem64[t0 + 8] = in_sec                  // sector (512B units)
                 t1 = 0xff
                 mem8[t0 + 0x40] = t1                    // sentinel status byte
+                // Clean header/discard + clean/invalidate status line before DMA
+                a0 := t0
+                a1 = 0x80
+                a2 = 2
+                invoke mmio.dma_cache_sync
 
                 qva = mem64[dr + DevRec.vq + VirtqState.va]
                 // desc[0]: 16B header (device-readable, NEXT -> 1)
@@ -1911,6 +2066,11 @@ end
                     goto .done
                 end
 
+                a0 = mem64[dr + DevRec.scratch_va]
+                a0 += 0x40
+                a1 = 64
+                a2 = 2                                  // FOR_CPU for hardware-written status byte
+                invoke mmio.dma_cache_sync
                 t0 = mem64[dr + DevRec.scratch_va]
                 t1 = mem8[t0 + 0x40]
                 if t1 == 0 then
@@ -1931,7 +2091,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 224
+        stack_max 288
         stack_net 0
     end
     virtio_blk_discard_locked:
@@ -1997,7 +2157,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 224
+        stack_max 288
         stack_net 0
     end
     virtio_blk_read_batch_locked:
@@ -2017,7 +2177,8 @@ end
                 end
                 mem64[stack + frame.ecap] = t0
                 drec = a3
-                drec <<= 6
+                movi @t0, DmaBufRec.SIZE
+                drec *= t0
                 addr @t0, dmabufs_pool
                 drec += t0
 
@@ -2157,10 +2318,15 @@ end
 
                 a4 = mem64[stack + frame.n_sub]
                 if a4 ~= 0 then
+                    // Non-coherent ARM64 DMA sync: flush batch headers & invalidate status bytes before kick
+                    a0 = mem64[stack + frame.sva]
+                    a1 = 512
+                    a2 = 2
+                    invoke mmio.dma_cache_sync
                     // Single MMIO doorbell write & wait for the entire batch!
                     a0 := dr
                     a1 = 0
-                    a2 := a4
+                    a2 = mem64[stack + frame.n_sub]
                     invoke virtio_vq_commit_kick
                     a0 := dr
                     a1 = 0
@@ -2171,6 +2337,10 @@ end
                         a0 := r0
                         goto .fail_all
                     end
+                    a0 = mem64[stack + frame.sva]
+                    a1 = 512
+                    a2 = 2                              // FOR_CPU for device-written status bytes
+                    invoke mmio.dma_cache_sync
 
                     i = 0
                     while i <u cnt do
@@ -2541,6 +2711,139 @@ end
                 if t0 ~= 0 then
                     goto .teardown_pass
                 end
+            end
+            ret
+        end
+
+    // dev_on_handle_event(arg0=op[0=dup,1=close], arg1=obj_kind, arg2=obj_idx, cpu) -> ret0=drop_vmo_idx or 0xffffffff
+    // Maintains handle ref_count on OBJ_DEVICE (DevSession) and OBJ_DMABUF (DmaBufRec), reclaiming when ref_count hits 0.
+    // Returns backing vmo_idx (or 0xffffffff) so caller (holding core_lock) decrements vmo ref_count without lock inversion.
+    align 4
+    contract dev_on_handle_event
+        inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 320
+        stack_net 0
+    end
+    dev_on_handle_event:
+        do
+            let in_op @ abi.arg0, in_kind @ abi.arg1, in_idx @ abi.arg2
+            let op @ abi.s0, kind @ abi.s1, oidx @ abi.s2, saved @ abi.s3, rec @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(drop_vmo: u64), align 16
+                op = in_op
+                kind = in_kind
+                oidx = in_idx
+                movi @t0, 0xffffffff
+                mem64[stack + frame.drop_vmo] = t0
+
+                if oidx == 0 then
+                    goto .done
+                end
+
+                invoke dev_lock_take
+                saved := r0
+
+                if kind == typ.OBJ_DEVICE then
+                    if oidx <u MAX_DEV_SESSIONS then
+                        t0 := oidx
+                        invoke session_slot
+                        rec := t0
+                        t1:32 = mem32[rec + DevSession.in_use]
+                        if t1:32 ~= 0 then
+                            t1:32 = mem32[rec + DevSession.ref_count]
+                            if op == 0 then
+                                t1:32 += 1
+                                mem32[rec + DevSession.ref_count] = t1:32
+                            elseif op == 1 then
+                                if t1:32 >u 1 then
+                                    t1:32 -= 1
+                                    mem32[rec + DevSession.ref_count] = t1:32
+                                else
+                                    t1 = 0
+                                    mem32[rec + DevSession.ref_count] = t1:32
+                                    mem32[rec + DevSession.in_use] = t1:32
+                                    mem32[rec + DevSession.has_lease] = t1:32
+                                    mem32[rec + DevSession.owner_proc] = t1:32
+                                    mem64[rec + DevSession.scope_base_bytes] = t1
+                                    mem64[rec + DevSession.scope_len_bytes] = t1
+                                    addr @t0, in_lease_sidx
+                                    a0:32 = mem32[t0]
+                                    if a0:32 == oidx:32 then
+                                        mem32[t0] = t1:32
+                                    end
+                                end
+                            end
+                        end
+                    end
+                elseif kind == typ.OBJ_DMABUF then
+                    if oidx <u MAX_DMABUFS then
+                        t0 := oidx
+                        invoke dmabuf_slot
+                        rec := t0
+                        t1:32 = mem32[rec + DmaBufRec.in_use]
+                        if t1:32 == 1 then
+                            t1:32 = mem32[rec + DmaBufRec.ref_count]
+                            if op == 0 then
+                                t1:32 += 1
+                                mem32[rec + DmaBufRec.ref_count] = t1:32
+                            elseif op == 1 then
+                                if t1:32 >u 1 then
+                                    t1:32 -= 1
+                                    mem32[rec + DmaBufRec.ref_count] = t1:32
+                                else
+                                    a0 := oidx
+                                    invoke net_has_orphaned_dma_locked
+                                    if r0 ~= 0 then
+                                        t0 = 2
+                                        mem32[rec + DmaBufRec.in_use] = t0:32
+                                        t0 = 0
+                                        mem32[rec + DmaBufRec.ref_count] = t0:32
+                                        mem32[rec + DmaBufRec.owner_proc] = t0:32
+                                    else
+                                        t0:32 = mem32[rec + DmaBufRec.pinned]
+                                        if t0:32 ~= 0 then
+                                            t0:32 = mem32[rec + DmaBufRec.dev_idx]
+                                            invoke dev_slot
+                                            t1:32 = mem32[t0 + DevRec.wedge_mode]
+                                            if t1:32 == 2 then
+                                                t1 = 1
+                                                mem32[t0 + DevRec.offlined] = t1:32
+                                                mem32[rec + DmaBufRec.quarantined] = t1:32
+                                                a0 := rec
+                                                a1 = 1
+                                                invoke dmabuf_unpin_all_locked
+                                                t0 = 0
+                                                mem32[rec + DmaBufRec.pinned] = t0:32
+                                                mem32[rec + DmaBufRec.ref_count] = t0:32
+                                                mem32[rec + DmaBufRec.owner_proc] = t0:32
+                                                goto .rel
+                                            end
+                                            a0 := rec
+                                            a1 = 0
+                                            invoke dmabuf_unpin_all_locked
+                                        end
+                                        t1:32 = mem32[rec + DmaBufRec.vmo_idx]
+                                        mem64[stack + frame.drop_vmo] = t1
+                                        t0 = 0
+                                        mem32[rec + DmaBufRec.pinned] = t0:32
+                                        mem32[rec + DmaBufRec.ref_count] = t0:32
+                                        mem32[rec + DmaBufRec.owner_proc] = t0:32
+                                        mem32[rec + DmaBufRec.in_use] = t0:32
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+
+            .rel:
+                a0 := saved
+                invoke dev_lock_release
+            .done:
+                r0 = mem64[stack + frame.drop_vmo]
             end
             ret
         end
@@ -2944,6 +3247,7 @@ end
                 t1 = 1
                 mem32[t0 + DmaBufRec.in_use] = t1:32
                 mem32[t0 + DmaBufRec.pinned] = t1:32
+                mem32[t0 + DmaBufRec.ref_count] = t1:32
                 t1 = 0
                 mem32[t0 + DmaBufRec.quarantined] = t1:32
                 t1 = mem64[stack + frame.pidx_s]
@@ -3148,6 +3452,7 @@ end
                     if a1:32 == 0 then
                         a1 = 1
                         mem32[t0 + DevSession.in_use] = a1:32
+                        mem32[t0 + DevSession.ref_count] = a1:32
                         mem32[t0 + DevSession.dev_idx] = a0:32
                         mem32[t0 + DevSession.owner_proc] = pidx:32
                         a1 = 0
@@ -4514,27 +4819,43 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 112
+        stack_max 192
         stack_net 0
     end
     virtio_gpu_cmd_locked:
         do
             let in_dr @ abi.arg0, in_rql @ abi.arg1, in_rsl @ abi.arg2, in_att @ abi.arg3
-            let dr @ abi.s0, rsl @ abi.s1, base_pa @ abi.s2, roff @ abi.s3
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5, t0 @ abi.t0
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            let dr @ abi.s0, rsl @ abi.s1, base_pa @ abi.s2, roff @ abi.s3, base_va @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5, r0 @ abi.ret0, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(rql_s: u64, res_s: u64), align 16
                 dr = in_dr
+                mem64[stack + frame.rql_s] = in_rql
                 rsl = in_rsl
                 if in_att == 0 then
                     base_pa = mem64[dr + DevRec.scratch_pa]
+                    base_va = mem64[dr + DevRec.scratch_va]
                     roff = 0x200
                 else
                     addr @t0, disp_gpu_att_pa
                     base_pa = mem64[t0]
+                    addr @t0, disp_gpu_att_va
+                    base_va = mem64[t0]
                     movi @roff, devt.DISP_GPU_ATT_RESP_OFF
                 end
+
+                // Non-coherent ARM64 DMA sync: clean req (or 256 KiB attach list) & clean+invalidate resp
+                a0 := base_va
+                a1 = mem64[stack + frame.rql_s]
+                a2 = 1
+                invoke mmio.dma_cache_sync
+                a0 = base_va
+                a0 += roff
+                a1 := rsl
+                a2 = 2
+                invoke mmio.dma_cache_sync
+
                 a0 = mem64[dr + DevRec.vq + VirtqState.va]
-                a3 := in_rql
+                a3 = mem64[stack + frame.rql_s]
                 a1 = 0
                 a2 := base_pa
                 a4 = VIRTQ_DESC_F_NEXT
@@ -4553,6 +4874,14 @@ end
                 a1 = 0
                 a2 = 0
                 invoke virtio_vq_kick_and_wait
+                mem64[stack + frame.res_s] = r0
+
+                a0 = base_va
+                a0 += roff
+                a1 := rsl
+                a2 = 2                                  // FOR_CPU for hardware-written GPU response
+                invoke mmio.dma_cache_sync
+                r0 = mem64[stack + frame.res_s]
             end
             ret
         end
@@ -4564,7 +4893,7 @@ end
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 144
+        stack_max 224
         stack_net 0
     end
     disp_gpu_res_cmd_locked:
@@ -4592,7 +4921,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 176
+        stack_max 256
         stack_net 0
     end
     disp_gpu_rect_cmd_locked:
@@ -4854,7 +5183,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 384
+        stack_max 464
         stack_net 0
     end
     disp_gpu_present_locked:
@@ -5190,7 +5519,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 928
+        stack_max 1024
         stack_net 0
     end
     disp_submit_present:
@@ -5472,7 +5801,7 @@ end
         inputs    none
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 64
+        stack_max 96
         stack_net 0
     end
     ps2_kbd_init:
@@ -6283,7 +6612,21 @@ end
                                 aidx += 1
                                 aidx &= 0xffff
                                 if a3 >=u 8 then
-                                    t0 = a2
+                                    // Non-coherent ARM64 DMA sync: invalidate 8B event slot before reading!
+                                    a0 = a2
+                                    a0 <<= 3
+                                    t1 = mem64[dr + DevRec.scratch_va]
+                                    a0 += t1
+                                    a1 = 8
+                                    a2 = 2
+                                    invoke mmio.dma_cache_sync
+                                    t0 = mem64[dr + DevRec.vq + VirtqState.va]
+                                    t1 = aidx
+                                    t1 -= 1
+                                    t1 &= (VIRTQ_SIZE - 1)
+                                    t1 <<= 1
+                                    t1 += VIRTQ_AVAIL_RING_OFF
+                                    t0 = mem16[t0 + t1]     // reload uid
                                     t0 <<= 3
                                     t1 = mem64[dr + DevRec.scratch_va]
                                     t0 += t1                // &virtio_input_event { type: u16, code: u16, value: u32 }
@@ -6590,7 +6933,7 @@ end
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 448
+        stack_max 512
         stack_net 0
     end
     net_submit_op:
@@ -6645,6 +6988,11 @@ end
                 // Compute physical address of frame slice inside DmaBuf (single page <= 2048 B Ethernet frame)
                 t0 := dma_i
                 invoke dmabuf_slot
+                t1:32 = mem32[t0 + DmaBufRec.quarantined]
+                if t1:32 ~= 0 then
+                    r0 = err.ERR_DEVICE_LOST
+                    goto .tx_post_r0
+                end
                 a0 = mem64[ent + ipc.IoSubmitEntry.buf_off]
                 a1 = mem64[ent + ipc.IoSubmitEntry.len]
                 if a1 == 0 then
@@ -6662,6 +7010,15 @@ end
                 if a1 >u a2 then
                 .net_range:
                     r0 = err.ERR_RANGE
+                    goto .tx_post_r0
+                end
+                // Reject single-descriptor packets crossing a 4 KiB non-contiguous DmaBuf page boundary!
+                t1 = a0
+                t1 &= typ.PAGE_OFFSET_MASK
+                t1 += a1
+                movi @a2, typ.PAGE_SIZE
+                if t1 >u a2 then
+                    r0 = err.ERR_INVAL
                     goto .tx_post_r0
                 end
                 mem64[stack + frame.flen] = a1
@@ -6682,11 +7039,16 @@ end
 
                 // ---- IO_OP_NET_TX: Submit 2-desc chain on VirtIO-Net Q1 (TX) & wait used.idx ----
                 t0 = mem64[stack + frame.dr_s]
-                // Zero 12-byte virtio_net_hdr at scratch_va[0..16)
+                // Zero 12-byte virtio_net_hdr at scratch_va[0..16) and clean to PoC for non-coherent ARM64 DMA
                 t1 = mem64[t0 + DevRec.scratch_va]
                 a0 = 0
                 mem64[t1 + 0] = a0
                 mem64[t1 + 8] = a0
+                a0 := t1
+                a1 = 64
+                a2 = 1
+                invoke mmio.dma_cache_sync
+                t0 = mem64[stack + frame.dr_s]
 
                 // desc[0]: 12B virtio_net_hdr, desc[1]: Ethernet frame in DmaBuf (Q1 = vq[1])
                 a0 = mem64[t0 + DevRec.vq + VirtqState.SIZE + VirtqState.va]

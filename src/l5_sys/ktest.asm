@@ -16,6 +16,7 @@ import "l1/timer.asm" as timer
 import "l2/pmm.asm" as pmm
 import "l2/vmm.asm" as vmm
 import "l2/heap.asm" as heap
+import "l2/port_ring_math.asm" as rmath
 import "l3/smp_stress.asm" as smp_core
 import "l3/core.asm" as core
 import "l4/initrd.asm" as initrd
@@ -27,6 +28,7 @@ end
 
 // Test case IDs (direct static dispatch preserves 100% whole-program --contracts proofs)
 KTEST_ID_BOOT_INFO_SANITY = 1
+KTEST_SUITE_SEC           = 10
 
 region rodata
     align 8
@@ -99,6 +101,8 @@ name_m6_b5_pmm:
     byte "m6_b5_pmm_quarantine_audit", 0
 name_m7_ring:
     byte "m7_spsc_port_ring_hydro_toctou_and_2x_bench", 0
+name_k2_sec:
+    byte "k2_security_heap_ringmath_and_vmm_hardening", 0
 str_overseer_gex:
     byte "overseer.gex", 0
 str_m4check_gex:
@@ -168,6 +172,28 @@ region text
                         ret
                     end
                     if c2:32 == '=' then
+                        // Check for "=sec" (K2 security & hardening suite)
+                        c2 = c1
+                        c2 += 3
+                        if c2 <u clen then
+                            c2 = c1
+                            c2 += 1
+                            c2 = mem8[cmd + c2]
+                            if c2:32 == 's' then
+                                c2 = c1
+                                c2 += 2
+                                c2 = mem8[cmd + c2]
+                                if c2:32 == 'e' then
+                                    c2 = c1
+                                    c2 += 3
+                                    c2 = mem8[cmd + c2]
+                                    if c2:32 == 'c' then
+                                        r0 = KTEST_SUITE_SEC
+                                        ret
+                                    end
+                                end
+                            end
+                        end
                         c1 += 2
                         if c1 <u clen then
                             c2 = mem8[cmd + c1]
@@ -551,7 +577,7 @@ if_arch aarch64
         inputs    none
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 144
+        stack_max 224
         stack_net 0
     end
 elseif_arch x86
@@ -559,7 +585,7 @@ elseif_arch x86
         inputs    none
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 144
+        stack_max 224
         stack_net 0
     end
 end
@@ -645,6 +671,258 @@ end
                 a0 = 0
                 invoke heap.kslab_free
                 if r0 ~= err.OK then
+                    goto .done
+                end
+
+                res = err.OK
+            .done:
+                r0 := res
+            end
+            ret
+        end
+
+    // test_k2_security(cpu) -> ret0=OK(0) or ERR_INVAL
+    // Verifies Wave K2 kernel security & hardening regressions:
+    //  1. kslab_alloc/kslab_free across ALL 4 pools (0..3) + out-of-range/uninit rejection + double-free -> ERR_INVAL.
+    //  2. karena_alloc SMP-safe spinlock allocation, alignment, distinctness & OOM bounds.
+    //  3. port_ring_math (Hydro) immunity to dirty upper-32-bit register values.
+    //  4. vmm_map_page rejection of PA >= 2^48, user VA in kernel map, and unknown prot bits.
+    align 4
+if_arch aarch64
+    contract test_k2_security
+        inputs    cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, x6, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 384
+        stack_net 0
+    end
+elseif_arch x86
+    contract test_k2_security
+        inputs    cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 384
+        stack_net 0
+    end
+end
+    test_k2_security:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            let idx @ abi.s0, p0 @ abi.s1, p1 @ abi.s2, res @ abi.s3
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                res = err.ERR_INVAL
+
+                // 1. Slab hardening: reject OOB pool_idx (4) -> ERR_INVAL
+                a0 = heap.KSLAB_POOL_COUNT
+                invoke heap.kslab_alloc
+                t0 = err.ERR_INVAL
+                if r1 ~= t0 then
+                    goto .done
+                end
+
+                // Exercise ALL 4 slab pools (0..3): init on demand if uninitialized, alloc, write/read, free, double-free -> ERR_INVAL!
+                idx = 0
+                while idx <u heap.KSLAB_POOL_COUNT do
+                    a0 := idx
+                    invoke heap.kslab_alloc
+                    t0 = err.ERR_INVAL
+                    if r1 == t0 then
+                        // Pool not yet initialized: verifies uninit guard works, then initialize over a 4 KiB PMM page!
+                        a0 = 0
+                        a1 = 1
+                        invoke pmm.pmm_alloc_order
+                        if r1 ~= err.OK then
+                            goto .done
+                        end
+                        movi @a3, typ.GROUDON_HHDM_BASE
+                        a3 += r0
+                        a0 := idx
+                        if idx == 1 then
+                            a1 = 256
+                            a2 = 15
+                        elseif idx == 2 then
+                            a1 = 1024
+                            a2 = 3
+                        else
+                            a1 = 2048
+                            a2 = 1
+                        end
+                        a4 = typ.PAGE_SIZE
+                        invoke heap.kslab_init
+                        if r0 ~= err.OK then
+                            goto .done
+                        end
+                        a0 := idx
+                        invoke heap.kslab_alloc
+                    end
+                    if r1 ~= err.OK then
+                        goto .done
+                    end
+                    p0 := r0
+                    movi @t0, 0x5a5a5a5a12345678
+                    mem64[p0] = t0
+                    t1 = mem64[p0]
+                    if t1 ~= t0 then
+                        goto .done
+                    end
+
+                    // First free MUST succeed
+                    a0 := idx
+                    a1 := p0
+                    invoke heap.kslab_free
+                    if r0 ~= err.OK then
+                        goto .done
+                    end
+                    // Second free (double-free!) MUST fail safely with ERR_INVAL!
+                    a0 := idx
+                    a1 := p0
+                    invoke heap.kslab_free
+                    t0 = err.ERR_INVAL
+                    if r0 ~= t0 then
+                        goto .done
+                    end
+                    // Freelist integrity check: re-alloc & clean free
+                    a0 := idx
+                    invoke heap.kslab_alloc
+                    if r1 ~= err.OK then
+                        goto .done
+                    end
+                    a1 := r0
+                    a0 := idx
+                    invoke heap.kslab_free
+                    if r0 ~= err.OK then
+                        goto .done
+                    end
+
+                    idx += 1
+                end
+
+                // 2. Arena SMP-safe allocation, alignment & OOM bounds check
+                a0 = 64
+                a1 = 32
+                invoke heap.karena_alloc
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                p0 := r0
+                t0 = p0
+                t0 &= 31
+                if t0 ~= 0 then
+                    goto .done
+                end
+                a0 = 64
+                a1 = 64
+                invoke heap.karena_alloc
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                p1 := r0
+                t0 = p1
+                t0 &= 63
+                if t0 ~= 0 then
+                    goto .done
+                end
+                if p0 == p1 then
+                    goto .done
+                end
+                // Huge allocation exceeding 4 KiB arena MUST fail cleanly with ERR_OOM!
+                movi @a0, 0x100000
+                a1 = 16
+                invoke heap.karena_alloc
+                t0 = err.ERR_OOM
+                if r1 ~= t0 then
+                    goto .done
+                end
+                if r0 ~= 0 then
+                    goto .done
+                end
+
+                // 3. Hydro port_ring_math with dirty upper-32-bit register values!
+                movi @a0, 0xdeadbeef00000004            // new_head = 4
+                movi @a1, 0xcafebabe00000002            // seen_head = 2
+                movi @a2, 0x1111222200000000            // sq_tail = 0
+                movi @a3, 0x5555666600000020            // cap = 32
+                invoke rmath.ring_validate_sq_head
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                if r0 ~= 4 then
+                    goto .done
+                end
+
+                movi @a0, 0xdeadbeef00000025            // new_head = 37 > cap 32 -> ERR_INVAL
+                movi @a1, 0xcafebabe00000002
+                movi @a2, 0x1111222200000000
+                movi @a3, 0x5555666600000020
+                invoke rmath.ring_validate_sq_head
+                t0 = err.ERR_INVAL
+                if r1 ~= t0 then
+                    goto .done
+                end
+
+                movi @a0, 0xdeadbeef00000003            // new_tail = 3
+                movi @a1, 0xcafebabe00000001            // seen_tail = 1
+                movi @a2, 0x7777888800000008            // cq_head = 8 -> in_flight = 5
+                invoke rmath.ring_validate_cq_tail
+                if r1 ~= err.OK then
+                    goto .done
+                end
+                if r0 ~= 5 then
+                    goto .done
+                end
+
+                movi @a0, 0xdeadbeef00000004            // inflight = 4
+                movi @a1, 0xcafebabe00000004            // reserved = 4
+                movi @a2, 0x1234567800000008            // need = 8 -> sum 16 <= 32 -> OK
+                movi @a3, 0x9999aaaa00000020            // cap = 32
+                invoke rmath.ring_cq_can_reserve
+                if r0 ~= err.OK then
+                    goto .done
+                end
+
+                movi @a0, 0xdeadbeef00000010            // 16 + 16 + 1 = 33 > 32 -> ERR_AGAIN
+                movi @a1, 0xcafebabe00000010
+                movi @a2, 0x1234567800000001
+                movi @a3, 0x9999aaaa00000020
+                invoke rmath.ring_cq_can_reserve
+                t0 = err.ERR_AGAIN
+                if r0 ~= t0 then
+                    goto .done
+                end
+
+                // 4. VMM leaf validation security rejections:
+                // 4a. PA >= 2^48 MUST be rejected with ERR_INVAL
+                movi @a0, typ.GROUDON_VMALLOC_BASE
+                movi @a1, 0x0001000000000000
+                a2 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                a3 = typ.MEM_ATTR_WB
+                invoke vmm.vmm_map_page
+                t0 = err.ERR_INVAL
+                if r0 ~= t0 then
+                    goto .done
+                end
+
+                // 4b. User VA in kernel vmm_map_page MUST be rejected with ERR_INVAL
+                movi @a0, 0x0000000000400000
+                movi @a1, 0x200000
+                a2 = mm.VM_PROT_READ | mm.VM_PROT_WRITE
+                a3 = typ.MEM_ATTR_WB
+                invoke vmm.vmm_map_page
+                t0 = err.ERR_INVAL
+                if r0 ~= t0 then
+                    goto .done
+                end
+
+                // 4c. Unknown prot bits MUST be rejected with ERR_INVAL
+                movi @a0, typ.GROUDON_VMALLOC_BASE
+                movi @a1, 0x200000
+                a2 = mm.VM_PROT_READ | 0x80
+                a3 = typ.MEM_ATTR_WB
+                invoke vmm.vmm_map_page
+                t0 = err.ERR_INVAL
+                if r0 ~= t0 then
                     goto .done
                 end
 
@@ -1334,6 +1612,12 @@ end
                     invoke test_m4_ring3_overseer
                     a1 := r0
                     addr @a0, name_m7_ring
+                    a2 := sum_p
+                    invoke run_one_case
+                elseif suite == KTEST_SUITE_SEC then
+                    invoke test_k2_security
+                    a1 := r0
+                    addr @a0, name_k2_sec
                     a2 := sum_p
                     invoke run_one_case
                 end

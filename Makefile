@@ -123,7 +123,7 @@ export KYOGRE HYDRO OVMF_CODE OVMF_VARS AAVMF_CODE AAVMF_VARS QEMU_X64 QEMU_ARM6
 
 KAHLUA_SENTINEL  := user/kahlua/kahlua/kahlua_lib.asm
 
-.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui fonts icons test-gfx test-font test-gvec test-phase1 test-milotic test-porygon test-rayquaza test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-unit test-gfs-exec test-tls test-panes test-reclaim test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui fonts icons test-gfx test-font test-gvec test-phase1 test-milotic test-porygon test-rayquaza test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-unit test-gfs-exec test-tls test-panes test-reclaim test-hw-stress test-sec test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
@@ -508,6 +508,42 @@ test-m2: check uefi
 			--esp $(ESP_ARM64) --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
 	else \
 		echo "[WARN] $(QEMU_ARM64) or $(AAVMF_CODE) not installed on host; BOOTAA64.EFI PE32+ & contract proofs PASSED (runtime skipped)"; \
+	fi
+
+# ---- Real-Hardware & >4 GiB Memory Stress CI Gate (PVH/Direct 6G, Non-SMAP, OVMF 6G, AAVMF) ----
+test-hw-stress: check direct uefi
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --smp 4 --mem 6G --timeout 30 \
+		--append=--ktest=m3 --expect "[KTEST-RESULT] PASS passed=12 failed=0"
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --cpu qemu64,+nx --smp 4 --mem 256M --timeout 20 \
+		--append=--ktest=m3 --expect "[KTEST-RESULT] PASS passed=12 failed=0"
+	@rm -rf $(ESP_X64) && mkdir -p $(ESP_X64)/EFI/BOOT
+	@cp $(UEFI_X64) $(ESP_X64)/EFI/BOOT/BOOTX64.EFI
+	@cp $(KERNEL_X64) $(ESP_X64)/groudon.gex
+	@printf '%s\n' '--ktest=m2' > $(ESP_X64)/cmdline.txt
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --uefi --ovmf-code $(OVMF_CODE) --ovmf-vars $(OVMF_VARS) \
+		--esp $(ESP_X64) --smp 4 --mem 6G --timeout 30 --expect "[KTEST-RESULT] PASS passed=8 failed=0"
+	@if command -v $(QEMU_ARM64) >/dev/null 2>&1; then \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --cpu max --smp 4 --mem 6G --timeout 30 \
+			--append=--ktest=m3 --expect "[KTEST-RESULT] PASS passed=12 failed=0"; \
+		if [ -f "$(AAVMF_CODE)" ]; then \
+			rm -rf $(ESP_ARM64) && mkdir -p $(ESP_ARM64)/EFI/BOOT; \
+			cp $(UEFI_ARM64) $(ESP_ARM64)/EFI/BOOT/BOOTAA64.EFI; \
+			cp $(KERNEL_ARM64) $(ESP_ARM64)/groudon.gex; \
+			printf '%s\n' '--ktest=m2' > $(ESP_ARM64)/cmdline.txt; \
+			$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --uefi --ovmf-code $(AAVMF_CODE) --ovmf-vars $(AAVMF_VARS) \
+				--esp $(ESP_ARM64) --timeout 30 --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
+		fi; \
+	else \
+		echo "[WARN] $(QEMU_ARM64) not installed on host; aarch64 hw-stress runtime skipped"; \
+	fi
+
+# ---- Wave K2 Security, Heap, Ring-Math & VMM Hardening Suite ----
+test-sec: check direct
+	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --smp 4 --mem 256M --timeout 15 \
+		--append=--ktest=sec --expect "[KTEST-RESULT] PASS passed=8 failed=0"
+	@if command -v $(QEMU_ARM64) >/dev/null 2>&1; then \
+		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --cpu max --smp 4 --mem 256M --timeout 15 \
+			--append=--ktest=sec --expect "[KTEST-RESULT] PASS passed=8 failed=0"; \
 	fi
 
 # ---- Milestone M3 4-Core SMP, Ticket Locks, Magazines, TLB Shootdown & Pin-Clobber Torture ----

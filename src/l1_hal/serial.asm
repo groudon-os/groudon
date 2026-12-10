@@ -1,4 +1,4 @@
-// src/l1_hal/serial.asm — L1 HAL: early debug UART (NS16550 PIO/MMIO + PL011)
+// src/l1_hal/serial.asm — L1 HAL: early debug UART (NS16550 PIO/MMIO with stride + PL011)
 // Spec: docs/spec/02-boot-and-platform.md §4
 
 import "l0/types.asm" as typ
@@ -14,6 +14,8 @@ NS16550_LSR_OFF   = 0x05
 NS16550_LSR_DR    = 0x01
 NS16550_LSR_THRE  = 0x20
 NS16550_LSR_TEMT  = 0x40
+UART_POLL_TIMEOUT = 100000
+UART_LOCK_TIMEOUT = 500000
 
 if_arch x86
     DEFAULT_UART_KIND = bi.UART_KIND_NS16550_PIO
@@ -30,14 +32,126 @@ hex_digits:
 end
 
 region bss, nobits, align=8
-    uart_base_cur: reserve u64
-    uart_kind_cur: reserve u32
-    uart_pad:      reserve u32
-    bss_canary:    reserve u64
+    uart_base_cur:   reserve u64
+    uart_kind_cur:   reserve u32
+    uart_stride_cur: reserve u32
+    serial_lock:     reserve u32
+    uart_pad:        reserve u32
+    bss_canary:      reserve u64
 end
 
 region text
-    // init_default() — configure safe architectural fallback UART before reading boot_info
+    // serial_lock_acquire() -> (ret0=acquired[1/0], ret1=saved_irq)
+    // Lightweight IRQ-saving test-and-set spinlock with bounded timeout (panic-safe, zero L1 imports).
+    align 4
+    contract serial_lock_acquire
+        inputs    none
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, flags
+        stack_max 16
+        stack_net 0
+    end
+    serial_lock_acquire:
+        do
+            if_arch x86
+                pushfq
+                pop rdx                                 // ret1 = saved RFLAGS
+                cli
+                lea rdi, [rel serial_lock]
+                mov ecx, UART_LOCK_TIMEOUT
+            .x64_try:
+                lock bts dword [rdi], 0
+                jnc .x64_got
+                pause
+                dec ecx
+                jnz .x64_try
+                xor eax, eax                            // timed out (panic/reentrant): proceed lock-free
+                ret
+            .x64_got:
+                mov eax, 1
+                ret
+            elseif_arch aarch64
+                mrs x1, daif                            // ret1 = saved DAIF
+                msr daifset, 2                          // mask IRQ
+                adrp x2, serial_lock
+                add x2, x2, (serial_lock & 0xfff)
+                movz w3, (UART_LOCK_TIMEOUT & 0xffff)
+                movk w3, (UART_LOCK_TIMEOUT >> 16), lsl 16
+            .a64_try:
+                ldaxr w9, [x2]
+                cbnz w9, .a64_busy
+                mov w0, 1
+                stlxr w9, w0, [x2]
+                cbz w9, .a64_got
+            .a64_busy:
+                yield
+                subs w3, w3, 1
+                b.ne .a64_try
+                mov x0, 0
+                ret
+            .a64_got:
+                mov x0, 1
+                ret
+            end
+        end
+
+    // serial_lock_release(arg0=acquired, arg1=saved_irq)
+    align 4
+    contract serial_lock_release
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    serial_lock_release:
+        do
+            if_arch x86
+                test edi, edi
+                jz .x64_no_rel
+                lea rdx, [rel serial_lock]
+                mov dword [rdx], 0                      // TSO store-release on x86_64
+            .x64_no_rel:
+                test rsi, 0x200                         // restore IF only if previously set
+                jz .x64_rel_done
+                sti
+            .x64_rel_done:
+                ret
+            elseif_arch aarch64
+                cbz x0, .a64_no_rel
+                adrp x2, serial_lock
+                add x2, x2, (serial_lock & 0xfff)
+                stlr wzr, [x2]
+            .a64_no_rel:
+                tst x1, (1 << 7)                        // DAIF.I bit 7: 0 means IRQ was enabled
+                b.ne .a64_rel_done
+                msr daifclr, 2
+            .a64_rel_done:
+                ret
+            end
+        end
+
+    // serial_set_stride(arg0=stride_bytes) — configure NS16550 MMIO register spacing (1, 2, or 4)
+    align 4
+    contract serial_set_stride
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    serial_set_stride:
+        do
+            let st @ abi.arg0, p @ abi.t0
+            if st == 0 then
+                st = 1
+            end
+            addr.near @p, uart_stride_cur
+            mem32[p] = st:32
+            ret
+        end
+
+    // init_default() — configure safe architectural fallback UART (only when boot_info validation fails)
     align 4
     contract init_default
         inputs    none
@@ -58,7 +172,8 @@ region text
         end
 
     // init(arg0=uart_kind, arg1=uart_addr_or_va)
-    // For MMIO UARTs (NS16550_MMIO / PL011), maps into GROUDON_EARLY_UART_VA + (addr & 0xfff)
+    // Safely disables UART when uart_kind == UART_KIND_NONE (zero hardware access).
+    // For MMIO UARTs, maps physical addresses to GROUDON_EARLY_UART_VA + (addr & 0xfff) while preserving higher-half VAs.
     align 4
     contract init
         inputs    abi.arg0, abi.arg1
@@ -73,15 +188,23 @@ region text
             let ptr @ abi.arg2, tmp @ abi.t0
 
             if kind:32 == bi.UART_KIND_NONE then
+                addr.near @ptr, uart_kind_cur
+                tmp = bi.UART_KIND_NONE
+                mem32[ptr] = tmp:32
+                addr.near @ptr, uart_base_cur
+                tmp = 0
+                mem64[ptr] = tmp
                 ret
             end
 
-            // For MMIO UART kinds, convert physical address to early fixmap VA if needed
+            // For MMIO UART kinds, convert physical address (< 0x8000...) to early fixmap VA; preserve higher-half VA
             match kind
             when bi.UART_KIND_PL011, bi.UART_KIND_NS16550_MMIO then
-                addr_v &= typ.PAGE_OFFSET_MASK
-                movi @tmp, typ.GROUDON_EARLY_UART_VA
-                addr_v |= tmp
+                if addr_v >=s 0 then
+                    addr_v &= typ.PAGE_OFFSET_MASK
+                    movi @tmp, typ.GROUDON_EARLY_UART_VA
+                    addr_v |= tmp
+                end
             end
 
             addr.near @ptr, uart_kind_cur
@@ -138,70 +261,146 @@ region text
             ret
         end
 
-    // putc(arg0=byte) — emit one byte to active early UART (adds CR before LF)
+    // putc_unlocked(arg0=byte) — emit one byte to active UART with bounded poll timeout (caller holds lock or panicking)
     align 4
-    contract putc
+    contract putc_unlocked
         inputs    abi.arg0
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
         stack_max 0
         stack_net 0
     end
-    putc:
+    putc_unlocked:
         do
             let cbyte @ abi.arg0, base @ abi.arg1, kind @ abi.arg2
-            let ptr @ abi.arg3, tmp @ abi.t0
+            let lim @ abi.arg3, tmp @ abi.t0, r0 @ abi.ret0
 
-            addr.near @ptr, uart_kind_cur
-            kind:32 = mem32[ptr]
+            addr.near @lim, uart_kind_cur
+            kind:32 = mem32[lim]
             if kind:32 == bi.UART_KIND_NONE then
                 ret
             end
-            addr.near @ptr, uart_base_cur
-            base = mem64[ptr]
+            addr.near @lim, uart_base_cur
+            base = mem64[lim]
+            if base == 0 then
+                ret
+            end
 
             match kind
             when bi.UART_KIND_NS16550_PIO then
                 if_arch x86
                     mov rdx, @base
                     add rdx, 5              // LSR (+5)
+                    mov ecx, UART_POLL_TIMEOUT
                 .wait_pio:
                     in al, dx
+                    cmp al, 0xff            // floating bus -> abort cleanly
+                    je .pio_skip
                     test al, 0x20           // THRE
-                    jz .wait_pio
+                    jnz .pio_tx
+                    dec ecx
+                    jnz .wait_pio
+                .pio_tx:
                     mov rdx, @base
                     mov eax, @cbyte:32
                     out dx, al
+                .pio_skip:
                 elseif_arch aarch64
                 end
             when bi.UART_KIND_PL011 then
-                repeat
+                movi @lim, UART_POLL_TIMEOUT
+                while lim ~= 0 do
                     tmp:32 = mem32[base + PL011_FR_OFF]
                     if_arch aarch64
                         dmb oshld
                     elseif_arch x86
                     end
                     tmp:32 &= PL011_FR_TXFF
-                until tmp:32 == 0
+                    if tmp:32 == 0 then
+                        break
+                    end
+                    lim -= 1
+                end
                 if_arch aarch64
                     dmb oshst
                 elseif_arch x86
                 end
                 mem32[base + PL011_DR_OFF] = cbyte:32
             when bi.UART_KIND_NS16550_MMIO then
-                repeat
-                    tmp = mem8[base + NS16550_LSR_OFF]
+                addr.near @kind, uart_stride_cur
+                kind:32 = mem32[kind]
+                if kind == 0 then
+                    kind = 1
+                end
+                movi @lim, UART_POLL_TIMEOUT
+                if kind == 4 then
+                    while lim ~= 0 do
+                        tmp:32 = mem32[base + (NS16550_LSR_OFF * 4)]
+                        if_arch aarch64
+                            dmb oshld
+                        elseif_arch x86
+                        end
+                        tmp:32 &= NS16550_LSR_THRE
+                        if tmp:32 ~= 0 then
+                            break
+                        end
+                        lim -= 1
+                    end
                     if_arch aarch64
-                        dmb oshld
+                        dmb oshst
                     elseif_arch x86
                     end
-                    tmp:32 &= NS16550_LSR_THRE
-                until tmp:32 ~= 0
-                if_arch aarch64
-                    dmb oshst
-                elseif_arch x86
+                    mem32[base] = cbyte:32
+                else
+                    // lsr_va = base + 5 * stride (in @kind)
+                    tmp = NS16550_LSR_OFF
+                    kind *= tmp
+                    kind += base
+                    while lim ~= 0 do
+                        tmp = mem8[kind]
+                        if_arch aarch64
+                            dmb oshld
+                        elseif_arch x86
+                        end
+                        tmp:32 &= NS16550_LSR_THRE
+                        if tmp:32 ~= 0 then
+                            break
+                        end
+                        lim -= 1
+                    end
+                    if_arch aarch64
+                        dmb oshst
+                    elseif_arch x86
+                    end
+                    mem8[base] = cbyte
                 end
-                mem8[base] = cbyte
+            end
+            ret
+        end
+
+    // putc(arg0=byte) — SMP-safe locked single-byte UART emit
+    align 4
+    contract putc
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
+        stack_max 64
+        stack_net 0
+    end
+    putc:
+        do
+            let in_c @ abi.arg0, ch_s @ abi.s0, acq @ abi.s1, sirq @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                ch_s = in_c
+                invoke serial_lock_acquire
+                acq := r0
+                sirq := r1
+                a0 := ch_s
+                invoke putc_unlocked
+                a0 := acq
+                a1 := sirq
+                invoke serial_lock_release
             end
             ret
         end
@@ -226,6 +425,9 @@ region text
             end
             addr.near @ptr, uart_base_cur
             ptr = mem64[ptr]
+            if ptr == 0 then
+                goto .rx_none
+            end
 
             match base
             when bi.UART_KIND_NS16550_PIO then
@@ -263,16 +465,38 @@ region text
                     ret
                 end
             when bi.UART_KIND_NS16550_MMIO then
-                r0 = mem8[ptr + NS16550_LSR_OFF]
-                if_arch aarch64
-                    dmb oshld
-                elseif_arch x86
+                addr.near @base, uart_stride_cur
+                base:32 = mem32[base]
+                if base == 0 then
+                    base = 1
                 end
-                r0 &= NS16550_LSR_DR
-                if r0 ~= 0 then
-                    r0 = mem8[ptr]
-                    r1 = 1
-                    ret
+                if base == 4 then
+                    r0:32 = mem32[ptr + (NS16550_LSR_OFF * 4)]
+                    if_arch aarch64
+                        dmb oshld
+                    elseif_arch x86
+                    end
+                    r0 &= NS16550_LSR_DR
+                    if r0 ~= 0 then
+                        r0:32 = mem32[ptr]
+                        r0 &= 0xff
+                        r1 = 1
+                        ret
+                    end
+                else
+                    r0 = NS16550_LSR_OFF
+                    base *= r0
+                    r0 = mem8[ptr + base]
+                    if_arch aarch64
+                        dmb oshld
+                    elseif_arch x86
+                    end
+                    r0 &= NS16550_LSR_DR
+                    if r0 ~= 0 then
+                        r0 = mem8[ptr]
+                        r1 = 1
+                        ret
+                    end
                 end
             end
 
@@ -282,85 +506,102 @@ region text
             ret
         end
 
-    // write_cstr(arg0=cstr_ptr) — write NUL-terminated UTF-8/ASCII string
+    // write_cstr(arg0=cstr_ptr) — SMP-safe locked NUL-terminated UTF-8/ASCII string write
     align 4
     contract write_cstr
         inputs    abi.arg0
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
-        stack_max 32
+        stack_max 64
         stack_net 0
     end
     write_cstr:
         do
-            let in_p @ abi.arg0, cur @ abi.s0, cbyte @ abi.arg0
-            frame save abi.lr, abi.s0, align 16
+            let in_p @ abi.arg0, cur @ abi.s0, acq @ abi.s1, sirq @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 cur = in_p
+                invoke serial_lock_acquire
+                acq := r0
+                sirq := r1
                 while cur ~= 0 do
-                    cbyte = mem8[cur]
-                    if cbyte:32 == 0 then
+                    a0 = mem8[cur]
+                    if a0:32 == 0 then
                         break
                     end
-                    invoke putc
+                    invoke putc_unlocked
                     cur += 1
                 end
+                a0 := acq
+                a1 := sirq
+                invoke serial_lock_release
             end
             ret
         end
 
-    // write_hex64(arg0=val) — write "0x" followed by 16 lowercase hex digits
+    // write_hex64(arg0=val) — SMP-safe locked "0x" + 16 lowercase hex digits
     align 4
     contract write_hex64
         inputs    abi.arg0
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
-        stack_max 48
+        stack_max 80
         stack_net 0
     end
     write_hex64:
         do
             let in_v @ abi.arg0
-            let val @ abi.s0, cnt @ abi.s1, tbl @ abi.s2
-            let cbyte @ abi.arg0, nib @ abi.arg1
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+            let val @ abi.s0, cnt @ abi.s1, tbl @ abi.s2, acq @ abi.s3, sirq @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
                 val = in_v
                 addr.near @tbl, hex_digits
-                cbyte = '0'
-                invoke putc
-                cbyte = 'x'
-                invoke putc
+                invoke serial_lock_acquire
+                acq := r0
+                sirq := r1
+                a0 = '0'
+                invoke putc_unlocked
+                a0 = 'x'
+                invoke putc_unlocked
                 cnt = 16
                 repeat
-                    nib = val
-                    nib >>= 60
-                    cbyte = mem8[tbl + nib]
-                    invoke putc
+                    a1 = val
+                    a1 >>= 60
+                    a0 = mem8[tbl + a1]
+                    invoke putc_unlocked
                     val <<= 4
                     cnt -= 1
                 until cnt == 0
+                a0 := acq
+                a1 := sirq
+                invoke serial_lock_release
             end
             ret
         end
 
-    // write_i64_dec(arg0=val) — write signed 64-bit decimal integer
+    // write_i64_dec(arg0=val) — SMP-safe locked signed 64-bit decimal integer
     align 4
     contract write_i64_dec
         inputs    abi.arg0
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.t0, flags
-        stack_max 96
+        stack_max 128
         stack_net 0
     end
     write_i64_dec:
         do
             let in_v @ abi.arg0
-            let val @ abi.s0, idx @ abi.s1, p @ abi.s2
-            let cbyte @ abi.arg0, q @ abi.arg1, r @ abi.arg2, ten @ abi.arg3
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(buf: u8[24]), align 16
+            let val @ abi.s0, idx @ abi.s1, p @ abi.s2, acq @ abi.s3, sirq @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, r1 @ abi.ret1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(buf: u8[24]), align 16
                 val = in_v
+                invoke serial_lock_acquire
+                acq := r0
+                sirq := r1
                 if val <s 0 then
-                    cbyte = '-'
-                    invoke putc
+                    a0 = '-'
+                    invoke putc_unlocked
                     val = -val
                 end
                 addr_stack @p, frame.buf
@@ -374,25 +615,28 @@ region text
                         mov @val, rax
                         add dl, '0'
                     elseif_arch aarch64
-                        mov @ten, 10
-                        udiv @q, @val, @ten
-                        msub @r, @q, @ten, @val
-                        mov @val, @q
-                        add @r, @r, '0'
+                        mov @a3, 10
+                        udiv @a1, @val, @a3
+                        msub @a2, @a1, @a3, @val
+                        mov @val, @a1
+                        add @a2, @a2, '0'
                     end
-                    mem8[p + idx] = r
+                    mem8[p + idx] = a2
                     idx += 1
                 until val == 0
                 repeat
                     idx -= 1
-                    cbyte = mem8[p + idx]
-                    invoke putc
+                    a0 = mem8[p + idx]
+                    invoke putc_unlocked
                 until idx == 0
+                a0 := acq
+                a1 := sirq
+                invoke serial_lock_release
             end
             ret
         end
 
-    // drain() — wait until UART transmitter shift register is empty
+    // drain() — wait (with bounded timeout) until UART transmitter shift register is empty
     align 4
     contract drain
         inputs    none
@@ -403,44 +647,86 @@ region text
     end
     drain:
         do
-            let base @ abi.arg0, kind @ abi.arg1, ptr @ abi.arg2, tmp @ abi.t0
-            addr.near @ptr, uart_kind_cur
-            kind:32 = mem32[ptr]
+            let base @ abi.arg0, kind @ abi.arg1, lim @ abi.arg2, tmp @ abi.t0, r0 @ abi.ret0
+            addr.near @lim, uart_kind_cur
+            kind:32 = mem32[lim]
             if kind:32 == bi.UART_KIND_NONE then
                 ret
             end
-            addr.near @ptr, uart_base_cur
-            base = mem64[ptr]
+            addr.near @lim, uart_base_cur
+            base = mem64[lim]
+            if base == 0 then
+                ret
+            end
 
             match kind
             when bi.UART_KIND_NS16550_PIO then
                 if_arch x86
                     mov rdx, @base
                     add rdx, 5
+                    mov r10d, UART_POLL_TIMEOUT
                 .wait_temt:
                     in al, dx
+                    cmp al, 0xff
+                    je .drain_done_pio
                     test al, 0x40           // TEMT (TX empty)
-                    jz .wait_temt
+                    jnz .drain_done_pio
+                    dec r10d
+                    jnz .wait_temt
+                .drain_done_pio:
                 elseif_arch aarch64
                 end
             when bi.UART_KIND_PL011 then
-                repeat
+                movi @lim, UART_POLL_TIMEOUT
+                while lim ~= 0 do
                     tmp:32 = mem32[base + PL011_FR_OFF]
                     if_arch aarch64
                         dmb oshld
                     elseif_arch x86
                     end
                     tmp:32 &= PL011_FR_BUSY
-                until tmp:32 == 0
-            when bi.UART_KIND_NS16550_MMIO then
-                repeat
-                    tmp = mem8[base + NS16550_LSR_OFF]
-                    if_arch aarch64
-                        dmb oshld
-                    elseif_arch x86
+                    if tmp:32 == 0 then
+                        break
                     end
-                    tmp:32 &= NS16550_LSR_TEMT
-                until tmp:32 ~= 0
+                    lim -= 1
+                end
+            when bi.UART_KIND_NS16550_MMIO then
+                addr.near @kind, uart_stride_cur
+                kind:32 = mem32[kind]
+                if kind == 0 then
+                    kind = 1
+                end
+                movi @lim, UART_POLL_TIMEOUT
+                if kind == 4 then
+                    while lim ~= 0 do
+                        tmp:32 = mem32[base + (NS16550_LSR_OFF * 4)]
+                        if_arch aarch64
+                            dmb oshld
+                        elseif_arch x86
+                        end
+                        tmp:32 &= NS16550_LSR_TEMT
+                        if tmp:32 ~= 0 then
+                            break
+                        end
+                        lim -= 1
+                    end
+                else
+                    tmp = NS16550_LSR_OFF
+                    kind *= tmp
+                    kind += base
+                    while lim ~= 0 do
+                        tmp = mem8[kind]
+                        if_arch aarch64
+                            dmb oshld
+                        elseif_arch x86
+                        end
+                        tmp:32 &= NS16550_LSR_TEMT
+                        if tmp:32 ~= 0 then
+                            break
+                        end
+                        lim -= 1
+                    end
+                end
             end
             ret
         end

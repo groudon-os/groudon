@@ -10,6 +10,9 @@ import "l0/mm_types.asm" as mm
 import "l0/trap_types.asm" as tt
 import "l0/lock_types.asm" as lt
 import "l0/sys_types.asm" as st
+import "l0/platform_types.asm" as pt
+import "l1/platform.asm" as plat
+import "l1/serial.asm" as serial
 import "l1/cpu.asm" as cpu_hal
 import "l1/traps.asm" as traps
 import "l1/timer.asm" as timer
@@ -36,6 +39,11 @@ WORK_PMM_MAG_100K  = 2
 WORK_TLB_READ      = 3
 WORK_PIN_TORTURE   = 4
 WORK_ENTER_SCHED   = 5
+
+region rodata, align=8
+    msg_tramp_unusable:
+        byte "[SMP WARN] x86_64 PA 0x8000 not in USABLE mmap; skipping AP bringup\n", 0
+end
 
 region bss, nobits, align=64
     smp_online_cnt:     reserve u32
@@ -105,6 +113,23 @@ region text
             ret
         end
 
+    // smp_discovered_count() -> ret0=discovered AP count (excluding BSP)
+    align 4
+    contract smp_discovered_count
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.ret0
+        stack_max 0
+        stack_net 0
+    end
+    smp_discovered_count:
+        do
+            let r0 @ abi.ret0
+            addr @r0, smp_disc_aps
+            r0:32 = mem32[r0]
+            ret
+        end
+
     // smp_tlb_shootdown(arg0=op, arg1=va, arg2=pages, cpu)
     // Serializes senders with IRQs ENABLED (lock_take_preempt) so peers spinning on the lock
     // still service incoming TLB_SHOOTDOWN IPIs (zero AB-BA deadlock!).
@@ -126,6 +151,9 @@ region text
                 op = in_op
                 va = in_va
                 pgs = in_pgs
+                if pgs == 0 then
+                    pgs = 1
+                end
 
                 // Fast-path: flush local only when running single-CPU
                 addr @a0, smp_online_cnt
@@ -133,12 +161,15 @@ region text
                 online := r0
                 if online <=u 1 then
                     if op == lt.TLB_OP_PAGE then
-                        a0 := va
-                        invoke tlb.tlb_flush_page
+                        while pgs ~= 0 do
+                            a0 := va
+                            invoke tlb.tlb_flush_page
+                            t0 = typ.PAGE_SIZE
+                            va += t0
+                            pgs -= 1
+                        end
                     else
-                        invoke vmm.vmm_get_kern_root_pa
-                        a0 := r0
-                        invoke tlb.tlb_switch_kernel_root
+                        invoke tlb.tlb_flush_all
                     end
                     goto .done
                 end
@@ -158,14 +189,17 @@ region text
                 a1 := target_gen
                 invoke atom.store_release_u64
 
-                // Flush local CPU first (and on aarch64 broadcast inner-shareable TLBI)
+                // Flush local CPU first (and on aarch64 broadcast inner-shareable TLBI without touching EPD0!)
                 if op == lt.TLB_OP_PAGE then
-                    a0 := va
-                    invoke tlb.tlb_flush_page
+                    while pgs ~= 0 do
+                        a0 := va
+                        invoke tlb.tlb_flush_page
+                        t0 = typ.PAGE_SIZE
+                        va += t0
+                        pgs -= 1
+                    end
                 else
-                    invoke vmm.vmm_get_kern_root_pa
-                    a0 := r0
-                    invoke tlb.tlb_switch_kernel_root
+                    invoke tlb.tlb_flush_all
                 end
                 mem64[cpu + tt.CpuLocal.tlb_gen] = target_gen
 
@@ -516,15 +550,139 @@ end
             ret
         end
 
+    // smp_is_page_usable(arg0=boot_va, arg1=pa) -> ret0=1 if [pa, pa+4096) is inside USABLE mmap & outside kernel image
+    align 4
+    contract smp_is_page_usable
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    smp_is_page_usable:
+        do
+            let boot @ abi.arg0, pa @ abi.arg1, cur @ abi.arg2, cnt @ abi.arg3, pa_end @ abi.arg4
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            pa_end = pa
+            t0 = typ.PAGE_SIZE
+            pa_end += t0
+            if pa_end <u pa then
+                r0 = 0
+                ret
+            end
+
+            // Reject if overlapping [kernel_phys_base, kernel_phys_base + kernel_size)
+            t0 = mem64[boot + bi.GroudonBootInfo.kernel_phys_base]
+            t1 = mem64[boot + bi.GroudonBootInfo.kernel_size]
+            t1 += t0
+            if pa <u t1 then
+                if pa_end >u t0 then
+                    r0 = 0
+                    ret
+                end
+            end
+
+            cur = mem64[boot + bi.GroudonBootInfo.mmap_phys]
+            movi @t0, typ.GROUDON_HHDM_BASE
+            cur += t0
+            cnt:32 = mem32[boot + bi.GroudonBootInfo.mmap_count]
+            while cnt ~= 0 do
+                t0:32 = mem32[cur + bi.GroudonMemRegion.kind]
+                if t0:32 == bi.MEM_REGION_USABLE then
+                    t0 = mem64[cur + bi.GroudonMemRegion.base]
+                    t1 = mem64[cur + bi.GroudonMemRegion.len]
+                    t1 += t0
+                    if t1 >=u t0 then
+                        if t0 <=u pa then
+                            if t1 >=u pa_end then
+                                r0 = 1
+                                ret
+                            end
+                        end
+                    end
+                end
+                cur += bi.GroudonMemRegion.SIZE
+                cnt -= 1
+            end
+            r0 = 0
+            ret
+        end
+
+    // smp_map_acpi_full(arg0=tbl_pa, cpu) -> (ret0=va [0 on err], ret1=mapped_len)
+    // Maps 1 page first to read exact ACPI table Length (+4), remapping up to 64 KiB if larger than 4 KiB.
+    align 4
+    contract smp_map_acpi_full
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 352
+        stack_net 0
+    end
+    smp_map_acpi_full:
+        do
+            let in_pa @ abi.arg0, pa @ abi.s0, va @ abi.s1, tlen @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                pa = in_pa
+                if pa == 0 then
+                    goto .fail
+                end
+                a0 := pa
+                a1 = typ.PAGE_SIZE
+                invoke vmm.vmm_map_fw_ro
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                va := r0
+                tlen:32 = mem32[va + 4]
+                if tlen <u 36 then
+                    goto .unmap_fail
+                end
+                movi @t0, 65536
+                if tlen >u t0 then
+                    goto .unmap_fail
+                end
+                movi @t0, typ.PAGE_SIZE
+                if tlen <=u t0 then
+                    r0 := va
+                    r1 := t0
+                    goto .done
+                end
+                // Table spans > 4 KiB: unmap initial page and remap full length
+                a0 := va
+                a1 = typ.PAGE_SIZE
+                invoke vmm.vmm_unmap_fw_ro
+                a0 := pa
+                a1 := tlen
+                invoke vmm.vmm_map_fw_ro
+                if r1 ~= err.OK then
+                    goto .fail
+                end
+                r1 := tlen
+                goto .done
+            .unmap_fail:
+                a0 := va
+                a1 = typ.PAGE_SIZE
+                invoke vmm.vmm_unmap_fw_ro
+            .fail:
+                r0 = 0
+                r1 = 0
+            .done:
+            end
+            ret
+        end
+
     // smp_bringup_all(arg0=boot_va, cpu) -> ret0=online_cpu_count
-    // Discovers secondary CPUs (ACPI MADT via temporary RO+NX fw window on x64; FDT /cpus or MADT GICC on arm64),
-    // allocates per-AP VM_GUARD_BOTH kstacks & GDT/TSS/IST, starts all APs, tears down low trampolines cleanly.
+    // Discovers secondary CPUs (full-length ACPI MADT via RO+NX fw window; bounds-checked FDT /cpus on arm64),
+    // maps firmware-probed GICR frames via MPIDR affinity matching, verifies x86_64 PA 0x8000 is USABLE,
+    // starts all APs, and frees temporary bringup pages cleanly.
     align 4
     contract smp_bringup_all
         inputs    abi.arg0, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 576
+        stack_max 704
         stack_net 0
     end
     smp_bringup_all:
@@ -534,7 +692,7 @@ end
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(rsdp_va: u64, sdt_va: u64, is_xsdt: u64, sdt_cnt: u64, madt_va: u64, idx: u64, pas: u8[32], root_pa: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(rsdp_va: u64, sdt_va: u64, sdt_len: u64, is_xsdt: u64, sdt_cnt: u64, madt_va: u64, madt_len: u64, idx: u64, pas: u8[32], root_pa: u64, gicr_va: u64, gicr_sz: u64, all_acked: u64), align 16
                 boot = in_boot
                 invoke timer.timer_now_ns
                 start_ns := r0
@@ -549,12 +707,22 @@ end
                 addr @a0, smp_online_cnt
                 a1 = 1
                 invoke atom.store_release_u32
+
+                // Honor firmware-probed PLAT_F_PSCI_HVC (fallback to boot_info.flags if unprobed)
+                invoke plat.plat_get_info
+                t1 = mem64[r0 + pt.PlatformInfo.flags]
+                t0 = t1
+                t0 &= (pt.PLAT_F_ACPI | pt.PLAT_F_DTB)
+                if t0 ~= 0 then
+                    t1 &= pt.PLAT_F_PSCI_HVC
+                else
+                    t1 = mem64[boot + bi.GroudonBootInfo.flags]
+                    t1 &= bi.BOOT_FLAG_PSCI_HVC
+                end
                 addr @t0, smp_use_hvc
-                t1 = mem64[boot + bi.GroudonBootInfo.flags]
-                t1 &= bi.BOOT_FLAG_PSCI_HVC
                 mem32[t0] = t1:32
 
-                // Read live BSP hardware ID (LAPIC ID / MPIDR) and record in CpuLocal[0].hw_id
+                // Read live BSP hardware ID (LAPIC/x2APIC ID / MPIDR) and record in CpuLocal[0].hw_id
                 invoke timer.timer_read_hw_id
                 bsp_hw := r0
                 mem32[cpu + tt.CpuLocal.hw_id] = bsp_hw:32
@@ -567,19 +735,53 @@ end
                 if t0 ~= 0 then
                     a0 = mem64[boot + bi.GroudonBootInfo.dtb_phys]
                     if a0 ~= 0 then
-                        movi @t0, typ.GROUDON_HHDM_BASE
-                        a0 += t0
-                        a1 := bsp_hw
-                        addr @a2, ap_hw_ids
-                        a2 += 8                             // store APs at ap_hw_ids[1..]
-                        a3 = SMP_MAX_BOOT_APS
-                        invoke smp_hal.smp_parse_fdt_cpus
-                        ap_cnt := r0
-                        goto .disc_done
+                        a1 = mem64[boot + bi.GroudonBootInfo.dtb_size]
+                        if a1 == 0 then
+                            // Probe totalsize from first 4 KiB via temporary fw_ro window
+                            mem64[stack + frame.rsdp_va] = a0
+                            a1 = typ.PAGE_SIZE
+                            invoke vmm.vmm_map_fw_ro
+                            if r1 == err.OK then
+                                mem64[stack + frame.madt_va] = r0
+                                a0 := r0
+                                a0 += 4
+                                invoke smp_hal.fdt_read_be32
+                                mem64[stack + frame.madt_len] = r0
+                                a0 = mem64[stack + frame.madt_va]
+                                a1 = typ.PAGE_SIZE
+                                invoke vmm.vmm_unmap_fw_ro
+                                a0 = mem64[stack + frame.rsdp_va]
+                                a1 = mem64[stack + frame.madt_len]
+                            else
+                                a1 = 0
+                            end
+                        end
+                        if a1 >=u 40 then
+                            movi @t0, smp_hal.FDT_MAX_SIZE
+                            if a1 <=u t0 then
+                                mem64[stack + frame.madt_len] = a1
+                                a0 = mem64[boot + bi.GroudonBootInfo.dtb_phys]
+                                invoke vmm.vmm_map_fw_ro
+                                if r1 == err.OK then
+                                    mem64[stack + frame.madt_va] = r0
+                                    a0 := r0
+                                    a1 := bsp_hw
+                                    addr @a2, ap_hw_ids
+                                    a2 += 8                 // store APs at ap_hw_ids[1..]
+                                    a3 = SMP_MAX_BOOT_APS
+                                    invoke smp_hal.smp_parse_fdt_cpus
+                                    ap_cnt := r0
+                                    a0 = mem64[stack + frame.madt_va]
+                                    a1 = mem64[stack + frame.madt_len]
+                                    invoke vmm.vmm_unmap_fw_ro
+                                    goto .disc_done
+                                end
+                            end
+                        end
                     end
                 end
 
-                // ACPI RSDP -> XSDT/RSDT -> MADT ("APIC") using temporary RO+NX firmware mappings
+                // ACPI RSDP -> XSDT/RSDT -> MADT ("APIC") mapping full table lengths up to 64 KiB
                 a0 = mem64[boot + bi.GroudonBootInfo.rsdp_phys]
                 if a0 == 0 then
                     goto .disc_done
@@ -602,12 +804,12 @@ end
                     goto .disc_done
                 end
 
-                a1 = 8192
-                invoke vmm.vmm_map_fw_ro
-                if r1 ~= err.OK then
+                invoke smp_map_acpi_full
+                if r0 == 0 then
                     goto .disc_done
                 end
                 mem64[stack + frame.sdt_va] = r0
+                mem64[stack + frame.sdt_len] = r1
                 a0 := r0
                 a1 = mem64[stack + frame.is_xsdt]
                 invoke smp_hal.smp_sdt_entry_count
@@ -622,10 +824,10 @@ end
                     invoke smp_hal.smp_sdt_get_entry
                     if r0 ~= 0 then
                         a0 := r0
-                        a1 = 8192
-                        invoke vmm.vmm_map_fw_ro
-                        if r1 == err.OK then
+                        invoke smp_map_acpi_full
+                        if r0 ~= 0 then
                             mem64[stack + frame.madt_va] = r0
+                            mem64[stack + frame.madt_len] = r1
                             t0:32 = mem32[r0]
                             movi @t1, 0x43495041            // "APIC"
                             if t0:32 == t1:32 then
@@ -637,12 +839,12 @@ end
                                 invoke smp_hal.smp_parse_madt
                                 ap_cnt := r0
                                 a0 = mem64[stack + frame.madt_va]
-                                a1 = 8192
+                                a1 = mem64[stack + frame.madt_len]
                                 invoke vmm.vmm_unmap_fw_ro
                                 break
                             end
                             a0 = mem64[stack + frame.madt_va]
-                            a1 = 8192
+                            a1 = mem64[stack + frame.madt_len]
                             invoke vmm.vmm_unmap_fw_ro
                         end
                     end
@@ -652,7 +854,7 @@ end
                     t1 = mem64[stack + frame.sdt_cnt]
                 end
                 a0 = mem64[stack + frame.sdt_va]
-                a1 = 8192
+                a1 = mem64[stack + frame.sdt_len]
                 invoke vmm.vmm_unmap_fw_ro
 
             .disc_done:
@@ -662,9 +864,39 @@ end
                     goto .done_bringup
                 end
 
-                // ---- Step 2: Allocate per-AP VM_GUARD_BOTH kstacks & private GDT/TSS/IST (or GICR VA) ----
+                // ---- Step 2: Allocate per-AP VM_GUARD_BOTH kstacks & private GDT/TSS/IST (or probed GICR frame) ----
                 invoke vmm.vmm_get_kern_root_pa
                 mem64[stack + frame.root_pa] = r0
+
+                t0 = SMP_IS_ARM64
+                if t0 ~= 0 then
+                    // Map firmware-probed GICR discovery window ONCE and locate each AP by MPIDR affinity!
+                    invoke plat.plat_get_info
+                    t0 := r0
+                    a0 = mem64[t0 + pt.PlatformInfo.gicr_pa]
+                    a1 = mem64[t0 + pt.PlatformInfo.gicr_size]
+                    if a0 == 0 then
+                        invoke timer.timer_hw_addrs
+                        a0 := r1
+                        a1 = 0
+                    end
+                    if a1 == 0 then
+                        a1 = ap_cnt
+                        a1 += 1
+                        a1 <<= 17                           // (ap_cnt + 1) * 128 KiB fallback
+                    end
+                    movi @t0, 0x1000000                     // cap at 16 MiB (128 GICv3 / 64 GICv4 CPUs)
+                    if a1 >u t0 then
+                        a1 := t0
+                    end
+                    mem64[stack + frame.gicr_sz] = a1
+                    a2 = typ.MEM_ATTR_UC
+                    invoke vmm.vmm_map_mmio
+                    if r1 ~= err.OK then
+                        goto .done_bringup
+                    end
+                    mem64[stack + frame.gicr_va] = r0
+                end
 
                 cid = 1
                 while cid <=u ap_cnt do
@@ -712,15 +944,13 @@ end
                         addr @t0, ap_priv_vas
                         mem64[t0 + cid * 8] = r0
                     else
-                        // aarch64: map AP's own 128 KiB GICR redistributor frame (0x080a0000 + cid * 0x20000)
-                        movi @a0, 0x080a0000
-                        t0 = cid
-                        t0 <<= 17                           // * 0x20000
-                        a0 += t0
-                        movi @a1, 0x20000
-                        a2 = typ.MEM_ATTR_UC
-                        invoke vmm.vmm_map_mmio
-                        if r1 ~= err.OK then
+                        // aarch64: match AP's exact redistributor frame by MPIDR via GICR_TYPER walk!
+                        a0 = mem64[stack + frame.gicr_va]
+                        a1 = mem64[stack + frame.gicr_sz]
+                        addr @t0, ap_hw_ids
+                        a2 = mem64[t0 + cid * 8]
+                        invoke timer.a64_find_gicr_for_mpidr
+                        if r0 == 0 then
                             goto .done_bringup
                         end
                         addr @t0, ap_priv_vas
@@ -732,7 +962,17 @@ end
                 // ---- Step 3: Prepare AP trampoline & start each AP sequentially ----
                 t0 = SMP_IS_ARM64
                 if t0 == 0 then
-                    // Copy 16->32->64 trampoline to HHDM + 0x8000 and map identity VA 0x8000 -> PA 0x8000 RX
+                    // Verify PA 0x8000 is strictly inside a MEM_REGION_USABLE span before touching low RAM!
+                    a0 := boot
+                    movi @a1, smp_hal.AP_TRAMP_PA_X64
+                    invoke smp_is_page_usable
+                    if r0 == 0 then
+                        addr @a0, msg_tramp_unusable
+                        invoke serial.write_cstr
+                        goto .done_bringup
+                    end
+
+                    // Copy 16->32->64 trampoline to HHDM + tramp_pa and map identity VA tramp_pa -> PA tramp_pa RX
                     movi @a0, typ.GROUDON_HHDM_BASE + smp_hal.AP_TRAMP_PA_X64
                     invoke smp_hal.smp_copy_x64_trampoline
                     movi @a0, smp_hal.AP_TRAMP_PA_X64
@@ -743,7 +983,7 @@ end
 
                     cid = 1
                     while cid <=u ap_cnt do
-                        // Populate ApBootInfo mailbox at HHDM + 0x8200
+                        // Populate ApBootInfo mailbox at HHDM + (tramp_pa + 0x200)
                         movi @t0, typ.GROUDON_HHDM_BASE + smp_hal.AP_MBOX_PA_X64
                         mem64[t0 + lt.ApBootInfo.cpu_id] = cid
                         addr @t1, ap_hw_ids
@@ -774,7 +1014,7 @@ end
                         a1 = 0
                         invoke atom.store_release_u64
 
-                        // INIT -> 10 ms -> SIPI #1 -> 200 us -> optional SIPI #2
+                        // INIT -> 10 ms -> SIPI #1 -> 200 us -> optional SIPI #2 (SIPI vector = tramp_pa >> 12)
                         addr @t1, ap_hw_ids
                         a0 = mem64[t1 + cid * 8]
                         invoke timer.timer_send_init
@@ -783,7 +1023,7 @@ end
 
                         addr @t1, ap_hw_ids
                         a0 = mem64[t1 + cid * 8]
-                        a1 = smp_hal.AP_SIPI_VEC_X64
+                        movi @a1, smp_hal.AP_TRAMP_PA_X64 >> 12
                         invoke timer.timer_send_sipi
                         a0 = 200
                         invoke timer.timer_busy_wait_us
@@ -796,7 +1036,7 @@ end
                         if r0 <u 2 then
                             addr @t1, ap_hw_ids
                             a0 = mem64[t1 + cid * 8]
-                            a1 = smp_hal.AP_SIPI_VEC_X64
+                            movi @a1, smp_hal.AP_TRAMP_PA_X64 >> 12
                             invoke timer.timer_send_sipi
                         end
 
@@ -828,6 +1068,17 @@ end
                         a0 = 1
                         invoke pmm.pmm_alloc_zero_page
                         if r1 ~= err.OK then
+                            // Free any already-allocated identity pages before aborting
+                            t0 = mem64[stack + frame.idx]
+                            while t0 ~= 0 do
+                                t0 -= 1
+                                mem64[stack + frame.idx] = t0
+                                addr_stack @t1, frame.pas
+                                a0 = mem64[t1 + t0 * 8]
+                                a1 = 0
+                                invoke pmm.pmm_free_order
+                                t0 = mem64[stack + frame.idx]
+                            end
                             goto .done_bringup
                         end
                         t0 = mem64[stack + frame.idx]
@@ -840,6 +1091,17 @@ end
                     a1 = 1
                     invoke pmm.pmm_alloc_order
                     if r1 ~= err.OK then
+                        t0 = 4
+                        mem64[stack + frame.idx] = t0
+                        while t0 ~= 0 do
+                            t0 -= 1
+                            mem64[stack + frame.idx] = t0
+                            addr_stack @t1, frame.pas
+                            a0 = mem64[t1 + t0 * 8]
+                            a1 = 0
+                            invoke pmm.pmm_free_order
+                            t0 = mem64[stack + frame.idx]
+                        end
                         goto .done_bringup
                     end
                     mem64[stack + frame.rsdp_va] = r0       // mbox_pa
@@ -901,6 +1163,8 @@ end
                         mem64[stack + frame.idx] = t0
                     end
 
+                    t0 = 1
+                    mem64[stack + frame.all_acked] = t0
                     cid = 1
                     while cid <=u ap_cnt do
                         movi @t0, typ.GROUDON_HHDM_BASE
@@ -941,7 +1205,35 @@ end
 
                         a0 := cid
                         invoke smp_wait_ap_ack
+                        addr @a0, ap_ack_flags
+                        t0 = cid
+                        t0 <<= 3
+                        a0 += t0
+                        invoke atom.load_acquire_u64
+                        if r0 <u 2 then
+                            t0 = 0
+                            mem64[stack + frame.all_acked] = t0
+                        end
                         cid += 1
+                    end
+
+                    // Free the 5 temporary ARM64 AP bringup pages once every AP has entered higher half (EPD0=1)!
+                    t0 = mem64[stack + frame.all_acked]
+                    if t0 ~= 0 then
+                        t0 = 0
+                        mem64[stack + frame.idx] = t0
+                        while t0 <u 4 do
+                            addr_stack @t1, frame.pas
+                            a0 = mem64[t1 + t0 * 8]
+                            a1 = 0
+                            invoke pmm.pmm_free_order
+                            t0 = mem64[stack + frame.idx]
+                            t0 += 1
+                            mem64[stack + frame.idx] = t0
+                        end
+                        a0 = mem64[stack + frame.rsdp_va]
+                        a1 = 0
+                        invoke pmm.pmm_free_order
                     end
                 end
 

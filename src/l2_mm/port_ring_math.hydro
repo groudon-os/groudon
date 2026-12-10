@@ -10,37 +10,50 @@ const assert(sizeof(ipc.PortRingHeader) == 128)
 region text
     // ring_validate_sq_head(new_head, seen_head, sq_tail, cap) -> (pending, err)
     // Enforces wrap-safe forward monotonicity AND bounded distance <= cap!
+    // Explicitly masks all u32 inputs to 32 bits so dirty upper register bits never corrupt comparisons.
     export function ring_validate_sq_head(new_head: u32, seen_head: u32, sq_tail: u32, cap: u32): (u32, i32)
-        local already: u32 = seen_head - sq_tail
-        if already > cap then
+        local mask: u64 = 0xffffffff
+        local nh: u32 = ((new_head as u64) & mask) as u32
+        local sh: u32 = ((seen_head as u64) & mask) as u32
+        local st: u32 = ((sq_tail as u64) & mask) as u32
+        local cap32: u32 = ((cap as u64) & mask) as u32
+        local already: u32 = sh - st
+        if already > cap32 then
             return 0, err.ERR_INVAL as i32
         end
-        local room: u32 = cap - already
-        local adv: u32 = new_head - seen_head
+        local room: u32 = cap32 - already
+        local adv: u32 = nh - sh
         if adv > room then
             return 0, err.ERR_INVAL as i32
         end
-        local pending: u32 = new_head - sq_tail
+        local pending: u32 = nh - st
         return pending, err.OK as i32
     end
 
     // ring_validate_cq_tail(new_tail, seen_tail, cq_head) -> (in_flight, err)
     // Enforces wrap-safe forward monotonicity AND prevents user tail overtaking kernel cq_head!
+    // Explicitly masks all u32 inputs to 32 bits so dirty upper register bits never corrupt comparisons.
     export function ring_validate_cq_tail(new_tail: u32, seen_tail: u32, cq_head: u32): (u32, i32)
-        local max_adv: u32 = cq_head - seen_tail
-        local adv: u32 = new_tail - seen_tail
+        local mask: u64 = 0xffffffff
+        local nt: u32 = ((new_tail as u64) & mask) as u32
+        local st: u32 = ((seen_tail as u64) & mask) as u32
+        local ch: u32 = ((cq_head as u64) & mask) as u32
+        local max_adv: u32 = ch - st
+        local adv: u32 = nt - st
         if adv > max_adv then
             return 0, err.ERR_INVAL as i32
         end
-        local inflight: u32 = cq_head - new_tail
+        local inflight: u32 = ch - nt
         return inflight, err.OK as i32
     end
 
     // ring_cq_can_reserve(in_flight, reserved, need, cap) -> err (0 or ERR_AGAIN)
-    // Overflow-safe 64-bit sum check against bounded CQ capacity.
+    // Overflow-safe 64-bit sum check against bounded CQ capacity (masks all u32 inputs to 32 bits).
     export function ring_cq_can_reserve(inflight: u32, reserved: u32, need: u32, cap: u32): i32
-        local total: u64 = (inflight as u64) + (reserved as u64) + (need as u64)
-        if total > (cap as u64) then
+        local mask: u64 = 0xffffffff
+        local total: u64 = ((inflight as u64) & mask) + ((reserved as u64) & mask) + ((need as u64) & mask)
+        local cap64: u64 = (cap as u64) & mask
+        if total > cap64 then
             return err.ERR_AGAIN as i32
         end
         return err.OK as i32

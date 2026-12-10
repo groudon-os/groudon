@@ -31,54 +31,76 @@ ring_validate_sq_head:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l5: u64, l6: u64, l7: u64, e0: u64), align 16
-            r_s0 := a0
-            r_s1 := a1
-            r_s2 := a2
-            r_s3 := a3
+        frame save abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l0: u64, l1: u64, l2: u64, l3: u64, l9: u64, l10: u64, l11: u64, l12: u64, e0: u64), align 16
+            mem64[stack + frame.l0] = a0
+            mem64[stack + frame.l1] = a1
+            mem64[stack + frame.l2] = a2
+            mem64[stack + frame.l3] = a3
+            movi @t0, 4294967295
+            r_s0 := t0
+            t0 = mem64[stack + frame.l0]
+            t1 := r_s0
+            t0 &= t1
+            t0:32 := t0:32
+            r_s1 := t0
+            t0 = mem64[stack + frame.l1]
+            t1 := r_s0
+            t0 &= t1
+            t0:32 := t0:32
+            r_s2 := t0
+            t0 = mem64[stack + frame.l2]
+            t1 := r_s0
+            t0 &= t1
+            t0:32 := t0:32
+            r_s3 := t0
+            t0 = mem64[stack + frame.l3]
+            t1 := r_s0
+            t0 &= t1
+            t0:32 := t0:32
+            r_s4 := t0
+            t0 := r_s2
+            t1 := r_s3
+            t0 -= t1
+            t0:32 := t0:32
+            mem64[stack + frame.l9] = t0
+            t0 = mem64[stack + frame.l9]
+            t1 := r_s4
+            if t0 >u t1 then
+            t0 = 0
+            mem64[stack + frame.e0] = t0
+            movi @t0, 18446744073709551615
+            t0 = sext32(t0)
+            r1 := t0
+            r0 = mem64[stack + frame.e0]
+            goto .ret
+            end
+            t0 := r_s4
+            t1 = mem64[stack + frame.l9]
+            t0 -= t1
+            t0:32 := t0:32
+            mem64[stack + frame.l10] = t0
             t0 := r_s1
             t1 := r_s2
             t0 -= t1
             t0:32 := t0:32
-            r_s4 := t0
-            t0 := r_s4
+            mem64[stack + frame.l11] = t0
+            t0 = mem64[stack + frame.l11]
+            t1 = mem64[stack + frame.l10]
+            if t0 >u t1 then
+            t0 = 0
+            mem64[stack + frame.e0] = t0
+            movi @t0, 18446744073709551615
+            t0 = sext32(t0)
+            r1 := t0
+            r0 = mem64[stack + frame.e0]
+            goto .ret
+            end
+            t0 := r_s1
             t1 := r_s3
-            if t0 >u t1 then
-            t0 = 0
-            mem64[stack + frame.e0] = t0
-            movi @t0, 18446744073709551615
-            t0 = sext32(t0)
-            r1 := t0
-            r0 = mem64[stack + frame.e0]
-            goto .ret
-            end
-            t0 := r_s3
-            t1 := r_s4
             t0 -= t1
             t0:32 := t0:32
-            mem64[stack + frame.l5] = t0
-            t0 := r_s0
-            t1 := r_s1
-            t0 -= t1
-            t0:32 := t0:32
-            mem64[stack + frame.l6] = t0
-            t0 = mem64[stack + frame.l6]
-            t1 = mem64[stack + frame.l5]
-            if t0 >u t1 then
-            t0 = 0
-            mem64[stack + frame.e0] = t0
-            movi @t0, 18446744073709551615
-            t0 = sext32(t0)
-            r1 := t0
-            r0 = mem64[stack + frame.e0]
-            goto .ret
-            end
-            t0 := r_s0
-            t1 := r_s2
-            t0 -= t1
-            t0:32 := t0:32
-            mem64[stack + frame.l7] = t0
-            t0 = mem64[stack + frame.l7]
+            mem64[stack + frame.l12] = t0
+            t0 = mem64[stack + frame.l12]
             mem64[stack + frame.e0] = t0
             t0 = 0
             t0 = sext32(t0)
@@ -96,22 +118,39 @@ ring_validate_cq_tail:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l5: u64, e0: u64), align 16
-            r_s0 := a0
-            r_s1 := a1
-            r_s2 := a2
-            t0 := r_s2
-            t1 := r_s1
-            t0 -= t1
+        frame save abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l1: u64, l2: u64, l7: u64, l8: u64, l9: u64, e0: u64), align 16
+            r_s4 := a0
+            mem64[stack + frame.l1] = a1
+            mem64[stack + frame.l2] = a2
+            movi @t0, 4294967295
+            r_s0 := t0
+            t0 := r_s4
+            t1 := r_s0
+            t0 &= t1
+            t0:32 := t0:32
+            r_s1 := t0
+            t0 = mem64[stack + frame.l1]
+            t1 := r_s0
+            t0 &= t1
+            t0:32 := t0:32
+            r_s2 := t0
+            t0 = mem64[stack + frame.l2]
+            t1 := r_s0
+            t0 &= t1
             t0:32 := t0:32
             r_s3 := t0
-            t0 := r_s0
-            t1 := r_s1
+            t0 := r_s3
+            t1 := r_s2
             t0 -= t1
             t0:32 := t0:32
-            r_s4 := t0
-            t0 := r_s4
-            t1 := r_s3
+            mem64[stack + frame.l7] = t0
+            t0 := r_s1
+            t1 := r_s2
+            t0 -= t1
+            t0:32 := t0:32
+            mem64[stack + frame.l8] = t0
+            t0 = mem64[stack + frame.l8]
+            t1 = mem64[stack + frame.l7]
             if t0 >u t1 then
             t0 = 0
             mem64[stack + frame.e0] = t0
@@ -121,12 +160,12 @@ ring_validate_cq_tail:
             r0 = mem64[stack + frame.e0]
             goto .ret
             end
-            t0 := r_s2
-            t1 := r_s0
+            t0 := r_s3
+            t1 := r_s1
             t0 -= t1
             t0:32 := t0:32
-            mem64[stack + frame.l5] = t0
-            t0 = mem64[stack + frame.l5]
+            mem64[stack + frame.l9] = t0
+            t0 = mem64[stack + frame.l9]
             mem64[stack + frame.e0] = t0
             t0 = 0
             t0 = sext32(t0)
@@ -144,28 +183,37 @@ ring_cq_can_reserve:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(e0: u64), align 16
-            r_s0 := a0
-            r_s1 := a1
-            r_s2 := a2
-            r_s3 := a3
-            t0 := r_s0
-            mem64[stack + frame.e0] = t0
+        frame save abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l5: u64, l6: u64, e0: u64), align 16
+            r_s1 := a0
+            r_s2 := a1
+            r_s3 := a2
+            r_s4 := a3
+            movi @t0, 4294967295
+            r_s0 := t0
             t0 := r_s1
-            t1 := t0
-            t0 = mem64[stack + frame.e0]
-            t0 += t1
+            t1 := r_s0
+            t0 &= t1
             mem64[stack + frame.e0] = t0
             t0 := r_s2
+            t1 := r_s0
+            t0 &= t1
             t1 := t0
             t0 = mem64[stack + frame.e0]
             t0 += t1
-            r_s4 := t0
-            t0 := r_s4
             mem64[stack + frame.e0] = t0
             t0 := r_s3
+            t1 := r_s0
+            t0 &= t1
             t1 := t0
             t0 = mem64[stack + frame.e0]
+            t0 += t1
+            mem64[stack + frame.l5] = t0
+            t0 := r_s4
+            t1 := r_s0
+            t0 &= t1
+            mem64[stack + frame.l6] = t0
+            t0 = mem64[stack + frame.l5]
+            t1 = mem64[stack + frame.l6]
             if t0 >u t1 then
             movi @t0, 18446744073709551610
             t0 = sext32(t0)

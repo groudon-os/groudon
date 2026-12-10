@@ -81,6 +81,14 @@ contract cb_dev_poll_fn
     stack_max 384
     stack_net 0
 end
+contract cb_dev_handle_fn
+    callback
+    inputs    abi.arg0, abi.arg1, abi.arg2, cpu
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 320
+    stack_net 0
+end
 
 // ---- Verified L1 -> L3/L5 Callback Contracts (zero unproven indirect calls under G0/G1!) ----
 // cb_syscall_fn(arg0=sys_num, arg1=tf_ptr, cpu) -> (ret0=val, ret1=err)
@@ -111,7 +119,7 @@ contract cb_user_fault_fn
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
     outputs   none
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, flags
-    stack_max 512
+    stack_max 640
     stack_net 0
 end
 elseif_arch x86
@@ -120,7 +128,7 @@ contract cb_user_fault_fn
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, cpu
     outputs   none
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 512
+    stack_max 640
     stack_net 0
 end
 end
