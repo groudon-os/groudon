@@ -26,6 +26,13 @@ contract u_sys_vm_map
     stack_net 0
 end
 
+contract u_clock_realtime
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, abi.syscall_clobbers, flags
+    stack_max 0
+    stack_net 0
+end
+
 if_arch x86
     contract u_clock_monotonic
         outputs   abi.ret0, abi.ret1
@@ -76,6 +83,19 @@ if_arch x86
         mov r10, rcx                            // a3 = off (wire ABI: r10!)
 end
         sys_trap sc.SYS_VM_MAP
+        ret
+
+    // u_clock_realtime() -> (ret0=unix_ns_utc, ret1=err)
+    // Returns Unix epoch nanoseconds UTC, or (0, err) if RTC is invalid/unavailable.
+    align 4
+    u_clock_realtime:
+if_arch x86
+        xor edx, edx
+elseif_arch aarch64
+        mov x0, 0
+        mov x1, 0
+end
+        sys_trap sc.SYS_CLOCK_REALTIME
         ret
 
     // u_clock_monotonic() -> (ret0=ns, ret1=used_syspage_fastpath)

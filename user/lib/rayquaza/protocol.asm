@@ -138,6 +138,9 @@ SHELL_APP_CATALOG      = 213                    // Rayquaza -> Wingull/Pelipper:
 SHELL_SET_PREFS        = 214                    // Klink/Onboarding -> Rayquaza -> Porygon: PrefsRequest (night_light, hot_corners, onboarding_done, dock_mode)
 SHELL_DESKTOP_MENU     = 215                    // Porygon -> Wingull: Header (aux = (x << 16) | y on right-click empty desktop)
 SHELL_DOCK_SHORTCUT    = 216                    // Porygon -> Pelipper: Header (aux = 0..8 for Super+1..9)
+SHELL_TOGGLE_LAUNCHER  = 217                    // Porygon -> Rayquaza -> Wingull: Header (toggles Applications menu on bare Super / Super+Space)
+SHELL_REBOOT           = 218                    // Wingull -> Rayquaza -> Overseer: clean reboot via SYS_POWER_CONTROL
+SHELL_PIN_APP          = 219                    // Wingull -> Rayquaza -> Pelipper: LaunchRequest (pins app bundle path to dock)
 
 // ---- Frozen Wire Structs ----
 

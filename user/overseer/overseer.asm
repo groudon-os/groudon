@@ -85,6 +85,8 @@ msg_k_err:      byte "err\n", 0
 str_verb_status: byte "status", 0
 str_verb_poff:  byte "power off", 0
 str_verb_halt:  byte "halt", 0
+str_verb_reboot: byte "reboot", 0
+msg_k_reboot:   byte "[overseer] rebooting...\n", 0
 str_verb_askrng: byte "random", 0
 str_verb_spawn_pfx: byte "start ", 0
 str_verb_spawn_clock: byte "start clock", 0
@@ -7531,6 +7533,25 @@ _start:
                         invoke overseer_kill_all_jobs
                         addr @a0, msg_k_poff
                         invoke log_cstr
+                        goto .sup_exit
+                    end
+
+                    // 2b. Exact match "reboot" -> kill ALL active session Jobs & invoke SYS_POWER_CONTROL(POWER_OP_REBOOT)!
+                    addr @a0, k_msg_buf
+                    a1 := r_e
+                    addr @a2, str_verb_reboot
+                    invoke overseer_streq
+                    if r0 ~= 0 then
+                        invoke overseer_kill_all_jobs
+                        addr @a0, msg_k_reboot
+                        invoke log_cstr
+                        a0 = sc.SYS_POWER_CONTROL
+                        a1 = sc.POWER_OP_REBOOT
+                        a2 = 0
+                        a3 = 0
+                        a4 = 0
+                        a5 = 0
+                        invoke usys.u_syscall5
                         goto .sup_exit
                     end
 
