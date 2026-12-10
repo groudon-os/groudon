@@ -27,7 +27,7 @@ if_arch x86
 end
 
 // ---- Asset Pack Magic Constants & Sanity Limits ----
-MAGIC_GFNT        = 0x544E4647                  // "GFNT" LE (total_bytes: u32 at +8)
+MAGIC_GFNT        = 0x544E4647                  // "GFNT" LE (total_bytes: u32 at +12)
 MAGIC_GVP2        = 0x32505647                  // "GVP2" LE (total_bytes: u32 at +24)
 MAGIC_GRD1        = st.GRD1_MAGIC               // "GRD1" LE (total_bytes: u64 at +16)
 MAX_ASSET_BYTES   = 67108864                    // 64 MiB RO asset ceiling
@@ -299,7 +299,7 @@ region text, align=16
                         else
                             movi @t1, MAGIC_GFNT
                             if emagic:32 == t1:32 then
-                                dlen:32 = mem32[pva + 8]
+                                dlen:32 = mem32[pva + 12]
                             else
                                 movi @t1, MAGIC_GVP2
                                 if emagic:32 == t1:32 then
@@ -340,7 +340,7 @@ region text, align=16
                                 else
                                     movi @t1, MAGIC_GFNT
                                     if emagic:32 == t1:32 then
-                                        dlen:32 = mem32[pva + 16]
+                                        dlen:32 = mem32[pva + 20]
                                     else
                                         movi @t1, MAGIC_GVP2
                                         if emagic:32 == t1:32 then
