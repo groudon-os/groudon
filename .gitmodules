@@ -53,3 +53,7 @@
 	path = user/gfs
 	url = https://github.com/groudon-os/gfs.git
 	branch = main
+[submodule "user/gfnt"]
+	path = user/gfnt
+	url = https://github.com/groudon-os/gfnt.git
+	branch = main

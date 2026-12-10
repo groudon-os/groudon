@@ -25,6 +25,7 @@ This specification suite defines **Groudon**, a from-scratch, bare-metal monolit
 | **13** | [GVEC v1: Native Vector Graphics Format](13-gvec-vector-format.md) | Authoritative text `.gvec` + binary `.gvecb` vector format (`gvec 1`), Q32.16 integer math, linear-light analytic rasterization, strict resource profile |
 | **14** | [Rayquaza Desktop Architecture, Protocol v1, Milotic UI & `.app` Bundles](14-rayquaza-architecture.md) | Clean-break desktop (`Porygon` Kyogre `.asm` compositor, `Milotic` UIML+CSS+Kahlua framework, `Wingull` panel, `Pelipper` dock, `Klink` settings, self-contained `.app` bundles) |
 | **15** | [Milotic UIML & Scoped CSS Specification (v1)](15-milotic-uiml-and-css.md) | Finite, authoritative UIML grammar, tag table, Flex/Grid CSS property allowlist, layout rules, resource bounds, and anti-browser-creep refusal ledger |
+| **16** | [GFNT: Clean, Portable Font Container Specification](16-gfnt-font-format.md) | Clean little-endian `.gfnt` font container (zero OpenType/TrueType gremlins, full Unicode runs, flat quadratic outlines, optional kerning & MTSDF, CRC32C) + native Kyogre converters (`groudon-os/gfnt`) |
 
 ---
 
