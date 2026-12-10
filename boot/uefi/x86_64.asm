@@ -43,6 +43,8 @@ efi_main:
     mov rcx, [rsp + 24]                     // entry_va
     jmp handoff_trampoline
 .efi_err:
+    cmp rax, uefi.EFI_POST_EBS_ERROR
+    je .post_ebs_halt
     add rsp, 56
     pop r15
     pop r14
@@ -53,6 +55,10 @@ efi_main:
     pop rbp
     pop rbx
     ret
+.post_ebs_halt:
+    cli
+    hlt
+    jmp .post_ebs_halt
 
 emit crc.text
 emit sgex.text
@@ -60,7 +66,7 @@ emit gl.text
 emit bpt.text
 emit uefi.text
 
-// ---- Single 4 KiB Identity-Mapped RX Handoff Trampoline (100% PIC inside .text) ----
+// ---- Single 4 KiB Identity-Mapped RX Handoff Trampoline + GDT (100% PIC inside .text) ----
 align 4096
 handoff_trampoline_page:
 handoff_trampoline:
@@ -70,6 +76,13 @@ handoff_trampoline:
     mov r9, rsi                             // boot_va
     mov r10, rdx                            // high_kstack_top_va (16-byte aligned)
     mov r11, rcx                            // entry_va
+
+    // Reject unsupported 5-level paging (CR4.LA57, bit 12); clear CR4.CET (bit 23) & CR4.PGE (bit 7)
+    mov rax, cr4
+    test rax, (1 << 12)
+    jnz .tramp_halt
+    and rax, ~((1 << 7) | (1 << 23))
+    mov cr4, rax
 
     // Program IA32_PAT (PAT0=WB, PAT1=WC, PAT2=UC)
     mov ecx, 0x277
@@ -83,20 +96,52 @@ handoff_trampoline:
     or eax, (1 << 11)
     wrmsr
 
-    // Guarantee CR0.WP=1 and flush stale global TLB entries across CR3 switch
+    // Guarantee CR0.WP=1, switch CR3, and re-enable CR4.PGE
     mov rax, cr0
     or rax, (1 << 16)
     mov cr0, rax
-    mov rax, cr4
-    and rax, ~(1 << 7)
-    mov cr4, rax
     mov cr3, r8
+    mov rax, cr4
     or rax, (1 << 7)
     mov cr4, rax
 
+    // Pivot to higher-half kernel stack & load self-contained PIC 64-bit GDT (zero writes to RO+X page)
     mov rsp, r10
+    lea rax, [rel tramp_gdt]
+    sub rsp, 16
+    mov word [rsp], (tramp_gdt_end - tramp_gdt) - 1
+    mov qword [rsp + 2], rax
+    lgdt [rsp]
+    add rsp, 16
+
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    xor eax, eax
+    mov fs, ax
+    mov gs, ax
+
+    lea rax, [rel .cs_reloaded]
+    push 0x08
+    push rax
+    retfq
+.cs_reloaded:
     mov rdi, r9
     jmp r11
+
+.tramp_halt:
+    cli
+    hlt
+    jmp .tramp_halt
+
+align 8
+tramp_gdt:
+    qword 0x0000000000000000                // 0x00: null
+    qword 0x00af9b000000ffff                // 0x08: 64-bit kernel CS (Accessed=1)
+    qword 0x00cf93000000ffff                // 0x10: 64-bit kernel DS (Accessed=1)
+tramp_gdt_end:
+assert ($ - handoff_trampoline_page) <= 4096
 align 4096
 text_end:
 

@@ -16,8 +16,12 @@ elseif_arch aarch64
     PMM_SKIP_TRAMP_PFN = 0
 end
 
-PMM_MAG_CAP   = 64                          // Per-CPU order-0 magazine cap
-PMM_MAG_BATCH = 32                          // Refill / drain batch size
+PMM_MAG_CAP        = lt.PAGE_MAG_CAP        // Per-CPU order-0 magazine cap (synced with lock_types)
+PMM_MAG_BATCH      = lt.PAGE_MAG_BATCH      // Refill / drain batch size
+PMM_RAM_SPAN_CAP   = 128                    // Merged Direct-Mappable RAM PFN spans for sparse PageFrame[] guard
+PMM_BUMP_LOW_LIMIT = 0x100000000            // 4 GiB cap preferred for bump window (x86_64 32-bit AP CR3 trampoline)
+PMM_BUMP_MIN_PREF  = 0x1000000              // 16 MiB minimum preferred low-RAM bump window
+PMM_TAIL_ORDER     = 0xff                   // Sentinel order for compound tail pages (blocks order-0 free of tails)
 
 region bss, nobits, align=64
     pmm_lock:           reserve u8[lt.SpinLock.SIZE]
@@ -32,6 +36,8 @@ region bss, nobits, align=64
     pmm_bump_end:       reserve u64
     pmm_bump_used_end:  reserve u64
     pmm_quarantined_pages: reserve u64
+    pmm_ram_span_cnt:   reserve u64
+    pmm_ram_spans:      reserve u64[PMM_RAM_SPAN_CAP * 2]
 end
 
 region text
@@ -58,51 +64,133 @@ region text
             ret
         end
 
+    // pmm_pfn_is_mapped(arg0=pfn) -> ret0=1 if pfn is covered by sparse PageFrame[] Direct-Mappable RAM spans else 0
+    // Prevents #PF when coalescing across PCI/MMIO holes (e.g. 3..4 GiB on >4 GiB RAM systems).
+    align 4
+    contract pmm_pfn_is_mapped
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.arg1, abi.arg2, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    pmm_pfn_is_mapped:
+        do
+            let pfn @ abi.arg0, ptr @ abi.arg1, cnt @ abi.arg2
+            let r0 @ abi.ret0, lo @ abi.t0, hi @ abi.t1
+
+            addr @ptr, pmm_ram_span_cnt
+            cnt = mem64[ptr]
+            addr @ptr, pmm_ram_spans
+            while cnt ~= 0 do
+                lo = mem64[ptr + 0]
+                hi = mem64[ptr + 8]
+                if pfn >=u lo then
+                    if pfn <u hi then
+                        r0 = 1
+                        ret
+                    end
+                end
+                ptr += 16
+                cnt -= 1
+            end
+            r0 = 0
+            ret
+        end
+
     // pmm_find_bump_window(arg0=boot_va) -> (ret0=base_pa, ret1=end_pa)
-    // Picks the largest USABLE span (< 64 TiB) for pre-buddy canonical PT & PageFrame[] bump allocation.
+    // Prefers the largest USABLE span (or sub-span clipped < 4 GiB) with >= 16 MiB below 4 GiB so
+    // vmm_kern_root_pa stays < 4 GiB for x86_64 AP 32-bit CR3 trampoline; falls back to >= 4 GiB if needed.
     align 4
     contract pmm_find_bump_window
         inputs    abi.arg0
         outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 0
+        stack_max 48
         stack_net 0
     end
     pmm_find_bump_window:
         do
             let boot @ abi.arg0, cur @ abi.arg1, cnt @ abi.arg2
-            let best_base @ abi.arg3, best_len @ abi.arg4, kind @ abi.arg5
+            let low_base @ abi.s0, low_len @ abi.s1, any_base @ abi.s2, any_len @ abi.s3
+            let end_v @ abi.arg3, cap_v @ abi.arg4, kind @ abi.arg5
             let base_v @ abi.t0, len_v @ abi.t1, r0 @ abi.ret0, r1 @ abi.ret1
 
-            cur = mem64[boot + bi.GroudonBootInfo.mmap_phys]
-            movi @base_v, typ.GROUDON_HHDM_BASE
-            cur += base_v
-            cnt:32 = mem32[boot + bi.GroudonBootInfo.mmap_count]
-            best_base = 0
-            best_len = 0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                cur = mem64[boot + bi.GroudonBootInfo.mmap_phys]
+                movi @base_v, typ.GROUDON_HHDM_BASE
+                cur += base_v
+                cnt:32 = mem32[boot + bi.GroudonBootInfo.mmap_count]
+                low_base = 0
+                low_len = 0
+                any_base = 0
+                any_len = 0
 
-            while cnt ~= 0 do
-                kind:32 = mem32[cur + bi.GroudonMemRegion.kind]
-                if kind:32 == bi.MEM_REGION_USABLE then
-                    base_v = mem64[cur + bi.GroudonMemRegion.base]
-                    len_v = mem64[cur + bi.GroudonMemRegion.len]
-                    if len_v >u best_len then
-                        best_base = base_v
-                        best_len = len_v
+                while cnt ~= 0 do
+                    kind:32 = mem32[cur + bi.GroudonMemRegion.kind]
+                    if kind:32 == bi.MEM_REGION_USABLE then
+                        base_v = mem64[cur + bi.GroudonMemRegion.base]
+                        len_v = mem64[cur + bi.GroudonMemRegion.len]
+                        // Clip to HHDM limit (< 64 TiB)
+                        movi @cap_v, typ.GROUDON_HHDM_LIMIT
+                        if base_v <u cap_v then
+                            end_v = base_v
+                            end_v += len_v
+                            if end_v <u base_v then
+                                end_v = cap_v
+                            elseif end_v >u cap_v then
+                                end_v = cap_v
+                            end
+                            len_v = end_v
+                            len_v -= base_v
+                            if len_v >u any_len then
+                                any_base = base_v
+                                any_len = len_v
+                            end
+                            // Track best sub-span strictly below 4 GiB
+                            movi @cap_v, PMM_BUMP_LOW_LIMIT
+                            if base_v <u cap_v then
+                                if end_v >u cap_v then
+                                    end_v = cap_v
+                                end
+                                len_v = end_v
+                                len_v -= base_v
+                                if len_v >u low_len then
+                                    low_base = base_v
+                                    low_len = len_v
+                                end
+                            end
+                        end
                     end
+                    cur += bi.GroudonMemRegion.SIZE
+                    cnt -= 1
                 end
-                cur += bi.GroudonMemRegion.SIZE
-                cnt -= 1
-            end
 
-            addr @cur, pmm_bump_base
-            mem64[cur] = best_base
-            base_v = best_base
-            base_v += best_len
-            addr @cur, pmm_bump_end
-            mem64[cur] = base_v
-            r0 := best_base
-            r1 := base_v
+                // Prefer below-4-GiB window if >= 16 MiB (or best available if no >= 16 MiB span exists)
+                movi @cap_v, PMM_BUMP_MIN_PREF
+                if low_len >=u cap_v then
+                    base_v = low_base
+                    len_v = low_len
+                elseif any_len >=u cap_v then
+                    base_v = any_base
+                    len_v = any_len
+                elseif low_len ~= 0 then
+                    base_v = low_base
+                    len_v = low_len
+                else
+                    base_v = any_base
+                    len_v = any_len
+                end
+
+                addr @cur, pmm_bump_base
+                mem64[cur] = base_v
+                end_v = base_v
+                end_v += len_v
+                addr @cur, pmm_bump_end
+                mem64[cur] = end_v
+                r0 := base_v
+                r1 := end_v
+            end
             ret
         end
 
@@ -297,9 +385,11 @@ region text
                 mem64[t0] = t1
                 addr @t0, pmm_max_pfn
                 mem64[t0] = t1
+                addr @t0, pmm_ram_span_cnt
+                mem64[t0] = t1
 
-                // Pass 1: mark every PageFrame in every Direct-Mappable RAM span as PF_STATE_RESERVED first
-                // (prevents zeroed PageFrame pages from ever looking PF_STATE_FREE!)
+                // Pass 1: record merged Direct-Mappable RAM PFN spans and mark every PageFrame PF_STATE_RESERVED first
+                // (prevents zeroed PageFrame pages from ever looking PF_STATE_FREE, and guards sparse holes!)
                 cur = mem64[boot + bi.GroudonBootInfo.mmap_phys]
                 movi @t0, typ.GROUDON_HHDM_BASE
                 cur += t0
@@ -321,6 +411,40 @@ region text
                         if end_v >u t1 then
                             mem64[t0] = end_v
                         end
+                        // Record/merge [base_v, end_v) into pmm_ram_spans[]
+                        addr @a0, pmm_ram_span_cnt
+                        a1 = mem64[a0]
+                        addr @pf, pmm_ram_spans
+                        if a1 ~= 0 then
+                            t0 = a1
+                            t0 -= 1
+                            t0 <<= 4
+                            t0 += pf
+                            t1 = mem64[t0 + 8]          // prev_end
+                            if base_v <=u t1 then
+                                t1 = mem64[t0 + 0]      // prev_start
+                                if end_v >=u t1 then
+                                    if base_v <u t1 then
+                                        mem64[t0 + 0] = base_v
+                                    end
+                                    t1 = mem64[t0 + 8]
+                                    if end_v >u t1 then
+                                        mem64[t0 + 8] = end_v
+                                    end
+                                    goto .span_recorded
+                                end
+                            end
+                        end
+                        if a1 <u PMM_RAM_SPAN_CAP then
+                            t0 = a1
+                            t0 <<= 4
+                            t0 += pf
+                            mem64[t0 + 0] = base_v
+                            mem64[t0 + 8] = end_v
+                            a1 += 1
+                            mem64[a0] = a1
+                        end
+                    .span_recorded:
                         movi @pf, typ.GROUDON_PAGEFRAME_BASE
                         t0 = base_v
                         t0 <<= 5
@@ -517,7 +641,7 @@ region text
                     invoke pmm_list_push
                 end
 
-                // Mark allocated head PageFrame
+                // Mark allocated head PageFrame (and compound tail pages for order > 0!)
                 movi @pf, typ.GROUDON_PAGEFRAME_BASE
                 t0 = pfn
                 t0 <<= 5
@@ -533,6 +657,23 @@ region text
                     t0 = mm.PF_F_KERN_RESERVE
                 end
                 mem32[pf + mm.PageFrame.flags] = t0:32
+
+                if pages >u 1 then
+                    a0 = 1
+                    while a0 <u pages do
+                        pf += mm.PageFrame.SIZE
+                        t1 = mm.PF_STATE_ALLOC_KERN
+                        mem8[pf + mm.PageFrame.state] = t1
+                        t1 = PMM_TAIL_ORDER
+                        mem8[pf + mm.PageFrame.order] = t1
+                        t1 = 1
+                        mem32[pf + mm.PageFrame.ref_count] = t1:32
+                        t1 = 0
+                        mem32[pf + mm.PageFrame.pin_count] = t1:32
+                        mem32[pf + mm.PageFrame.flags] = t0:32
+                        a0 += 1
+                    end
+                end
 
                 // Update free_pages & admissible_free
                 addr @t0, pmm_free_pages
@@ -609,6 +750,24 @@ region text
                     goto .done
                 end
 
+                // Guard sparse PageFrame[] against PCI/MMIO holes before dereferencing!
+                a0 := pfn
+                invoke pmm_pfn_is_mapped
+                if r0 == 0 then
+                    r0 = err.ERR_RANGE
+                    goto .done
+                end
+                if pages >u 1 then
+                    a0 = pfn
+                    a0 += pages
+                    a0 -= 1
+                    invoke pmm_pfn_is_mapped
+                    if r0 == 0 then
+                        r0 = err.ERR_RANGE
+                        goto .done
+                    end
+                end
+
                 movi @pf_base, typ.GROUDON_PAGEFRAME_BASE
                 pf = pfn
                 pf <<= 5
@@ -637,19 +796,56 @@ region text
                     goto .done
                 end
 
-                // Iteratively coalesce with XOR buddy while free & matching order
+                // For order > 0 blocks, verify no tail page is pinned/quarantined, then reset tail metadata
+                if pages >u 1 then
+                    a0 = 1
+                    a1 = pf
+                    while a0 <u pages do
+                        a1 += mm.PageFrame.SIZE
+                        t0 = mem8[a1 + mm.PageFrame.state]
+                        if t0 == mm.PF_STATE_QUARANTINED then
+                            r0 = err.ERR_INVAL
+                            goto .done
+                        end
+                        t0:32 = mem32[a1 + mm.PageFrame.pin_count]
+                        if t0:32 ~= 0 then
+                            r0 = err.ERR_BUSY
+                            goto .done
+                        end
+                        a0 += 1
+                    end
+                    a0 = 1
+                    a1 = pf
+                    t0 = 0
+                    while a0 <u pages do
+                        a1 += mm.PageFrame.SIZE
+                        mem8[a1 + mm.PageFrame.state] = t0
+                        mem8[a1 + mm.PageFrame.order] = t0
+                        mem32[a1 + mm.PageFrame.ref_count] = t0:32
+                        mem32[a1 + mm.PageFrame.pin_count] = t0:32
+                        mem32[a1 + mm.PageFrame.flags] = t0:32
+                        a0 += 1
+                    end
+                end
+
+                // Iteratively coalesce with XOR buddy while mapped, free & matching order
                 while ord <u mm.PMM_MAX_ORDER do
                     a0 := ord
                     invoke pmm_order_pages
                     t0 := r0
-                    buddy_pfn = pfn
-                    buddy_pfn ~= t0
-                    t1 = buddy_pfn
+                    pf = pfn
+                    pf ~= t0                                // pf temporarily holds buddy_pfn (abi.arg3, preserved by pmm_pfn_is_mapped)
+                    t1 = pf
                     t1 += t0
                     if t1 >u max_pfn then
                         break
                     end
-                    pf = buddy_pfn
+                    a0 := pf
+                    invoke pmm_pfn_is_mapped
+                    if r0 == 0 then
+                        break
+                    end
+                    buddy_pfn := pf
                     pf <<= 5
                     pf += pf_base
                     t1 = mem8[pf + mm.PageFrame.state]
@@ -724,10 +920,10 @@ region text
                             cli
                         elseif_arch aarch64
                             mrs @saved, daif
-                            msr daifset, 0xf
+                            msr daifset, 2
                         end
                         t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
-                        if t0:32 ~= 0 then
+                        while t0:32 ~= 0 do
                             pf = mem64[cpu + tt.CpuLocal.page_mag_head]
                             t1 = mem64[pf + mm.PageFrame.link_next_or_owner]
                             mem64[cpu + tt.CpuLocal.page_mag_head] = t1
@@ -736,6 +932,17 @@ region text
                             t1 = 0
                             mem64[pf + mm.PageFrame.link_next_or_owner] = t1
                             mem32[pf + mm.PageFrame.flags] = t1:32
+                            // Verify frame state & pin_count before handing out from magazine
+                            t0 = mem8[pf + mm.PageFrame.state]
+                            if t0 ~= mm.PF_STATE_ALLOC_KERN then
+                                t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                                continue
+                            end
+                            t0:32 = mem32[pf + mm.PageFrame.pin_count]
+                            if t0:32 ~= 0 then
+                                t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                                continue
+                            end
                             if_arch x86
                                 test @saved, (1 << 9)
                                 jz .fast_a_done
@@ -771,6 +978,17 @@ region text
                         a0 = 0
                         a1 = 0
                         invoke pmm_alloc_order_locked
+                        t0 = err.ERR_OOM
+                        if r1 == t0 then
+                            t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                            if t0:32 ~= 0 then
+                                a0 = PMM_MAG_CAP
+                                invoke pmm_drain_locked
+                                a0 = 0
+                                a1 = 0
+                                invoke pmm_alloc_order_locked
+                            end
+                        end
                         if r1 ~= err.OK then
                             ord := r1
                             addr @a0, pmm_lock
@@ -823,7 +1041,7 @@ region text
                     end
                 end
 
-                // Slow / higher-order / reserve path under pmm_lock
+                // Slow / higher-order / reserve path under pmm_lock (drain local mag & retry on OOM)
                 addr @a0, pmm_lock
                 a1 = lt.LOCK_RANK_PHYS_ALLOC
                 invoke lck.lock_take
@@ -832,6 +1050,17 @@ region text
                 a0 := ord
                 a1 := resv
                 invoke pmm_alloc_order_locked
+                t0 = err.ERR_OOM
+                if r1 == t0 then
+                    t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
+                    if t0:32 ~= 0 then
+                        a0 = PMM_MAG_CAP
+                        invoke pmm_drain_locked
+                        a0 := ord
+                        a1 := resv
+                        invoke pmm_alloc_order_locked
+                    end
+                end
                 pf := r0
                 batch := r1
 
@@ -848,7 +1077,8 @@ region text
         end
 
     // pmm_free_order(arg0=pa, arg1=order, cpu) -> ret0=OK(0) or ERR_INVAL/ERR_RANGE/ERR_BUSY
-    // Fast path: valid order-0 non-reserve page pushes onto CpuLocal.page_mag_head (drains batch on full).
+    // Takes pmm_lock to eliminate SMP TOCTOU races with pmm_frame_ctl / concurrent frees; valid order-0
+    // non-reserve pages cache into CpuLocal.page_mag_head (draining batch when full).
     align 4
     contract pmm_free_order
         inputs    abi.arg0, abi.arg1, cpu
@@ -860,67 +1090,70 @@ region text
     pmm_free_order:
         do
             let in_pa @ abi.arg0, in_ord @ abi.arg1
-            let pa @ abi.s0, ord @ abi.s1, saved @ abi.s2, pf @ abi.s3, batch @ abi.s4
+            let pa @ abi.s0, ord @ abi.s1, saved @ abi.s2, pf @ abi.s3, res @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 
             frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
                 pa = in_pa
                 ord = in_ord
 
+                addr @a0, pmm_lock
+                a1 = lt.LOCK_RANK_PHYS_ALLOC
+                invoke lck.lock_take
+                saved := r0
+
                 if ord == 0 then
                     t0 = pa
                     t0 &= typ.PAGE_OFFSET_MASK
                     if t0 ~= 0 then
-                        r0 = err.ERR_INVAL
-                        goto .done
+                        res = err.ERR_INVAL
+                        goto .rel
                     end
                     t0 = pa
                     t0 >>= typ.PAGE_SHIFT
                     addr @t1, pmm_max_pfn
                     t1 = mem64[t1]
                     if t0 >=u t1 then
-                        r0 = err.ERR_RANGE
-                        goto .done
+                        res = err.ERR_RANGE
+                        goto .rel
                     end
-                    pf = t0
+                    a0 := t0
+                    invoke pmm_pfn_is_mapped
+                    if r0 == 0 then
+                        res = err.ERR_RANGE
+                        goto .rel
+                    end
+                    pf = pa
+                    pf >>= typ.PAGE_SHIFT
                     pf <<= 5
                     movi @t1, typ.GROUDON_PAGEFRAME_BASE
                     pf += t1
 
                     t0 = mem8[pf + mm.PageFrame.state]
                     if t0 ~= mm.PF_STATE_ALLOC_KERN then
-                        r0 = err.ERR_INVAL
-                        goto .done
+                        res = err.ERR_INVAL
+                        goto .rel
                     end
                     t0 = mem8[pf + mm.PageFrame.order]
                     if t0 ~= 0 then
-                        r0 = err.ERR_INVAL
-                        goto .done
+                        res = err.ERR_INVAL
+                        goto .rel
                     end
                     t0:32 = mem32[pf + mm.PageFrame.pin_count]
                     if t0:32 ~= 0 then
-                        r0 = err.ERR_BUSY
-                        goto .done
+                        res = err.ERR_BUSY
+                        goto .rel
                     end
                     t0:32 = mem32[pf + mm.PageFrame.flags]
                     t1 = t0
                     t1 &= mm.PF_F_IN_MAG
                     if t1 ~= 0 then
-                        r0 = err.ERR_INVAL
-                        goto .done
+                        res = err.ERR_INVAL
+                        goto .rel
                     end
                     t1 = t0
                     t1 &= mm.PF_F_KERN_RESERVE
                     if t1 == 0 then
-                        // Fast path: push to local magazine under local IRQ mask
-                        if_arch x86
-                            pushfq
-                            pop @saved
-                            cli
-                        elseif_arch aarch64
-                            mrs @saved, daif
-                            msr daifset, 0xf
-                        end
                         t0:32 = mem32[cpu + tt.CpuLocal.page_mag_count]
                         if t0:32 <u PMM_MAG_CAP then
                             t1 = mem64[cpu + tt.CpuLocal.page_mag_head]
@@ -932,66 +1165,31 @@ region text
                             mem8[pf + mm.PageFrame.cpu_mag] = t1
                             t0:32 += 1
                             mem32[cpu + tt.CpuLocal.page_mag_count] = t0:32
-                            if_arch x86
-                                test @saved, (1 << 9)
-                                jz .fast_f_done
-                                sti
-                            .fast_f_done:
-                            elseif_arch aarch64
-                                msr daif, @saved
-                            end
-                            r0 = err.OK
-                            goto .done
+                            res = err.OK
+                            goto .rel
                         end
-                        // Restore IRQs then drain PMM_MAG_BATCH pages under pmm_lock + free current page
-                        if_arch x86
-                            test @saved, (1 << 9)
-                            jz .drain_start
-                            sti
-                        .drain_start:
-                        elseif_arch aarch64
-                            msr daif, @saved
-                        end
-
-                        addr @a0, pmm_lock
-                        a1 = lt.LOCK_RANK_PHYS_ALLOC
-                        invoke lck.lock_take
-                        saved := r0
-
+                        // Magazine full: drain batch & free current page while still holding pmm_lock
                         a0 = PMM_MAG_BATCH
                         invoke pmm_drain_locked
-
                         a0 := pa
                         a1 = 0
                         invoke pmm_free_order_locked
-                        pf := r0
-
-                        addr @a0, pmm_lock
-                        a1 := saved
-                        a2 = lt.LOCK_RANK_PHYS_ALLOC
-                        invoke lck.lock_release
-                        r0 := pf
-                        goto .done
+                        res := r0
+                        goto .rel
                     end
                 end
-
-                // Slow / higher-order / reserve path under pmm_lock
-                addr @a0, pmm_lock
-                a1 = lt.LOCK_RANK_PHYS_ALLOC
-                invoke lck.lock_take
-                saved := r0
 
                 a0 := pa
                 a1 := ord
                 invoke pmm_free_order_locked
-                pf := r0
+                res := r0
 
+            .rel:
                 addr @a0, pmm_lock
                 a1 := saved
                 a2 = lt.LOCK_RANK_PHYS_ALLOC
                 invoke lck.lock_release
-                r0 := pf
-            .done:
+                r0 := res
             end
             ret
         end
@@ -1186,39 +1384,53 @@ region text
                 if t0 >=u t1 then
                     res = err.ERR_RANGE
                 else
-                    t0 <<= 5
-                    movi @t1, typ.GROUDON_PAGEFRAME_BASE
-                    t0 += t1
-                    match op
-                    when 0 then
-                        t1 = mem8[t0 + mm.PageFrame.state]
-                        if t1 == mm.PF_STATE_QUARANTINED then
-                            res = err.ERR_DEVICE_LOST
-                        elseif t1 ~= mm.PF_STATE_ALLOC_KERN then
-                            res = err.ERR_INVAL
-                        else
+                    a0 := t0
+                    invoke pmm_pfn_is_mapped
+                    if r0 == 0 then
+                        res = err.ERR_RANGE
+                    else
+                        t0 = pa
+                        t0 >>= typ.PAGE_SHIFT
+                        t0 <<= 5
+                        movi @t1, typ.GROUDON_PAGEFRAME_BASE
+                        t0 += t1
+                        match op
+                        when 0 then
+                            t1 = mem8[t0 + mm.PageFrame.state]
+                            if t1 == mm.PF_STATE_QUARANTINED then
+                                res = err.ERR_DEVICE_LOST
+                            elseif t1 ~= mm.PF_STATE_ALLOC_KERN then
+                                res = err.ERR_INVAL
+                            else
+                                t1:32 = mem32[t0 + mm.PageFrame.flags]
+                                t1:32 &= mm.PF_F_IN_MAG
+                                if t1:32 ~= 0 then
+                                    res = err.ERR_INVAL
+                                else
+                                    t1:32 = mem32[t0 + mm.PageFrame.pin_count]
+                                    t1:32 += 1
+                                    mem32[t0 + mm.PageFrame.pin_count] = t1:32
+                                end
+                            end
+                        when 1 then
                             t1:32 = mem32[t0 + mm.PageFrame.pin_count]
-                            t1:32 += 1
-                            mem32[t0 + mm.PageFrame.pin_count] = t1:32
-                        end
-                    when 1 then
-                        t1:32 = mem32[t0 + mm.PageFrame.pin_count]
-                        if t1:32 ~= 0 then
-                            t1:32 -= 1
-                            mem32[t0 + mm.PageFrame.pin_count] = t1:32
-                        end
-                    when 2 then
-                        t1 = mem8[t0 + mm.PageFrame.state]
-                        if t1 ~= mm.PF_STATE_QUARANTINED then
-                            t1 = mm.PF_STATE_QUARANTINED
-                            mem8[t0 + mm.PageFrame.state] = t1
-                            t1:32 = mem32[t0 + mm.PageFrame.flags]
-                            t1:32 |= mm.PF_F_QUARANTINED
-                            mem32[t0 + mm.PageFrame.flags] = t1:32
-                            addr @t0, pmm_quarantined_pages
-                            t1 = mem64[t0]
-                            t1 += 1
-                            mem64[t0] = t1
+                            if t1:32 ~= 0 then
+                                t1:32 -= 1
+                                mem32[t0 + mm.PageFrame.pin_count] = t1:32
+                            end
+                        when 2 then
+                            t1 = mem8[t0 + mm.PageFrame.state]
+                            if t1 ~= mm.PF_STATE_QUARANTINED then
+                                t1 = mm.PF_STATE_QUARANTINED
+                                mem8[t0 + mm.PageFrame.state] = t1
+                                t1:32 = mem32[t0 + mm.PageFrame.flags]
+                                t1:32 |= mm.PF_F_QUARANTINED
+                                mem32[t0 + mm.PageFrame.flags] = t1:32
+                                addr @t0, pmm_quarantined_pages
+                                t1 = mem64[t0]
+                                t1 += 1
+                                mem64[t0] = t1
+                            end
                         end
                     end
                 end
@@ -1311,27 +1523,38 @@ region text
     contract pmm_get_frame_state
         inputs    abi.arg0
         outputs   abi.ret0, abi.ret1
-        clobbers  abi.arg0, abi.ret0, abi.ret1, abi.t0, flags
-        stack_max 0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 32
         stack_net 0
     end
     pmm_get_frame_state:
         do
-            let pa @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
-            t0 = pa
-            t0 >>= typ.PAGE_SHIFT
-            addr @r1, pmm_max_pfn
-            r1 = mem64[r1]
-            if t0 >=u r1 then
-                r0 = mm.PF_STATE_RESERVED
-                r1 = 0
-                ret
+            let in_pa @ abi.arg0, pfn @ abi.s0, a0 @ abi.arg0, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
+            frame save abi.lr, abi.s0, align 16
+                pfn = in_pa
+                pfn >>= typ.PAGE_SHIFT
+                addr @r1, pmm_max_pfn
+                r1 = mem64[r1]
+                if pfn >=u r1 then
+                    r0 = mm.PF_STATE_RESERVED
+                    r1 = 0
+                    goto .done
+                end
+                a0 := pfn
+                invoke pmm_pfn_is_mapped
+                if r0 == 0 then
+                    r0 = mm.PF_STATE_RESERVED
+                    r1 = 0
+                    goto .done
+                end
+                t0 = pfn
+                t0 <<= 5
+                movi @r1, typ.GROUDON_PAGEFRAME_BASE
+                t0 += r1
+                r0 = mem8[t0 + mm.PageFrame.state]
+                r1:32 = mem32[t0 + mm.PageFrame.pin_count]
+            .done:
             end
-            t0 <<= 5
-            movi @r1, typ.GROUDON_PAGEFRAME_BASE
-            t0 += r1
-            r0 = mem8[t0 + mm.PageFrame.state]
-            r1:32 = mem32[t0 + mm.PageFrame.pin_count]
             ret
         end
 end

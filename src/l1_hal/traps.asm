@@ -21,8 +21,16 @@ if_arch x86
         dword 1, 0
         qword x64_exc_nmi
         dword 2, 2
+        qword x64_exc_bp
+        dword 3, 0
+        qword x64_exc_of
+        dword 4, 0
+        qword x64_exc_br
+        dword 5, 0
         qword x64_exc_ud
         dword 6, 0
+        qword x64_exc_nm
+        dword 7, 0
         qword x64_exc_df
         dword 8, 1
         qword x64_exc_ts
@@ -35,12 +43,20 @@ if_arch x86
         dword 13, 0
         qword x64_exc_pf
         dword 14, 0
+        qword x64_exc_mf
+        dword 16, 0
         qword x64_exc_ac
         dword 17, 0
         qword x64_exc_mc
         dword 18, 3
         qword x64_exc_xf
         dword 19, 0
+        qword x64_exc_cp
+        dword 21, 0
+        qword x64_exc_vc
+        dword 29, 0
+        qword x64_exc_sx
+        dword 30, 0
         qword x64_irq_timer
         dword tt.VEC_TIMER_X64, 0
         qword x64_irq_tlb
@@ -54,6 +70,13 @@ if_arch x86
         qword x64_irq_spurious
         dword tt.VEC_SPURIOUS_X64, 0
     x64_idt_gates_end:
+elseif_arch aarch64
+    kpanic_a64_hdr: byte "\n[KPANIC] a64 ec=", 0
+    kpanic_a64_esr: byte " esr=", 0
+    kpanic_a64_far: byte " far=", 0
+    kpanic_a64_elr: byte " elr=", 0
+    kpanic_a64_cpu: byte " cpu=", 0
+    kpanic_a64_nl:  byte "\n", 0
 end
 end
 
@@ -452,6 +475,10 @@ end
                         .u_not_ud:
                             cmp rax, 0
                             je .u_arith
+                            cmp rax, 4
+                            je .u_arith
+                            cmp rax, 16
+                            je .u_arith
                             cmp rax, 19
                             jne .u_not_ar
                         .u_arith:
@@ -572,10 +599,25 @@ end
                 end
             end
 
-            // Unhandled fatal kernel exception: emit raw lock-free COM1 crash line, exit QEMU with PANIC (0x12 -> 37), halt
+            // Unhandled fatal kernel exception: broadcast PANIC_HALT IPI, emit crash line, exit QEMU (x64), halt
             if_arch x86
                 cli
                 mov r9, @tf
+                // Best-effort non-blocking PANIC_HALT IPI to all peer CPUs if LAPIC MMIO is active
+                lea rax, [rel timer_eoi_va]
+                mov rax, qword [rax]
+                test rax, rax
+                jz .x64_panic_no_ipi
+                mov ecx, 10000
+            .x64_panic_icr_wait:
+                test dword [rax + 0x300], (1 << 12)
+                jz .x64_panic_icr_send
+                pause
+                dec ecx
+                jnz .x64_panic_icr_wait
+            .x64_panic_icr_send:
+                mov dword [rax + 0x300], 0x000c4000 | tt.VEC_PANIC_HALT_X64
+            .x64_panic_no_ipi:
                 // Print "[KPANIC] vec=... err=... rip=... cr2=... cpu=..."
                 lea rsi, [rel kpanic_s_hdr]
                 mov r8, qword [r9 + tt.TrapFrameX64.vector]
@@ -590,7 +632,11 @@ end
                 mov r8, qword [r9 + tt.TrapFrameX64.cr2]
                 call x64_panic_kv
                 lea rsi, [rel kpanic_s_cpu]
+                xor r8d, r8d
+                test r15, r15
+                jz .x64_panic_cpu_ok
                 mov r8d, dword [r15 + tt.CpuLocal.cpu_id]
+            .x64_panic_cpu_ok:
                 call x64_panic_kv
                 lea rsi, [rel kpanic_s_nl]
                 call x64_panic_cstr
@@ -602,6 +648,59 @@ end
                 jmp .panic_x64
             elseif_arch aarch64
                 msr daifset, 0xf
+                mov x5, @tf
+                // Best-effort non-blocking PANIC_HALT SGI to peer CPUs if GICv3 is active
+                adrp x10, timer_eoi_va
+                add x10, x10, (timer_eoi_va & 0xfff)
+                ldr x10, [x10]
+                cbz x10, .a64_panic_no_ipi
+                mrs x10, icc_sre_el1
+                tst x10, 1
+                b.eq .a64_panic_no_ipi
+                mov x10, (tt.SGI_PANIC_HALT_A64 << 24)
+                orr x10, x10, (1 << 40)
+                dsb ishst
+                msr icc_sgi1r_el1, x10
+                isb
+            .a64_panic_no_ipi:
+                // Probe early UART fixmap via AT S1E1W before emitting panic line (never recurse on UART_KIND_NONE!)
+                movz x10, 0x0000
+                movk x10, 0xc800, lsl 32
+                movk x10, 0xffff, lsl 48
+                at s1e1w, x10
+                isb
+                mrs x10, s3_0_c7_c4_0                   // PAR_EL1
+                tst x10, 1
+                b.ne .panic_a64
+                stp x29, x30, [sp, -16]!
+                adrp x0, kpanic_a64_hdr
+                add x0, x0, (kpanic_a64_hdr & 0xfff)
+                ldr x1, [x5, tt.TrapFrameArm64.esr_el1]
+                lsr x1, x1, 26
+                bl a64_panic_kv
+                adrp x0, kpanic_a64_esr
+                add x0, x0, (kpanic_a64_esr & 0xfff)
+                ldr x1, [x5, tt.TrapFrameArm64.esr_el1]
+                bl a64_panic_kv
+                adrp x0, kpanic_a64_far
+                add x0, x0, (kpanic_a64_far & 0xfff)
+                ldr x1, [x5, tt.TrapFrameArm64.far_el1]
+                bl a64_panic_kv
+                adrp x0, kpanic_a64_elr
+                add x0, x0, (kpanic_a64_elr & 0xfff)
+                ldr x1, [x5, tt.TrapFrameArm64.elr_el1]
+                bl a64_panic_kv
+                adrp x0, kpanic_a64_cpu
+                add x0, x0, (kpanic_a64_cpu & 0xfff)
+                mov x1, 0
+                cbz x28, .a64_panic_cpu_ok
+                ldr w1, [x28, tt.CpuLocal.cpu_id]
+            .a64_panic_cpu_ok:
+                bl a64_panic_kv
+                adrp x0, kpanic_a64_nl
+                add x0, x0, (kpanic_a64_nl & 0xfff)
+                bl a64_panic_cstr
+                ldp x29, x30, [sp], 16
             .panic_a64:
                 wfi
                 b .panic_a64
@@ -609,12 +708,12 @@ end
         end
 
 if_arch x86
-    // Raw lock-free COM1 (0x3F8) panic helpers (0-byte stack, safe inside any fatal exception!)
+    // Raw lock-free COM1 (0x3F8) panic helpers (0-byte stack, bounded wait, safe inside any fatal exception!)
     align 4
     contract x64_panic_cstr
         inputs    abi.arg1
         outputs   none
-        clobbers  abi.arg1, abi.arg2, abi.ret0, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, flags
         stack_max 0
         stack_net 0
     end
@@ -624,10 +723,17 @@ if_arch x86
         mov al, byte [rsi]
         test al, al
         jz .pc_done
+        mov edi, 100000
     .pc_wait:
         in al, dx
+        cmp al, 0xff
+        je .pc_done
         test al, 0x20
-        jz .pc_wait
+        jnz .pc_send
+        dec edi
+        jnz .pc_wait
+        jmp .pc_done
+    .pc_send:
         mov dx, 0x3f8
         mov al, byte [rsi]
         out dx, al
@@ -641,7 +747,7 @@ if_arch x86
     contract x64_panic_kv
         inputs    abi.arg1, abi.arg4
         outputs   none
-        clobbers  abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, flags
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, flags
         stack_max 16
         stack_net 0
     end
@@ -658,15 +764,23 @@ if_arch x86
         add r10b, 7
     .ph_out:
         mov dx, 0x3fd
+        mov edi, 100000
     .ph_wait:
         in al, dx
+        cmp al, 0xff
+        je .ph_done
         test al, 0x20
-        jz .ph_wait
+        jnz .ph_send
+        dec edi
+        jnz .ph_wait
+        jmp .ph_done
+    .ph_send:
         mov dx, 0x3f8
         mov al, r10b
         out dx, al
         dec ecx
         jnz .ph_loop
+    .ph_done:
         ret
 
     // ---- x86_64 Naked Exception & IRQ Entry Stubs ----
@@ -683,7 +797,6 @@ if_arch x86
     x64_trap_common:
         // Hardware pushed ss/rsp/rflags/cs/rip (+ err_code), stub pushed vector + flags (0=EXC, 1=IRQ)
         cld
-        clac
         sub rsp, 8                                      // slot for cr2 (TrapFrameX64.cr2)
         push rdi
         push rsi
@@ -700,6 +813,12 @@ if_arch x86
         push r13
         push r14
         push r15                                        // save interrupted r15 BEFORE reloading cpu
+        // Gate clac on CR4.SMAP (bit 21) so non-SMAP CPUs (-cpu qemu64) never #UD triple-fault!
+        mov rax, cr4
+        test rax, (1 << 21)
+        jz .skip_clac
+        clac
+    .skip_clac:
         // Swap GS if interrupted CPL == 3 (fast path, zero MSR reads) OR if a CPL == 0 exception
         // (e.g. #GP on iretq, NMI, #DF, #MC) landed inside a user-GS swapgs transition window.
         // Kernel GS is always canonical higher-half (bit 63 == 1); user GS is always lower-half (bit 63 == 0).
@@ -735,6 +854,8 @@ if_arch x86
     .not_pinned_kern:
         mov rdi, rsp                                    // arg0 = *TrapFrameX64 (16-byte aligned)
         call trap_dispatch
+        // Close unmasked-IRQ window across r15 refresh and swapgs; iretq (iretq restores caller IF)
+        cli
         // Refresh saved r15 to current CPU's CpuLocal ONLY if interrupted CPL0 code held pinned CpuLocal
         // (handles SMP kernel thread migration while preserving temporarily poisoned/spilled r15 verbatim!)
         test ebx, 2
@@ -925,9 +1046,37 @@ if_arch x86
         jmp x64_trap_common
 
     align 16
+    x64_exc_bp:
+        push 0
+        push 3                                          // vector=3 (#BP)
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_of:
+        push 0
+        push 4                                          // vector=4 (#OF)
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_br:
+        push 0
+        push 5                                          // vector=5 (#BR)
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
     x64_exc_ud:
         push 0
         push 6
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_nm:
+        push 0
+        push 7                                          // vector=7 (#NM)
         push tt.TRAP_KIND_EXC
         jmp x64_trap_common
 
@@ -950,6 +1099,13 @@ if_arch x86
         jmp x64_trap_common
 
     align 16
+    x64_exc_mf:
+        push 0
+        push 16                                         // vector=16 (#MF)
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
     x64_exc_ac:
         push 17                                         // hardware already pushed err_code
         push tt.TRAP_KIND_EXC
@@ -959,6 +1115,24 @@ if_arch x86
     x64_exc_xf:
         push 0
         push 19
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_cp:
+        push 21                                         // vector=21 (#CP), hardware already pushed err_code
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_vc:
+        push 29                                         // vector=29 (#VC), hardware already pushed err_code
+        push tt.TRAP_KIND_EXC
+        jmp x64_trap_common
+
+    align 16
+    x64_exc_sx:
+        push 30                                         // vector=30 (#SX), hardware already pushed err_code
         push tt.TRAP_KIND_EXC
         jmp x64_trap_common
 
@@ -1073,6 +1247,85 @@ if_arch x86
         end
 
 elseif_arch aarch64
+    // Raw lock-free early-UART (PL011 at GROUDON_EARLY_UART_VA) panic helpers with bounded wait (preserves x5=tf)
+    align 4
+    contract a64_panic_cstr
+        inputs    abi.arg0
+        outputs   none
+        clobbers  abi.arg0, abi.arg2, abi.arg3, abi.t0, abi.t1, flags
+        stack_max 0
+        stack_net 0
+    end
+    a64_panic_cstr:
+        movz x2, 0x0000
+        movk x2, 0xc800, lsl 32
+        movk x2, 0xffff, lsl 48                         // typ.GROUDON_EARLY_UART_VA
+    .a64_pc_loop:
+        ldrb w3, [x0], 1
+        cbz w3, .a64_pc_done
+        movz w9, 0x86a0
+        movk w9, 0x0001, lsl 16                         // 100,000 spin timeout
+    .a64_pc_wait:
+        ldr w10, [x2, 0x18]                             // PL011_FR
+        dmb oshld
+        cmn w10, 1                                      // 0xffffffff -> absent UART
+        b.eq .a64_pc_done
+        tst w10, 0x20                                   // PL011_FR_TXFF
+        b.eq .a64_pc_send
+        subs w9, w9, 1
+        b.ne .a64_pc_wait
+        b .a64_pc_done
+    .a64_pc_send:
+        dmb oshst
+        str w3, [x2, 0]                                 // PL011_DR
+        b .a64_pc_loop
+    .a64_pc_done:
+        ret
+
+    align 4
+    contract a64_panic_kv
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.t0, abi.t1, flags
+        stack_max 16
+        stack_net 0
+    end
+    a64_panic_kv:
+        stp x29, x30, [sp, -16]!
+        bl a64_panic_cstr
+        movz x2, 0x0000
+        movk x2, 0xc800, lsl 32
+        movk x2, 0xffff, lsl 48                         // typ.GROUDON_EARLY_UART_VA
+        mov w4, 16
+    .a64_ph_loop:
+        lsr x3, x1, 60
+        lsl x1, x1, 4
+        add w3, w3, 48
+        cmp w3, 58
+        b.lo .a64_ph_out
+        add w3, w3, 7
+    .a64_ph_out:
+        movz w9, 0x86a0
+        movk w9, 0x0001, lsl 16                         // 100,000 spin timeout
+    .a64_ph_wait:
+        ldr w10, [x2, 0x18]
+        dmb oshld
+        cmn w10, 1
+        b.eq .a64_ph_done
+        tst w10, 0x20
+        b.eq .a64_ph_send
+        subs w9, w9, 1
+        b.ne .a64_ph_wait
+        b .a64_ph_done
+    .a64_ph_send:
+        dmb oshst
+        str w3, [x2, 0]
+        subs w4, w4, 1
+        b.ne .a64_ph_loop
+    .a64_ph_done:
+        ldp x29, x30, [sp], 16
+        ret
+
     // ---- AArch64 2048-byte Aligned VBAR_EL1 Vector Table (16 x 128 B slots) ----
     align 2048
     a64_vbar_table:
@@ -1250,6 +1503,7 @@ elseif_arch aarch64
         mov x0, sp
         bl trap_dispatch
     a64_trap_ret:
+        msr daifset, 0xf                                // close unmasked-IRQ window before restoring ELR/SPSR/SP_EL0 & eret
         ldp x0, x1, [sp, tt.TrapFrameArm64.sp_el0]
         ldr x2, [sp, tt.TrapFrameArm64.spsr_el1]
         msr sp_el0, x0

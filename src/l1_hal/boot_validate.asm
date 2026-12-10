@@ -18,6 +18,8 @@ BF_MMAP_UNSORTED_OVERLAP = 9
 BF_RAM_ABOVE_64TIB       = 10
 BF_BOOT_PTR_UNCOVERED    = 11
 BF_NO_DISCOVERY_TABLE    = 12
+BF_BAD_AUX_SPAN          = 13
+BF_BAD_FRAMEBUFFER       = 14
 
 region text
     // validate_boot_info(arg0=boot_va) -> ret0=0 (BF_OK) or BF_* error code
@@ -250,6 +252,115 @@ region text
                 if cov ~= 3 then
                     res = BF_BOOT_PTR_UNCOVERED
                     goto .done
+                end
+
+                // 6. Validate optional physical spans (initrd, cmdline, dtb): no overflow & < GROUDON_HHDM_LIMIT
+                tmp = mem64[boot + bi.GroudonBootInfo.initrd_phys]
+                tmp2 = mem64[boot + bi.GroudonBootInfo.initrd_size]
+                if tmp ~= 0 then
+                    if tmp2 == 0 then
+                        res = BF_BAD_AUX_SPAN
+                        goto .done
+                    end
+                    end_pa = tmp
+                    end_pa += tmp2
+                    if end_pa <u tmp then
+                        res = BF_BAD_AUX_SPAN
+                        goto .done
+                    end
+                    if end_pa >u limit then
+                        res = BF_BAD_AUX_SPAN
+                        goto .done
+                    end
+                elseif tmp2 ~= 0 then
+                    res = BF_BAD_AUX_SPAN
+                    goto .done
+                end
+
+                tmp = mem64[boot + bi.GroudonBootInfo.cmdline_phys]
+                tmp2 = mem64[boot + bi.GroudonBootInfo.cmdline_len]
+                if tmp ~= 0 then
+                    if tmp2 == 0 then
+                        res = BF_BAD_AUX_SPAN
+                        goto .done
+                    end
+                    end_pa = tmp
+                    end_pa += tmp2
+                    if end_pa <u tmp then
+                        res = BF_BAD_AUX_SPAN
+                        goto .done
+                    end
+                    if end_pa >u limit then
+                        res = BF_BAD_AUX_SPAN
+                        goto .done
+                    end
+                elseif tmp2 ~= 0 then
+                    res = BF_BAD_AUX_SPAN
+                    goto .done
+                end
+
+                tmp = mem64[boot + bi.GroudonBootInfo.dtb_phys]
+                tmp2 = mem64[boot + bi.GroudonBootInfo.dtb_size]
+                if tmp ~= 0 then
+                    if tmp2 == 0 then
+                        res = BF_BAD_AUX_SPAN
+                        goto .done
+                    end
+                    end_pa = tmp
+                    end_pa += tmp2
+                    if end_pa <u tmp then
+                        res = BF_BAD_AUX_SPAN
+                        goto .done
+                    end
+                    if end_pa >u limit then
+                        res = BF_BAD_AUX_SPAN
+                        goto .done
+                    end
+                elseif tmp2 ~= 0 then
+                    res = BF_BAD_AUX_SPAN
+                    goto .done
+                end
+
+                // 7. Validate framebuffer geometry when BOOT_FLAG_FB is set
+                tmp = mem64[boot + bi.GroudonBootInfo.flags]
+                tmp &= bi.BOOT_FLAG_FB
+                if tmp ~= 0 then
+                    tmp = mem64[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.phys]
+                    tmp2 = mem64[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.size]
+                    if tmp == 0 then
+                        res = BF_BAD_FRAMEBUFFER
+                        goto .done
+                    end
+                    if tmp2 == 0 then
+                        res = BF_BAD_FRAMEBUFFER
+                        goto .done
+                    end
+                    end_pa = tmp
+                    end_pa += tmp2
+                    if end_pa <u tmp then
+                        res = BF_BAD_FRAMEBUFFER
+                        goto .done
+                    end
+                    cur:32 = mem32[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.width]
+                    cnt:32 = mem32[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.height]
+                    prev_end:32 = mem32[boot + bi.GroudonBootInfo.fb + bi.GroudonFramebuffer.pitch]
+                    if cur:32 == 0 then
+                        res = BF_BAD_FRAMEBUFFER
+                        goto .done
+                    end
+                    if cnt:32 == 0 then
+                        res = BF_BAD_FRAMEBUFFER
+                        goto .done
+                    end
+                    if prev_end:32 == 0 then
+                        res = BF_BAD_FRAMEBUFFER
+                        goto .done
+                    end
+                    prev_end *= cnt
+                    if prev_end >u tmp2 then
+                        res = BF_BAD_FRAMEBUFFER
+                        goto .done
+                    end
                 end
 
                 res = BF_OK

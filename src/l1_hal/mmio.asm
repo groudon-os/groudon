@@ -211,6 +211,88 @@ region text
             ret
         end
 
+    // pio_read8(arg0=port) -> ret0=u8 (x86_64 8-bit port in; 0xFF on aarch64)
+    align 4
+    contract pio_read8
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.arg2, flags
+        stack_max 0
+        stack_net 0
+    end
+    pio_read8:
+        do
+            if_arch x86
+                mov edx, edi
+                xor eax, eax
+                in al, dx
+            elseif_arch aarch64
+                mov x0, 0xff
+            end
+            ret
+        end
+
+    // pio_write8(arg0=port, arg1=val) — x86_64 8-bit port out (no-op on aarch64)
+    align 4
+    contract pio_write8
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.ret0, abi.arg2, flags
+        stack_max 0
+        stack_net 0
+    end
+    pio_write8:
+        do
+            if_arch x86
+                mov edx, edi
+                mov eax, esi
+                out dx, al
+            elseif_arch aarch64
+            end
+            ret
+        end
+
+    // pio_read16(arg0=port) -> ret0=u16 (x86_64 16-bit port in; 0xFFFF on aarch64)
+    align 4
+    contract pio_read16
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.arg2, flags
+        stack_max 0
+        stack_net 0
+    end
+    pio_read16:
+        do
+            if_arch x86
+                mov edx, edi
+                xor eax, eax
+                in ax, dx
+            elseif_arch aarch64
+                mov x0, 0xffff
+            end
+            ret
+        end
+
+    // pio_write16(arg0=port, arg1=val) — x86_64 16-bit port out (no-op on aarch64)
+    align 4
+    contract pio_write16
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.ret0, abi.arg2, flags
+        stack_max 0
+        stack_net 0
+    end
+    pio_write16:
+        do
+            if_arch x86
+                mov edx, edi
+                mov eax, esi
+                out dx, ax
+            elseif_arch aarch64
+            end
+            ret
+        end
+
     // pio_read32(arg0=port) -> ret0=u32 (x86_64 PCI config 0xCF8/0xCFC; 0xFFFFFFFF on aarch64)
     align 4
     contract pio_read32
@@ -258,18 +340,28 @@ region text
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.t0, flags
-        stack_max 0
+        stack_max 16
         stack_net 0
     end
     dma_cache_sync:
         do
             if_arch x86
+                test rsi, rsi
+                jz .x64_dma_ret
                 mfence
+            .x64_dma_ret:
             elseif_arch aarch64
-                add x9, x0, x1
-                bic x0, x0, 63
+                cbz x1, .a64_dma_ret
+                str x10, [sp, -16]!
+                add x10, x0, x1                         // end_va
+                mrs x1, ctr_el0
+                ubfx x1, x1, 16, 4                      // CTR_EL0.DminLine [19:16]
+                mov x9, 4
+                lsl x9, x9, x1                          // dline = 4 << DminLine
+                sub x1, x9, 1                           // dline - 1
+                bic x0, x0, x1                          // align start down to dline
             .a64_dma_loop:
-                cmp x0, x9
+                cmp x0, x10
                 b.hs .a64_dma_done
                 cmp x2, 1
                 b.ne .a64_dma_civac
@@ -278,10 +370,12 @@ region text
             .a64_dma_civac:
                 dc civac, x0
             .a64_dma_next:
-                add x0, x0, 64
+                add x0, x0, x9
                 b .a64_dma_loop
             .a64_dma_done:
                 dsb sy
+                ldr x10, [sp], 16
+            .a64_dma_ret:
             end
             ret
         end

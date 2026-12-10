@@ -36,42 +36,88 @@ efi_main:
     ldr x5, [sp, 56]                        // boot_pa
     b uefi_handoff
 .efi_err:
+    cmp x0, uefi.EFI_POST_EBS_ERROR
+    b.eq .post_ebs_halt
     ldp x29, x30, [sp], 64
+    ret
+.post_ebs_halt:
+    msr daifset, 0xf
+.halt_loop:
+    wfi
+    b .halt_loop
+
+// uefi_dcache_clean_poc(x0=start, x1=len) — cleans & invalidates D-cache to PoC via CTR_EL0.DminLine
+align 4
+uefi_dcache_clean_poc:
+    cbz x1, .dc_ret
+    mrs x9, ctr_el0
+    ubfx x9, x9, 16, 4
+    mov x10, 4
+    lsl x10, x10, x9                        // line_size = 4 << DminLine
+    sub x11, x10, 1
+    add x1, x0, x1                          // end
+    bic x0, x0, x11                         // align start down to cache line
+.dc_loop:
+    cmp x0, x1
+    b.hs .dc_sync
+    dc civac, x0
+    add x0, x0, x10
+    b .dc_loop
+.dc_sync:
+    dsb sy
+.dc_ret:
     ret
 
 // uefi_handoff(x0=ttbr1, x1=boot_va, x2=kstack_top_va, x3=entry_va, x4=ttbr0, x5=boot_pa) -> noreturn
 align 4
 uefi_handoff:
     msr daifset, 0xf
-    // Populate timer_freq_hz & bsp_hw_id while AAVMF identity mapping is still active
-    mrs x9, cntfrq_el0
-    str x9, [x5, bi.GroudonBootInfo.timer_freq_hz]
-    mrs x9, mpidr_el1
-    and w9, w9, 0x00ffffff
-    str w9, [x5, bi.GroudonBootInfo.bsp_hw_id]
-
-    // Clean D-cache to PoU across copied kernel image & invalidate I-cache
-    ldr x9, [x5, bi.GroudonBootInfo.kernel_phys_base]
-    ldr x10, [x5, bi.GroudonBootInfo.kernel_size]
-    add x10, x9, x10
-.dc_loop:
-    cmp x9, x10
-    b.hs .dc_done
-    dc cvau, x9
-    add x9, x9, 64
-    b .dc_loop
-.dc_done:
-    dsb ish
-    ic iallu
-    dsb ish
-    isb
-
-    // Prepare MAIR_EL1 (x24) and TCR_EL1 (x25) in callee-saved registers before MMU transition
     mov x19, x0                             // ttbr1_el1
     mov x20, x4                             // ttbr0_el1
     mov x21, x1                             // boot_va
     mov x22, x2                             // high_kstack_top_va
     mov x23, x3                             // entry_va
+    mov x26, x5                             // boot_pa
+
+    // Populate timer_freq_hz & bsp_hw_id while UEFI identity mapping is still active
+    mrs x9, cntfrq_el0
+    str x9, [x26, bi.GroudonBootInfo.timer_freq_hz]
+    mrs x9, mpidr_el1
+    and w9, w9, 0x00ffffff
+    str w9, [x26, bi.GroudonBootInfo.bsp_hw_id]
+
+    // Clean kernel image, page tables, GroudonBootInfo, mmap, and handoff_trampoline_page to PoC
+    ldr x0, [x26, bi.GroudonBootInfo.kernel_phys_base]
+    ldr x1, [x26, bi.GroudonBootInfo.kernel_size]
+    bl uefi_dcache_clean_poc
+
+    mov x9, (uefi.SCRATCH_BOOT_INFO_OFF >> 12)
+    lsl x9, x9, 12
+    sub x0, x26, x9                         // scratch base (start of PT pool)
+    ldr x1, [x26, uefi.SCRATCH_PT_DESC_OFF - uefi.SCRATCH_BOOT_INFO_OFF]
+    sub x1, x1, x0                          // allocated PT pool bytes
+    bl uefi_dcache_clean_poc
+
+    mov x0, x26                             // GroudonBootInfo + cmdline page
+    mov x1, 4096
+    bl uefi_dcache_clean_poc
+
+    ldr x0, [x26, bi.GroudonBootInfo.mmap_phys]
+    ldr w1, [x26, bi.GroudonBootInfo.mmap_count]
+    mov x2, bi.GroudonMemRegion.SIZE
+    mul x1, x1, x2
+    bl uefi_dcache_clean_poc
+
+    adrp x0, handoff_trampoline_page
+    add x0, x0, (handoff_trampoline_page & 0xfff)
+    mov x1, 4096
+    bl uefi_dcache_clean_poc
+
+    ic iallu
+    dsb nsh
+    isb
+
+    // Prepare MAIR_EL1 (x24) and TCR_EL1 (x25) in callee-saved registers before MMU transition
     movz x24, 0x44ff                        // MAIR: Attr0=WB, Attr1=NC/WC, Attr2=Device-nGnRnE
     mrs x9, id_aa64mmfr0_el1
     and x25, x9, 0xf
@@ -107,6 +153,16 @@ handoff_trampoline:
     // EL2 -> EL1h handoff with new kernel tables active on eret
     mov x9, 0x80000000
     msr hcr_el2, x9
+    isb
+    mrs x9, id_aa64pfr0_el1
+    ubfx x9, x9, 24, 4
+    cbz x9, .no_gicv3
+    mrs x9, s3_4_c12_c9_5                   // ICC_SRE_EL2
+    orr x9, x9, 1                           // SRE (bit 0)
+    orr x9, x9, 8                           // Enable (bit 3)
+    msr s3_4_c12_c9_5, x9
+    isb
+.no_gicv3:
     mov x9, 3
     msr cnthctl_el2, x9
     msr cntvoff_el2, xzr
@@ -131,7 +187,7 @@ handoff_trampoline:
     isb
     eret
 .at_el1:
-    // EL1: disable firmware MMU cleanly, install MAIR/TCR/TTBR0/TTBR1, re-enable M|C|I (zero RAM access!)
+    // EL1: disable firmware MMU cleanly, install MAIR/TCR/TTBR0/TTBR1, write clean SCTLR_EL1 (zero RAM access!)
     mrs x9, sctlr_el1
     bic x9, x9, 1
     msr sctlr_el1, x9
@@ -144,9 +200,8 @@ handoff_trampoline:
     tlbi vmalle1
     dsb nsh
     isb
-    orr x9, x9, 1
-    orr x9, x9, (1 << 2)
-    orr x9, x9, (1 << 12)
+    movz x9, 0x1805
+    movk x9, 0x30d0, lsl 16                 // SCTLR_EL1: RES1 | M | C | I (clears WXN/EE/BTI/PAC)
     msr sctlr_el1, x9
     isb
     msr cpacr_el1, xzr
@@ -154,6 +209,7 @@ handoff_trampoline:
     mov x0, x21
     mov sp, x22
     br x23
+assert ($ - handoff_trampoline_page) <= 4096
 align 4096
 text_end:
 

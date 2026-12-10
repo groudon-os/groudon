@@ -32,13 +32,18 @@ ap_pm32:
     mov eax, cr4
     or eax, (1 << 5)                        // CR4.PAE = 1
     mov cr4, eax
-    mov eax, dword [AP_MBOX + 0x10]         // ApBootInfo.root_hi_pa (CR3 < 4 GiB)
+    mov eax, dword [AP_MBOX + 0x10]         // ApBootInfo.root_hi_pa (low 32-bit bootstrap CR3)
     mov cr3, eax
+    mov ecx, 0x277                          // IA32_PAT: PAT0=WB(06), PAT1=WC(01), PAT2=UC(00)
+    mov eax, 0x00000106
+    mov edx, 0x00000106
+    wrmsr
     mov ecx, 0xc0000080                     // IA32_EFER
     rdmsr
     or eax, 0x00000900                      // LME (bit 8) | NXE (bit 11)
     wrmsr
     mov eax, cr0
+    and eax, 0x9fffffff                     // Clear CR0.CD (bit 30) & CR0.NW (bit 29)
     or eax, 0x80010000                      // PG (bit 31) | WP (bit 16)
     mov cr0, eax
     jmp 0x18:ap_lm64
@@ -53,6 +58,11 @@ ap_lm64:
     xor eax, eax
     mov fs, ax
     mov gs, ax
+    mov rax, qword [AP_MBOX + 0x10]         // Reload full 64-bit ApBootInfo.root_hi_pa
+    mov cr3, rax
+    mov rax, cr4
+    or rax, (1 << 7)                        // Enable CR4.PGE = 1 after full CR3 load
+    mov cr4, rax
     mov rdi, qword [AP_MBOX + 0x00]         // arg0 = cpu_id
     mov rsp, qword [AP_MBOX + 0x20]         // VM_GUARD_BOTH AP kernel stack top (16B aligned)
     mov rax, qword [AP_MBOX + 0x30]         // higher-half entry_va

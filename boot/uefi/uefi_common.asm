@@ -20,7 +20,9 @@ EFI_ST_BOOT_SERVICES    = 0x60
 EFI_ST_NUM_TABLES       = 0x68
 EFI_ST_CONFIG_TABLE     = 0x70
 EFI_BS_ALLOC_PAGES      = 0x28
+EFI_BS_FREE_PAGES       = 0x30
 EFI_BS_GET_MMAP         = 0x38
+EFI_BS_FREE_POOL        = 0x48
 EFI_BS_HANDLE_PROTO     = 0x98
 EFI_BS_EXIT_BS          = 0xe8
 EFI_BS_SET_WATCHDOG     = 0x100
@@ -36,11 +38,12 @@ EFI_GOP_MODE            = 0x18
 EFI_ALLOC_MAX_ADDR      = 1
 EFI_LOADER_DATA         = 2
 EFI_LOAD_ERROR          = 0x8000000000000001
+EFI_BUFFER_TOO_SMALL    = 0x8000000000000005
+EFI_POST_EBS_ERROR      = 2
 EFI_HHDM_MAX_PA         = 0x00003ffffffff000
-EFI_PL011_PA            = 0x09000000
 
 // Single contiguous pre-EBS scratch allocation (< 64 TiB); raw EFI mmap is dynamically probed & allocated
-SCRATCH_PT_PAGES        = 256
+SCRATCH_PT_PAGES        = 512
 SCRATCH_PT_END_OFF      = SCRATCH_PT_PAGES * 4096
 SCRATCH_KSTACK_TOP_OFF  = (SCRATCH_PT_PAGES + 4) * 4096
 SCRATCH_BOOT_INFO_OFF   = (SCRATCH_PT_PAGES + 4) * 4096    // +0 boot_info, +256 gex_info, +384 pt_pool_desc, +1024 cmdline (3072 B)
@@ -49,8 +52,9 @@ SCRATCH_PT_DESC_OFF     = SCRATCH_BOOT_INFO_OFF + 384
 SCRATCH_CMDLINE_OFF     = SCRATCH_BOOT_INFO_OFF + 1024
 SCRATCH_CMDLINE_MAX     = 3071
 SCRATCH_MMAP_OFF        = (SCRATCH_PT_PAGES + 5) * 4096    // 24 KiB == 1024 * 24 B (gl.BOOT_MMAP_CAP)
-SCRATCH_TOTAL_PAGES     = SCRATCH_PT_PAGES + 11            // 267 pages = 1068 KiB
+SCRATCH_TOTAL_PAGES     = SCRATCH_PT_PAGES + 11            // 523 pages = 2092 KiB
 EFI_MMAP_SLACK_BYTES    = 16384                            // +4 pages slack for allocation & EBS retries
+UEFI_FDT_MAX_DEPTH      = 8
 
 region rdata, align=8
     guid_loaded_img: qword 0x11d295625b1b31a1, 0x3b7269c9a0003f8e
@@ -66,6 +70,19 @@ region rdata, align=8
     wstr_kernel:     word '\\', 'g', 'r', 'o', 'u', 'd', 'o', 'n', '.', 'g', 'e', 'x', 0
     wstr_initrd:     word '\\', 'i', 'n', 'i', 't', 'r', 'd', '.', 'l', 'z', '4', 0
     wstr_cmdline:    word '\\', 'c', 'm', 'd', 'l', 'i', 'n', 'e', '.', 't', 'x', 't', 0
+    str_psci:        byte "psci", 0
+    str_method:      byte "method", 0
+    str_hvc:         byte "hvc", 0
+    str_smc:         byte "smc", 0
+    str_compatible:  byte "compatible", 0
+    str_status:      byte "status", 0
+    str_disabled:    byte "disabled", 0
+    str_reg:         byte "reg", 0
+    str_addr_cells:  byte "#address-cells", 0
+    str_pl011:       byte "arm,pl011", 0
+    str_ns16550a:    byte "ns16550a", 0
+    str_ns16550:     byte "ns16550", 0
+    str_psci_compat: byte "arm,psci-1.0", 0
 end
 
 region text
@@ -307,7 +324,793 @@ region text
             ret
         end
 
-    // uefi_main(arg0=image_handle, arg1=system_table, arg2=tramp_pa, arg3=out_handoff[6*u64]) -> ret0=0 or EFI_LOAD_ERROR
+    // uefi_be32(arg0=ptr) -> ret0=u32 big-endian value
+    align 4
+    contract uefi_be32
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.ret0
+        stack_max 0
+        stack_net 0
+    end
+    uefi_be32:
+        do
+            let p @ abi.arg0, r0 @ abi.ret0
+            r0:32 = mem32[p]
+            if_arch x86
+                bswap @r0:32
+            elseif_arch aarch64
+                rev @r0:32, @r0:32
+            end
+            ret
+        end
+
+    // uefi_acpi_cksum(arg0=ptr, arg1=len) -> ret0=0 if sum mod 256 == 0
+    align 4
+    contract uefi_acpi_cksum
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, flags
+        stack_max 0
+        stack_net 0
+    end
+    uefi_acpi_cksum:
+        do
+            let p @ abi.arg0, n @ abi.arg1, b @ abi.arg2, acc @ abi.arg3, res @ abi.ret0
+            acc = 0
+            while n ~= 0 do
+                b = mem8[p]
+                acc += b
+                p += 1
+                n -= 1
+            end
+            acc &= 0xff
+            res := acc
+            ret
+        end
+
+    // uefi_cstr_eq(arg0=s_ptr, arg1=s_end, arg2=lit_ptr) -> ret0=1 if exact NUL-terminated match
+    align 4
+    contract uefi_cstr_eq
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg2, abi.arg3, abi.arg4, abi.ret0, flags
+        stack_max 0
+        stack_net 0
+    end
+    uefi_cstr_eq:
+        do
+            let s @ abi.arg0, send @ abi.arg1, lit @ abi.arg2
+            let c1 @ abi.arg3, c2 @ abi.arg4, res @ abi.ret0
+            while s <u send do
+                c1 = mem8[s]
+                c2 = mem8[lit]
+                if c1 ~= c2 then
+                    res = 0
+                    ret
+                end
+                if c1 == 0 then
+                    res = 1
+                    ret
+                end
+                s += 1
+                lit += 1
+            end
+            res = 0
+            ret
+        end
+
+    // uefi_node_eq(arg0=name_ptr, arg1=name_end, arg2=lit_ptr) -> ret0=1 if name == lit or starts with lit + '@'
+    align 4
+    contract uefi_node_eq
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg2, abi.arg3, abi.arg4, abi.ret0, flags
+        stack_max 0
+        stack_net 0
+    end
+    uefi_node_eq:
+        do
+            let s @ abi.arg0, send @ abi.arg1, lit @ abi.arg2
+            let c1 @ abi.arg3, c2 @ abi.arg4, res @ abi.ret0
+            while s <u send do
+                c1 = mem8[s]
+                c2 = mem8[lit]
+                if c2 == 0 then
+                    if c1 == 0 then
+                        res = 1
+                        ret
+                    end
+                    if c1 == '@' then
+                        res = 1
+                        ret
+                    end
+                    res = 0
+                    ret
+                end
+                if c1 ~= c2 then
+                    res = 0
+                    ret
+                end
+                s += 1
+                lit += 1
+            end
+            res = 0
+            ret
+        end
+
+    // uefi_strlist_has(arg0=prop_ptr, arg1=prop_len, arg2=lit_ptr) -> ret0=1 if any NUL-delimited entry == lit
+    align 4
+    contract uefi_strlist_has
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.ret0, abi.t0, flags
+        stack_max 64
+        stack_net 0
+    end
+    uefi_strlist_has:
+        do
+            let in_p @ abi.arg0, in_len @ abi.arg1, in_lit @ abi.arg2
+            let cur @ abi.s0, endp @ abi.s1, lit @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, bval @ abi.t0
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                cur = in_p
+                endp = in_p
+                endp += in_len
+                lit = in_lit
+                while cur <u endp do
+                    a0 := cur
+                    a1 := endp
+                    a2 := lit
+                    invoke uefi_cstr_eq
+                    if r0 ~= 0 then
+                        goto .done
+                    end
+                    while cur <u endp do
+                        bval = mem8[cur]
+                        cur += 1
+                        if bval == 0 then
+                            break
+                        end
+                    end
+                end
+                r0 = 0
+            .done:
+            end
+            ret
+        end
+
+    // uefi_probe_acpi(arg0=rsdp_pa, arg1=binfo) -> ret0=probe_mask (bit 0=UART from SPCR, bit 1=PSCI from FADT)
+    // Scans XSDT/RSDT under UEFI identity mapping for SPCR (UART) and FACP/FADT (ARM_BOOT_ARCH PSCI conduit).
+    align 4
+    contract uefi_probe_acpi
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 128
+        stack_net 0
+    end
+    uefi_probe_acpi:
+        do
+            let in_rsdp @ abi.arg0, in_binfo @ abi.arg1
+            let rsdp @ abi.s0, binfo @ abi.s1, sdt @ abi.s2, idx @ abi.s3, pmask @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(is_xsdt: u64, n_ent: u64, tbl: u64), align 16
+                rsdp = in_rsdp
+                binfo = in_binfo
+                pmask = 0
+                if rsdp == 0 then
+                    goto .done
+                end
+                t0 = mem64[rsdp]
+                movi @t1, 0x2052545020445352
+                if t0 ~= t1 then
+                    goto .done
+                end
+                a0 := rsdp
+                a1 = 20
+                invoke uefi_acpi_cksum
+                if r0 ~= 0 then
+                    goto .done
+                end
+
+                sdt = 0
+                t0 = 0
+                mem64[stack + frame.is_xsdt] = t0
+                t0 = mem8[rsdp + 15]
+                if t0 >=u 2 then
+                    t1 = mem64[rsdp + 24]
+                    if t1 ~= 0 then
+                        a0 := rsdp
+                        a1 = 36
+                        invoke uefi_acpi_cksum
+                        if r0 == 0 then
+                            sdt = mem64[rsdp + 24]
+                            t0 = 1
+                            mem64[stack + frame.is_xsdt] = t0
+                        end
+                    end
+                end
+                if sdt == 0 then
+                    sdt:32 = mem32[rsdp + 16]
+                end
+                if sdt == 0 then
+                    goto .done
+                end
+
+                a1:32 = mem32[sdt + 4]
+                if a1 <u 36 then
+                    goto .done
+                end
+                movi @t0, 65536
+                if a1 >u t0 then
+                    goto .done
+                end
+                a0 := sdt
+                invoke uefi_acpi_cksum
+                if r0 ~= 0 then
+                    goto .done
+                end
+                a1:32 = mem32[sdt + 4]
+                a1 -= 36
+                t0 = mem64[stack + frame.is_xsdt]
+                if t0 ~= 0 then
+                    a1 >>= 3
+                else
+                    a1 >>= 2
+                end
+                mem64[stack + frame.n_ent] = a1
+
+                idx = 0
+                while idx <u a1 do
+                    a0 = sdt
+                    a0 += 36
+                    t0 = mem64[stack + frame.is_xsdt]
+                    if t0 ~= 0 then
+                        t1 = idx
+                        t1 <<= 3
+                        a0 += t1
+                        t0:32 = mem32[a0]
+                        t1:32 = mem32[a0 + 4]
+                        t1 <<= 32
+                        t0 |= t1
+                    else
+                        t1 = idx
+                        t1 <<= 2
+                        t0:32 = mem32[a0 + t1]
+                    end
+                    if t0 == 0 then
+                        goto .next_ent
+                    end
+                    mem64[stack + frame.tbl] = t0
+
+                    a2:32 = mem32[t0]
+                    a3:32 = mem32[t0 + 4]
+                    movi @t1, 65536
+                    if a3 >u t1 then
+                        goto .next_ent
+                    end
+
+                    // SPCR ("SPCR" = 0x52435053): Serial Port Console Redirection
+                    movi @t1, 0x52435053
+                    if a2:32 == t1:32 then
+                        if a3 >=u 52 then
+                            a0 := t0
+                            a1 := a3
+                            invoke uefi_acpi_cksum
+                            if r0 == 0 then
+                                t0 = mem64[stack + frame.tbl]
+                                a0 = mem8[t0 + 36]              // Interface Type
+                                a1 = mem8[t0 + 40]              // GAS AddressSpaceID (0=MMIO, 1=PIO)
+                                a2:32 = mem32[t0 + 44]          // GAS Address low
+                                a3:32 = mem32[t0 + 48]          // GAS Address high
+                                a3 <<= 32
+                                a2 |= a3
+                                if a2 ~= 0 then
+                                    t1 = bi.UART_KIND_NONE
+                                    match a0
+                                    when 3, 13, 14 then
+                                        if a1 == 0 then
+                                            t1 = bi.UART_KIND_PL011
+                                        end
+                                    when 0, 1, 5, 18 then
+                                        if a1 == 0 then
+                                            t1 = bi.UART_KIND_NS16550_MMIO
+                                        elseif a1 == 1 then
+                                            t1 = bi.UART_KIND_NS16550_PIO
+                                        end
+                                    end
+                                    if t1 ~= bi.UART_KIND_NONE then
+                                        mem64[binfo + bi.GroudonBootInfo.uart_addr] = a2
+                                        mem32[binfo + bi.GroudonBootInfo.uart_kind] = t1:32
+                                        a0 = mem64[binfo + bi.GroudonBootInfo.flags]
+                                        if t1 == bi.UART_KIND_NS16550_PIO then
+                                            t0 = ~bi.BOOT_FLAG_UART_MMIO
+                                            a0 &= t0
+                                        else
+                                            a0 |= bi.BOOT_FLAG_UART_MMIO
+                                        end
+                                        mem64[binfo + bi.GroudonBootInfo.flags] = a0
+                                        pmask |= 1
+                                    end
+                                end
+                            end
+                        end
+                        goto .next_ent
+                    end
+
+                    // FADT ("FACP" = 0x50434146): ARM_BOOT_ARCH (+129) bit 0=PSCI_COMPLIANT, bit 1=PSCI_USE_HVC
+                    movi @t1, 0x50434146
+                    if a2:32 == t1:32 then
+                        a0 = UEFI_IS_ARM64
+                        if a0 ~= 0 then
+                            if a3 >=u 131 then
+                                a0 := t0
+                                a1 := a3
+                                invoke uefi_acpi_cksum
+                                if r0 == 0 then
+                                    t0 = mem64[stack + frame.tbl]
+                                    a0 = mem8[t0 + 129]
+                                    a1 = a0
+                                    a1 &= 1
+                                    if a1 ~= 0 then
+                                        t1 = mem64[binfo + bi.GroudonBootInfo.flags]
+                                        a0 &= 2
+                                        if a0 ~= 0 then
+                                            t1 |= bi.BOOT_FLAG_PSCI_HVC
+                                        else
+                                            a2 = ~bi.BOOT_FLAG_PSCI_HVC
+                                            t1 &= a2
+                                        end
+                                        mem64[binfo + bi.GroudonBootInfo.flags] = t1
+                                        pmask |= 2
+                                    end
+                                end
+                            end
+                        end
+                    end
+
+                .next_ent:
+                    idx += 1
+                    a1 = mem64[stack + frame.n_ent]
+                end
+            .done:
+                r0 := pmask
+            end
+            ret
+        end
+
+    // uefi_probe_fdt(arg0=dtb_pa, arg1=binfo, arg2=need_mask)
+    // Portable bounds-checked FDT fallback scanner for UART (need bit 0) and /psci method (need bit 1).
+    align 4
+    contract uefi_probe_fdt
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
+        stack_max 224
+        stack_net 0
+    end
+    uefi_probe_fdt:
+        do
+            let in_dtb @ abi.arg0, in_binfo @ abi.arg1, in_need @ abi.arg2
+            let cur @ abi.s0, send @ abi.s1, sbase @ abi.s2, strend @ abi.s3, depth @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(dtb: u64, binfo: u64, need: u64, totalsz: u64, strsz: u64, plen: u64, pname: u64, pval: u64, u_kind: u64, u_base: u64, u_dis: u64, psci_hit: u64, acells: u8[8]), align 16
+                mem64[stack + frame.dtb] = in_dtb
+                mem64[stack + frame.binfo] = in_binfo
+                mem64[stack + frame.need] = in_need
+                if in_dtb == 0 then
+                    goto .done
+                end
+                if in_need == 0 then
+                    goto .done
+                end
+                invoke uefi_be32
+                movi @t0, 0xd00dfeed
+                if r0 ~= t0 then
+                    goto .done
+                end
+                a0 = mem64[stack + frame.dtb]
+                a0 += 4
+                invoke uefi_be32
+                if r0 <u 40 then
+                    goto .done
+                end
+                mem64[stack + frame.totalsz] = r0
+                a1 = mem64[stack + frame.dtb]
+                t0 = a1
+                t0 += r0
+                if t0 <u a1 then
+                    goto .done
+                end
+
+                a0 = mem64[stack + frame.dtb]
+                a0 += 8
+                invoke uefi_be32
+                cur := r0
+                a0 = mem64[stack + frame.dtb]
+                a0 += 36
+                invoke uefi_be32
+                send := r0
+                if cur <u 40 then
+                    goto .done
+                end
+                t0 = cur
+                t0 &= 3
+                if t0 ~= 0 then
+                    goto .done
+                end
+                t0 = cur
+                t0 += send
+                if t0 <u cur then
+                    goto .done
+                end
+                t1 = mem64[stack + frame.totalsz]
+                if t0 >u t1 then
+                    goto .done
+                end
+                a1 = mem64[stack + frame.dtb]
+                cur += a1
+                send += cur
+
+                a0 = mem64[stack + frame.dtb]
+                a0 += 12
+                invoke uefi_be32
+                sbase := r0
+                a0 = mem64[stack + frame.dtb]
+                a0 += 32
+                invoke uefi_be32
+                strend := r0
+                mem64[stack + frame.strsz] = strend
+                if sbase <u 40 then
+                    goto .done
+                end
+                t0 = sbase
+                t0 += strend
+                if t0 <u sbase then
+                    goto .done
+                end
+                t1 = mem64[stack + frame.totalsz]
+                if t0 >u t1 then
+                    goto .done
+                end
+                a1 = mem64[stack + frame.dtb]
+                sbase += a1
+                strend += sbase
+
+                t0 = 0
+                mem64[stack + frame.u_kind] = t0
+                mem64[stack + frame.u_base] = t0
+                mem64[stack + frame.u_dis] = t0
+                mem64[stack + frame.psci_hit] = t0
+                addr_stack @a0, frame.acells
+                t0 = 2
+                mem8[a0 + 0] = t0
+                mem8[a0 + 1] = t0
+                depth = 0
+
+                while cur <u send do
+                    t0 = mem64[stack + frame.need]
+                    if t0 == 0 then
+                        goto .done
+                    end
+                    t0 = cur
+                    t0 += 4
+                    if t0 >u send then
+                        goto .done
+                    end
+                    a0 := cur
+                    invoke uefi_be32
+                    cur += 4
+
+                    if r0 == 9 then
+                        goto .done
+                    end
+                    if r0 == 4 then
+                        continue
+                    end
+                    if r0 == 2 then
+                        if depth == 0 then
+                            goto .done
+                        end
+                        t0 = mem64[stack + frame.need]
+                        t0 &= 1
+                        if t0 ~= 0 then
+                            t0 = mem64[stack + frame.u_dis]
+                            if t0 == 0 then
+                                a0 = mem64[stack + frame.u_kind]
+                                a1 = mem64[stack + frame.u_base]
+                                if a0 ~= 0 then
+                                    if a1 ~= 0 then
+                                        a2 = mem64[stack + frame.binfo]
+                                        mem64[a2 + bi.GroudonBootInfo.uart_addr] = a1
+                                        mem32[a2 + bi.GroudonBootInfo.uart_kind] = a0:32
+                                        t0 = mem64[a2 + bi.GroudonBootInfo.flags]
+                                        t0 |= bi.BOOT_FLAG_UART_MMIO
+                                        mem64[a2 + bi.GroudonBootInfo.flags] = t0
+                                        t0 = mem64[stack + frame.need]
+                                        t1 = ~1
+                                        t0 &= t1
+                                        mem64[stack + frame.need] = t0
+                                    end
+                                end
+                            end
+                        end
+                        t0 = 0
+                        mem64[stack + frame.u_kind] = t0
+                        mem64[stack + frame.u_base] = t0
+                        mem64[stack + frame.u_dis] = t0
+                        mem64[stack + frame.psci_hit] = t0
+                        depth -= 1
+                        continue
+                    end
+
+                    if r0 == 1 then
+                        a0 := cur
+                        a1 := cur
+                        while a1 <u send do
+                            t0 = mem8[a1]
+                            a1 += 1
+                            if t0 == 0 then
+                                goto .name_ok
+                            end
+                        end
+                        goto .done
+                    .name_ok:
+                        cur = a1
+                        cur += 3
+                        t0 = ~3
+                        cur &= t0
+                        if cur >u send then
+                            goto .done
+                        end
+                        depth += 1
+                        t0 = 0
+                        mem64[stack + frame.u_kind] = t0
+                        mem64[stack + frame.u_base] = t0
+                        mem64[stack + frame.u_dis] = t0
+                        mem64[stack + frame.psci_hit] = t0
+                        if depth >=u 2 then
+                            if depth <u UEFI_FDT_MAX_DEPTH then
+                                addr_stack @a2, frame.acells
+                                a3 = depth
+                                a3 -= 1
+                                t0 = mem8[a2 + a3]
+                                mem8[a2 + depth] = t0
+                            end
+                        end
+                        if depth == 2 then
+                            addr @a2, str_psci
+                            invoke uefi_node_eq
+                            if r0 ~= 0 then
+                                t0 = 1
+                                mem64[stack + frame.psci_hit] = t0
+                            end
+                        end
+                        continue
+                    end
+
+                    if r0 ~= 3 then
+                        goto .done
+                    end
+
+                    t0 = cur
+                    t0 += 8
+                    if t0 >u send then
+                        goto .done
+                    end
+                    a0 := cur
+                    invoke uefi_be32
+                    mem64[stack + frame.plen] = r0
+                    a0 = cur
+                    a0 += 4
+                    invoke uefi_be32
+                    t0 = mem64[stack + frame.strsz]
+                    if r0 >=u t0 then
+                        goto .done
+                    end
+                    t1 = sbase
+                    t1 += r0
+                    mem64[stack + frame.pname] = t1
+                    cur += 8
+                    mem64[stack + frame.pval] = cur
+                    t0 = mem64[stack + frame.plen]
+                    t1 = t0
+                    t1 += 3
+                    if t1 <u t0 then
+                        goto .done
+                    end
+                    a0 = ~3
+                    t1 &= a0
+                    a0 = cur
+                    a0 += t1
+                    if a0 <u cur then
+                        goto .done
+                    end
+                    if a0 >u send then
+                        goto .done
+                    end
+                    cur := a0
+
+                    if depth >=u 1 then
+                        if depth <u UEFI_FDT_MAX_DEPTH then
+                            a0 = mem64[stack + frame.plen]
+                            if a0 == 4 then
+                                a0 = mem64[stack + frame.pname]
+                                a1 := strend
+                                addr @a2, str_addr_cells
+                                invoke uefi_cstr_eq
+                                if r0 ~= 0 then
+                                    a0 = mem64[stack + frame.pval]
+                                    invoke uefi_be32
+                                    if r0 >=u 1 then
+                                        if r0 <=u 2 then
+                                            addr_stack @a1, frame.acells
+                                            mem8[a1 + depth] = r0
+                                        end
+                                    end
+                                    continue
+                                end
+                            end
+                        end
+                    end
+
+                    if depth >=u 2 then
+                        a0 = mem64[stack + frame.pname]
+                        a1 := strend
+                        addr @a2, str_compatible
+                        invoke uefi_cstr_eq
+                        if r0 ~= 0 then
+                            a0 = mem64[stack + frame.pval]
+                            a1 = mem64[stack + frame.plen]
+                            addr @a2, str_pl011
+                            invoke uefi_strlist_has
+                            if r0 ~= 0 then
+                                t0 = bi.UART_KIND_PL011
+                                mem64[stack + frame.u_kind] = t0
+                                continue
+                            end
+                            a0 = mem64[stack + frame.pval]
+                            a1 = mem64[stack + frame.plen]
+                            addr @a2, str_ns16550a
+                            invoke uefi_strlist_has
+                            if r0 ~= 0 then
+                                t0 = bi.UART_KIND_NS16550_MMIO
+                                mem64[stack + frame.u_kind] = t0
+                                continue
+                            end
+                            a0 = mem64[stack + frame.pval]
+                            a1 = mem64[stack + frame.plen]
+                            addr @a2, str_ns16550
+                            invoke uefi_strlist_has
+                            if r0 ~= 0 then
+                                t0 = bi.UART_KIND_NS16550_MMIO
+                                mem64[stack + frame.u_kind] = t0
+                                continue
+                            end
+                            a0 = mem64[stack + frame.pval]
+                            a1 = mem64[stack + frame.plen]
+                            addr @a2, str_psci_compat
+                            invoke uefi_strlist_has
+                            if r0 ~= 0 then
+                                t0 = 1
+                                mem64[stack + frame.psci_hit] = t0
+                            end
+                            continue
+                        end
+
+                        t0 = mem64[stack + frame.psci_hit]
+                        if t0 ~= 0 then
+                            t0 = mem64[stack + frame.need]
+                            t0 &= 2
+                            if t0 ~= 0 then
+                                a0 = mem64[stack + frame.pname]
+                                a1 := strend
+                                addr @a2, str_method
+                                invoke uefi_cstr_eq
+                                if r0 ~= 0 then
+                                    a0 = mem64[stack + frame.pval]
+                                    a1 = a0
+                                    t0 = mem64[stack + frame.plen]
+                                    a1 += t0
+                                    addr @a2, str_hvc
+                                    invoke uefi_cstr_eq
+                                    if r0 ~= 0 then
+                                        a2 = mem64[stack + frame.binfo]
+                                        t0 = mem64[a2 + bi.GroudonBootInfo.flags]
+                                        t0 |= bi.BOOT_FLAG_PSCI_HVC
+                                        mem64[a2 + bi.GroudonBootInfo.flags] = t0
+                                        t0 = mem64[stack + frame.need]
+                                        t1 = ~2
+                                        t0 &= t1
+                                        mem64[stack + frame.need] = t0
+                                        continue
+                                    end
+                                    a0 = mem64[stack + frame.pval]
+                                    a1 = a0
+                                    t0 = mem64[stack + frame.plen]
+                                    a1 += t0
+                                    addr @a2, str_smc
+                                    invoke uefi_cstr_eq
+                                    if r0 ~= 0 then
+                                        a2 = mem64[stack + frame.binfo]
+                                        t0 = mem64[a2 + bi.GroudonBootInfo.flags]
+                                        t1 = ~bi.BOOT_FLAG_PSCI_HVC
+                                        t0 &= t1
+                                        mem64[a2 + bi.GroudonBootInfo.flags] = t0
+                                        t0 = mem64[stack + frame.need]
+                                        t1 = ~2
+                                        t0 &= t1
+                                        mem64[stack + frame.need] = t0
+                                    end
+                                    continue
+                                end
+                            end
+                        end
+
+                        a0 = mem64[stack + frame.pname]
+                        a1 := strend
+                        addr @a2, str_status
+                        invoke uefi_cstr_eq
+                        if r0 ~= 0 then
+                            a0 = mem64[stack + frame.pval]
+                            a1 = a0
+                            t0 = mem64[stack + frame.plen]
+                            a1 += t0
+                            addr @a2, str_disabled
+                            invoke uefi_cstr_eq
+                            if r0 ~= 0 then
+                                t0 = 1
+                                mem64[stack + frame.u_dis] = t0
+                            end
+                            continue
+                        end
+
+                        a0 = mem64[stack + frame.pname]
+                        a1 := strend
+                        addr @a2, str_reg
+                        invoke uefi_cstr_eq
+                        if r0 ~= 0 then
+                            a3 = depth
+                            a3 -= 1
+                            if a3 >=u UEFI_FDT_MAX_DEPTH then
+                                a3 = 1
+                            end
+                            addr_stack @a2, frame.acells
+                            a1 = mem8[a2 + a3]
+                            t0 = a1
+                            t0 <<= 2
+                            a2 = mem64[stack + frame.plen]
+                            if a2 >=u t0 then
+                                if a1 == 1 then
+                                    a0 = mem64[stack + frame.pval]
+                                    invoke uefi_be32
+                                    mem64[stack + frame.u_base] = r0
+                                else
+                                    a0 = mem64[stack + frame.pval]
+                                    invoke uefi_be32
+                                    t1 := r0
+                                    t1 <<= 32
+                                    a0 = mem64[stack + frame.pval]
+                                    a0 += 4
+                                    invoke uefi_be32
+                                    t1 |= r0
+                                    mem64[stack + frame.u_base] = t1
+                                end
+                            end
+                        end
+                    end
+                end
+            .done:
+            end
+            ret
+        end
+
+    // uefi_main(arg0=image_handle, arg1=system_table, arg2=tramp_pa, arg3=out_handoff[6*u64]) -> ret0=0, EFI_LOAD_ERROR, or EFI_POST_EBS_ERROR
     align 4
     uefi_main:
         do
@@ -346,6 +1149,7 @@ region text
                 invoke mem.zero
 
                 // Seed architecture defaults (strictly Boot-Services-only; never touch RuntimeServices)
+                // ARM64 never hardcodes QEMU PL011 or PSCI_HVC — probed below from ACPI SPCR/FADT or FDT.
                 a0 = UEFI_IS_ARM64
                 if a0 == 0 then
                     t0 = bi.BOOT_FLAG_UEFI
@@ -355,11 +1159,11 @@ region text
                     t0 = bi.UART_KIND_NS16550_PIO
                     mem32[binfo + bi.GroudonBootInfo.uart_kind] = t0:32
                 else
-                    t0 = bi.BOOT_FLAG_UEFI | bi.BOOT_FLAG_UART_MMIO | bi.BOOT_FLAG_PSCI_HVC
+                    t0 = bi.BOOT_FLAG_UEFI
                     mem64[binfo + bi.GroudonBootInfo.flags] = t0
-                    movi @t0, EFI_PL011_PA
+                    t0 = 0
                     mem64[binfo + bi.GroudonBootInfo.uart_addr] = t0
-                    t0 = bi.UART_KIND_PL011
+                    t0 = bi.UART_KIND_NONE
                     mem32[binfo + bi.GroudonBootInfo.uart_kind] = t0:32
                 end
 
@@ -421,10 +1225,36 @@ region text
                     a4 -= 1
                 end
 
+                // 2b. Probe real UART & PSCI conduit from ACPI (SPCR/FADT) and FDT fallback
+                t0 = 0
+                mem64[stack + frame.dver] = t0
+                a0 = mem64[binfo + bi.GroudonBootInfo.rsdp_phys]
+                if a0 ~= 0 then
+                    a1 := binfo
+                    invoke uefi_probe_acpi
+                    mem64[stack + frame.dver] = r0
+                end
+                a0 = mem64[binfo + bi.GroudonBootInfo.dtb_phys]
+                if a0 ~= 0 then
+                    t0 = mem64[stack + frame.dver]
+                    a2 = 1
+                    t1 = UEFI_IS_ARM64
+                    if t1 ~= 0 then
+                        a2 = 3
+                    end
+                    t0 ^= a2
+                    a2 &= t0
+                    if a2 ~= 0 then
+                        a1 := binfo
+                        invoke uefi_probe_fdt
+                    end
+                end
+
                 // 3. Enumerate ALL GOP handles (skips OVMF ConSplitter PixelBltOnly; finds linear QemuVideoDxe / Ramfb GOP)
                 a0 = 0
                 mem64[stack + frame.mcnt] = a0
                 mem64[stack + frame.out_ptr] = a0
+                mem64[stack + frame.msz] = a0
                 a0 = mem64[bs + EFI_BS_LOCATE_HBUF]
                 a1 = 2                                  // ByProtocol
                 addr @a2, guid_gop
@@ -526,6 +1356,11 @@ region text
                     a1 = mem64[stack + frame.mcnt]
                 end
             .gop_done:
+                a1 = mem64[stack + frame.msz]
+                if a1 ~= 0 then
+                    a0 = mem64[bs + EFI_BS_FREE_POOL]
+                    invoke efi_call
+                end
 
                 // 4. Open ESP root volume via LoadedImage -> SimpleFileSystem -> OpenVolume
                 a0 = mem64[bs + EFI_BS_HANDLE_PROTO]
@@ -662,7 +1497,7 @@ region text
                 end
                 mem64[stack + frame.efi_mmap] = r0
 
-                // GetMemoryMap -> ExitBootServices retry loop (ZERO allocations/prints inside!)
+                // GetMemoryMap -> ExitBootServices retry loop (handles EFI_BUFFER_TOO_SMALL cleanly)
                 a5 = 8
                 while a5 ~= 0 do
                     a5 -= 1
@@ -677,7 +1512,32 @@ region text
                     addr_stack @a5, frame.dver
                     invoke efi_call
                     if r0 ~= 0 then
-                        goto .err
+                        movi @t0, EFI_BUFFER_TOO_SMALL
+                        if r0 ~= t0 then
+                            goto .err
+                        end
+                        // Memory map grew before ExitBootServices: free old buffer and allocate required + slack
+                        a0 = mem64[bs + EFI_BS_FREE_PAGES]
+                        a1 = mem64[stack + frame.efi_mmap]
+                        a2 = mem64[stack + frame.efi_mmap_cap]
+                        a2 >>= typ.PAGE_SHIFT
+                        invoke efi_call
+                        a1 = mem64[stack + frame.msz]
+                        movi @t0, EFI_MMAP_SLACK_BYTES
+                        a1 += t0
+                        a1 += typ.PAGE_OFFSET_MASK
+                        a1 >>= typ.PAGE_SHIFT
+                        t1 := a1
+                        t1 <<= typ.PAGE_SHIFT
+                        mem64[stack + frame.efi_mmap_cap] = t1
+                        a0 := bs
+                        invoke efi_alloc_pages
+                        if r0 == 0 then
+                            goto .err
+                        end
+                        mem64[stack + frame.efi_mmap] = r0
+                        a5 = mem64[stack + frame.mcnt]
+                        continue
                     end
                     a0 = mem64[bs + EFI_BS_EXIT_BS]
                     a1 = mem64[stack + frame.img]
@@ -747,7 +1607,7 @@ region text
                     mem64[stack + frame.mcnt] = r0
                 end
 
-                // 7. Build RAM-only HHDM + W^X kernel + 1-page identity trampoline (+ arm64 PL011)
+                // 7. Build RAM-only HHDM + W^X kernel + 1-page identity trampoline (+ probed MMIO UART & RSDP)
                 movi @a0, SCRATCH_PT_DESC_OFF
                 a0 += scratch
                 mem64[a0 + bpt.PtPool.cur] = scratch
@@ -762,29 +1622,61 @@ region text
                 a5 = mem64[stack + frame.tramp]
                 invoke bpt.pt_build_boot_tables
                 if r0 == 0 then
-                    goto .err
+                    goto .post_ebs_err
                 end
                 mem64[stack + frame.msz] = r0
                 mem64[stack + frame.mkey] = r1
 
-                a0 = UEFI_IS_ARM64
-                if a0 ~= 0 then
-                    t0:32 = mem32[binfo + bi.GroudonBootInfo.uart_kind]
-                    a3 = mem64[binfo + bi.GroudonBootInfo.uart_addr]
-                    if t0:32 == bi.UART_KIND_PL011 then
-                        if a3 ~= 0 then
-                            movi @t0, typ.PAGE_MASK
-                            a3 &= t0
-                            movi @a0, SCRATCH_PT_DESC_OFF
-                            a0 += scratch
-                            a1 = mem64[stack + frame.msz]
-                            movi @a2, typ.GROUDON_EARLY_UART_VA
-                            a4 = typ.PAGE_SIZE
-                            movi @a5, bpt.PT_DEV_LEAF
-                            invoke bpt.pt_map_range
-                            if r0 ~= 0 then
-                                goto .err
+                // Ensure rsdp_phys page(s) remain HHDM-accessible (RO+NX) even if placed outside RAM
+                a3 = mem64[binfo + bi.GroudonBootInfo.rsdp_phys]
+                if a3 ~= 0 then
+                    t0 = a3
+                    t0 += 36
+                    if t0 >u a3 then
+                        t1 = t0
+                        t0 += typ.PAGE_OFFSET_MASK
+                        if t0 >=u t1 then
+                            movi @t1, typ.PAGE_MASK
+                            a3 &= t1
+                            t0 &= t1
+                            movi @a4, typ.GROUDON_HHDM_LIMIT
+                            if t0 <=u a4 then
+                                a4 = t0
+                                a4 -= a3
+                                if a4 ~= 0 then
+                                    movi @a0, SCRATCH_PT_DESC_OFF
+                                    a0 += scratch
+                                    a1 = mem64[stack + frame.msz]
+                                    movi @a2, typ.GROUDON_HHDM_BASE
+                                    a2 += a3
+                                    movi @a5, bpt.PT_RO_NX_LEAF
+                                    invoke bpt.pt_map_range
+                                    if r0 ~= 0 then
+                                        goto .post_ebs_err
+                                    end
+                                end
                             end
+                        end
+                    end
+                end
+
+                // Map early UART fixmap ONLY if a real MMIO UART address was discovered
+                t0 = mem64[binfo + bi.GroudonBootInfo.flags]
+                t0 &= bi.BOOT_FLAG_UART_MMIO
+                if t0 ~= 0 then
+                    a3 = mem64[binfo + bi.GroudonBootInfo.uart_addr]
+                    if a3 ~= 0 then
+                        movi @t0, typ.PAGE_MASK
+                        a3 &= t0
+                        movi @a0, SCRATCH_PT_DESC_OFF
+                        a0 += scratch
+                        a1 = mem64[stack + frame.msz]
+                        movi @a2, typ.GROUDON_EARLY_UART_VA
+                        a4 = typ.PAGE_SIZE
+                        movi @a5, bpt.PT_DEV_LEAF
+                        invoke bpt.pt_map_range
+                        if r0 ~= 0 then
+                            goto .post_ebs_err
                         end
                     end
                 end
@@ -817,6 +1709,9 @@ region text
                 r0 = 0
                 goto .done
 
+            .post_ebs_err:
+                r0 = EFI_POST_EBS_ERROR
+                goto .done
             .err:
                 movi @r0, EFI_LOAD_ERROR
             .done:

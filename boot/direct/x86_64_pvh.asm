@@ -54,8 +54,9 @@ pvh_entry32:
 
     mov edi, temp_pts
     xor eax, eax
-    mov ecx, 6144
+    mov ecx, (pvh_mem_end - temp_pts) >> 2
     rep stosd
+    assert ((pvh_mem_end - temp_pts) & 3) == 0
     mov dword [temp_pts], (temp_pts + 4096) | 3
     mov dword [temp_pts + 4096], (temp_pts + 8192) | 3
     mov dword [temp_pts + 4104], (temp_pts + 12288) | 3
@@ -135,6 +136,14 @@ pvh_scan_rsdp_range:
         let res @ abi.ret0, b @ abi.t0
         movi @sig, 0x2052545020445352
         while cur <u endp do
+            val = cur
+            val += 20
+            if val <u cur then
+                break
+            end
+            if val >u endp then
+                break
+            end
             val = mem64[cur]
             if val == sig then
                 sum = 0
@@ -146,13 +155,85 @@ pvh_scan_rsdp_range:
                 end
                 sum &= 0xff
                 if sum == 0 then
-                    res := cur
-                    ret
+                    b = mem8[cur + 15]
+                    if b <u 2 then
+                        res := cur
+                        ret
+                    end
+                    // ACPI 2.0+: verify 36-byte extended checksum within range bounds
+                    val = cur
+                    val += 36
+                    if val >u cur then
+                        if val <=u endp then
+                            sum = 0
+                            idx = 0
+                            while idx <u 36 do
+                                b = mem8[cur + idx]
+                                sum += b
+                                idx += 1
+                            end
+                            sum &= 0xff
+                            if sum == 0 then
+                                res := cur
+                                ret
+                            end
+                        end
+                    end
                 end
             end
             cur += 16
         end
         res = 0
+        ret
+    end
+
+// pvh_protect_range(arg0=mmap, arg1=cnt, arg2=pa, arg3=len, arg4=kind) -> ret0=new_cnt
+// Appends an outward-page-aligned protection entry (resolved by precedence in mmap_normalize).
+align 16
+contract pvh_protect_range
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, flags
+    stack_max 0
+    stack_net 0
+end
+pvh_protect_range:
+    do
+        let arr @ abi.arg0, cnt @ abi.arg1, pa @ abi.arg2, len @ abi.arg3, kind @ abi.arg4
+        let endp @ abi.arg5, m @ abi.t0, res @ abi.ret0
+        res := cnt
+        if len == 0 then
+            ret
+        end
+        if cnt >=u BOOT_MMAP_CAP then
+            ret
+        end
+        endp = pa
+        endp += len
+        if endp <u pa then
+            ret
+        end
+        m = endp
+        endp += typ.PAGE_OFFSET_MASK
+        if endp <u m then
+            ret
+        end
+        movi @m, typ.PAGE_MASK
+        pa &= m
+        endp &= m
+        if endp <=u pa then
+            ret
+        end
+        endp -= pa
+        m = bi.GroudonMemRegion.SIZE
+        cnt *= m
+        arr += cnt
+        mem64[arr + bi.GroudonMemRegion.base] = pa
+        mem64[arr + bi.GroudonMemRegion.len] = endp
+        mem32[arr + bi.GroudonMemRegion.kind] = kind:32
+        m = 0
+        mem32[arr + bi.GroudonMemRegion.flags] = m:32
+        res += 1
         ret
     end
 
@@ -221,6 +302,71 @@ pvh_main64:
                 a4 += bi.GroudonMemRegion.SIZE
                 cnt += 1
                 a3 -= 1
+            end
+
+            addr.near @a0, boot_mmap
+            a1 := cnt
+            invoke gl.mmap_normalize
+            cnt := r0
+
+            // Discover RSDP early so hvm_start_info, memmap_paddr, and rsdp_paddr can be protected before kernel load
+            a1 = mem64[hvm + 32]
+            if a1 == 0 then
+                // Fallback when QEMU pvh.bin misses RSDP (e.g. SeaBIOS 1.17 places RSDP past 0xE0800)
+                movi @a0, 0x000e0000
+                movi @a1, 0x00100000
+                invoke pvh_scan_rsdp_range
+                if r0 == 0 then
+                    a0 = 0x40e
+                    a0 = mem16[a0]
+                    a0 <<= 4
+                    if a0 >=u 0x400 then
+                        a1 = a0
+                        a1 += 1024
+                        movi @t0, 0x000a0000
+                        if a1 <=u t0 then
+                            invoke pvh_scan_rsdp_range
+                        end
+                    end
+                end
+                a1 := r0
+            end
+            addr.near @a0, boot_info
+            t0 = 0
+            if a1 ~= 0 then
+                t0 = bi.BOOT_FLAG_ACPI
+            end
+            mem64[a0 + bi.GroudonBootInfo.flags] = t0
+            mem64[a0 + bi.GroudonBootInfo.rsdp_phys] = a1
+
+            // Protect hvm_start_info (56 B), PVH memmap, and RSDP (36 B) without downgrading RESERVED/ACPI_NVS
+            addr.near @a0, boot_mmap
+            a1 := cnt
+            a2 := hvm
+            a3 = 56
+            a4 = bi.MEM_REGION_BOOT_RECLAIM
+            invoke pvh_protect_range
+            cnt := r0
+
+            addr.near @a0, boot_mmap
+            a1 := cnt
+            a2 = mem64[hvm + 40]
+            a3:32 = mem32[hvm + 48]
+            t0 = 24
+            a3 *= t0
+            a4 = bi.MEM_REGION_BOOT_RECLAIM
+            invoke pvh_protect_range
+            cnt := r0
+
+            addr.near @t0, boot_info
+            a2 = mem64[t0 + bi.GroudonBootInfo.rsdp_phys]
+            if a2 ~= 0 then
+                addr.near @a0, boot_mmap
+                a1 := cnt
+                a3 = 36
+                a4 = bi.MEM_REGION_ACPI_RECLAIM
+                invoke pvh_protect_range
+                cnt := r0
             end
 
             addr.near @a0, boot_mmap
@@ -331,34 +477,6 @@ pvh_main64:
             addr.near @a3, boot_mmap
             a4 := cnt
             invoke bpt.boot_finalize_info
-            a1 = mem64[hvm + 32]
-            if a1 == 0 then
-                // Fallback when QEMU pvh.bin misses RSDP (e.g. SeaBIOS 1.17 places RSDP past 0xE0800)
-                movi @a0, 0x000e0000
-                movi @a1, 0x00100000
-                invoke pvh_scan_rsdp_range
-                if r0 == 0 then
-                    a0 = 0x40e
-                    a0 = mem16[a0]
-                    a0 <<= 4
-                    if a0 >=u 0x400 then
-                        a1 = a0
-                        a1 += 1024
-                        movi @t0, 0x000a0000
-                        if a1 <=u t0 then
-                            invoke pvh_scan_rsdp_range
-                        end
-                    end
-                end
-                a1 := r0
-                addr.near @a0, boot_info
-            end
-            t0 = 0
-            if a1 ~= 0 then
-                t0 = bi.BOOT_FLAG_ACPI
-            end
-            mem64[a0 + bi.GroudonBootInfo.flags] = t0
-            mem64[a0 + bi.GroudonBootInfo.rsdp_phys] = a1
             t0 = 0x3f8
             mem64[a0 + bi.GroudonBootInfo.uart_addr] = t0
             t0 = bi.UART_KIND_NS16550_PIO
@@ -388,7 +506,7 @@ handoff_trampoline:
     mov cr3, rdi
     mov rsp, rdx
     mov rdi, rsi
-    call rcx
+    jmp rcx
 .trap:
     cli
     hlt

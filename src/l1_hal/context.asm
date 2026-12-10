@@ -2,6 +2,7 @@
 // Spec: docs/spec/04-arch-hal-traps-and-scheduling.md §1, §4
 // CRITICAL: NEVER saves/restores pinned r15 (x64) / x28 (arm64) so migrated threads always keep target CPU's CpuLocal!
 
+import "l0/types.asm" as typ
 import "l0/trap_types.asm" as tt
 
 region text
@@ -44,8 +45,14 @@ end
         mov r10, qword [r15 + tt.CpuLocal.arch_tss_or_gicr]
         mov qword [r10 + 4], rdx
 
-        // Load next user TLS into IA32_FS_BASE (MSR 0xC0000100)
+        // Validate user TLS canonical lower-half (< 0x0000800000000000) before wrmsr IA32_FS_BASE (no Ring 0 #GP!)
         mov rax, rcx
+        mov r10, rax
+        shr r10, 47
+        test r10, r10
+        jz .ctx_tls_ok
+        xor eax, eax
+    .ctx_tls_ok:
         mov rdx, rax
         shr rdx, 32
         mov ecx, 0xc0000100
@@ -147,11 +154,31 @@ end
     enter_user_first:
     if_arch x86
         cli
-        // Program user TLS (IA32_FS_BASE)
+        // Validate canonical user-space bounds for user_pc, user_sp, and user_tls before wrmsr / swapgs; iretq
+        // Invalid values are clamped to 0 (canonical lower-half null guard) so Ring 0 never #GP's and Ring 3 faults cleanly.
         mov r8, rdi                                     // user_pc
         mov r9, rsi                                     // user_sp
         mov r10, rdx                                    // user_arg0
-        mov rax, rcx
+        cmp r8, typ.USER_NULL_GUARD_END
+        jb .x64_bad_pc
+        mov r11, typ.USER_SPACE_END
+        cmp r8, r11
+        jb .x64_pc_ok
+    .x64_bad_pc:
+        xor r8d, r8d
+    .x64_pc_ok:
+        mov r11, typ.USER_SPACE_END
+        cmp r9, r11
+        jbe .x64_sp_ok
+        xor r9d, r9d
+    .x64_sp_ok:
+        mov rax, rcx                                    // user_tls
+        mov r11, rax
+        shr r11, 47
+        test r11, r11
+        jz .x64_tls_ok
+        xor eax, eax
+    .x64_tls_ok:
         mov rdx, rax
         shr rdx, 32
         mov ecx, 0xc0000100
@@ -184,6 +211,27 @@ end
         iretq
     elseif_arch aarch64
         msr daifset, 0xf
+        // Validate canonical user-space bounds for user_pc (x0), user_sp (x1), and user_tls (x3)
+        mov x9, typ.USER_NULL_GUARD_END
+        cmp x0, x9
+        b.lo .a64_bad_pc
+        mov x9, 0x00007fffffffffff
+        and x9, x9, -65536                              // typ.USER_SPACE_END
+        cmp x0, x9
+        b.lo .a64_pc_ok
+    .a64_bad_pc:
+        mov x0, 0
+    .a64_pc_ok:
+        mov x9, 0x00007fffffffffff
+        and x9, x9, -65536
+        cmp x1, x9
+        b.ls .a64_sp_ok
+        mov x1, 0
+    .a64_sp_ok:
+        lsr x9, x3, 47
+        cbz x9, .a64_tls_ok
+        mov x3, 0
+    .a64_tls_ok:
         msr tpidr_el0, x3
         msr sp_el0, x1
         msr elr_el1, x0

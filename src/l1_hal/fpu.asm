@@ -36,34 +36,46 @@ region text
         inputs    abi.arg0, abi.arg1
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.t0, flags
-        stack_max 0
+        stack_max 16
         stack_net 0
     end
     icache_sync_range:
         do
             if_arch x86
             elseif_arch aarch64
-                add x1, x0, x1
-                and x0, x0, -64
-                mov x9, x0
+                cbz x1, .ic_ret
+                stp x10, x11, [sp, -16]!
+                add x1, x0, x1                          // end_va
+                mrs x10, ctr_el0
+                ubfx x11, x10, 16, 4                    // CTR_EL0.DminLine [19:16]
+                mov x9, 4
+                lsl x11, x9, x11                        // dline = 4 << DminLine
+                sub x9, x11, 1
+                bic x9, x0, x9                          // align start down to dline
             .dc_p:
                 cmp x9, x1
                 b.hs .dc_d
                 dc cvau, x9
-                add x9, x9, 64
+                add x9, x9, x11
                 b .dc_p
             .dc_d:
                 dsb ish
-                mov x9, x0
+                and x11, x10, 0xf                       // CTR_EL0.IminLine [3:0]
+                mov x9, 4
+                lsl x11, x9, x11                        // iline = 4 << IminLine
+                sub x9, x11, 1
+                bic x9, x0, x9                          // align start down to iline
             .ic_p:
                 cmp x9, x1
                 b.hs .ic_d
                 ic ivau, x9
-                add x9, x9, 64
+                add x9, x9, x11
                 b .ic_p
             .ic_d:
                 dsb ish
                 isb
+                ldp x10, x11, [sp], 16
+            .ic_ret:
             end
             ret
         end

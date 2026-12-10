@@ -20,35 +20,75 @@ DIRECT_RAM_MASK = (1 << 1) | (1 << 3) | (1 << 6) | (1 << 7)
 
 region text
     emit mem.text
+    // mmap_kind_prio(arg0=kind) -> ret0=precedence rank (higher wins overlap)
+    // KERNEL_IMAGE(8) > FRAMEBUFFER(7) > MMIO(6) > RESERVED(5) > ACPI_NVS(4) > ACPI_RECLAIM(3) > BOOT_RECLAIM(2) > USABLE(1)
+    align 4
+    contract mmap_kind_prio
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.ret0, flags
+        stack_max 0
+        stack_net 0
+    end
+    mmap_kind_prio:
+        do
+            let k @ abi.arg0, r @ abi.ret0
+            match k
+            when bi.MEM_REGION_USABLE then
+                r = 1
+            when bi.MEM_REGION_BOOT_RECLAIM then
+                r = 2
+            when bi.MEM_REGION_ACPI_RECLAIM then
+                r = 3
+            when bi.MEM_REGION_ACPI_NVS then
+                r = 4
+            when bi.MEM_REGION_RESERVED then
+                r = 5
+            when bi.MEM_REGION_MMIO then
+                r = 6
+            when bi.MEM_REGION_FRAMEBUFFER then
+                r = 7
+            when bi.MEM_REGION_KERNEL_IMAGE then
+                r = 8
+            else
+                r = 5
+            end
+            ret
+        end
+
     // mmap_normalize(arg0=entries_ptr, arg1=count) -> ret0=new_count
-    // Clips Direct-Mappable RAM at 64 TiB, trims USABLE inward to 4 KiB, sorts ascending, coalesces adjacent identical kinds.
+    // Clips Direct-Mappable RAM at 64 TiB, sorts ascending, resolves overlaps deterministically by
+    // precedence, trims USABLE inward to 4 KiB, and coalesces adjacent identical-kind regions.
     align 4
     contract mmap_normalize
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 96
+        stack_max 160
         stack_net 0
     end
     mmap_normalize:
         do
             let in_arr @ abi.arg0, in_cnt @ abi.arg1
-            let arr @ abi.s0, limit @ abi.s1, pmask @ abi.s2, orig_cnt @ abi.s3
-            let i @ abi.arg0, out_n @ abi.arg1, cur @ abi.arg2, dst @ abi.arg3
+            let arr @ abi.s0, limit @ abi.s1, pmask @ abi.s2, out_n @ abi.s3, idx_i @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, cur @ abi.arg2, dst @ abi.arg3
             let base_v @ abi.arg4, end_v @ abi.arg5, kind @ abi.t0, flg @ abi.t1
             let res @ abi.ret0
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(k_len: u64, k_meta: u64, n_tmp: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(k_base: u64, k_len: u64, k_meta: u64, a_end: u64, b_base: u64, b_end: u64, prio_a: u64, cap_v: u64), align 16
                 arr = in_arr
-                orig_cnt = in_cnt
+                idx_i = in_cnt
                 movi @limit, typ.GROUDON_HHDM_LIMIT
                 movi @pmask, typ.PAGE_MASK
+                a0 = BOOT_MMAP_CAP
+                mem64[stack + frame.cap_v] = a0
 
-                i = 0
+                // Pass 1: sanitize non-zero non-wrapping entries & clip Direct-Mappable RAM to 64 TiB
+                a0 = 0
                 out_n = 0
                 cur = arr
                 dst = arr
-                while i <u orig_cnt do
+                while a0 <u idx_i do
                     base_v = mem64[cur + bi.GroudonMemRegion.base]
                     end_v = mem64[cur + bi.GroudonMemRegion.len]
                     kind:32 = mem32[cur + bi.GroudonMemRegion.kind]
@@ -56,7 +96,6 @@ region text
                     if end_v ~= 0 then
                         end_v += base_v
                         if end_v >u base_v then
-                            // Clip Direct-Mappable RAM (kinds 1,3,6,7)
                             match kind
                             when bi.MEM_REGION_USABLE, bi.MEM_REGION_ACPI_RECLAIM, bi.MEM_REGION_BOOT_RECLAIM, bi.MEM_REGION_KERNEL_IMAGE then
                                 if base_v >=u limit then
@@ -85,7 +124,7 @@ region text
                     end
                 .skip_entry:
                     cur += bi.GroudonMemRegion.SIZE
-                    i += 1
+                    a0 += 1
                 end
 
                 if out_n <=u 1 then
@@ -93,27 +132,38 @@ region text
                     goto .done
                 end
 
-                // Pass 2: insertion sort ascending by base
-                mem64[stack + frame.n_tmp] = out_n
-                i = 1
-                while i <u out_n do
-                    cur = i
+                // Pass 2: insertion sort ascending by base (tie-break: higher precedence first)
+                idx_i = 1
+                while idx_i <u out_n do
+                    cur = idx_i
                     kind = bi.GroudonMemRegion.SIZE
                     cur *= kind
                     cur += arr
                     base_v = mem64[cur + bi.GroudonMemRegion.base]
                     end_v = mem64[cur + bi.GroudonMemRegion.len]
                     flg = mem64[cur + bi.GroudonMemRegion.kind]
+                    mem64[stack + frame.k_base] = base_v
                     mem64[stack + frame.k_len] = end_v
                     mem64[stack + frame.k_meta] = flg
+                    a0:32 = mem32[cur + bi.GroudonMemRegion.kind]
+                    invoke mmap_kind_prio
+                    mem64[stack + frame.prio_a] = res
 
                     dst = cur
                     while dst >u arr do
                         cur = dst
                         cur -= bi.GroudonMemRegion.SIZE
                         end_v = mem64[cur + bi.GroudonMemRegion.base]
-                        if end_v <=u base_v then
+                        if end_v <u base_v then
                             break
+                        end
+                        if end_v == base_v then
+                            a0:32 = mem32[cur + bi.GroudonMemRegion.kind]
+                            invoke mmap_kind_prio
+                            kind = mem64[stack + frame.prio_a]
+                            if res >=u kind then
+                                break
+                            end
                         end
                         mem64[dst + bi.GroudonMemRegion.base] = end_v
                         kind = mem64[cur + bi.GroudonMemRegion.len]
@@ -127,43 +177,243 @@ region text
                     mem64[dst + bi.GroudonMemRegion.len] = end_v
                     flg = mem64[stack + frame.k_meta]
                     mem64[dst + bi.GroudonMemRegion.kind] = flg
-                    i += 1
+                    idx_i += 1
                 end
 
-                // Pass 3: coalesce adjacent identical-kind regions
-                out_n = mem64[stack + frame.n_tmp]
-                i = 1
-                dst = arr
-                cur = arr
-                cur += bi.GroudonMemRegion.SIZE
-                end_v = 1
-                while i <u out_n do
-                    base_v = mem64[dst + bi.GroudonMemRegion.base]
-                    kind = mem64[dst + bi.GroudonMemRegion.len]
-                    base_v += kind
-                    kind = mem64[cur + bi.GroudonMemRegion.base]
-                    flg = mem64[cur + bi.GroudonMemRegion.kind]
+                // Pass 3: deterministic overlap resolution by precedence
+                idx_i = 0
+                while idx_i <u out_n do
+                    a1 = idx_i
+                    a1 += 1
+                    if a1 >=u out_n then
+                        break
+                    end
+                    cur = idx_i
+                    kind = bi.GroudonMemRegion.SIZE
+                    cur *= kind
+                    cur += arr
+                    dst = cur
+                    dst += bi.GroudonMemRegion.SIZE
+
+                    base_v = mem64[cur + bi.GroudonMemRegion.base]
+                    end_v = mem64[cur + bi.GroudonMemRegion.len]
+                    end_v += base_v
+                    kind = mem64[dst + bi.GroudonMemRegion.base]
+                    if end_v <=u kind then
+                        idx_i += 1
+                        continue
+                    end
+
+                    // Overlap: A = [base_v, end_v) at cur, B = [kind, b_end) at dst
+                    mem64[stack + frame.a_end] = end_v
+                    mem64[stack + frame.b_base] = kind
+                    flg = mem64[dst + bi.GroudonMemRegion.len]
+                    flg += kind
+                    mem64[stack + frame.b_end] = flg
+
+                    a0:32 = mem32[cur + bi.GroudonMemRegion.kind]
+                    invoke mmap_kind_prio
+                    mem64[stack + frame.prio_a] = res
+                    a0:32 = mem32[dst + bi.GroudonMemRegion.kind]
+                    invoke mmap_kind_prio
+                    kind = mem64[stack + frame.prio_a]
+
+                    if kind >=u res then
+                        // A wins overlap
+                        flg = mem64[stack + frame.b_end]
+                        end_v = mem64[stack + frame.a_end]
+                        if flg <=u end_v then
+                            // B completely covered by A -> delete E[idx_i + 1]
+                            a1 = idx_i
+                            a1 += 1
+                            goto .del_at_a1
+                        end
+                        // Trim B's front to a_end and bubble forward from idx_i + 1
+                        mem64[stack + frame.k_base] = end_v
+                        flg -= end_v
+                        mem64[stack + frame.k_len] = flg
+                        flg = mem64[dst + bi.GroudonMemRegion.kind]
+                        mem64[stack + frame.k_meta] = flg
+                        goto .bubble_next
+                    end
+
+                    // B strictly outranks A
+                    kind = mem64[stack + frame.b_base]
                     if base_v == kind then
-                        base_v = mem64[dst + bi.GroudonMemRegion.kind]
-                        if base_v == flg then
-                            base_v = mem64[dst + bi.GroudonMemRegion.len]
-                            kind = mem64[cur + bi.GroudonMemRegion.len]
-                            base_v += kind
-                            mem64[dst + bi.GroudonMemRegion.len] = base_v
-                            goto .next_coal
+                        end_v = mem64[stack + frame.a_end]
+                        flg = mem64[stack + frame.b_end]
+                        if end_v <=u flg then
+                            // A completely covered by B -> delete E[idx_i]
+                            a1 := idx_i
+                            goto .del_at_a1
+                        end
+                        // Replace E[idx_i] with B, then bubble trimmed A [b_end, a_end) forward
+                        a0 = mem64[cur + bi.GroudonMemRegion.kind]
+                        mem64[stack + frame.k_meta] = a0
+                        mem64[stack + frame.k_base] = flg
+                        end_v -= flg
+                        mem64[stack + frame.k_len] = end_v
+
+                        a0 = mem64[dst + bi.GroudonMemRegion.base]
+                        mem64[cur + bi.GroudonMemRegion.base] = a0
+                        a0 = mem64[dst + bi.GroudonMemRegion.len]
+                        mem64[cur + bi.GroudonMemRegion.len] = a0
+                        a0 = mem64[dst + bi.GroudonMemRegion.kind]
+                        mem64[cur + bi.GroudonMemRegion.kind] = a0
+                        goto .bubble_next
+                    end
+
+                    // A starts strictly before B: truncate A to [base_v, b_base)
+                    a0 = kind
+                    a0 -= base_v
+                    mem64[cur + bi.GroudonMemRegion.len] = a0
+                    end_v = mem64[stack + frame.a_end]
+                    flg = mem64[stack + frame.b_end]
+                    if end_v >u flg then
+                        a0 = mem64[stack + frame.cap_v]
+                        if out_n <u a0 then
+                            // Insert A remainder [b_end, a_end) in sorted position in E[idx_i + 1 .. out_n]
+                            mem64[stack + frame.k_base] = flg
+                            end_v -= flg
+                            mem64[stack + frame.k_len] = end_v
+                            a0 = mem64[cur + bi.GroudonMemRegion.kind]
+                            mem64[stack + frame.k_meta] = a0
+
+                            a1 := out_n
+                            dst = a1
+                            kind = bi.GroudonMemRegion.SIZE
+                            dst *= kind
+                            dst += arr
+                            a0 = idx_i
+                            a0 += 1
+                            while a1 >u a0 do
+                                cur = dst
+                                cur -= bi.GroudonMemRegion.SIZE
+                                base_v = mem64[cur + bi.GroudonMemRegion.base]
+                                if base_v <=u flg then
+                                    break
+                                end
+                                mem64[dst + bi.GroudonMemRegion.base] = base_v
+                                kind = mem64[cur + bi.GroudonMemRegion.len]
+                                mem64[dst + bi.GroudonMemRegion.len] = kind
+                                end_v = mem64[cur + bi.GroudonMemRegion.kind]
+                                mem64[dst + bi.GroudonMemRegion.kind] = end_v
+                                dst = cur
+                                a1 -= 1
+                            end
+                            mem64[dst + bi.GroudonMemRegion.base] = flg
+                            end_v = mem64[stack + frame.k_len]
+                            mem64[dst + bi.GroudonMemRegion.len] = end_v
+                            end_v = mem64[stack + frame.k_meta]
+                            mem64[dst + bi.GroudonMemRegion.kind] = end_v
+                            out_n += 1
                         end
                     end
-                    dst += bi.GroudonMemRegion.SIZE
-                    mem64[dst + bi.GroudonMemRegion.base] = kind
-                    base_v = mem64[cur + bi.GroudonMemRegion.len]
-                    mem64[dst + bi.GroudonMemRegion.len] = base_v
+                    idx_i += 1
+                    continue
+
+                .del_at_a1:
+                    dst = a1
+                    kind = bi.GroudonMemRegion.SIZE
+                    dst *= kind
+                    dst += arr
+                    a0 = a1
+                    a0 += 1
+                    while a0 <u out_n do
+                        cur = dst
+                        cur += bi.GroudonMemRegion.SIZE
+                        base_v = mem64[cur + bi.GroudonMemRegion.base]
+                        mem64[dst + bi.GroudonMemRegion.base] = base_v
+                        end_v = mem64[cur + bi.GroudonMemRegion.len]
+                        mem64[dst + bi.GroudonMemRegion.len] = end_v
+                        flg = mem64[cur + bi.GroudonMemRegion.kind]
+                        mem64[dst + bi.GroudonMemRegion.kind] = flg
+                        dst = cur
+                        a0 += 1
+                    end
+                    out_n -= 1
+                    continue
+
+                .bubble_next:
+                    a1 = idx_i
+                    a1 += 1
+                    dst = a1
+                    kind = bi.GroudonMemRegion.SIZE
+                    dst *= kind
+                    dst += arr
+                    base_v = mem64[stack + frame.k_base]
+                    a0 = a1
+                    a0 += 1
+                    while a0 <u out_n do
+                        cur = dst
+                        cur += bi.GroudonMemRegion.SIZE
+                        end_v = mem64[cur + bi.GroudonMemRegion.base]
+                        if end_v >=u base_v then
+                            break
+                        end
+                        mem64[dst + bi.GroudonMemRegion.base] = end_v
+                        kind = mem64[cur + bi.GroudonMemRegion.len]
+                        mem64[dst + bi.GroudonMemRegion.len] = kind
+                        flg = mem64[cur + bi.GroudonMemRegion.kind]
+                        mem64[dst + bi.GroudonMemRegion.kind] = flg
+                        dst = cur
+                        a0 += 1
+                    end
+                    mem64[dst + bi.GroudonMemRegion.base] = base_v
+                    end_v = mem64[stack + frame.k_len]
+                    mem64[dst + bi.GroudonMemRegion.len] = end_v
+                    flg = mem64[stack + frame.k_meta]
                     mem64[dst + bi.GroudonMemRegion.kind] = flg
-                    end_v += 1
+                end
+
+                // Pass 4: inward-trim USABLE to 4 KiB post-split & coalesce adjacent identical-kind regions
+                limit = 0
+                a1 = 0
+                cur = arr
+                dst = arr
+                while limit <u out_n do
+                    base_v = mem64[cur + bi.GroudonMemRegion.base]
+                    end_v = mem64[cur + bi.GroudonMemRegion.len]
+                    kind:32 = mem32[cur + bi.GroudonMemRegion.kind]
+                    flg = mem64[cur + bi.GroudonMemRegion.kind]
+                    if end_v == 0 then
+                        goto .next_coal
+                    end
+                    if kind:32 == bi.MEM_REGION_USABLE then
+                        end_v += base_v
+                        base_v += typ.PAGE_OFFSET_MASK
+                        base_v &= pmask
+                        end_v &= pmask
+                        if end_v <=u base_v then
+                            goto .next_coal
+                        end
+                        end_v -= base_v
+                    end
+                    if a1 ~= 0 then
+                        kind = dst
+                        kind -= bi.GroudonMemRegion.SIZE
+                        res = mem64[kind + bi.GroudonMemRegion.kind]
+                        if res == flg then
+                            res = mem64[kind + bi.GroudonMemRegion.base]
+                            idx_i = mem64[kind + bi.GroudonMemRegion.len]
+                            res += idx_i
+                            if res == base_v then
+                                idx_i += end_v
+                                mem64[kind + bi.GroudonMemRegion.len] = idx_i
+                                goto .next_coal
+                            end
+                        end
+                    end
+                    mem64[dst + bi.GroudonMemRegion.base] = base_v
+                    mem64[dst + bi.GroudonMemRegion.len] = end_v
+                    mem64[dst + bi.GroudonMemRegion.kind] = flg
+                    dst += bi.GroudonMemRegion.SIZE
+                    a1 += 1
                 .next_coal:
                     cur += bi.GroudonMemRegion.SIZE
-                    i += 1
+                    limit += 1
                 end
-                res := end_v
+                res := a1
             .done:
             end
             ret
@@ -176,7 +426,7 @@ region text
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.t0, abi.t1, flags
-        stack_max 192
+        stack_max 256
         stack_net 0
     end
     mmap_carve:
@@ -196,14 +446,27 @@ region text
                     r0 := cnt
                     goto .done
                 end
-                // Page-align [in_cbase, in_cbase + in_clen) outward
+                // Page-align [in_cbase, in_cbase + in_clen) outward with overflow checks
                 movi @ekind, typ.PAGE_MASK
                 cbase = in_cbase
                 cbase &= ekind
                 cend = in_cbase
                 cend += in_clen
+                if cend <u in_cbase then
+                    r0 := cnt
+                    goto .done
+                end
+                tmp = cend
                 cend += typ.PAGE_OFFSET_MASK
+                if cend <u tmp then
+                    r0 := cnt
+                    goto .done
+                end
                 cend &= ekind
+                if cend <=u cbase then
+                    r0 := cnt
+                    goto .done
+                end
                 tmp = cend
                 tmp -= cbase
                 mem64[stack + frame.clen] = tmp
@@ -217,6 +480,9 @@ region text
                         goto .next_e
                     end
                     eend += ebase
+                    if eend <u ebase then
+                        goto .next_e
+                    end
                     if eend <=u cbase then
                         goto .next_e
                     end

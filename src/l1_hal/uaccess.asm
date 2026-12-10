@@ -42,6 +42,11 @@ region text
                 r0 = err.OK
                 ret
             end
+            if_arch x86
+                lfence
+            elseif_arch aarch64
+                csdb
+            end
             tail_invoke uaccess_cfu_raw
         end
 
@@ -79,6 +84,11 @@ region text
                 r0 = err.OK
                 ret
             end
+            if_arch x86
+                lfence
+            elseif_arch aarch64
+                csdb
+            end
             tail_invoke uaccess_ctu_raw
         end
 
@@ -93,7 +103,11 @@ region text
     end
     uaccess_cfu_raw:
 if_arch x86
+        mov rcx, cr4
+        test rcx, (1 << 21)
+        jz .cfu_no_stac
         stac
+    .cfu_no_stac:
     uaccess_cfu_load:
         mov al, byte [rsi]
         mov byte [rdi], al
@@ -101,11 +115,27 @@ if_arch x86
         inc rdi
         dec rdx
         jnz uaccess_cfu_load
+        test rcx, (1 << 21)
+        jz .cfu_no_clac
         clac
+    .cfu_no_clac:
         xor eax, eax
         ret
     uaccess_cfu_fixup:
+        mov rcx, cr4
+        test rcx, (1 << 21)
+        jz .cfu_fix_no_clac
         clac
+    .cfu_fix_no_clac:
+        test rdx, rdx
+        jz .cfu_fix_done
+        xor eax, eax
+    .cfu_zero_tail:
+        mov byte [rdi], al
+        inc rdi
+        dec rdx
+        jnz .cfu_zero_tail
+    .cfu_fix_done:
         mov rax, err.ERR_FAULT
         ret
 elseif_arch aarch64
@@ -118,6 +148,12 @@ elseif_arch aarch64
         mov x0, 0
         ret
     uaccess_cfu_fixup:
+        cbz x2, .a64_cfu_z_done
+    .a64_cfu_zero_tail:
+        strb wzr, [x0], 1
+        subs x2, x2, 1
+        b.ne .a64_cfu_zero_tail
+    .a64_cfu_z_done:
         mov x0, err.ERR_FAULT
         ret
 end
@@ -132,7 +168,11 @@ end
     end
     uaccess_ctu_raw:
 if_arch x86
+        mov rcx, cr4
+        test rcx, (1 << 21)
+        jz .ctu_no_stac
         stac
+    .ctu_no_stac:
     uaccess_ctu_loop:
         mov al, byte [rsi]
     uaccess_ctu_store:
@@ -141,11 +181,18 @@ if_arch x86
         inc rdi
         dec rdx
         jnz uaccess_ctu_loop
+        test rcx, (1 << 21)
+        jz .ctu_no_clac
         clac
+    .ctu_no_clac:
         xor eax, eax
         ret
     uaccess_ctu_fixup:
+        mov rcx, cr4
+        test rcx, (1 << 21)
+        jz .ctu_fix_no_clac
         clac
+    .ctu_fix_no_clac:
         mov rax, err.ERR_FAULT
         ret
 elseif_arch aarch64
@@ -205,16 +252,29 @@ end
 if_arch x86
         test rdi, 3
         jnz uaccess_ru32_inval
+        cmp rdi, typ.USER_NULL_GUARD_END
+        jb uaccess_ru32_fault
         mov r10, typ.USER_SPACE_END
         cmp rdi, r10
         jae uaccess_ru32_fault
+        lfence
+        mov r10, cr4
+        test r10, (1 << 21)
+        jz .ru32_no_stac
         stac
+    .ru32_no_stac:
     uaccess_ru32_load:
         mov eax, dword [rdi]
+        test r10, (1 << 21)
+        jz .ru32_no_clac
         clac
+    .ru32_no_clac:
         xor edx, edx
         ret
     uaccess_ru32_fixup:
+        mov r10, cr4
+        test r10, (1 << 21)
+        jz uaccess_ru32_fault
         clac
     uaccess_ru32_fault:
         xor eax, eax
@@ -227,10 +287,14 @@ if_arch x86
 elseif_arch aarch64
         tst x0, 3
         b.ne uaccess_ru32_inval
+        mov x9, typ.USER_NULL_GUARD_END
+        cmp x0, x9
+        b.lo uaccess_ru32_fault
         mov x9, 0x00007fffffffffff
         and x9, x9, -65536
         cmp x0, x9
         b.hs uaccess_ru32_fault
+        csdb
     uaccess_ru32_load:
         ldtr w0, [x0]
         mov x1, 0

@@ -7,10 +7,18 @@ import "l0/errors.asm" as err
 import "l0/trap_types.asm" as tt
 import "l0/lock_types.asm" as lt
 
+// Cache-line-isolated per-CPU lock-order state (64 bytes, eliminates SMP false sharing)
+struct CpuLockOrder, layout=c
+    depth: u32                                  // +0x00  total currently held ranked locks
+    pad0:  u32                                  // +0x04
+    ranks: u8[lt.LOCK_ORDER_MAX_DEPTH]          // +0x08..+0x17
+    pad1:  u8[40]                               // +0x18..+0x3F
+end
+assert CpuLockOrder.SIZE == 64
+
 region bss, nobits, align=64
-    // Per-CPU debug lock-order stack (outside frozen CpuLocal offsets)
-    lock_depth:          reserve u32[tt.MAX_CPUS]
-    lock_ranks:          reserve u8[tt.MAX_CPUS * lt.LOCK_ORDER_MAX_DEPTH]
+    // Per-CPU debug lock-order stack (outside frozen CpuLocal offsets; 64 B/CPU stride)
+    lock_order_percpu:   reserve u8[tt.MAX_CPUS * CpuLockOrder.SIZE]
     lock_violations:     reserve u64
 end
 
@@ -33,6 +41,8 @@ region text
         end
 
     // lock_order_check_and_push(arg0=rank, cpu) -> ret0=OK(0) or ERR_BUSY (order inversion recorded)
+    // Always increments depth on ranked acquisition (even on inversion or overflow) so lock_order_pop never
+    // pops an outer lock's rank!
     align 4
     contract lock_order_check_and_push
         inputs    abi.arg0, cpu
@@ -51,32 +61,49 @@ region text
                 ret
             end
             cid:32 = mem32[cpu + tt.CpuLocal.cpu_id]
-            addr @dp, lock_depth
-            dep:32 = mem32[dp + cid * 4]
+            if cid >=u tt.MAX_CPUS then
+                r0 = err.OK
+                ret
+            end
+            addr @dp, lock_order_percpu
             t0 = cid
-            t0 <<= 4                                // * LOCK_ORDER_MAX_DEPTH (16)
-            addr @t1, lock_ranks
-            t1 += t0
+            t0 <<= 6                                // * CpuLockOrder.SIZE (64)
+            dp += t0
+            dep:32 = mem32[dp + CpuLockOrder.depth]
+            t1 = err.OK
             if dep ~= 0 then
                 t0 = dep
+                if t0 >u lt.LOCK_ORDER_MAX_DEPTH then
+                    t0 = lt.LOCK_ORDER_MAX_DEPTH
+                end
                 t0 -= 1
-                t0 = mem8[t1 + t0]
+                t0 += CpuLockOrder.ranks
+                t0 = mem8[dp + t0]
                 if rank <=u t0 then
                     // Inversion or recursive acquisition of same/lower rank detected!
-                    addr @t0, lock_violations
-                    t1 = mem64[t0]
-                    t1 += 1
-                    mem64[t0] = t1
-                    r0 = err.ERR_BUSY
-                    ret
+                    if_arch x86
+                        lea @t0, [rel lock_violations]
+                        lock inc qword [@t0]
+                    elseif_arch aarch64
+                        adrp @cid, lock_violations
+                        add @cid, @cid, (lock_violations & 0xfff)
+                    .viol_retry:
+                        ldaxr @t0, [@cid]
+                        add @t0, @t0, 1
+                        stlxr @t1:32, @t0, [@cid]
+                        cbnz @t1:32, .viol_retry
+                    end
+                    t1 = err.ERR_BUSY
                 end
             end
             if dep <u lt.LOCK_ORDER_MAX_DEPTH then
-                mem8[t1 + dep] = rank
-                dep += 1
-                mem32[dp + cid * 4] = dep:32
+                t0 = dep
+                t0 += CpuLockOrder.ranks
+                mem8[dp + t0] = rank
             end
-            r0 = err.OK
+            dep += 1
+            mem32[dp + CpuLockOrder.depth] = dep:32
+            r0 := t1
             ret
         end
 
@@ -93,11 +120,16 @@ region text
         do
             let cid @ abi.arg1, dp @ abi.arg2, dep @ abi.t0
             cid:32 = mem32[cpu + tt.CpuLocal.cpu_id]
-            addr @dp, lock_depth
-            dep:32 = mem32[dp + cid * 4]
+            if cid >=u tt.MAX_CPUS then
+                ret
+            end
+            addr @dp, lock_order_percpu
+            cid <<= 6                               // * CpuLockOrder.SIZE (64)
+            dp += cid
+            dep:32 = mem32[dp + CpuLockOrder.depth]
             if dep ~= 0 then
                 dep -= 1
-                mem32[dp + cid * 4] = dep:32
+                mem32[dp + CpuLockOrder.depth] = dep:32
             end
             ret
         end
@@ -122,14 +154,14 @@ region text
                 lp = in_lp
                 a0 := in_rank
 
-                // 1. Save & mask local IRQs
+                // 1. Save & mask local IRQs (only IRQ bit on aarch64 so SErrors/Debug stay visible!)
                 if_arch x86
                     pushfq
                     pop @saved
                     cli
                 elseif_arch aarch64
                     mrs @saved, daif
-                    msr daifset, 0xf
+                    msr daifset, 2
                 end
 
                 // 2. Increment preempt_count
@@ -296,19 +328,26 @@ region text
                 ret
             end
             cid:32 = mem32[cpu + tt.CpuLocal.cpu_id]
-            addr @dp, lock_depth
-            dep:32 = mem32[dp + cid * 4]
+            if cid >=u tt.MAX_CPUS then
+                r0 = err.OK
+                ret
+            end
+            addr @dp, lock_order_percpu
+            t0 = cid
+            t0 <<= 6                                // * CpuLockOrder.SIZE (64)
+            dp += t0
+            dep:32 = mem32[dp + CpuLockOrder.depth]
             if dep == 0 then
                 r0 = err.OK
                 ret
             end
-            t0 = cid
-            t0 <<= 4
-            addr @t1, lock_ranks
-            t1 += t0
             t0 = dep
+            if t0 >u lt.LOCK_ORDER_MAX_DEPTH then
+                t0 = lt.LOCK_ORDER_MAX_DEPTH
+            end
             t0 -= 1
-            t0 = mem8[t1 + t0]
+            t0 += CpuLockOrder.ranks
+            t0 = mem8[dp + t0]
             if rank <=u t0 then
                 r0 = err.ERR_BUSY
                 ret

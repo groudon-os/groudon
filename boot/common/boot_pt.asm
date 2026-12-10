@@ -12,6 +12,10 @@ if_arch x86
     PT_RW_NX_LEAF   = (1 << 0) | (1 << 1) | (1 << 8) | (1 << 63)
     PT_TRAMP_LEAF   = (1 << 0)
     PT_DEV_LEAF     = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 63)
+    PT_LEAF_2M_MASK = 0x81
+    PT_LEAF_2M_VAL  = 0x81
+    PT_SPLIT_AND    = 0xffffffffffe00f7f
+    PT_SPLIT_X64    = 1
     BOOT_DUAL_ROOT  = 0
 elseif_arch aarch64
     PT_RX_LEAF      = 3 | (2 << 6) | (3 << 8) | (1 << 10) | (1 << 54)
@@ -19,6 +23,10 @@ elseif_arch aarch64
     PT_RW_NX_LEAF   = 3 | (0 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54)
     PT_TRAMP_LEAF   = PT_RX_LEAF
     PT_DEV_LEAF     = 3 | (2 << 2) | (0 << 6) | (1 << 10) | (1 << 53) | (1 << 54)
+    PT_LEAF_2M_MASK = 3
+    PT_LEAF_2M_VAL  = 1
+    PT_SPLIT_AND    = 0xffffffffffe00fff
+    PT_SPLIT_X64    = 0
     BOOT_DUAL_ROOT  = 1
 end
 
@@ -62,6 +70,8 @@ region text
         end
 
     // pt_ensure_table(arg0=pool, arg1=tbl, arg2=idx) -> ret0=child_pa (or 0)
+    // Allocates a child table if empty, or splits an existing 2 MiB huge/block leaf into
+    // 512 x 4 KiB entries preserving physical base and attributes.
     align 4
     contract pt_ensure_table
         inputs    abi.arg0, abi.arg1, abi.arg2
@@ -73,21 +83,56 @@ region text
     pt_ensure_table:
         do
             let pool @ abi.arg0, tbl @ abi.arg1, idx @ abi.arg2
-            let s_tbl @ abi.s0, s_idx @ abi.s1, ent @ abi.ret0, m @ abi.t0, tmp @ abi.arg3
+            let s_tbl @ abi.s0, s_idx @ abi.s1, s_old @ abi.s2
+            let ent @ abi.ret0, m @ abi.t0, tmp @ abi.arg3, step @ abi.arg4
             tmp = mem64[tbl + idx * 8]
             m = tmp
             m &= 1
             if m ~= 0 then
-                movi @m, PT_ADDR_MASK
-                ent = tmp
-                ent &= m
-                ret
+                movi @step, PT_LEAF_2M_MASK
+                m = tmp
+                m &= step
+                if m ~= PT_LEAF_2M_VAL then
+                    movi @m, PT_ADDR_MASK
+                    ent = tmp
+                    ent &= m
+                    ret
+                end
+            else
+                tmp = 0
             end
-            frame save abi.lr, abi.s0, abi.s1, align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
                 s_tbl = tbl
                 s_idx = idx
+                s_old = tmp
                 invoke pt_alloc_page
                 if ent ~= 0 then
+                    if s_old ~= 0 then
+                        // Split existing 2 MiB huge/block leaf into 512 x 4 KiB entries
+                        m = PT_SPLIT_X64
+                        if m ~= 0 then
+                            m = s_old
+                            m &= 0x1000
+                            movi @tmp, PT_SPLIT_AND
+                            s_old &= tmp
+                            if m ~= 0 then
+                                s_old |= 0x80
+                            end
+                        else
+                            movi @tmp, PT_SPLIT_AND
+                            s_old &= tmp
+                            s_old |= 2
+                        end
+                        tbl := ent
+                        idx = 512
+                        step = typ.PAGE_SIZE
+                        while idx ~= 0 do
+                            mem64[tbl] = s_old
+                            s_old += step
+                            tbl += 8
+                            idx -= 1
+                        end
+                    end
                     m = ent
                     m |= 3
                     mem64[s_tbl + s_idx * 8] = m
@@ -97,7 +142,8 @@ region text
         end
 
     // pt_map_range(arg0=pool, arg1=root_pa, arg2=va, arg3=pa, arg4=len, arg5=page_flags) -> ret0=0 (OK) or 1 (OOM)
-    // Maps 2 MiB leaves when va/pa/rem are 2 MiB aligned and slot is empty, else 4 KiB leaves.
+    // Maps 2 MiB leaves when va/pa/rem are 2 MiB aligned and slot is empty or already a 2 MiB leaf,
+    // else splits any existing 2 MiB leaf and maps 4 KiB leaves.
     align 4
     contract pt_map_range
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
@@ -154,23 +200,33 @@ region text
                         movi @m, 0x200000
                         if rem >=u m then
                             ent = mem64[a1 + a2 * 8]
-                            ent &= 1
-                            if ent == 0 then
-                                ent = mem64[stack + frame.flg]
-                                if_arch x86
-                                    or @ent, 0x80
-                                elseif_arch aarch64
-                                    and @ent, @ent, -3
-                                end
-                                ent |= pa
-                                mem64[a1 + a2 * 8] = ent
-                                va += m
-                                pa += m
-                                rem -= m
-                                continue
+                            a0 = ent
+                            a0 &= 1
+                            if a0 == 0 then
+                                goto .write_2m_leaf
                             end
+                            movi @a0, PT_LEAF_2M_MASK
+                            a0 &= ent
+                            if a0 == PT_LEAF_2M_VAL then
+                                goto .write_2m_leaf
+                            end
+                            goto .map_4k
+                        .write_2m_leaf:
+                            ent = mem64[stack + frame.flg]
+                            if_arch x86
+                                or @ent, 0x80
+                            elseif_arch aarch64
+                                and @ent, @ent, -3
+                            end
+                            ent |= pa
+                            mem64[a1 + a2 * 8] = ent
+                            va += m
+                            pa += m
+                            rem -= m
+                            continue
                         end
                     end
+                .map_4k:
                     a0 := pool
                     invoke pt_ensure_table
                     if r0 == 0 then

@@ -5,11 +5,13 @@ import "l0/errors.asm" as err
 import "l0/trap_types.asm" as tt
 
 region bss, nobits, align=64
-    cpu_locals:     reserve u8[tt.MAX_CPUS * tt.CpuLocal.SIZE]
+    cpu_locals:       reserve u8[tt.MAX_CPUS * tt.CpuLocal.SIZE]
 if_arch x86
     // 4-page private block matching AP layout: +0=TSS, +0x100=GDT, +0x140=GDTR, +0x1000..0x4000=IST1..3
-    bsp_priv_block: reserve u8[4 * 4096]
+    bsp_priv_block:   reserve u8[4 * 4096]
 end
+    cpu_smap_enabled: reserve u32
+    cpu_smap_pad:     reserve u32
 end
 
 region text
@@ -64,7 +66,7 @@ end
         end
 
 if_arch x86
-    // x64_smep_smap_mask() -> rcx = supported CR4 SMEP|SMAP bits, r10d = CPUID(7,0).EBX
+    // x64_smep_smap_mask() -> rcx = supported CR4 SMEP|SMAP bits, r10d = CPUID(7,0).EBX (0 if max leaf < 7)
     align 4
     contract x64_smep_smap_mask
         inputs    none
@@ -75,6 +77,10 @@ if_arch x86
     end
     x64_smep_smap_mask:
         push rbx
+        xor eax, eax
+        cpuid
+        cmp eax, 7
+        jb .no_leaf7
         mov eax, 7
         xor ecx, ecx
         cpuid
@@ -90,7 +96,29 @@ if_arch x86
         or rcx, (1 << 21)                               // CR4.SMAP
     .no_smap:
         ret
+    .no_leaf7:
+        pop rbx
+        xor ecx, ecx
+        xor r10d, r10d
+        ret
 end
+
+    // cpu_has_smap() -> ret0=1 if x86_64 SMAP is supported and enabled in CR4.SMAP, else 0
+    align 4
+    contract cpu_has_smap
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.ret0
+        stack_max 0
+        stack_net 0
+    end
+    cpu_has_smap:
+        do
+            let r0 @ abi.ret0
+            addr @r0, cpu_smap_enabled
+            r0:32 = mem32[r0]
+            ret
+        end
 
     // cpu_enable_hardening() — enable G3 defenses: WP/NXE/SMEP/SMAP (x64) or SPAN=0/PAN/EL0VCTEN (a64)
     align 4
@@ -104,29 +132,55 @@ end
     cpu_enable_hardening:
         do
             if_arch x86
+                // Guard IA32_PAT write with CPUID(0).EAX >= 1 && CPUID(1).EDX[16] (PAT)
+                push rbx
+                xor eax, eax
+                cpuid
+                cmp eax, 1
+                jb .skip_pat
+                mov eax, 1
+                cpuid
+                test edx, (1 << 16)
+                jz .skip_pat
                 // Re-assert IA32_PAT: PAT0=WB(06), PAT1=WC(01), PAT2=UC(00)
                 mov ecx, 0x277
                 mov eax, 0x00000106
                 mov edx, 0x00000106
                 wrmsr
+            .skip_pat:
                 // Ensure CR0.WP (bit 16)
                 mov rax, cr0
                 or rax, 0x10000
                 mov cr0, rax
-                // Ensure IA32_EFER.NXE (bit 11)
+                // Guard IA32_EFER.NXE (bit 11) with CPUID(0x80000001).EDX[20] (NX)
+                mov eax, 0x80000000
+                cpuid
+                cmp eax, 0x80000001
+                jb .skip_nxe
+                mov eax, 0x80000001
+                cpuid
+                test edx, (1 << 20)
+                jz .skip_nxe
                 mov ecx, 0xc0000080
                 rdmsr
                 or eax, 0x800
                 wrmsr
+            .skip_nxe:
+                pop rbx
                 call x64_smep_smap_mask
                 mov rax, cr4
                 or rax, rcx
                 mov cr4, rax
                 cld
+                lea rax, [rel cpu_smap_enabled]
                 test r10d, (1 << 20)
                 jz .no_clac
+                mov dword [rax], 1
                 clac
+                jmp .smap_done
             .no_clac:
+                mov dword [rax], 0
+            .smap_done:
             elseif_arch aarch64
                 // Clear SCTLR_EL1.SPAN (bit 23) so exceptions automatically assert PAN=1 on ARMv8.1+
                 mrs x0, sctlr_el1
@@ -167,7 +221,7 @@ end
                 ret
             end
             if_arch x86
-                // Verify CR0.WP, EFER.NXE, CR4.SMEP/SMAP (matching CPUID), RFLAGS.AC == 0
+                // Verify CR0.WP, every supported CR4.SMEP/SMAP, supported EFER.NXE, and RFLAGS.AC == 0
                 mov rax, cr0
                 test rax, 0x10000
                 jz .audit_fail
@@ -176,10 +230,25 @@ end
                 and rax, rcx
                 cmp rax, rcx
                 jne .audit_fail
+                // Only require EFER.NXE if CPUID(0x80000001).EDX[20] reports hardware NX support
+                push rbx
+                mov eax, 0x80000000
+                cpuid
+                cmp eax, 0x80000001
+                jb .audit_nxe_ok
+                mov eax, 0x80000001
+                cpuid
+                test edx, (1 << 20)
+                jz .audit_nxe_ok
+                pop rbx
                 mov ecx, 0xc0000080
                 rdmsr
                 test eax, 0x800
                 jz .audit_fail
+                jmp .audit_ac
+            .audit_nxe_ok:
+                pop rbx
+            .audit_ac:
                 call cpu_read_ac_flag
                 test eax, eax
                 jnz .audit_fail
@@ -228,7 +297,7 @@ end
             ret
         end
 
-    // cpu_get_local(arg0=cpu_id) -> ret0=&cpu_locals[cpu_id]
+    // cpu_get_local(arg0=cpu_id) -> ret0=&cpu_locals[cpu_id] (or 0 if cpu_id >= MAX_CPUS)
     align 4
     contract cpu_get_local
         inputs    abi.arg0
@@ -240,6 +309,10 @@ end
     cpu_get_local:
         do
             let cid @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0
+            if cid >=u tt.MAX_CPUS then
+                r0 = 0
+                ret
+            end
             t0 = cid
             t0 <<= 8                                // * CpuLocal.SIZE (256)
             addr @r0, cpu_locals
@@ -262,6 +335,15 @@ end
         do
             let in_cid @ abi.arg0, in_hw @ abi.arg1, in_kst @ abi.arg2, in_priv @ abi.arg3
             let base @ abi.arg4, t0 @ abi.t0, t1 @ abi.t1
+
+            if in_cid >=u tt.MAX_CPUS then
+                if_arch x86
+                    xor r15d, r15d // advise:ignore pin-clobber
+                elseif_arch aarch64
+                    mov x28, 0 // advise:ignore pin-clobber
+                end
+                ret
+            end
 
             // Compute &CpuLocal[cpu_id] and zero all 256 bytes
             t0 = in_cid

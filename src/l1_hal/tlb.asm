@@ -18,7 +18,7 @@ region text
                 invlpg [@va]
             elseif_arch aarch64
                 dsb ishst
-                lsr @va, @va, 12
+                ubfx @va, @va, 12, 44                   // VA[55:12] with ARMv8.4+ FEAT_TTL bits [47:44] = 0
                 tlbi vaae1is, @va
                 dsb ish
                 isb
@@ -131,9 +131,22 @@ region text
     tlb_switch_user_root:
         do
             if_arch x86
+                test rdi, rdi
+                jz .x64_skip_cr3
                 mov cr3, rdi
+            .x64_skip_cr3:
             elseif_arch aarch64
                 cbz x0, .dis_u
+                mrs x9, id_aa64mmfr0_el1
+                ubfx x9, x9, 4, 4                       // ASIDBits [7:4]: 0 -> 8-bit, 2 -> 16-bit
+                cmp x9, 2
+                b.eq .asid_16
+                and x1, x1, 0xff
+                b .asid_ok
+            .asid_16:
+                and x1, x1, 0xffff
+            .asid_ok:
+                and x0, x0, 0x0000fffffffff000
                 lsl x9, x1, 48
                 orr x9, x9, x0
                 dsb ishst
@@ -167,6 +180,15 @@ region text
                 mov r10, cr3
                 mov cr3, r10
             elseif_arch aarch64
+                mrs x9, id_aa64mmfr0_el1
+                ubfx x9, x9, 4, 4                       // ASIDBits [7:4]: 0 -> 8-bit, 2 -> 16-bit
+                cmp x9, 2
+                b.eq .fasid_16
+                and x0, x0, 0xff
+                b .fasid_ok
+            .fasid_16:
+                and x0, x0, 0xffff
+            .fasid_ok:
                 dsb ishst
                 lsl x9, x0, 48
                 tlbi aside1is, x9
