@@ -2,6 +2,7 @@
 // Spec: docs/spec/05, 06, 07, 09
 
 import "std/mem.asm" as smem
+import "std/atomic.asm" as atom
 import "l0/errors.asm" as err
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
@@ -15,6 +16,7 @@ import "l0/platform_types.asm" as pt
 import "l1/mmio.asm" as mmio
 import "l1/platform.asm" as plat
 import "l1/timer.asm" as timer
+import "l1/irq.asm" as irq
 import "l1/uaccess.asm" as uacc
 import "l1/lock.asm" as lck
 import "l1/serial.asm" as serial
@@ -25,9 +27,15 @@ import "l3/core.asm" as core
 if_arch x86
     PCI_MMIO_BUMP_INIT = 0xc0000000
     PCI_HAS_LEGACY_PIO = 1
+    DEV_IS_ARM64       = 0
+    DEV_RESCHED_VEC    = tt.VEC_RESCHED_X64
+    DEV_UART_IRQ_ID    = tt.VEC_COM1_X64
 elseif_arch aarch64
     PCI_MMIO_BUMP_INIT = 0x10000000
     PCI_HAS_LEGACY_PIO = 0
+    DEV_IS_ARM64       = 1
+    DEV_RESCHED_VEC    = tt.SGI_RESCHED_A64
+    DEV_UART_IRQ_ID    = tt.SPI_PL011_A64
 end
 
 // ---- PCI & Modern VirtIO 1.x Constants ----
@@ -121,7 +129,7 @@ struct DevRec, layout=c
     isr_va:       u64                       // +0x48 VirtIO ISR cfg MMIO VA
     devcfg_va:    u64                       // +0x50 VirtIO device cfg MMIO VA
     notify_mult:  u32                       // +0x58 notify_off_multiplier
-    pad_5c:       u32                       // +0x5C reserved alignment pad
+    irq_mode:     u32                       // +0x5C bit0=MSIX, bit1=MSI, bit2=INTx, bits15:8=vec/spi
     vq:           VirtqState[2]             // +0x60 VirtIO queue 0 (RX/main) & queue 1 (net TX)
     scratch_pa:   u64                       // +0xA0 4 KiB scratch page PA (blk req hdr/status or rng buf)
     scratch_va:   u64                       // +0xA8 4 KiB scratch page HHDM VA
@@ -303,6 +311,11 @@ region bss, nobits, align=64
     disp_backing_own:  reserve u32[MAX_DISP_BACKINGS]
     net_rx_slots:      reserve u8[MAX_NET_RX_SLOTS * NetRxSlot.SIZE]
     net_rx_dma:        reserve u32[MAX_NET_RX_SLOTS]
+    dev_ext_irq_total: reserve u64          // total external hardware IRQs handled by dev_on_ext_irq
+    dev_irq_pending:   reserve u32          // atomic flag set when dev_on_ext_irq saw dev_lock contended
+    dev_irq_enabled:   reserve u32          // 1 once any hardware device IRQ is active
+    pci_next_msi_vec:  reserve u32          // next x86_64 PCI MSI/MSI-X vector (64..127)
+    pci_irq_pad:       reserve u32
 end
 
 region text
@@ -382,6 +395,88 @@ region text
             ret
         end
 
+    // dev_lock_try_take(cpu) -> (ret0=acquired[1/0], ret1=saved_irq) — non-blocking lock acquisition for IRQ context
+    align 4
+    contract dev_lock_try_take
+        inputs    cpu
+        outputs   abi.ret0, abi.ret1
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 64
+        stack_net 0
+    end
+    dev_lock_try_take:
+        do
+            let saved @ abi.s0, a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, align 16
+                // Never violate global lock-order hierarchy
+                a0 = lt.LOCK_RANK_PROC
+                invoke lck.lock_check_order_only
+                if r0 ~= err.OK then
+                    r0 = 0
+                    r1 = 0
+                    goto .done
+                end
+
+                // Save & mask local IRQs before atomic try-acquire
+                if_arch x86
+                    pushfq
+                    pop @saved
+                    cli
+                elseif_arch aarch64
+                    mrs @saved, daif
+                    msr daifset, 2
+                end
+
+                addr @a0, dev_lock
+                invoke atom.load_acquire_u64
+                t0 = r0
+                movi @t1, 0xffffffff
+                t0 &= t1                                // lo32 = next
+                t1 = r0
+                t1 >>= 32                               // hi32 = serving
+                if t0 ~= t1 then
+                    goto .busy
+                end
+                t0 += 1
+                movi @a2, 0xffffffff
+                t0 &= a2
+                t1 <<= 32
+                a2 = t1
+                a2 |= t0                                // desired = (serving << 32) | ((next + 1) & 0xffffffff)
+                a1 := r0                                // expected
+                addr @a0, dev_lock
+                invoke atom.compare_exchange_u64
+                if r1 == 0 then
+                    goto .busy
+                end
+
+                // Acquired! Bump preempt_count and push lock rank
+                t0:32 = mem32[cpu + tt.CpuLocal.preempt_count]
+                t0:32 += 1
+                mem32[cpu + tt.CpuLocal.preempt_count] = t0:32
+                a0 = lt.LOCK_RANK_PROC
+                invoke lck.lock_order_check_and_push
+                r0 = 1
+                r1 := saved
+                goto .done
+
+            .busy:
+                if_arch x86
+                    test @saved, (1 << 9)
+                    jz .busy_ret
+                    sti
+                .busy_ret:
+                elseif_arch aarch64
+                    msr daif, @saved
+                end
+                r0 = 0
+                r1 = 0
+            .done:
+            end
+            ret
+        end
+
     // dev_lock_release(arg0=saved_irq, cpu)
     align 4
     contract dev_lock_release
@@ -393,12 +488,20 @@ region text
     end
     dev_lock_release:
         do
-            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, t0 @ abi.t0
             frame save abi.lr, align 16
                 a1 := a0
                 addr @a0, dev_lock
                 a2 = lt.LOCK_RANK_PROC
                 invoke lck.lock_release
+                // If an external IRQ arrived while dev_lock was held, schedule immediate drain!
+                addr @a0, dev_irq_pending
+                t0:32 = mem32[a0]
+                if t0:32 ~= 0 then
+                    t0:32 = mem32[cpu + tt.CpuLocal.need_resched]
+                    t0:32 += 1
+                    mem32[cpu + tt.CpuLocal.need_resched] = t0:32
+                end
             end
             ret
         end
@@ -745,6 +848,295 @@ region text
             ret
         end
 
+    // pci_setup_interrupt(arg0=bdf, arg1=vector, arg2=is_virtio, arg3=common_cfg_va, cpu) -> ret0=irq_mode
+    // x86_64: prefers MSI-X (0x11) then MSI (0x05) with INTX_DISABLE=1; returns (1=MSIX | 2=MSI) | (vec << 8).
+    // aarch64: routes swizzled PCIe INTx SPI (35..38) via GICv3/v2 and clears INTX_DISABLE; returns 4 | (spi << 8).
+    align 4
+    contract pci_setup_interrupt
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 512
+        stack_net 0
+    end
+    pci_setup_interrupt:
+        do
+            let in_bdf @ abi.arg0, in_vec @ abi.arg1, in_vio @ abi.arg2, in_cva @ abi.arg3
+            let bdf @ abi.s0, vec @ abi.s1, cap @ abi.s2, msix_c @ abi.s3, msi_c @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(is_v: u64, cva: u64, cap_n: u64, bsp_id: u64, tbl_off: u64, maddr: u64, mdata: u64), align 16
+                bdf = in_bdf
+                vec = in_vec
+                mem64[stack + frame.is_v] = in_vio
+                mem64[stack + frame.cva] = in_cva
+
+                t0 = DEV_IS_ARM64
+                if t0 == 0 then
+                    // x86_64: Walk PCI capability list (0x34) for MSI-X (0x11) and MSI (0x05)
+                    msix_c = 0
+                    msi_c = 0
+                    a0 := bdf
+                    a1 = 0x34
+                    invoke pci_cfg_read32
+                    cap = r0
+                    cap &= 0xfc
+                    t0 = 0
+                    mem64[stack + frame.cap_n] = t0
+                    while cap ~= 0 do
+                        t0 = mem64[stack + frame.cap_n]
+                        if t0 >=u 48 then
+                            break
+                        end
+                        t0 += 1
+                        mem64[stack + frame.cap_n] = t0
+                        a0 := bdf
+                        a1 := cap
+                        invoke pci_cfg_read32
+                        t0 = r0
+                        t0 &= 0xff
+                        if t0 == 0x11 then
+                            if msix_c == 0 then
+                                msix_c := cap
+                            end
+                        elseif t0 == 0x05 then
+                            if msi_c == 0 then
+                                msi_c := cap
+                            end
+                        end
+                        cap = r0
+                        cap >>= 8
+                        cap &= 0xfc
+                    end
+
+                    invoke irq.irq_get_bsp_hw_id
+                    mem64[stack + frame.bsp_id] = r0
+
+                    // 1. Prefer MSI-X (cap_id 0x11)
+                    if msix_c ~= 0 then
+                        a0 := bdf
+                        a1 = msix_c
+                        a1 += 4                         // Table Offset / BIR
+                        invoke pci_cfg_read32
+                        t0 = r0
+                        t0 &= 7                         // BIR (BAR index 0..5)
+                        movi @t1, 0xfffffff8
+                        r0 &= t1                        // 8-byte aligned table offset
+                        mem64[stack + frame.tbl_off] = r0
+                        a0 := bdf
+                        a1 := t0
+                        invoke pci_map_bar
+                        if r1 == err.OK then
+                            cap = r0                    // reuse cap as entry0_va
+                            t0 = mem64[stack + frame.tbl_off]
+                            cap += t0
+
+                            a0 = mem64[stack + frame.bsp_id]
+                            a1 := vec
+                            invoke irq.irq_msi_compose
+                            mem64[stack + frame.maddr] = r0
+                            mem64[stack + frame.mdata] = r1
+
+                            // Program MSI-X table entry 0: addr_lo, addr_hi=0, data=vec, vec_ctrl=0 (unmasked)
+                            a0 := cap
+                            a1 = mem64[stack + frame.maddr]
+                            invoke mmio.mmio_write32
+                            a0 = cap
+                            a0 += 4
+                            a1 = 0
+                            invoke mmio.mmio_write32
+                            a0 = cap
+                            a0 += 8
+                            a1 = mem64[stack + frame.mdata]
+                            invoke mmio.mmio_write32
+                            a0 = cap
+                            a0 += 12
+                            a1 = 0
+                            invoke mmio.mmio_write32
+
+                            // Enable MSI-X (MsgCtrl bit 15 -> dword bit 31 = 1, Function Mask bit 30 = 0)
+                            a0 := bdf
+                            a1 := msix_c
+                            invoke pci_cfg_read32
+                            a2 := r0
+                            movi @t0, 0xbfffffff        // clear bit 30 (Function Mask = 0)
+                            a2 &= t0
+                            movi @t0, 0x80000000        // set bit 31 (MSI-X Enable = 1)
+                            a2 |= t0
+                            a0 := bdf
+                            a1 := msix_c
+                            invoke pci_cfg_write32
+
+                            // Keep PCI_COMMAND_INTX_DISABLE = 1
+                            a0 := bdf
+                            a1 = 0x04
+                            invoke pci_cfg_read32
+                            a2 := r0
+                            a2 |= (1 << 10)
+                            a0 := bdf
+                            a1 = 0x04
+                            invoke pci_cfg_write32
+
+                            // If VirtIO, set config_msix_vector (+0x10) = NO_VECTOR (0xFFFF); queue vectors set to 0 in virtio_setup_vq
+                            t0 = mem64[stack + frame.is_v]
+                            if t0 ~= 0 then
+                                a0 = mem64[stack + frame.cva]
+                                if a0 ~= 0 then
+                                    a0 += 0x10
+                                    movi @a1, 0xffff
+                                    invoke mmio.mmio_write16
+                                end
+                            end
+
+                            addr @t0, dev_irq_enabled
+                            t1 = 1
+                            mem32[t0] = t1:32
+                            r0 = vec
+                            r0 &= 0xff
+                            r0 <<= 8
+                            r0 |= 1                     // bit 0 = MSI-X active
+                            goto .irq_done
+                        end
+                    end
+
+                    // 2. Fallback to MSI (cap_id 0x05)
+                    if msi_c ~= 0 then
+                        a0 := bdf
+                        a1 := msi_c
+                        invoke pci_cfg_read32
+                        cap := r0                       // save cap0 + MsgCtrl dword
+                        a0 = mem64[stack + frame.bsp_id]
+                        a1 := vec
+                        invoke irq.irq_msi_compose
+                        mem64[stack + frame.maddr] = r0
+                        mem64[stack + frame.mdata] = r1
+
+                        a0 := bdf
+                        a1 = msi_c
+                        a1 += 4
+                        a2 = mem64[stack + frame.maddr]
+                        invoke pci_cfg_write32
+
+                        t0 = cap
+                        t0 >>= 23
+                        t0 &= 1                         // MsgCtrl bit 7 = 64-bit address capable
+                        if t0 ~= 0 then
+                            a0 := bdf
+                            a1 = msi_c
+                            a1 += 8
+                            a2 = 0                      // upper 32-bit address = 0
+                            invoke pci_cfg_write32
+                            a0 := bdf
+                            a1 = msi_c
+                            a1 += 12
+                            invoke pci_cfg_read32
+                            movi @t1, 0xffff0000
+                            a2 = r0
+                            a2 &= t1
+                            t0 = mem64[stack + frame.mdata]
+                            a2 |= t0
+                            a0 := bdf
+                            a1 = msi_c
+                            a1 += 12
+                            invoke pci_cfg_write32
+                        else
+                            a0 := bdf
+                            a1 = msi_c
+                            a1 += 8
+                            invoke pci_cfg_read32
+                            movi @t1, 0xffff0000
+                            a2 = r0
+                            a2 &= t1
+                            t0 = mem64[stack + frame.mdata]
+                            a2 |= t0
+                            a0 := bdf
+                            a1 = msi_c
+                            a1 += 8
+                            invoke pci_cfg_write32
+                        end
+
+                        // Enable MSI (bit 16 = 1, MME [22:20] = 0 -> 1 vector)
+                        a2 := cap
+                        movi @t0, 0xff8fffff
+                        a2 &= t0
+                        a2 |= (1 << 16)
+                        a0 := bdf
+                        a1 := msi_c
+                        invoke pci_cfg_write32
+
+                        // Keep PCI_COMMAND_INTX_DISABLE = 1
+                        a0 := bdf
+                        a1 = 0x04
+                        invoke pci_cfg_read32
+                        a2 := r0
+                        a2 |= (1 << 10)
+                        a0 := bdf
+                        a1 = 0x04
+                        invoke pci_cfg_write32
+
+                        addr @t0, dev_irq_enabled
+                        t1 = 1
+                        mem32[t0] = t1:32
+                        r0 = vec
+                        r0 &= 0xff
+                        r0 <<= 8
+                        r0 |= 2                         // bit 1 = MSI active
+                        goto .irq_done
+                    end
+                    r0 = 0
+                else
+                    // aarch64: QEMU virt / standard PCIe swizzled INTx SPI: 35 + ((dev + pin - 1) & 3)
+                    a0 := bdf
+                    a1 = 0x3c
+                    invoke pci_cfg_read32
+                    t0 = r0
+                    t0 >>= 8
+                    t0 &= 0xff                          // interrupt pin (1=INTA..4=INTD)
+                    r0 = 0
+                    if t0 >=u 1 then
+                        if t0 <=u 4 then
+                            t1 = bdf
+                            t1 >>= 3
+                            t1 &= 0x1f                  // PCI device slot
+                            t1 += t0
+                            t1 -= 1
+                            t1 &= 3
+                            t1 += tt.SPI_PCIE_BASE_A64
+                            cap := t1                   // save SPI INTID
+                            a0 := t1
+                            a1 = 0                      // level-sensitive
+                            invoke irq.irq_enable_spi
+                            if r0 == err.OK then
+                                // Clear PCI_COMMAND_INTX_DISABLE (bit 10) while keeping MEM|BUS_MASTER
+                                a0 := bdf
+                                a1 = 0x04
+                                invoke pci_cfg_read32
+                                a2 := r0
+                                movi @t0, 0xfffffbff
+                                a2 &= t0
+                                a2 |= 0x06
+                                a0 := bdf
+                                a1 = 0x04
+                                invoke pci_cfg_write32
+
+                                addr @t0, dev_irq_enabled
+                                t1 = 1
+                                mem32[t0] = t1:32
+                                r0 = cap
+                                r0 &= 0xff
+                                r0 <<= 8
+                                r0 |= 4                 // bit 2 = INTx active
+                            else
+                                r0 = 0
+                            end
+                        end
+                    end
+                end
+            .irq_done:
+            end
+            ret
+        end
+
     // virtio_write_qaddr(arg0=common_va, arg1=reg_off, arg2=pa) — split 64-bit MMIO queue address write
     align 4
     contract virtio_write_qaddr
@@ -922,6 +1314,15 @@ region text
                             mem32[vqs + VirtqState.last_used] = exp:32
                             r0 = err.OK
                             goto .done
+                        end
+                    end
+                    // Fast hot-poll for microsecond QEMU VirtIO completions (<2000 iters), then polite backed-off spin
+                    invoke atom.spin_hint
+                    if it >=u 2000 then
+                        a0 = 15
+                        while a0 ~= 0 do
+                            invoke atom.spin_hint
+                            a0 -= 1
                         end
                     end
                     it += 1
@@ -1138,11 +1539,19 @@ region text
                 a2 += VIRTQ_USED_OFF
                 invoke virtio_write_qaddr
 
-                // Read queue_notify_off (+0x1E) & enable queue_enable (+0x1C) = 1
+                // Read queue_notify_off (+0x1E), route queue_msix_vector (+0x1A) = 0 if MSI-X enabled, & enable queue_enable (+0x1C) = 1
                 a0 = cva
                 a0 += 0x1e
                 invoke mmio.mmio_read16
                 t1 := r0
+                a0:32 = mem32[dr + DevRec.irq_mode]
+                a0 &= 1
+                if a0 ~= 0 then
+                    a0 = cva
+                    a0 += 0x1a
+                    a1 = 0
+                    invoke mmio.mmio_write16
+                end
                 a0 = cva
                 a0 += 0x1c
                 a1 = 1
@@ -1173,7 +1582,7 @@ region text
         inputs    abi.arg0, abi.arg1, abi.arg2, cpu
         outputs   abi.ret0
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 512
+        stack_max 640
         stack_net 0
     end
     virtio_probe_pci:
@@ -1404,6 +1813,24 @@ region text
                 if r0 == 0 then
                     goto .fail
                 end
+
+                // 4b. Configure PCI MSI-X / MSI (x86_64) or GICv3/v2 PCIe INTx SPI (aarch64) BEFORE virtio_setup_vq!
+                addr @t0, pci_next_msi_vec
+                a1:32 = mem32[t0]
+                if a1 <u tt.VEC_PCI_MSI_BASE_X64 then
+                    a1 = tt.VEC_PCI_MSI_BASE_X64
+                end
+                t1 = a1
+                t1 += 1
+                if t1 >u tt.VEC_EXT_MAX_X64 then
+                    t1 = tt.VEC_PCI_MSI_BASE_X64
+                end
+                mem32[t0] = t1:32
+                a0 := pdev
+                a2 = 1
+                a3 := cap_off
+                invoke pci_setup_interrupt
+                mem32[dr + DevRec.irq_mode] = r0:32
 
                 // 5. Setup Q0 (and Q1 for NET)
                 a0 := dr
@@ -1666,7 +2093,7 @@ region text
         inputs    abi.arg0, cpu
         outputs   none
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_max 640
+        stack_max 768
         stack_net 0
     end
     dev_init:
@@ -2889,28 +3316,45 @@ region text
             ret
         end
 
-    // dev_poll_all_body(cpu) -> ret0=in_notify_sidx (0 if none)
+    // dev_poll_all_body(arg0=try_only, cpu) -> (ret0=in_notify_sidx | (net_woke<<32), ret1=acquired[1/0])
     align 4
     contract dev_poll_all_body
-        inputs    cpu
-        outputs   abi.ret0
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0, abi.ret1
         clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
         stack_max 368
         stack_net 0
     end
     dev_poll_all_body:
         do
+            let in_try @ abi.arg0
             let dr @ abi.s0, saved @ abi.s1, uid @ abi.s2, ulen @ abi.s3
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(pt_s: u64, drop_vmo: u64, in_sidx: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(net_woke: u64, drop_vmo: u64, in_sidx: u64), align 16
                 movi @t0, 0xffffffff
                 mem64[stack + frame.drop_vmo] = t0
                 t0 = 0
                 mem64[stack + frame.in_sidx] = t0
-                invoke dev_lock_take
-                saved := r0
+                mem64[stack + frame.net_woke] = t0
+                if in_try ~= 0 then
+                    invoke dev_lock_try_take
+                    if r0 == 0 then
+                        r0 = 0
+                        r1 = 0
+                        goto .poll_ret
+                    end
+                    saved := r1
+                else
+                    invoke dev_lock_take
+                    saved := r0
+                end
+
+                // Clear pending IRQ drain flag now that we hold dev_lock
+                addr @a0, dev_irq_pending
+                a1 = 0
+                invoke atom.store_release_u32
 
                 // 1. Poll physical input sources (all VirtIO-Input devices + x86 PS/2 i8042)
                 invoke dev_poll_input_locked
@@ -2996,6 +3440,8 @@ region text
                             end
                             // Post 64B PORT_EV_COMPLETE with payload len = max(0, ulen - 12)!
                             // (Port rank 5 > dev_lock rank 2 -> strict ascending lock order!)
+                            t1 = 1
+                            mem64[stack + frame.net_woke] = t1
                             a0:32 = mem32[t0 + NetRxSlot.port_idx]
                             a1 = mem64[t0 + NetRxSlot.user_key]
                             a2 = mem64[t0 + NetRxSlot.req_id]
@@ -3023,7 +3469,12 @@ region text
                 if a0 ~= t0 then
                     invoke core.core_vmo_ref_dec
                 end
-                r0 = mem64[stack + frame.in_sidx]
+                r0 = mem64[stack + frame.net_woke]
+                r0 <<= 32
+                t0 = mem64[stack + frame.in_sidx]
+                r0 |= t0
+                r1 = 1
+            .poll_ret:
             end
             ret
         end
@@ -3040,7 +3491,7 @@ region text
     dev_poll_all:
         do
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0
-            // Fast exit only when NEITHER VirtIO-Net NOR VirtIO-Input NOR PS/2 keyboard is active!
+            // Fast exit only when NEITHER VirtIO-Net NOR VirtIO-Input NOR PS/2 NOR deferred IRQ work is active!
             addr @t0, dev_net_idx
             a0:32 = mem32[t0]
             addr @t0, dev_vin_cnt
@@ -3049,11 +3500,17 @@ region text
             addr @t0, ps2_present
             a1:32 = mem32[t0]
             a0 |= a1
+            addr @t0, dev_irq_pending
+            a1:32 = mem32[t0]
+            a0 |= a1
             if a0 == 0 then
                 ret
             end
             frame save abi.lr, align 16
+                a0 = 0
                 invoke dev_poll_all_body
+                movi @t0, 0xffffffff
+                r0 &= t0
                 if r0 ~= 0 then
                     a1 := r0
                     a0 = typ.OBJ_DEVICE
@@ -3061,6 +3518,132 @@ region text
                     invoke core.core_ipc_notify_locked
                 end
             end
+            ret
+        end
+
+    // dev_on_ext_irq(arg0=irq_vec_or_intid, cpu) — matches lt.cb_ext_irq_fn (external hardware IRQ handler before EOI)
+    align 4
+    contract dev_on_ext_irq
+        inputs    abi.arg0, cpu
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 512
+        stack_net 0
+    end
+    dev_on_ext_irq:
+        do
+            let in_vec @ abi.arg0
+            let vec @ abi.s0, woke @ abi.s1, idx @ abi.s2, cnt @ abi.s3
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            // 1. Atomically increment external hardware IRQ telemetry counter
+            if_arch x86
+                lea @t0, [rel dev_ext_irq_total]
+                lock inc qword [@t0]
+            elseif_arch aarch64
+                adrp @a1, dev_ext_irq_total
+                add @a1, @a1, (dev_ext_irq_total & 0xfff)
+            .irq_cnt_cas:
+                ldaxr @t0, [@a1]
+                add @t0, @t0, 1
+                stlxr @t1:32, @t0, [@a1]
+                cbnz @t1:32, .irq_cnt_cas
+            end
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+                vec = in_vec
+                woke = 0
+
+                // 2. Deassert level-triggered VirtIO INTx ISR status registers before EOI (lock-free MMIO read)
+                addr @t0, dev_count
+                cnt:32 = mem32[t0]
+                if cnt >=u MAX_DEV_SLOTS then
+                    cnt = MAX_DEV_SLOTS - 1
+                end
+                idx = 1
+                while idx <=u cnt do
+                    t0 := idx
+                    invoke dev_slot
+                    t1:32 = mem32[t0 + DevRec.in_use]
+                    if t1:32 ~= 0 then
+                        t1:32 = mem32[t0 + DevRec.irq_mode]
+                        t1 &= 4                         // bit 2 = INTx active
+                        if t1 ~= 0 then
+                            a0 = mem64[t0 + DevRec.isr_va]
+                            if a0 ~= 0 then
+                                invoke mmio.mmio_read8
+                            end
+                        end
+                    end
+                    idx += 1
+                end
+
+                // 3. Hardware UART RX IRQ (COM1 IRQ4 vec 52 on x86_64; PL011 SPI 33 on aarch64)
+                if vec == DEV_UART_IRQ_ID then
+                    invoke serial.serial_ack_rx_irq
+                    a0 = typ.OBJ_BYTE_STREAM
+                    a1 = 0                              // CONSOLE_STREAM_IDX
+                    a2 = ipc.SIG_READABLE
+                    invoke core.core_ipc_notify_locked
+                    t0:32 = mem32[cpu + tt.CpuLocal.need_resched]
+                    t0:32 += 1
+                    mem32[cpu + tt.CpuLocal.need_resched] = t0:32
+                    a0 = DEV_RESCHED_VEC
+                    invoke timer.timer_send_ipi_all_others
+                    goto .ext_done
+                end
+
+                // 4. Non-blocking drain of PS/2, VirtIO-Input & VirtIO-Net RX; defer via dev_irq_pending if dev_lock busy
+                a0 = 1
+                invoke dev_poll_all_body
+                if r1 == 0 then
+                    addr @a0, dev_irq_pending
+                    a1 = 1
+                    invoke atom.store_release_u32
+                    t0:32 = mem32[cpu + tt.CpuLocal.need_resched]
+                    t0:32 += 1
+                    mem32[cpu + tt.CpuLocal.need_resched] = t0:32
+                    goto .ext_done
+                end
+
+                // Wake any blocked Port waiters & nudge local/peer schedulers
+                woke = r0
+                woke >>= 32                             // net_woke
+                movi @t0, 0xffffffff
+                r0 &= t0                                // in_sidx
+                if r0 ~= 0 then
+                    woke = 1
+                    a1 := r0
+                    a0 = typ.OBJ_DEVICE
+                    a2 = ipc.SIG_READABLE
+                    invoke core.core_ipc_notify_locked
+                end
+                t0:32 = mem32[cpu + tt.CpuLocal.need_resched]
+                t0:32 += 1
+                mem32[cpu + tt.CpuLocal.need_resched] = t0:32
+                if woke ~= 0 then
+                    a0 = DEV_RESCHED_VEC
+                    invoke timer.timer_send_ipi_all_others
+                end
+            .ext_done:
+            end
+            ret
+        end
+
+    // dev_get_irq_stats() -> ret0=total external hardware IRQs handled by dev_on_ext_irq
+    align 4
+    contract dev_get_irq_stats
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.ret0, abi.t0
+        stack_max 0
+        stack_net 0
+    end
+    dev_get_irq_stats:
+        do
+            let r0 @ abi.ret0, t0 @ abi.t0
+            addr @t0, dev_ext_irq_total
+            r0 = mem64[t0]
             ret
         end
 
@@ -5806,7 +6389,7 @@ region text
     end
     ps2_kbd_init:
         do
-            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
             frame save abi.lr, align 16
                 a0 = 0
                 a1 = 0
@@ -5840,8 +6423,9 @@ region text
                     goto .done
                 end
                 t0 := r0
-                t0 &= 0xfc                              // clear IRQ1 & IRQ12 (polled cleanly)
-                t0 |= 0x40                              // ensure Set-1 scancode translation
+                t0 &= 0xfc                              // clear IRQ12
+                t0 |= 0x40                              // ensure Set-1 scancode translation (bit 6)
+                t0 |= 0x01                              // enable IRQ1 (bit 0)
                 a0 = 1
                 a1 = 0x60
                 invoke ps2_io
@@ -5860,6 +6444,18 @@ region text
                 addr @t0, ps2_present
                 t1 = 1
                 mem32[t0] = t1:32
+                // Route PS/2 Keyboard IRQ1 (GSI 1 -> VEC_PS2_KBD_X64 = 49) on x86_64 IOAPIC
+                invoke irq.irq_get_bsp_hw_id
+                a3 := r0
+                a0 = 1
+                a1 = tt.VEC_PS2_KBD_X64
+                a2 = 0
+                invoke irq.irq_route_ioapic
+                if r0 == err.OK then
+                    addr @t0, dev_irq_enabled
+                    t1 = 1
+                    mem32[t0] = t1:32
+                end
                 addr @a0, str_dev_ps2
                 invoke serial.write_cstr
             .done:

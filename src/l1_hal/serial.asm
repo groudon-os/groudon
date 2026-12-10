@@ -7,6 +7,9 @@ import "l0/boot_info.asm" as bi
 COM1_DEFAULT_PORT = 0x3f8
 PL011_DR_OFF      = 0x00
 PL011_FR_OFF      = 0x18
+PL011_IMSC_OFF    = 0x38
+PL011_ICR_OFF     = 0x44
+PL011_RX_IRQ_MASK = 0x50
 PL011_FR_BUSY     = 0x08
 PL011_FR_RXFE     = 0x10
 PL011_FR_TXFF     = 0x20
@@ -726,6 +729,166 @@ region text
                         end
                         lim -= 1
                     end
+                end
+            end
+            ret
+        end
+
+    // serial_get_kind() -> ret0=active UART_KIND_*
+    align 4
+    contract serial_get_kind
+        inputs    none
+        outputs   abi.ret0
+        clobbers  abi.ret0, abi.t0
+        stack_max 0
+        stack_net 0
+    end
+    serial_get_kind:
+        do
+            let r0 @ abi.ret0, p @ abi.t0
+            addr.near @p, uart_kind_cur
+            r0:32 = mem32[p]
+            ret
+        end
+
+    // serial_enable_rx_irq() — enable hardware UART receive interrupt (NS16550 ERBFI+OUT2 / PL011 RXIM|RTIM)
+    align 4
+    contract serial_enable_rx_irq
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    serial_enable_rx_irq:
+        do
+            let base @ abi.arg0, kind @ abi.arg1, st @ abi.arg2, tmp @ abi.t0
+
+            addr.near @tmp, uart_kind_cur
+            kind:32 = mem32[tmp]
+            if kind:32 == bi.UART_KIND_NONE then
+                ret
+            end
+            addr.near @tmp, uart_base_cur
+            base = mem64[tmp]
+            if base == 0 then
+                ret
+            end
+
+            match kind
+            when bi.UART_KIND_NS16550_PIO then
+                if_arch x86
+                    mov rdx, @base
+                    add rdx, 4              // MCR (+4) = 0x0B (DTR | RTS | OUT2 to gate ISA IRQ4!)
+                    mov al, 0x0b
+                    out dx, al
+                    mov rdx, @base
+                    add rdx, 1              // IER (+1) = 0x01 (ERBFI: Received Data Available IRQ)
+                    mov al, 0x01
+                    out dx, al
+                elseif_arch aarch64
+                end
+            when bi.UART_KIND_NS16550_MMIO then
+                addr.near @tmp, uart_stride_cur
+                st:32 = mem32[tmp]
+                if st == 0 then
+                    st = 1
+                end
+                if_arch aarch64
+                    dmb oshst
+                elseif_arch x86
+                end
+                if st == 4 then
+                    tmp = 0x0b
+                    mem32[base + 16] = tmp:32       // MCR (+4 * 4)
+                    tmp = 0x01
+                    mem32[base + 4] = tmp:32        // IER (+1 * 4)
+                else
+                    tmp = st
+                    tmp <<= 2
+                    kind = 0x0b
+                    mem8[base + tmp] = kind         // MCR (+4 * stride)
+                    kind = 0x01
+                    mem8[base + st] = kind          // IER (+1 * stride)
+                end
+                if_arch aarch64
+                    dmb oshst
+                elseif_arch x86
+                end
+            when bi.UART_KIND_PL011 then
+                tmp = PL011_RX_IRQ_MASK
+                if_arch aarch64
+                    dmb oshst
+                elseif_arch x86
+                end
+                mem32[base + PL011_ICR_OFF] = tmp:32
+                mem32[base + PL011_IMSC_OFF] = tmp:32
+                if_arch aarch64
+                    dmb oshst
+                elseif_arch x86
+                end
+            end
+            ret
+        end
+
+    // serial_ack_rx_irq() — acknowledge UART receive interrupt status (PL011 ICR / NS16550 IIR) without discarding RX bytes
+    align 4
+    contract serial_ack_rx_irq
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.ret0, abi.t0, flags
+        stack_max 0
+        stack_net 0
+    end
+    serial_ack_rx_irq:
+        do
+            let base @ abi.arg0, kind @ abi.arg1, st @ abi.arg2, tmp @ abi.t0
+
+            addr.near @tmp, uart_kind_cur
+            kind:32 = mem32[tmp]
+            if kind:32 == bi.UART_KIND_NONE then
+                ret
+            end
+            addr.near @tmp, uart_base_cur
+            base = mem64[tmp]
+            if base == 0 then
+                ret
+            end
+
+            match kind
+            when bi.UART_KIND_PL011 then
+                tmp = PL011_RX_IRQ_MASK
+                if_arch aarch64
+                    dmb oshst
+                elseif_arch x86
+                end
+                mem32[base + PL011_ICR_OFF] = tmp:32
+                if_arch aarch64
+                    dmb oshst
+                elseif_arch x86
+                end
+            when bi.UART_KIND_NS16550_PIO then
+                if_arch x86
+                    mov rdx, @base
+                    add rdx, 2              // read IIR (+2)
+                    in al, dx
+                elseif_arch aarch64
+                end
+            when bi.UART_KIND_NS16550_MMIO then
+                addr.near @tmp, uart_stride_cur
+                st:32 = mem32[tmp]
+                if st == 0 then
+                    st = 1
+                end
+                if st == 4 then
+                    tmp:32 = mem32[base + 8]
+                else
+                    st <<= 1
+                    tmp = mem8[base + st]
+                end
+                if_arch aarch64
+                    dmb oshld
+                elseif_arch x86
                 end
             end
             ret

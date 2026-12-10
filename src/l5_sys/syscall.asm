@@ -18,6 +18,7 @@ trap_callbacks_tbl:
     qword core.core_handle_user_fault // advise:callback lt.cb_user_fault_fn
     qword core.core_sched_resched   // advise:callback lt.cb_sched_tick_fn
     qword core.core_sched_resched   // advise:callback lt.cb_sched_tick_fn
+    qword dev.dev_on_ext_irq        // advise:callback lt.cb_ext_irq_fn
 dev_callbacks_tbl:
     qword dev.dev_on_proc_teardown  // advise:callback lt.cb_dev_teardown_fn
     qword dev.dev_poll_all          // advise:callback lt.cb_dev_poll_fn

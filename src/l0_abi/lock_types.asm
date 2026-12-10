@@ -154,10 +154,22 @@ contract cb_sched_tick_fn
 end
 end
 
+// cb_ext_irq_fn(arg0=irq_vec_or_intid, cpu) — called from external hardware IRQ before EOI
+contract cb_ext_irq_fn
+    callback
+    inputs    abi.arg0, cpu
+    outputs   none
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 512
+    stack_net 0
+end
+
 struct TrapCallbacks, layout=c
     on_syscall:     u64  // advise:callback cb_syscall_fn
     on_user_fault:  u64  // advise:callback cb_user_fault_fn
     on_sched_tick:  u64  // advise:callback cb_sched_tick_fn
     on_resched:     u64  // advise:callback cb_sched_tick_fn
+    on_ext_irq:     u64  // advise:callback cb_ext_irq_fn
 end
-assert TrapCallbacks.SIZE == 32
+assert TrapCallbacks.SIZE == 40
+assert TrapCallbacks.on_ext_irq == 32

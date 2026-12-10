@@ -21,6 +21,7 @@ import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
 import "l1/tlb.asm" as tlb
 import "l1/timer.asm" as timer
+import "l1/irq.asm" as irq_hal
 import "l1/lock.asm" as lock_hal
 import "l1/smp.asm" as smp_hal
 import "l1/fpu.asm" as fpu_hal
@@ -117,6 +118,7 @@ emit uacc.text
 emit traps.text
 emit tlb.text
 emit timer.text
+emit irq_hal.text
 emit lock_hal.text
 emit smp_hal.text
 emit fpu_hal.text
@@ -154,6 +156,7 @@ emit plat.bss
 emit cpu_hal.bss
 emit traps.bss
 emit timer.bss
+emit irq_hal.bss
 emit lock_hal.bss
 emit pmm.bss
 emit vmm.bss

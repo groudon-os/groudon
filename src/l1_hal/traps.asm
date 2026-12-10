@@ -319,7 +319,7 @@ end
                     jmp .x64_irq_eoi
                 .x64_chk_halt:
                     cmp @t0, tt.VEC_PANIC_HALT_X64
-                    jne .x64_irq_eoi
+                    jne .x64_chk_ext
                 .x64_do_halt:
                     mov ecx, 0x1b
                     rdmsr
@@ -340,6 +340,22 @@ end
                     cli
                     hlt
                     jmp .x64_halt_spin
+                .x64_chk_ext:
+                    cmp @t0, tt.VEC_EXT_BASE_X64
+                    jb .x64_irq_eoi
+                    cmp @t0, tt.VEC_EXT_MAX_X64
+                    ja .x64_irq_eoi
+                    lea @tbl, [rel trap_cb_ptr]
+                    mov @tbl, qword [@tbl]
+                    test @tbl, @tbl
+                    jz .x64_irq_eoi
+                    mov @t1, qword [@tbl + lt.TrapCallbacks.on_ext_irq]
+                    test @t1, @t1
+                    jz .x64_irq_eoi
+                    mov rdi, @t0                        // arg0 = external IRQ vector (48..127)
+                    push rbp
+                    call @t1 // advise:contract lt.cb_ext_irq_fn
+                    pop rbp
                 .x64_irq_eoi:
                     mov ecx, 0x1b
                     rdmsr
@@ -401,7 +417,7 @@ end
                     b .a64_irq_eoi
                 .a64_chk_halt:
                     cmp @t0:32, tt.SGI_PANIC_HALT_A64
-                    b.ne .a64_irq_eoi
+                    b.ne .a64_chk_ext
                 .a64_do_halt:
                     msr icc_eoir1_el1, @t0
                     isb
@@ -409,6 +425,21 @@ end
                 .a64_halt_spin:
                     wfi
                     b .a64_halt_spin
+                .a64_chk_ext:
+                    cmp @t0:32, 32
+                    b.lo .a64_irq_eoi
+                    cmp @t0:32, 1020
+                    b.hs .a64_irq_eoi
+                    adrp @tbl, trap_cb_ptr
+                    add @tbl, @tbl, (trap_cb_ptr & 0xfff)
+                    ldr @tbl, [@tbl]
+                    cbz @tbl, .a64_irq_eoi
+                    ldr @t1, [@tbl, lt.TrapCallbacks.on_ext_irq]
+                    cbz @t1, .a64_irq_eoi
+                    stp @t0, x30, [sp, -16]!
+                    mov x0, @t0                         // arg0 = SPI INTID (32..1019)
+                    blr @t1 // advise:contract lt.cb_ext_irq_fn
+                    ldp @t0, x30, [sp], 16
                 .a64_irq_eoi:
                     msr icc_eoir1_el1, @t0
                     isb
@@ -1227,6 +1258,336 @@ if_arch x86
     x64_irq_spurious:
         iretq
 
+    align 16
+    x64_irq_ext_common:
+        push tt.TRAP_KIND_IRQ
+        jmp x64_trap_common
+
+    // 80 external device IRQ stubs (VEC_EXT_BASE_X64=48 .. VEC_EXT_MAX_X64=127), fixed 16-byte stride
+    align 16
+    x64_irq_ext_stubs:
+        push 0
+        push 48
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 49
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 50
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 51
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 52
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 53
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 54
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 55
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 56
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 57
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 58
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 59
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 60
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 61
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 62
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 63
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 64
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 65
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 66
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 67
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 68
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 69
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 70
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 71
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 72
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 73
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 74
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 75
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 76
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 77
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 78
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 79
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 80
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 81
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 82
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 83
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 84
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 85
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 86
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 87
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 88
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 89
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 90
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 91
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 92
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 93
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 94
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 95
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 96
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 97
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 98
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 99
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 100
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 101
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 102
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 103
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 104
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 105
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 106
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 107
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 108
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 109
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 110
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 111
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 112
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 113
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 114
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 115
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 116
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 117
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 118
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 119
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 120
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 121
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 122
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 123
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 124
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 125
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 126
+        jmp x64_irq_ext_common
+        align 16
+        push 0
+        push 127
+        jmp x64_irq_ext_common
+        align 16
+    assert ($ - x64_irq_ext_stubs) == ((tt.VEC_EXT_MAX_X64 - tt.VEC_EXT_BASE_X64 + 1) * 16)
+
     // x64_set_idt_gate(arg0=vec, arg1=handler_va, arg2=ist_idx)
     align 4
     contract x64_set_idt_gate
@@ -1613,6 +1974,21 @@ end
                     add rbx, 16
                     jmp .wire_idt
                 .wire_done:
+
+                    // Wire external device IRQ vectors 48..127 (80 x 16-byte stubs at x64_irq_ext_stubs)
+                    mov rbx, tt.VEC_EXT_BASE_X64
+                .wire_ext:
+                    mov rdi, rbx
+                    mov rax, rbx
+                    sub rax, tt.VEC_EXT_BASE_X64
+                    shl rax, 4
+                    lea rsi, [rel x64_irq_ext_stubs]
+                    add rsi, rax
+                    xor edx, edx
+                    call x64_set_idt_gate
+                    inc rbx
+                    cmp rbx, tt.VEC_EXT_MAX_X64
+                    jbe .wire_ext
 
                     // Load IDTR (256 * 16 - 1 = 4095)
                     lea rax, [rel idtr_kern]

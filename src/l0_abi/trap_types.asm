@@ -15,6 +15,12 @@ TRAP_KIND_SYSCALL       = 2
 
 // ---- Kernel IPI Vectors (x86_64) & SGIs (aarch64) ----
 VEC_TIMER_X64           = 32
+VEC_EXT_BASE_X64        = 48
+VEC_EXT_MAX_X64         = 127
+VEC_PS2_KBD_X64         = 49
+VEC_COM1_X64            = 52
+VEC_PS2_AUX_X64         = 60
+VEC_PCI_MSI_BASE_X64    = 64
 VEC_TLB_SHOOTDOWN_X64   = 240
 VEC_RESCHED_X64         = 241
 VEC_PROC_HALT_X64       = 242
@@ -26,6 +32,8 @@ SGI_RESCHED_A64         = 1
 SGI_PROC_HALT_A64       = 2
 SGI_PANIC_HALT_A64      = 3
 PPI_VTIMER_A64          = 27
+SPI_PL011_A64           = 33
+SPI_PCIE_BASE_A64       = 35
 
 // ---- Per-CPU Control Block (256 bytes = 4 x 64 B cache lines) ----
 struct CpuLocal, layout=c

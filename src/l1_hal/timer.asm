@@ -477,10 +477,16 @@ end
                 jne .ms_x2
                 lea @base, [rel timer_ctrl_va]
                 mov @base, qword [@base]
+                mov dword [@base + 0x320], tt.VEC_TIMER_X64 // unmask LVT_TIMER (one-shot)
                 mov dword [@base + 0x380], eax          // LAPIC_INIT_CNT
                 jmp .ms_done
             .ms_x2:
+                mov r10d, eax
                 xor edx, edx
+                mov eax, tt.VEC_TIMER_X64
+                mov ecx, 0x832                          // x2APIC LVT_TIMER unmasked
+                wrmsr
+                mov eax, r10d
                 mov ecx, 0x838                          // x2APIC ICR
                 wrmsr
             .ms_done:
@@ -552,11 +558,17 @@ end
                 jne .x64_ns_x2
                 lea @base, [rel timer_ctrl_va]
                 mov @base, qword [@base]
+                mov dword [@base + 0x320], tt.VEC_TIMER_X64
                 mov dword [@base + 0x380], eax
                 ret
             .x64_ns_x2:
                 push rcx
+                mov r10d, eax
                 xor edx, edx
+                mov eax, tt.VEC_TIMER_X64
+                mov ecx, 0x832                          // x2APIC LVT_TIMER unmasked
+                wrmsr
+                mov eax, r10d
                 mov ecx, 0x838                          // x2APIC ICR
                 wrmsr
                 pop rcx
@@ -592,11 +604,11 @@ end
                 mov x9, 1
             .a64_ns_nz:
                 isb
-                mrs @tmp, cntvct_el0
-                add @tmp, @tmp, x9
-                msr cntv_cval_el0, @tmp
-                mov @tmp, 1
-                msr cntv_ctl_el0, @tmp
+                mrs x10, cntvct_el0
+                add x10, x10, x9
+                msr cntv_cval_el0, x10
+                mov x10, 1
+                msr cntv_ctl_el0, x10
                 isb
             end
             ret
@@ -770,6 +782,72 @@ end
                 hlt
             elseif_arch aarch64
                 wfi
+            end
+            ret
+        end
+
+    // timer_disarm() — completely disarm & mask local one-shot timer (true 0% idle CPU!)
+    align 4
+    contract timer_disarm
+        inputs    none
+        outputs   none
+        clobbers  abi.arg0, abi.arg1, abi.ret0, abi.t0, flags
+        stack_max 16
+        stack_net 0
+    end
+    timer_disarm:
+        do
+            if_arch x86
+                lea r10, [rel timer_x2apic_en]
+                cmp dword [r10], 0
+                jne .disarm_x2
+                lea r10, [rel timer_ctrl_va]
+                mov r10, qword [r10]
+                test r10, r10
+                jz .disarm_done
+                mov dword [r10 + 0x380], 0              // LAPIC TIMER_ICR = 0
+                mov dword [r10 + 0x320], (0x10000 | tt.VEC_TIMER_X64)
+                ret
+            .disarm_x2:
+                push rcx
+                push rdx
+                xor eax, eax
+                xor edx, edx
+                mov ecx, 0x838                          // x2APIC TIMER_ICR = 0
+                wrmsr
+                mov eax, (0x10000 | tt.VEC_TIMER_X64)
+                mov ecx, 0x832                          // x2APIC LVT_TIMER masked
+                wrmsr
+                pop rdx
+                pop rcx
+            .disarm_done:
+            elseif_arch aarch64
+                mov x9, 2                               // ENABLE=0, IMASK=1
+                msr cntv_ctl_el0, x9
+                isb
+            end
+            ret
+        end
+
+    // timer_wait_irq_from_masked() — atomically sleep from IRQ-masked state with zero lost-wakeup window
+    align 4
+    contract timer_wait_irq_from_masked
+        inputs    none
+        outputs   none
+        clobbers  flags
+        stack_max 0
+        stack_net 0
+    end
+    timer_wait_irq_from_masked:
+        do
+            if_arch x86
+                sti
+                hlt
+            elseif_arch aarch64
+                dsb sy
+                wfi
+                msr daifclr, 2
+                isb
             end
             ret
         end

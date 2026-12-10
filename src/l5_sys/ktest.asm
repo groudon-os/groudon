@@ -29,6 +29,7 @@ end
 // Test case IDs (direct static dispatch preserves 100% whole-program --contracts proofs)
 KTEST_ID_BOOT_INFO_SANITY = 1
 KTEST_SUITE_SEC           = 10
+KTEST_SUITE_K3            = 11
 
 region rodata
     align 8
@@ -103,6 +104,8 @@ name_m7_ring:
     byte "m7_spsc_port_ring_hydro_toctou_and_2x_bench", 0
 name_k2_sec:
     byte "k2_security_heap_ringmath_and_vmm_hardening", 0
+name_k3_tickless:
+    byte "k3_tickless_idle_and_ext_irq", 0
 str_overseer_gex:
     byte "overseer.gex", 0
 str_m4check_gex:
@@ -191,6 +194,23 @@ region text
                                         r0 = KTEST_SUITE_SEC
                                         ret
                                     end
+                                end
+                            end
+                        end
+                        // Check for "=k3" (K3 tickless 0% idle CPU & external IRQ suite)
+                        c2 = c1
+                        c2 += 2
+                        if c2 <u clen then
+                            c2 = c1
+                            c2 += 1
+                            c2 = mem8[cmd + c2]
+                            if c2:32 == 'k' then
+                                c2 = c1
+                                c2 += 2
+                                c2 = mem8[cmd + c2]
+                                if c2:32 == '3' then
+                                    r0 = KTEST_SUITE_K3
+                                    ret
                                 end
                             end
                         end
@@ -933,6 +953,175 @@ end
             ret
         end
 
+    // test_k3_tickless_idle_and_ext_irq(arg0=boot_va, cpu) -> ret0=OK(0) or error
+    // Verifies Wave K3 tickless 0% idle CPU, atomic lost-wakeup-free sleep & external hardware IRQ delivery:
+    //  1. With timer_disarm() active and IRQs ENABLED, spin 30 ms -> assert 0 periodic timer interrupts fired!
+    //  2. Disable IRQs, arm 5 ms one-shot timer, sleep via timer_wait_irq_from_masked() -> exact +1 tick in [4ms, 50ms)!
+    //  3. Probe devices via dev_init(boot_va), query dev_get_irq_stats(), exercise VirtIO-Rng if present, verify 0 storm!
+    align 4
+    contract test_k3_tickless_idle_and_ext_irq
+        inputs    abi.arg0, cpu
+        outputs   abi.ret0
+        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        stack_max 896
+        stack_net 0
+    end
+    test_k3_tickless_idle_and_ext_irq:
+        do
+            let in_boot @ abi.arg0
+            let boot @ abi.s0, ticks0 @ abi.s1, ns0 @ abi.s2, target @ abi.s3, res @ abi.s4
+            let a0 @ abi.arg0, a1 @ abi.arg1, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+                boot = in_boot
+                res = err.ERR_INVAL
+
+                // 1. Prove True 0% Idle CPU (Tickless Disarm): 0 periodic timer ticks over 30 ms with IRQs ENABLED!
+                invoke cpu_hal.irq_disable
+                invoke timer.timer_disarm
+                ticks0 = mem64[cpu + tt.CpuLocal.tick_count]
+                invoke cpu_hal.irq_enable
+
+                invoke timer.timer_now_ns
+                target = r0
+                movi @t0, 30000000                      // 30 ms
+                target += t0
+                repeat
+                    invoke timer.timer_now_ns
+                until r0 >=u target
+
+                t0 = mem64[cpu + tt.CpuLocal.tick_count]
+                if t0 ~= ticks0 then
+                    goto .fail
+                end
+
+                // 2. Prove Accurate One-Shot Wakeup via atomic timer_wait_irq_from_masked() (ZERO lost-wakeup window!)
+                // ARMv8 WFI may wake spuriously or on unrelated external IRQs, so check condition in a masked loop.
+                invoke cpu_hal.irq_disable
+                invoke timer.timer_now_ns
+                ns0 := r0
+                ticks0 = mem64[cpu + tt.CpuLocal.tick_count]
+                movi @a0, 5000000                       // 5 ms one-shot
+                invoke timer.timer_arm_oneshot_ns
+                target = ns0
+                movi @t0, 100000000                     // 100 ms hard timeout guard
+                target += t0
+                t0 = mem64[cpu + tt.CpuLocal.tick_count]
+                while t0 == ticks0 do
+                    invoke timer.timer_wait_irq_from_masked
+                    invoke cpu_hal.irq_disable
+                    invoke timer.timer_now_ns
+                    if r0 >=u target then
+                        break
+                    end
+                    t0 = mem64[cpu + tt.CpuLocal.tick_count]
+                end
+                invoke cpu_hal.irq_enable
+
+                // Must have received exact +1 tick with clean irq_depth == 0
+                t0 = mem64[cpu + tt.CpuLocal.tick_count]
+                t1 = ticks0
+                t1 += 1
+                if t0 ~= t1 then
+                    goto .fail
+                end
+                t1:32 = mem32[cpu + tt.CpuLocal.irq_depth]
+                if t1:32 ~= 0 then
+                    goto .fail
+                end
+
+                // Verify elapsed monotonic time in [4 ms, 50 ms)
+                invoke timer.timer_now_ns
+                if r0 <=u ns0 then
+                    goto .fail
+                end
+                t0 = r0
+                t0 -= ns0
+                movi @t1, 4000000                       // 4 ms lower bound
+                if t0 <u t1 then
+                    goto .fail
+                end
+                movi @t1, 50000000                      // 50 ms upper bound
+                if t0 >=u t1 then
+                    goto .fail
+                end
+
+                // 3. Prove Real External Hardware IRQ Delivery without fault, timer drift, or IRQ storm
+                invoke cpu_hal.irq_disable
+                invoke timer.timer_disarm
+                ticks0 = mem64[cpu + tt.CpuLocal.tick_count]
+
+                a0 := boot
+                invoke dev.dev_init
+                invoke dev.dev_get_irq_stats
+                ns0 := r0                               // baseline external IRQ count
+                invoke cpu_hal.irq_enable
+
+                addr @t0, dev.dev_rng_idx
+                t0:32 = mem32[t0]
+                if t0:32 ~= 0 then
+                    invoke dev.dev_lock_take
+                    target := r0                        // saved_irq
+                    addr @t0, dev.dev_rng_idx
+                    t0:32 = mem32[t0]
+                    invoke dev.dev_slot
+                    a0 := t0
+                    a1 = 16
+                    invoke dev.virtio_rng_read_locked
+                    boot := r0                          // bytes read
+                    res := r1                           // err
+                    a0 := target
+                    invoke dev.dev_lock_release
+                    if res ~= err.OK then
+                        res = err.ERR_IO
+                        goto .fail
+                    end
+                    if boot ~= 16 then
+                        res = err.ERR_IO
+                        goto .fail
+                    end
+                    res = err.ERR_INVAL
+                end
+
+                // Brief 2 ms settle window with IRQs enabled & timer disarmed to catch any IRQ storm or stray tick
+                invoke timer.timer_now_ns
+                target = r0
+                movi @t0, 2000000                       // 2 ms
+                target += t0
+                repeat
+                    invoke timer.timer_now_ns
+                until r0 >=u target
+
+                invoke dev.dev_get_irq_stats
+                if r0 <u ns0 then
+                    goto .fail
+                end
+                t0 = r0
+                t0 -= ns0
+                movi @t1, 1000                          // storm guard
+                if t0 >=u t1 then
+                    goto .fail
+                end
+                t1:32 = mem32[cpu + tt.CpuLocal.irq_depth]
+                if t1:32 ~= 0 then
+                    goto .fail
+                end
+                t0 = mem64[cpu + tt.CpuLocal.tick_count]
+                if t0 ~= ticks0 then
+                    goto .fail
+                end
+
+                invoke cpu_hal.irq_disable
+                res = err.OK
+                goto .done
+            .fail:
+                invoke cpu_hal.irq_disable
+            .done:
+                r0 := res
+            end
+            ret
+        end
+
     // test_timer_irq_accuracy() -> ret0=OK(0) or ERR_TIMED_OUT/ERR_INVAL
     // Arms 5 consecutive 2 ms one-shot timer IRQs, verifies exact tick count, irq_depth == 0,
     // and +/- 1 ms accuracy against monotonic HPET / CNTVCT_EL0.
@@ -1618,6 +1807,13 @@ end
                     invoke test_k2_security
                     a1 := r0
                     addr @a0, name_k2_sec
+                    a2 := sum_p
+                    invoke run_one_case
+                elseif suite == KTEST_SUITE_K3 then
+                    a0 := boot
+                    invoke test_k3_tickless_idle_and_ext_irq
+                    a1 := r0
+                    addr @a0, name_k3_tickless
                     a2 := sum_p
                     invoke run_one_case
                 end

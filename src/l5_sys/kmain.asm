@@ -4,6 +4,7 @@
 import "l0/errors.asm" as err
 import "l0/types.asm" as typ
 import "l0/boot_info.asm" as bi
+import "l0/trap_types.asm" as tt
 import "l0/platform_types.asm" as pt
 import "l1/serial.asm" as serial
 import "l1/platform.asm" as plat
@@ -12,6 +13,7 @@ import "l1/cpu.asm" as cpu_hal
 import "l1/uaccess.asm" as uacc
 import "l1/traps.asm" as traps
 import "l1/timer.asm" as timer
+import "l1/irq.asm" as irq_hal
 import "l1/smp.asm" as smp_hal
 import "l1/fpu.asm" as fpu_hal
 import "l2/pmm.asm" as pmm
@@ -545,6 +547,68 @@ region text
                 invoke timer.timer_init
                 if r0 ~= err.OK then
                     goto .mm_fail
+                end
+
+                // 12b. Initialize external hardware interrupt controller (IOAPIC on x86_64 / GICv3/v2 SPIs on aarch64) & UART RX IRQ
+                t0 = KMAIN_IS_ARM64
+                if t0 == 0 then
+                    invoke plat.plat_get_info
+                    mem64[stack + frame.p0] = r0        // save pinfo
+                    t0 = mem64[r0 + pt.PlatformInfo.flags]
+                    t0 &= pt.PLAT_F_IOAPIC
+                    if t0 ~= 0 then
+                        a0 = mem64[r0 + pt.PlatformInfo.ioapic_pa]
+                        if a0 ~= 0 then
+                            a1 = typ.PAGE_SIZE
+                            a2 = typ.MEM_ATTR_UC
+                            invoke vmm.vmm_map_mmio
+                            if r1 == err.OK then
+                                mem64[stack + frame.p1] = r0    // ioapic_va
+                                invoke timer.timer_read_hw_id
+                                mem64[stack + frame.p3] = r0    // bsp_hw_id
+                                a2 := r0
+                                a0 = mem64[stack + frame.p0]
+                                a1:32 = mem32[a0 + pt.PlatformInfo.ioapic_gsi_base]
+                                a0 = mem64[stack + frame.p1]
+                                invoke irq_hal.irq_init_ioapic
+                                invoke serial.serial_get_kind
+                                if r0:32 == bi.UART_KIND_NS16550_PIO then
+                                    invoke serial.serial_enable_rx_irq
+                                    a0 = 4
+                                    a1 = tt.VEC_COM1_X64
+                                    a2 = 0
+                                    a3 = mem64[stack + frame.p3]
+                                    invoke irq_hal.irq_route_ioapic
+                                end
+                            end
+                        end
+                    end
+                else
+                    invoke plat.plat_get_info
+                    t0 = mem64[r0 + pt.PlatformInfo.flags]
+                    a2 = 0
+                    a0 = t0
+                    a0 &= pt.PLAT_F_GICV2
+                    if a0 ~= 0 then
+                        a0 = t0
+                        a0 &= pt.PLAT_F_GICV3
+                        if a0 == 0 then
+                            a2 = 1
+                        end
+                    end
+                    mem64[stack + frame.p0] = a2        // is_gicv2
+                    invoke timer.timer_read_hw_id
+                    a1 := r0                            // bsp_mpidr
+                    a0 = mem64[stack + frame.p2]        // gicd_va
+                    a2 = mem64[stack + frame.p0]        // is_gicv2
+                    invoke irq_hal.irq_init_gic_spi
+                    invoke serial.serial_get_kind
+                    if r0:32 == bi.UART_KIND_PL011 then
+                        invoke serial.serial_enable_rx_irq
+                        a0 = tt.SPI_PL011_A64
+                        a1 = 0                          // level-sensitive
+                        invoke irq_hal.irq_enable_spi
+                    end
                 end
 
                 // 13. Discover & bring up secondary CPUs; check return value and warn if partial
