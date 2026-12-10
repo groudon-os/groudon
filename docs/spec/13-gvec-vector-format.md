@@ -2,7 +2,7 @@
 
 **Status:** Normative specification, v1.1 (backwards-compatible animation & metadata extension)  
 **Scope:** Standalone static and declaratively animated vector graphics; authoritative text and optional binary encoding  
-**Implementation:** Pure dual-arch Kyogre assembly (`user/lib/gfx/vector*.asm`); Rayquaza / Milotic / Porygon are the primary targets
+**Implementation:** Pure dual-arch Kyogre assembly (`user/gvec/vector*.asm`, standalone `groudon-os/gvec` repo); Rayquaza / Milotic / Porygon are the primary targets
 
 ---
 
@@ -229,7 +229,7 @@ No network access, external URIs, XML entities, scripting, recursive definitions
 
 ## 12. SVG Interchange Policy
 
-SVG is strictly an offline interchange format (`tools/svg_to_gvec.py`), never a runtime dependency. Offline importers resolve SVG transforms/CSS into `.gvec` / `.gvecb`, preserve authored size variants and source licenses (e.g., upstream `elementary/icons` GPL-3.0 external data pack), and report unsupported SVG features explicitly rather than silently dropping visuals.
+SVG is strictly an offline interchange format (`user/gvec/tools/svg_to_gvec.py`), never a runtime dependency. Offline importers resolve SVG transforms/CSS into `.gvec` / `.gvecb`, preserve authored size variants and source licenses (e.g., upstream `elementary/icons` GPL-3.0 external data pack), and report unsupported SVG features explicitly rather than silently dropping visuals.
 
 ---
 
@@ -316,7 +316,7 @@ lerp(v0, v1, phase_q16) = v0 + (((v1 - v0) * phase_q16 + 32768) >>> 16)
 
 When `time_ms = 0` (including legacy `vector.render`), `phase_q16 = 0` and every `*_to` command evaluates to its exact start parameter. When both `frame` blocks and `duration` are present, `DocumentInfo.total_duration_ms` reports the sum of frame delays while `*_to` transforms use the explicit `duration` cycle.
 
-### 13.4. Native Runtime API (`user/lib/gfx/vector.asm`)
+### 13.4. Native Runtime API (`user/gvec/vector.asm`)
 
 All existing ABI structs (`PackEntry`, `Diagnostic`, `RenderSpec`) and routines (`pack_find`, `validate`, `render`) remain 100% binary-compatible. Animation-aware callers use:
 

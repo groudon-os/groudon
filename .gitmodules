@@ -57,3 +57,7 @@
 	path = user/gfnt
 	url = https://github.com/groudon-os/gfnt.git
 	branch = main
+[submodule "user/gvec"]
+	path = user/gvec
+	url = https://github.com/groudon-os/gvec.git
+	branch = main

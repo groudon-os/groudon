@@ -225,7 +225,7 @@ user/lib/milotic/css.asm: user/lib/milotic/css.hydro user/lib/milotic/types.hydr
 user/lib/milotic/layout.asm: user/lib/milotic/layout.hydro user/lib/milotic/types.hydro
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/lib/milotic/render.asm: user/lib/milotic/render.hydro user/lib/milotic/types.hydro user/lib/milotic/css.hydro
+user/lib/milotic/render.asm: user/lib/milotic/render.hydro user/lib/milotic/types.hydro user/lib/milotic/css.hydro $(wildcard user/gvec/*.asm)
 	$(HYDRO) compile -t portable -I . $< -o $@
 
 user/lib/milotic/milotic.asm: user/lib/milotic/milotic.hydro user/lib/milotic/types.hydro user/lib/milotic/uiml.hydro user/lib/milotic/css.hydro user/lib/milotic/layout.hydro user/lib/milotic/render.hydro
@@ -237,7 +237,7 @@ user/milotic/runner_core.asm: user/milotic/runner_core.hydro $(wildcard user/lib
 user/lib/gfx/jpeg.asm: user/lib/gfx/jpeg.hydro
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/rayquaza/common/panel_ui.asm: user/rayquaza/common/panel_ui.hydro user/lib/rayquaza/protocol.asm $(wildcard user/lib/gfx/*.asm)
+user/rayquaza/common/panel_ui.asm: user/rayquaza/common/panel_ui.hydro user/lib/rayquaza/protocol.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm)
 	$(HYDRO) compile -t portable -I . $< -o $@
 
 user/rayquaza/wingull/wingull_core.asm: user/rayquaza/wingull/wingull_core.hydro user/rayquaza/common/panel_ui.hydro user/lib/rayquaza/protocol.asm $(wildcard user/lib/gfx/*.asm)
@@ -249,10 +249,10 @@ user/rayquaza/pelipper/pelipper_core.asm: user/rayquaza/pelipper/pelipper_core.h
 user/rayquaza/session/session_core.asm: user/rayquaza/session/session_core.hydro user/lib/rayquaza/protocol.asm $(wildcard user/lib/gfx/*.asm)
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/apps/terminal/terminal_core.asm: user/apps/terminal/terminal_core.hydro user/lib/rayquaza/protocol.asm $(wildcard user/lib/gfx/*.asm)
+user/apps/terminal/terminal_core.asm: user/apps/terminal/terminal_core.hydro user/lib/rayquaza/protocol.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm)
 	$(HYDRO) compile -t portable -I . $< -o $@
 
-user/apps/code/code_core.asm: user/apps/code/code_core.hydro user/lib/rayquaza/protocol.asm $(wildcard user/lib/gfx/*.asm)
+user/apps/code/code_core.asm: user/apps/code/code_core.hydro user/lib/rayquaza/protocol.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm)
 	$(HYDRO) compile -t portable -I . $< -o $@
 
 $(OVERSEER_X64): user/overseer/overseer.asm user/lib/grd1.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
@@ -331,22 +331,22 @@ $(GFNT_TOOL): user/gfnt/cli/gfnt_host.asm user/gfnt/cli/host_io.asm user/gfnt/cl
 	$(KYOGRE) build --target sysv_x64 -I . -o $@ $<
 	@chmod +x $@
 
-$(PORYGON_X64): user/rayquaza/porygon/porygon.asm $(wildcard user/rayquaza/porygon/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(PORYGON_X64): user/rayquaza/porygon/porygon.asm $(wildcard user/rayquaza/porygon/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(PORYGON_ARM64): user/rayquaza/porygon/porygon.asm $(wildcard user/rayquaza/porygon/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(PORYGON_ARM64): user/rayquaza/porygon/porygon.asm $(wildcard user/rayquaza/porygon/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(WINGULL_X64): user/rayquaza/wingull/wingull.asm user/rayquaza/wingull/wingull_core.asm user/rayquaza/common/panel_ui.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(WINGULL_X64): user/rayquaza/wingull/wingull.asm user/rayquaza/wingull/wingull_core.asm user/rayquaza/common/panel_ui.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(WINGULL_ARM64): user/rayquaza/wingull/wingull.asm user/rayquaza/wingull/wingull_core.asm user/rayquaza/common/panel_ui.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(WINGULL_ARM64): user/rayquaza/wingull/wingull.asm user/rayquaza/wingull/wingull_core.asm user/rayquaza/common/panel_ui.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(PELIPPER_X64): user/rayquaza/pelipper/pelipper.asm user/rayquaza/pelipper/pelipper_core.asm user/rayquaza/common/panel_ui.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(PELIPPER_X64): user/rayquaza/pelipper/pelipper.asm user/rayquaza/pelipper/pelipper_core.asm user/rayquaza/common/panel_ui.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(PELIPPER_ARM64): user/rayquaza/pelipper/pelipper.asm user/rayquaza/pelipper/pelipper_core.asm user/rayquaza/common/panel_ui.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(PELIPPER_ARM64): user/rayquaza/pelipper/pelipper.asm user/rayquaza/pelipper/pelipper_core.asm user/rayquaza/common/panel_ui.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
 $(RAYQUAZA_X64): user/rayquaza/session/rayquaza.asm user/rayquaza/session/session_core.asm user/lib/gfx/math.asm user/lib/gfx/color.asm $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/gfs/protocol/storage_protocol.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
@@ -355,22 +355,22 @@ $(RAYQUAZA_X64): user/rayquaza/session/rayquaza.asm user/rayquaza/session/sessio
 $(RAYQUAZA_ARM64): user/rayquaza/session/rayquaza.asm user/rayquaza/session/session_core.asm user/lib/gfx/math.asm user/lib/gfx/color.asm $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/gfs/protocol/storage_protocol.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(MILOTIC_X64): user/milotic/milotic.asm user/milotic/runner_core.asm $(wildcard user/lib/milotic/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/gfs/protocol/storage_protocol.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) assets/rayquaza/styles/system.css user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(MILOTIC_X64): user/milotic/milotic.asm user/milotic/runner_core.asm $(wildcard user/lib/milotic/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/gfs/protocol/storage_protocol.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) assets/rayquaza/styles/system.css user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(MILOTIC_ARM64): user/milotic/milotic.asm user/milotic/runner_core.asm $(wildcard user/lib/milotic/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/gfs/protocol/storage_protocol.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) assets/rayquaza/styles/system.css user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(MILOTIC_ARM64): user/milotic/milotic.asm user/milotic/runner_core.asm $(wildcard user/lib/milotic/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/storage.asm user/gfs/protocol/storage_protocol.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) assets/rayquaza/styles/system.css user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(TERMINAL_X64): user/apps/terminal/terminal.asm user/apps/terminal/terminal_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(TERMINAL_X64): user/apps/terminal/terminal.asm user/apps/terminal/terminal_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(TERMINAL_ARM64): user/apps/terminal/terminal.asm user/apps/terminal/terminal_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(TERMINAL_ARM64): user/apps/terminal/terminal.asm user/apps/terminal/terminal_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(CODE_X64): user/apps/code/code.asm user/apps/code/code_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/storage.asm user/gfs/protocol/storage_protocol.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(CODE_X64): user/apps/code/code.asm user/apps/code/code_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/storage.asm user/gfs/protocol/storage_protocol.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
-$(CODE_ARM64): user/apps/code/code.asm user/apps/code/code_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/storage.asm user/gfs/protocol/storage_protocol.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(CODE_ARM64): user/apps/code/code.asm user/apps/code/code_core.asm $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/storage.asm user/gfs/protocol/storage_protocol.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
 # ---- Rayquaza Desktop Asset Archive & Self-Contained .app Bundles ----
@@ -753,7 +753,7 @@ fonts: $(GFNT_TOOL)
 	./$(GFNT_TOOL) verify assets/rayquaza/fonts/fonts.gfnt
 
 icons:
-	$(PYTHON) tools/mkicons.py
+	$(PYTHON) user/gvec/tools/mkicons.py
 
 test-gfnt: $(GFNT_TOOL) | $(BUILD_DIR)
 	$(KYOGRE) check --no-simd --contracts --target sysv_x64,aapcs64 -I . user/gfnt/core/check_all.asm
@@ -773,11 +773,11 @@ test-font: | $(BUILD_DIR)
 	./$(BUILD_DIR)/font_host_test
 
 test-gvec: | $(BUILD_DIR)
-	$(PYTHON) tools/test_gvec.py
+	$(PYTHON) user/gvec/tools/test_gvec.py
 
 test-phase1: $(GFNT_TOOL) test-gfx test-gfnt test-font test-gvec
 	./$(GFNT_TOOL) verify assets/rayquaza/fonts/fonts.gfnt
-	$(PYTHON) tools/mkicons.py --verify
+	$(PYTHON) user/gvec/tools/mkicons.py --verify
 
 test-milotic: | $(BUILD_DIR)
 	$(KYOGRE) build --target sysv_x64 -I . -o $(BUILD_DIR)/milotic_host_test user/tests/milotic_host_test.asm

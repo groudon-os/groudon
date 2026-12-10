@@ -25,7 +25,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "user" / "gvec" / "tools"))
 import svg_to_gvec
 
 GRD1_MAGIC = 0x31445247  # "GRD1" LE
