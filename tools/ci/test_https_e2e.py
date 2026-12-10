@@ -242,7 +242,7 @@ def main() -> int:
 
         test_initrd = tmp / "initrd_https_e2e.img"
         subprocess.run([
-            sys.executable, "tools/mkinitrd.py", "-o", str(test_initrd),
+            "build/gpack-tool", "initrd", "-o", str(test_initrd),
             "overseer.gex=build/x64/overseer.gex",
             "m4_check.gex=build/x64/m4_check.gex",
             "network.gex=build/x64/network.gex",

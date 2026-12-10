@@ -39,7 +39,7 @@ from host_env import qemu_cmd
 
 ROOT = Path(__file__).resolve().parents[2]
 KYOGRE = ROOT / ".kyogre-pinned" / "kyogre"
-MKINITRD = ROOT / "tools" / "mkinitrd.py"
+GPACK_TOOL = ROOT / "build" / "gpack-tool"
 KERNEL_PVH = ROOT / "build" / "groudon-pvh.elf"
 PORYGON_GEX = ROOT / "build" / "x64" / "porygon.gex"
 SMOKE_GEX = ROOT / "build" / "x64" / "porygon_smoke_client.gex"
@@ -1310,8 +1310,8 @@ def main() -> int:
         )
         subprocess.run(
             [
-                sys.executable,
-                str(MKINITRD),
+                str(GPACK_TOOL),
+                "initrd",
                 "-o",
                 str(initrd_img),
                 f"overseer.gex={launcher_gex}",

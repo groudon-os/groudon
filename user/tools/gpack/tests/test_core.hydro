@@ -1,0 +1,750 @@
+// user/tools/gpack/tests/test_core.hydro — Comprehensive Native Host Test Suite for gpack
+// Tests real Kahlua & native GEX1 `.app` bundles, byte-for-byte mkapp.py parity, GRD1 initrd round-trip,
+// Kahlua starter scaffolding lifecycle, OP_PACK_APP canonicalization, and 24 adversarial negative cases.
+// Compiled by: ../kyogre/hydro compile -t portable -I . user/tools/gpack/tests/test_core.hydro -o user/tools/gpack/tests/test_core.asm
+
+import "std/hash/crc32c.asm" as crc32c
+import "user/tools/gpack/core/grd1.hydro" as grd1
+import "user/tools/gpack/core/app_bundle.hydro" as bundle
+import "user/tools/gpack/cli/host_io.asm" as io
+import "user/tools/gpack/cli/cli_core.hydro" as cli
+
+const AT_FDCWD_I64: i64 = -100
+const DT_DIR: u8        = 4
+const DT_REG: u8        = 8
+
+export struct TestBuffers
+    in_buf:      *u8
+    in_cap:      u64
+    out_buf:     *u8
+    out_cap:     u64
+    out2_buf:    *u8
+    out2_cap:    u64
+    scratch_buf: *u8
+    scratch_cap: u64
+    pool_buf:    *u8
+    pool_cap:    u64
+    members_buf: *grd1.MemberSlice
+    members_cap: u64
+    walk_buf:    *cli.WalkFrame
+    walk_cap:    u64
+end
+const assert(sizeof(TestBuffers) == 112)
+
+struct TestStats
+    passed: u64
+    failed: u64
+end
+
+region text
+
+    function cstr_len(s: *const u8): u64
+        local n: u64 = 0
+        while s[n] ~= 0 do n += 1 end
+        return n
+    end
+
+    function out_cstr(s: *const u8)
+        io.write_fd(1, s, cstr_len(s))
+    end
+
+    function divmod10_u64(v: u64): (u64, u64)
+        local n: u64 = v
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u32 = 64
+        while i > 0 do
+            i -= 1
+            r = (r << 1) | ((n >> 63) & 1)
+            n = n << 1
+            q = q << 1
+            if r >= 10 then
+                r -= 10
+                q = q | 1
+            end
+        end
+        return q, r
+    end
+
+    function out_u64(v: u64)
+        local buf: [32]u8
+        local pos: u64 = 32
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            buf[pos] = 48
+        else
+            while cur > 0 do
+                local q, r = divmod10_u64(cur)
+                pos -= 1
+                buf[pos] = (48 + r) as u8
+                cur = q
+            end
+        end
+        io.write_fd(1, &buf[pos], 32 - pos)
+    end
+
+    function check(st: *TestStats, ok: bool, label: *const u8)
+        if ok then
+            st.passed += 1
+            out_cstr("  [PASS] ")
+            out_cstr(label)
+            out_cstr("\n")
+        else
+            st.failed += 1
+            out_cstr("  [FAIL] ")
+            out_cstr(label)
+            out_cstr("\n")
+        end
+    end
+
+    function check_eq_u32(st: *TestStats, got: u32, expect: u32, label: *const u8)
+        if got == expect then
+            st.passed += 1
+            out_cstr("  [PASS] ")
+            out_cstr(label)
+            out_cstr("\n")
+        else
+            st.failed += 1
+            out_cstr("  [FAIL] ")
+            out_cstr(label)
+            out_cstr(" (got=")
+            out_u64(got as u64)
+            out_cstr(", expect=")
+            out_u64(expect as u64)
+            out_cstr(")\n")
+        end
+    end
+
+    // Flat single-directory loader for real user/apps/<name> test fixtures
+    function load_dir_members(
+        dir_path: *const u8,
+        bufs: *TestBuffers,
+        out_count: *u32
+    ): bool
+        out_count[0] = 0
+        local fd: i64 = io.open_dir_at(AT_FDCWD_I64, dir_path, 0)
+        if fd < 0 then return false end
+
+        local dent: [2048]u8
+        local pool_used: u64 = 0
+        local cnt: u32 = 0
+        local ok: bool = true
+
+        while true do
+            local nread: i64 = io.getdents64(fd, &dent[0], 2048)
+            if nread < 0 then
+                ok = false
+                break
+            end
+            if nread == 0 then break end
+
+            local pos: u64 = 0
+            local tot: u64 = nread as u64
+            while pos < tot do
+                local reclen: u64 = (dent[pos + 16] as u64) | ((dent[pos + 17] as u64) << 8)
+                local dtype: u8 = dent[pos + 18]
+                local dname: *const u8 = &dent[pos + 19]
+                local dlen: u64 = cstr_len(dname)
+                pos += reclen
+
+                if (dlen == 1 and dname[0] == 46) or (dlen == 2 and dname[0] == 46 and dname[1] == 46) then
+                    continue
+                end
+                if dtype == DT_DIR then
+                    continue
+                end
+                if cnt >= (bufs.members_cap as u32) then
+                    ok = false
+                    break
+                end
+                if pool_used + dlen + 16 > bufs.pool_cap then
+                    ok = false
+                    break
+                end
+                local np: *u8 = &bufs.pool_buf[pool_used]
+                grd1.copy_bytes(np, dname, dlen + 1)
+                pool_used = (pool_used + dlen + 8) & (~(7 as u64))
+                local dp: *u8 = &bufs.pool_buf[pool_used]
+                local fsz: i64 = io.read_file_at_nofollow(fd, dname, dp, bufs.pool_cap - pool_used)
+                if fsz < 0 then
+                    ok = false
+                    break
+                end
+                pool_used = (pool_used + (fsz as u64) + 7) & (~(7 as u64))
+
+                bufs.members_buf[cnt as u64].name_ptr = np
+                bufs.members_buf[cnt as u64].name_len = dlen
+                bufs.members_buf[cnt as u64].data_ptr = dp
+                bufs.members_buf[cnt as u64].data_len = fsz as u64
+                cnt += 1
+            end
+            if not ok then break end
+        end
+
+        io.close_fd(fd)
+        if ok then out_count[0] = cnt end
+        return ok
+    end
+
+    // ---- 1. Test packing & verifying a real Kahlua app directory ----
+    function test_real_kahlua_app(
+        st: *TestStats,
+        bufs: *TestBuffers,
+        dir_path: *const u8,
+        ref_app_path: *const u8,
+        label: *const u8
+    )
+        local cnt: u32 = 0
+        if not load_dir_members(dir_path, bufs, &cnt) then
+            check(st, false, label)
+            return
+        end
+
+        local info: bundle.AppInfo
+        local pp: bundle.PackAppParams
+        pp.members = bufs.members_buf
+        pp.count = cnt
+        pp._pad0 = 0
+        pp.out_buf = bufs.out_buf
+        pp.out_cap = bufs.out_cap
+        pp.out_len = 0
+        pp.out_info = &info
+        pp.scratch = bufs.scratch_buf
+        pp.scratch_cap = bufs.scratch_cap
+
+        local perr: u32 = bundle.pack_app_bundle(&pp)
+        local ok: bool = (perr == grd1.OK) and (info.runtime == bundle.RUNTIME_KAHLUA) and (pp.out_len > 0)
+        if ok then
+            local info2: bundle.AppInfo
+            local verr: u32 = bundle.verify_app_archive(bufs.out_buf, pp.out_len, &info2, bufs.scratch_buf, bufs.scratch_cap)
+            ok = (verr == grd1.OK) and (info2.entry_count == cnt)
+        end
+        check(st, ok, label)
+
+        if ref_app_path ~= nil and ok then
+            local rsz: i64 = io.read_entire_file(ref_app_path, bufs.in_buf, bufs.in_cap)
+            local exact: bool = (rsz > 0) and ((rsz as u64) == pp.out_len) and grd1.bytes_eq(bufs.out_buf, pp.out_len, bufs.in_buf, rsz as u64)
+            check(st, exact, "byte-for-byte parity: user/apps/klink == build/apps/Settings.app")
+        end
+    end
+
+    // ---- 2. Test native GEX1 app packing & verification (x86_64 + aarch64) ----
+    function test_native_gex_apps(st: *TestStats, bufs: *TestBuffers)
+        // 2a. Verify existing build/x64/apps/Terminal.app directly
+        local tsz: i64 = io.read_entire_file("build/x64/apps/Terminal.app", bufs.in_buf, bufs.in_cap)
+        local tinfo: bundle.AppInfo
+        local terr: u32 = grd1.ERR_TRUNCATED
+        if tsz > 0 then
+            terr = bundle.verify_app_archive(bufs.in_buf, tsz as u64, &tinfo, bufs.scratch_buf, bufs.scratch_cap)
+        end
+        check(st, terr == grd1.OK and tinfo.runtime == bundle.RUNTIME_GEX and tinfo.permissions == bundle.PERM_CONSOLE_STREAM, "verify existing build/x64/apps/Terminal.app (GEX1 W^X)")
+
+        // 2b. Pack user/apps/terminal/{app.toml,icon.gvec} + build/x64/hello.gex
+        local mf_sz: i64 = io.read_entire_file("user/apps/terminal/app.toml", bufs.pool_buf, 65536)
+        local ic_sz: i64 = io.read_entire_file("user/apps/terminal/icon.gvec", &bufs.pool_buf[65536], 65536)
+        local gx_sz: i64 = io.read_entire_file("build/x64/hello.gex", &bufs.pool_buf[131072], 1048576)
+        local m: [3]grd1.MemberSlice
+        m[0].name_ptr = "main.gex"
+        m[0].name_len = 8
+        m[0].data_ptr = &bufs.pool_buf[131072]
+        m[0].data_len = gx_sz as u64
+        m[1].name_ptr = "icon.gvec"
+        m[1].name_len = 9
+        m[1].data_ptr = &bufs.pool_buf[65536]
+        m[1].data_len = ic_sz as u64
+        m[2].name_ptr = "app.toml"
+        m[2].name_len = 8
+        m[2].data_ptr = bufs.pool_buf
+        m[2].data_len = mf_sz as u64
+
+        local info: bundle.AppInfo
+        local pp: bundle.PackAppParams
+        pp.members = &m[0]
+        pp.count = 3
+        pp._pad0 = 0
+        pp.out_buf = bufs.out_buf
+        pp.out_cap = bufs.out_cap
+        pp.out_len = 0
+        pp.out_info = &info
+        pp.scratch = bufs.scratch_buf
+        pp.scratch_cap = bufs.scratch_cap
+        local err: u32 = bundle.pack_app_bundle(&pp)
+        check(st, mf_sz > 0 and ic_sz > 0 and gx_sz > 0 and err == grd1.OK and info.runtime == bundle.RUNTIME_GEX and info.gex_arch == 1, "pack+verify native x86_64 gex app (Terminal + hello.gex)")
+
+        // 2c. Pack + verify aarch64 gpack.gex as native app entry (validates dual-arch GEX1!)
+        local arm_sz: i64 = io.read_entire_file("build/arm64/gpack.gex", &bufs.pool_buf[131072], 1048576)
+        m[0].data_len = arm_sz as u64
+        pp.out_len = 0
+        local err_arm: u32 = bundle.pack_app_bundle(&pp)
+        check(st, arm_sz > 0 and err_arm == grd1.OK and info.gex_arch == 2, "pack+verify native aarch64 gex app (gpack.gex)")
+
+        // 2d. Adversarial: mutate GEX1 segment[0].kind to 5 (invalid/RWX) & fix CRC32C -> MUST reject!
+        if gx_sz > 128 then
+            grd1.copy_bytes(&bufs.pool_buf[131072], bufs.in_buf, 0)
+            local gx2: i64 = io.read_entire_file("build/x64/hello.gex", &bufs.pool_buf[131072], 1048576)
+            if gx2 >= 128 then
+                local gp: *u8 = &bufs.pool_buf[131072]
+                // GexSegment[0].kind is at 64 + 28 = 92
+                gp[92] = 5
+                // Recompute header CRC32C over meta_end = 64 + seg_count*32 + ext_count*16
+                local scnt: u64 = gp[6] as u64
+                local ecnt: u64 = gp[7] as u64
+                local meta_end: u64 = 64 + scnt * 32 + ecnt * 16
+                grd1.write_le32(&gp[60], 0)
+                local new_crc: u32 = crc32c.hash(gp, meta_end as usize)
+                grd1.write_le32(&gp[60], new_crc)
+
+                m[0].data_len = gx2 as u64
+                local rwx_err: u32 = bundle.validate_app_members(&m[0], 3, &info, bufs.scratch_buf, bufs.scratch_cap)
+                check_eq_u32(st, rwx_err, grd1.ERR_BAD_GEX, "adversarial: reject forged RWX/invalid GEX1 segment kind=5")
+            end
+        end
+
+        // 2e. Adversarial: garbage non-GEX1 entry -> ERR_BAD_GEX
+        m[0].data_ptr = "NOT_A_GEX_BINARY_PAYLOAD_1234567890"
+        m[0].data_len = 35
+        local bad_gex_err: u32 = bundle.validate_app_members(&m[0], 3, &info, bufs.scratch_buf, bufs.scratch_cap)
+        check_eq_u32(st, bad_gex_err, grd1.ERR_BAD_GEX, "adversarial: reject non-GEX1 native entry")
+    end
+
+    // ---- 3. GRD1 initrd round-trip & OP_PACK_APP canonicalization ----
+    function test_grd1_roundtrip(st: *TestStats, bufs: *TestBuffers)
+        // Create 4 members: 0-byte, small, exact 4096 B, and 9000 B
+        local i: u64 = 0
+        while i < 9000 do
+            bufs.pool_buf[i] = ((i * 31 + 7) & 0xFF) as u8
+            i += 1
+        end
+
+        local m: [4]grd1.MemberSlice
+        m[0].name_ptr = "empty.txt"
+        m[0].name_len = 9
+        m[0].data_ptr = bufs.pool_buf
+        m[0].data_len = 0
+
+        m[1].name_ptr = "boot.toml"
+        m[1].name_len = 9
+        m[1].data_ptr = "mode = \"gui\"\n"
+        m[1].data_len = 13
+
+        m[2].name_ptr = "exact_page.bin"
+        m[2].name_len = 14
+        m[2].data_ptr = bufs.pool_buf
+        m[2].data_len = 4096
+
+        m[3].name_ptr = "System/Commands/test.gex"
+        m[3].name_len = 24
+        m[3].data_ptr = bufs.pool_buf
+        m[3].data_len = 9000
+
+        local out_len: u64 = 0
+        local perr: u32 = grd1.pack_grd1(&m[0], 4, bufs.out_buf, bufs.out_cap, &out_len)
+        // Header (4096) + empty (0) + boot (4096) + exact (4096) + 9000->12288 = 24576 B
+        check(st, perr == grd1.OK and out_len == 24576, "GRD1 initrd pack (0 B, 13 B, 4096 B, 9000 B -> 24576 B)")
+
+        local ext: [8]grd1.MemberSlice
+        local cnt: u32 = 0
+        local eerr: u32 = grd1.extract_member_slices(bufs.out_buf, out_len, &ext[0], 8, &cnt)
+        local eq: bool = (eerr == grd1.OK and cnt == 4)
+        if eq then
+            eq = eq and grd1.bytes_eq(ext[0].name_ptr, ext[0].name_len, "empty.txt", 9) and ext[0].data_len == 0
+            eq = eq and grd1.bytes_eq(ext[1].data_ptr, ext[1].data_len, "mode = \"gui\"\n", 13)
+            eq = eq and grd1.bytes_eq(ext[2].data_ptr, ext[2].data_len, bufs.pool_buf, 4096)
+            eq = eq and grd1.bytes_eq(ext[3].data_ptr, ext[3].data_len, bufs.pool_buf, 9000)
+        end
+        check(st, eq, "GRD1 initrd extract round-trip exact payload equality")
+    end
+
+    // ---- 4. Scaffold -> Verify -> Extract -> Re-pack -> OP_PACK_APP Canonicalization ----
+    function test_scaffold_lifecycle(st: *TestStats, bufs: *TestBuffers)
+        local info: bundle.AppInfo
+        local sp: bundle.ScaffoldAppParams
+        sp.name_ptr = "Notes"
+        sp.name_len = 5
+        sp.ident_ptr = "groudon.notes"
+        sp.ident_len = 13
+        sp.cat_ptr = "Productivity"
+        sp.cat_len = 12
+        sp.out_buf = bufs.out_buf
+        sp.out_cap = bufs.out_cap
+        sp.out_len = 0
+        sp.out_info = &info
+        sp.scratch = bufs.scratch_buf
+        sp.scratch_cap = bufs.scratch_cap
+
+        local serr: u32 = bundle.scaffold_kahlua_app(&sp)
+        check(st, serr == grd1.OK and sp.out_len > 0 and info.runtime == bundle.RUNTIME_KAHLUA and info.entry_count == 5, "scaffold_kahlua_app generates & self-verifies 5-file Pantheon starter")
+
+        // Extract slices, scramble order, pack raw GRD1, and canonicalize via pack_app_from_grd1!
+        local ext: [8]grd1.MemberSlice
+        local cnt: u32 = 0
+        local eerr: u32 = grd1.extract_member_slices(bufs.out_buf, sp.out_len, &ext[0], 8, &cnt)
+        local rev: [5]grd1.MemberSlice
+        local i: u32 = 0
+        while i < 5 do
+            local src_idx: u64 = (4 - i) as u64
+            rev[i as u64].name_ptr = ext[src_idx].name_ptr
+            rev[i as u64].name_len = ext[src_idx].name_len
+            rev[i as u64].data_ptr = ext[src_idx].data_ptr
+            rev[i as u64].data_len = ext[src_idx].data_len
+            i += 1
+        end
+        local raw_len: u64 = 0
+        local rerr: u32 = grd1.pack_grd1(&rev[0], 5, bufs.in_buf, bufs.in_cap, &raw_len)
+
+        local pp: bundle.PackAppParams
+        pp.members = nil
+        pp.count = 0
+        pp._pad0 = 0
+        pp.out_buf = bufs.out2_buf
+        pp.out_cap = bufs.out2_cap
+        pp.out_len = 0
+        pp.out_info = &info
+        pp.scratch = bufs.scratch_buf
+        pp.scratch_cap = bufs.scratch_cap
+
+        local perr: u32 = bundle.pack_app_from_grd1(bufs.in_buf, raw_len, &pp)
+        local identical: bool = (eerr == grd1.OK and rerr == grd1.OK and perr == grd1.OK and pp.out_len == sp.out_len and grd1.bytes_eq(bufs.out_buf, sp.out_len, bufs.out2_buf, pp.out_len))
+        check(st, identical, "OP_PACK_APP canonicalizes scrambled GRD1 byte-for-byte identically")
+    end
+
+    // ---- 5. Adversarial Rejection Suite ----
+    function test_adversarial_cases(st: *TestStats, bufs: *TestBuffers)
+        // Prepare a valid 5-file scaffold in out_buf as baseline
+        local sp: bundle.ScaffoldAppParams
+        sp.name_ptr = "Demo"
+        sp.name_len = 4
+        sp.ident_ptr = "groudon.demo"
+        sp.ident_len = 12
+        sp.cat_ptr = nil
+        sp.cat_len = 0
+        sp.out_buf = bufs.out_buf
+        sp.out_cap = bufs.out_cap
+        sp.out_len = 0
+        sp.out_info = nil
+        sp.scratch = bufs.scratch_buf
+        sp.scratch_cap = bufs.scratch_cap
+        local base_err: u32 = bundle.scaffold_kahlua_app(&sp)
+        check_eq_u32(st, base_err, grd1.OK, "adversarial baseline scaffold valid")
+        local blen: u64 = sp.out_len
+        local vcnt: u32 = 0
+
+        // 5a. Corrupt GRD1 magic
+        grd1.copy_bytes(bufs.in_buf, bufs.out_buf, blen)
+        bufs.in_buf[0] = 0x58
+        check_eq_u32(st, grd1.verify_grd1(bufs.in_buf, blen, &vcnt), grd1.ERR_BAD_MAGIC, "reject corrupt GRD1 magic")
+
+        // 5b. Bad GRD1 version
+        grd1.copy_bytes(bufs.in_buf, bufs.out_buf, blen)
+        grd1.write_le32(&bufs.in_buf[4], 2)
+        check_eq_u32(st, grd1.verify_grd1(bufs.in_buf, blen, &vcnt), grd1.ERR_BAD_VERSION, "reject GRD1 version != 1")
+
+        // 5c. Non-zero header pad / reserved
+        grd1.copy_bytes(bufs.in_buf, bufs.out_buf, blen)
+        grd1.write_le32(&bufs.in_buf[12], 1)
+        check_eq_u32(st, grd1.verify_grd1(bufs.in_buf, blen, &vcnt), grd1.ERR_BAD_HEADER, "reject non-zero GRD1 header pad")
+
+        // 5d. Mismatched total_bytes
+        grd1.copy_bytes(bufs.in_buf, bufs.out_buf, blen)
+        check_eq_u32(st, grd1.verify_grd1(bufs.in_buf, blen - 4096, &vcnt), grd1.ERR_BAD_HEADER, "reject truncated GRD1 total_bytes")
+
+        // 5e. Unaligned data_off
+        grd1.copy_bytes(bufs.in_buf, bufs.out_buf, blen)
+        grd1.write_le64(&bufs.in_buf[32 + 32], 4097)
+        check_eq_u32(st, grd1.verify_grd1(bufs.in_buf, blen, &vcnt), grd1.ERR_BAD_LAYOUT, "reject unaligned GRD1 data_off")
+
+        // 5f. Overlapping data_off (entry 1 points back to entry 0's page)
+        grd1.copy_bytes(bufs.in_buf, bufs.out_buf, blen)
+        grd1.write_le64(&bufs.in_buf[32 + 48 + 32], 4096)
+        check_eq_u32(st, grd1.verify_grd1(bufs.in_buf, blen, &vcnt), grd1.ERR_BAD_LAYOUT, "reject overlapping GRD1 data_off")
+
+        // 5g. Path traversal & invalid relpaths
+        check_eq_u32(st, grd1.validate_relpath("../evil", 7), grd1.ERR_BAD_NAME, "reject traversal '../evil'")
+        check_eq_u32(st, grd1.validate_relpath("a/../b", 6), grd1.ERR_BAD_NAME, "reject traversal 'a/../b'")
+        check_eq_u32(st, grd1.validate_relpath("/etc/passwd", 11), grd1.ERR_BAD_NAME, "reject absolute '/etc/passwd'")
+        check_eq_u32(st, grd1.validate_relpath("a\\b", 3), grd1.ERR_BAD_NAME, "reject backslash 'a\\b'")
+        check_eq_u32(st, grd1.validate_relpath("a//b", 4), grd1.ERR_BAD_NAME, "reject empty segment 'a//b'")
+        check_eq_u32(st, grd1.validate_relpath("01234567890123456789012345678901", 32), grd1.ERR_BAD_NAME, "reject 32-byte name (> 31 B)")
+
+        // 5h. Duplicate member in pack_grd1
+        local dup_m: [2]grd1.MemberSlice
+        dup_m[0].name_ptr = "same.txt"
+        dup_m[0].name_len = 8
+        dup_m[0].data_ptr = "a"
+        dup_m[0].data_len = 1
+        dup_m[1].name_ptr = "same.txt"
+        dup_m[1].name_len = 8
+        dup_m[1].data_ptr = "b"
+        dup_m[1].data_len = 1
+        local dlen: u64 = 0
+        check_eq_u32(st, grd1.pack_grd1(&dup_m[0], 2, bufs.in_buf, bufs.in_cap, &dlen), grd1.ERR_DUPLICATE, "reject duplicate member name in pack_grd1")
+
+        // Extract valid 5-file slices from baseline for targeted manifest/asset mutations
+        local ext: [5]grd1.MemberSlice
+        local ecnt: u32 = 0
+        grd1.extract_member_slices(bufs.out_buf, blen, &ext[0], 5, &ecnt)
+        // Canonical order: [0]=app.toml, [1]=icon.gvec, [2]=main.lua, [3]=style.css, [4]=view.uiml
+        local info: bundle.AppInfo
+
+        // 5i. Missing app.toml
+        check_eq_u32(st, bundle.validate_app_members(&ext[1], 4, &info, bufs.scratch_buf, bufs.scratch_cap), grd1.ERR_MISSING_MANIFEST, "reject bundle missing app.toml")
+
+        // 5j. Invalid GVEC icon
+        local orig_ic_ptr: *const u8 = ext[1].data_ptr
+        local orig_ic_len: u64 = ext[1].data_len
+        ext[1].data_ptr = "not valid gvec content\n"
+        ext[1].data_len = 23
+        check_eq_u32(st, bundle.validate_app_members(&ext[0], 5, &info, bufs.scratch_buf, bufs.scratch_cap), grd1.ERR_BAD_ICON, "reject invalid GVEC icon")
+        ext[1].data_ptr = orig_ic_ptr
+        ext[1].data_len = orig_ic_len
+
+        // 5k. Unknown permission
+        local orig_mf_ptr: *const u8 = ext[0].data_ptr
+        local orig_mf_len: u64 = ext[0].data_len
+        local bad_perm_toml: *const u8 = "name = \"Demo\"\nidentifier = \"groudon.demo\"\nruntime = \"kahlua\"\nicon = \"icon.gvec\"\npermissions = [\"root_access\"]\n"
+        ext[0].data_ptr = bad_perm_toml
+        ext[0].data_len = cstr_len(bad_perm_toml)
+        check_eq_u32(st, bundle.validate_app_members(&ext[0], 5, &info, bufs.scratch_buf, bufs.scratch_cap), grd1.ERR_BAD_PERMISSION, "reject unknown permission 'root_access'")
+
+        // 5l. Duplicate permission
+        local dup_perm_toml: *const u8 = "name = \"Demo\"\nidentifier = \"groudon.demo\"\nruntime = \"kahlua\"\nicon = \"icon.gvec\"\npermissions = [\"storage_folder\", \"storage_folder\"]\n"
+        ext[0].data_ptr = dup_perm_toml
+        ext[0].data_len = cstr_len(dup_perm_toml)
+        check_eq_u32(st, bundle.validate_app_members(&ext[0], 5, &info, bufs.scratch_buf, bufs.scratch_cap), grd1.ERR_BAD_PERMISSION, "reject duplicate permission")
+
+        // 5m. Non-array permission string
+        local str_perm_toml: *const u8 = "name = \"Demo\"\nidentifier = \"groudon.demo\"\nruntime = \"kahlua\"\nicon = \"icon.gvec\"\npermissions = \"storage_folder\"\n"
+        ext[0].data_ptr = str_perm_toml
+        ext[0].data_len = cstr_len(str_perm_toml)
+        check_eq_u32(st, bundle.validate_app_members(&ext[0], 5, &info, bufs.scratch_buf, bufs.scratch_cap), grd1.ERR_BAD_PERMISSION, "reject non-array permissions string")
+
+        // 5m2. Regression: malformed string containing \[ before array must NOT trigger permissions array fallback!
+        local tricky_perm_toml: *const u8 = "name = \"Demo\"\nidentifier = \"groudon.demo\"\nruntime = \"kahlua\"\nicon = \"icon.gvec\"\npermissions = \"garbage\\[\"console_stream\"]\n"
+        ext[0].data_ptr = tricky_perm_toml
+        ext[0].data_len = cstr_len(tricky_perm_toml)
+        check_eq_u32(st, bundle.validate_app_members(&ext[0], 5, &info, bufs.scratch_buf, bufs.scratch_cap), grd1.ERR_BAD_MANIFEST, "regression: reject malformed permissions = \"garbage\\[\"console_stream\"]")
+
+        // 5n. Invalid identifier
+        local bad_id_toml: *const u8 = "name = \"Demo\"\nidentifier = \"1bad.id\"\nruntime = \"kahlua\"\nicon = \"icon.gvec\"\n"
+        ext[0].data_ptr = bad_id_toml
+        ext[0].data_len = cstr_len(bad_id_toml)
+        check_eq_u32(st, bundle.validate_app_members(&ext[0], 5, &info, bufs.scratch_buf, bufs.scratch_cap), grd1.ERR_BAD_IDENTIFIER, "reject invalid identifier '1bad.id'")
+
+        // 5o. Invalid runtime
+        local bad_rt_toml: *const u8 = "name = \"Demo\"\nidentifier = \"groudon.demo\"\nruntime = \"python\"\nicon = \"icon.gvec\"\n"
+        ext[0].data_ptr = bad_rt_toml
+        ext[0].data_len = cstr_len(bad_rt_toml)
+        check_eq_u32(st, bundle.validate_app_members(&ext[0], 5, &info, bufs.scratch_buf, bufs.scratch_cap), grd1.ERR_BAD_RUNTIME, "reject invalid runtime 'python'")
+        ext[0].data_ptr = orig_mf_ptr
+        ext[0].data_len = orig_mf_len
+
+        // 5p. Invalid UTF-8 in main.lua
+        local bad_utf8: [4]u8
+        bad_utf8[0] = 0xFF
+        bad_utf8[1] = 0xFE
+        bad_utf8[2] = 0x80
+        bad_utf8[3] = 0x0A
+        local orig_lua_ptr: *const u8 = ext[2].data_ptr
+        local orig_lua_len: u64 = ext[2].data_len
+        ext[2].data_ptr = &bad_utf8[0]
+        ext[2].data_len = 4
+        check_eq_u32(st, bundle.validate_app_members(&ext[0], 5, &info, bufs.scratch_buf, bufs.scratch_cap), grd1.ERR_BAD_UTF8, "reject invalid UTF-8 in main.lua")
+        ext[2].data_ptr = orig_lua_ptr
+        ext[2].data_len = orig_lua_len
+
+        // 5q. Forbidden UIML tag
+        local orig_uiml_ptr: *const u8 = ext[4].data_ptr
+        local orig_uiml_len: u64 = ext[4].data_len
+        local bad_uiml: *const u8 = "<window title=\"X\"><script/></window>\n"
+        ext[4].data_ptr = bad_uiml
+        ext[4].data_len = cstr_len(bad_uiml)
+        check_eq_u32(st, bundle.validate_app_members(&ext[0], 5, &info, bufs.scratch_buf, bufs.scratch_cap), grd1.ERR_BAD_UIML, "reject forbidden UIML tag <script/>")
+        ext[4].data_ptr = orig_uiml_ptr
+        ext[4].data_len = orig_uiml_len
+
+        // 5r. Forbidden CSS @media rule
+        local orig_css_ptr: *const u8 = ext[3].data_ptr
+        local orig_css_len: u64 = ext[3].data_len
+        local bad_css: *const u8 = "@media screen { .x { color: #FFF; } }\n"
+        ext[3].data_ptr = bad_css
+        ext[3].data_len = cstr_len(bad_css)
+        check_eq_u32(st, bundle.validate_app_members(&ext[0], 5, &info, bufs.scratch_buf, bufs.scratch_cap), grd1.ERR_BAD_CSS, "reject forbidden CSS @media at-rule")
+        ext[3].data_ptr = orig_css_ptr
+        ext[3].data_len = orig_css_len
+
+        // 5s. Regression: early failures unconditionally zero out_info (no stale metadata leak)
+        local dirty: bundle.AppInfo
+        local dp: *u8 = (&dirty) as *u8
+        local di: u64 = 0
+        while di < (sizeof(bundle.AppInfo) as u64) do
+            dp[di] = 0xAA
+            di += 1
+        end
+        local verr_early: u32 = bundle.verify_app_archive(bufs.out_buf, blen, &dirty, nil, 0)
+        local all_zero: bool = (verr_early == grd1.ERR_SCRATCH_TOO_SMALL)
+        di = 0
+        while di < (sizeof(bundle.AppInfo) as u64) do
+            if dp[di] ~= 0 then all_zero = false end
+            di += 1
+        end
+        check(st, all_zero, "regression: verify_app_archive zeroes out_info on early error")
+
+        di = 0
+        while di < (sizeof(bundle.AppInfo) as u64) do
+            dp[di] = 0xBB
+            di += 1
+        end
+        local sp_bad: bundle.ScaffoldAppParams
+        grd1.zero_bytes((&sp_bad) as *u8, sizeof(bundle.ScaffoldAppParams) as u64)
+        sp_bad.name_ptr = ""
+        sp_bad.name_len = 0
+        sp_bad.ident_ptr = "groudon.bad"
+        sp_bad.ident_len = 11
+        sp_bad.out_buf = bufs.out2_buf
+        sp_bad.out_cap = bufs.out2_cap
+        sp_bad.out_info = &dirty
+        sp_bad.scratch = bufs.scratch_buf
+        sp_bad.scratch_cap = bufs.scratch_cap
+        local serr_early: u32 = bundle.scaffold_kahlua_app(&sp_bad)
+        local all_zero2: bool = (serr_early == grd1.ERR_BAD_MANIFEST)
+        di = 0
+        while di < (sizeof(bundle.AppInfo) as u64) do
+            if dp[di] ~= 0 then all_zero2 = false end
+            di += 1
+        end
+        check(st, all_zero2, "regression: scaffold_kahlua_app zeroes out_info on early error")
+
+        // 5t. Regression: 20 sibling subdirectories at depth 1 collected cleanly by collect_bundle_dir
+        local sib_root: *const u8 = "/tmp/opencode/gpack_sib_test"
+        io.mkdir_one("/tmp/opencode")
+        io.mkdir_one(sib_root)
+        local rfd: i64 = io.open_dir_at(AT_FDCWD_I64, sib_root, 1)
+        local sib_ok: bool = (rfd >= 0)
+        local dname: [8]u8
+        dname[0] = 100 // 'd'
+        dname[3] = 0
+        local si: u32 = 0
+        while sib_ok and si < 20 do
+            local tens: u32 = 0
+            local ones: u32 = si
+            while ones >= 10 do
+                ones -= 10
+                tens += 1
+            end
+            dname[1] = (48 + tens) as u8
+            dname[2] = (48 + ones) as u8
+            if io.mkdir_at(rfd, &dname[0]) < 0 then
+                sib_ok = false
+            else
+                local cfd: i64 = io.open_dir_at(rfd, &dname[0], 1)
+                if cfd < 0 then
+                    sib_ok = false
+                else
+                    if io.write_file_at_nofollow(cfd, "a.txt", "ok\n", 3) < 0 then
+                        sib_ok = false
+                    end
+                    io.close_fd(cfd)
+                end
+            end
+            si += 1
+        end
+
+        if sib_ok then
+            local cbufs: cli.CliBuffers
+            cbufs.in_buf = bufs.in_buf
+            cbufs.in_cap = bufs.in_cap
+            cbufs.out_buf = bufs.out_buf
+            cbufs.out_cap = bufs.out_cap
+            cbufs.scratch_buf = bufs.scratch_buf
+            cbufs.scratch_cap = bufs.scratch_cap
+            cbufs.pool_buf = bufs.pool_buf
+            cbufs.pool_cap = bufs.pool_cap
+            cbufs.members_buf = bufs.members_buf
+            cbufs.members_cap = bufs.members_cap
+            cbufs.walk_buf = bufs.walk_buf
+            cbufs.walk_cap = bufs.walk_cap
+
+            local scnt: u32 = 0
+            local cerr: u32 = cli.collect_bundle_dir(sib_root, &cbufs, &scnt)
+            sib_ok = (cerr == grd1.OK and scnt == 20)
+        end
+
+        // Clean up /tmp/opencode/gpack_sib_test completely
+        if rfd >= 0 then
+            si = 0
+            while si < 20 do
+                local tens: u32 = 0
+                local ones: u32 = si
+                while ones >= 10 do
+                    ones -= 10
+                    tens += 1
+                end
+                dname[1] = (48 + tens) as u8
+                dname[2] = (48 + ones) as u8
+                local cfd: i64 = io.open_dir_at(rfd, &dname[0], 1)
+                if cfd >= 0 then
+                    io.unlink_at(cfd, "a.txt", 0)
+                    io.close_fd(cfd)
+                end
+                io.unlink_at(rfd, &dname[0], 1)
+                si += 1
+            end
+            io.close_fd(rfd)
+            io.unlink_at(AT_FDCWD_I64, sib_root, 1)
+        end
+        check(st, sib_ok, "regression: collect_bundle_dir handles 20 sibling subdirs at depth 1")
+    end
+
+    export function run_all_tests(bufs: *TestBuffers): i64
+        local st: TestStats
+        st.passed = 0
+        st.failed = 0
+
+        local t0: u64 = io.clock_monotonic_ns()
+        out_cstr("=== gpack Native Host Verification Suite ===\n")
+
+        out_cstr("\n[1] Real Kahlua .app Bundles (7/7 + mkapp.py byte-for-byte parity)\n")
+        test_real_kahlua_app(&st, bufs, "user/apps/showcase", nil, "pack+verify user/apps/showcase")
+        test_real_kahlua_app(&st, bufs, "user/apps/klink", "build/apps/Settings.app", "pack+verify user/apps/klink (Settings)")
+        test_real_kahlua_app(&st, bufs, "user/apps/files", nil, "pack+verify user/apps/files")
+        test_real_kahlua_app(&st, bufs, "user/apps/onboarding", nil, "pack+verify user/apps/onboarding")
+        test_real_kahlua_app(&st, bufs, "user/apps/calculator", nil, "pack+verify user/apps/calculator")
+        test_real_kahlua_app(&st, bufs, "user/apps/monitor", nil, "pack+verify user/apps/monitor")
+        test_real_kahlua_app(&st, bufs, "user/apps/viewer", nil, "pack+verify user/apps/viewer")
+
+        out_cstr("\n[2] Real Native GEX1 .app Bundles & W^X Enforcement\n")
+        test_native_gex_apps(&st, bufs)
+
+        out_cstr("\n[3] GRD1 Initrd Packing & Round-Trip\n")
+        test_grd1_roundtrip(&st, bufs)
+
+        out_cstr("\n[4] Starter Kahlua App Scaffold & OP_PACK_APP Canonicalization\n")
+        test_scaffold_lifecycle(&st, bufs)
+
+        out_cstr("\n[5] Adversarial & Negative Rejection Suite\n")
+        test_adversarial_cases(&st, bufs)
+
+        local elapsed_ns: u64 = io.clock_monotonic_ns() - t0
+        local elapsed_ms: u64 = elapsed_ns
+        local d: u32 = 0
+        while d < 6 do
+            local q, _ = divmod10_u64(elapsed_ms)
+            elapsed_ms = q
+            d += 1
+        end
+        out_cstr("\n=== Summary: ")
+        out_u64(st.passed)
+        out_cstr(" passed, ")
+        out_u64(st.failed)
+        out_cstr(" failed (")
+        out_u64(elapsed_ms)
+        out_cstr(" ms) ===\n")
+
+        if st.failed > 0 then
+            return 1
+        end
+        return 0
+    end
+
+end

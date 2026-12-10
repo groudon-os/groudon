@@ -1,0 +1,1067 @@
+// user/tools/gpack/cli/cli_core.hydro — Freestanding Dual-Arch CLI Logic for `gpack-tool`
+// Subcommands: initrd, app, verify, inspect, unpack, new
+// Compiled by: ../kyogre/hydro compile -t portable -I . user/tools/gpack/cli/cli_core.hydro -o user/tools/gpack/cli/cli_core.asm
+
+import "user/tools/gpack/core/grd1.hydro" as grd1
+import "user/tools/gpack/core/app_bundle.hydro" as bundle
+import "user/tools/gpack/cli/host_io.asm" as io
+
+const AT_FDCWD_I64: i64   = -100
+const DT_UNKNOWN: u8      = 0
+const DT_DIR: u8          = 4
+const DT_REG: u8          = 8
+const DT_LNK: u8          = 10
+const NEG_ENOTDIR: i64    = -20
+const MAX_WALK_DEPTH: u32 = 16
+const MAX_PATH_LEN: u64   = 512
+
+export const WALK_CAP: u64 = 256
+
+export struct WalkFrame
+    dirfd:       i64
+    prefix_len:  u32
+    depth:       u32
+    prefix:      [48]u8
+end
+const assert(sizeof(WalkFrame) == 64)
+
+export struct CliBuffers
+    in_buf:      *u8
+    in_cap:      u64
+    out_buf:     *u8
+    out_cap:     u64
+    scratch_buf: *u8
+    scratch_cap: u64
+    pool_buf:    *u8
+    pool_cap:    u64
+    members_buf: *grd1.MemberSlice
+    members_cap: u64
+    walk_buf:    *WalkFrame
+    walk_cap:    u64
+end
+const assert(sizeof(CliBuffers) == 96)
+
+region text
+
+    // ========================================================================
+    // String & Output Helpers
+    // ========================================================================
+
+    function cstr_len(s: *const u8): u64
+        if s == nil then return 0 end
+        local n: u64 = 0
+        while s[n] ~= 0 do n += 1 end
+        return n
+    end
+
+    function cstr_eq(a: *const u8, b: *const u8): bool
+        if a == nil or b == nil then return false end
+        local i: u64 = 0
+        while true do
+            local ca: u8 = a[i]
+            local cb: u8 = b[i]
+            if ca ~= cb then return false end
+            if ca == 0 then return true end
+            i += 1
+        end
+        return false
+    end
+
+    function out_bytes(fd: u64, ptr: *const u8, len: u64)
+        if len > 0 then
+            io.write_fd(fd, ptr, len)
+        end
+    end
+
+    function out_cstr(fd: u64, s: *const u8)
+        out_bytes(fd, s, cstr_len(s))
+    end
+
+    function divmod10_u64(v: u64): (u64, u64)
+        local n: u64 = v
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u32 = 64
+        while i > 0 do
+            i -= 1
+            r = (r << 1) | ((n >> 63) & 1)
+            n = n << 1
+            q = q << 1
+            if r >= 10 then
+                r -= 10
+                q = q | 1
+            end
+        end
+        return q, r
+    end
+
+    function out_u64(fd: u64, v: u64)
+        local buf: [32]u8
+        local pos: u64 = 32
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            buf[pos] = 48
+        else
+            while cur > 0 do
+                local q, r = divmod10_u64(cur)
+                pos -= 1
+                buf[pos] = (48 + r) as u8
+                cur = q
+            end
+        end
+        out_bytes(fd, &buf[pos], 32 - pos)
+    end
+
+    function err_name(code: u32): *const u8
+        if code == grd1.OK then return "OK" end
+        if code == grd1.ERR_INVALID_ARG then return "ERR_INVALID_ARG" end
+        if code == grd1.ERR_BAD_MAGIC then return "ERR_BAD_MAGIC" end
+        if code == grd1.ERR_BAD_VERSION then return "ERR_BAD_VERSION" end
+        if code == grd1.ERR_BAD_HEADER then return "ERR_BAD_HEADER" end
+        if code == grd1.ERR_TRUNCATED then return "ERR_TRUNCATED" end
+        if code == grd1.ERR_BAD_NAME then return "ERR_BAD_NAME" end
+        if code == grd1.ERR_DUPLICATE then return "ERR_DUPLICATE" end
+        if code == grd1.ERR_BAD_LAYOUT then return "ERR_BAD_LAYOUT" end
+        if code == grd1.ERR_BUFFER_TOO_SMALL then return "ERR_BUFFER_TOO_SMALL" end
+        if code == grd1.ERR_SCRATCH_TOO_SMALL then return "ERR_SCRATCH_TOO_SMALL" end
+        if code == grd1.ERR_MISSING_MANIFEST then return "ERR_MISSING_MANIFEST" end
+        if code == grd1.ERR_BAD_MANIFEST then return "ERR_BAD_MANIFEST" end
+        if code == grd1.ERR_MISSING_KEY then return "ERR_MISSING_KEY" end
+        if code == grd1.ERR_BAD_IDENTIFIER then return "ERR_BAD_IDENTIFIER" end
+        if code == grd1.ERR_BAD_RUNTIME then return "ERR_BAD_RUNTIME" end
+        if code == grd1.ERR_BAD_ICON then return "ERR_BAD_ICON" end
+        if code == grd1.ERR_BAD_PERMISSION then return "ERR_BAD_PERMISSION" end
+        if code == grd1.ERR_MISSING_ENTRY then return "ERR_MISSING_ENTRY" end
+        if code == grd1.ERR_BAD_GEX then return "ERR_BAD_GEX" end
+        if code == grd1.ERR_BAD_UTF8 then return "ERR_BAD_UTF8" end
+        if code == grd1.ERR_BAD_UIML then return "ERR_BAD_UIML" end
+        if code == grd1.ERR_BAD_CSS then return "ERR_BAD_CSS" end
+        if code == grd1.ERR_TOO_MANY_MEMBERS then return "ERR_TOO_MANY_MEMBERS" end
+        return "ERR_UNKNOWN"
+    end
+
+    function runtime_name(rt: u32): *const u8
+        if rt == bundle.RUNTIME_GEX then return "gex" end
+        if rt == bundle.RUNTIME_KAHLUA then return "kahlua" end
+        return "invalid"
+    end
+
+    function print_err(prefix: *const u8, code: u32, info: *const bundle.AppInfo)
+        out_cstr(2, "[gpack] error: ")
+        out_cstr(2, prefix)
+        out_cstr(2, " (")
+        out_cstr(2, err_name(code))
+        out_cstr(2, " #")
+        out_u64(2, code as u64)
+        if info ~= nil and info.diag_line ~= 0 then
+            out_cstr(2, " at line ")
+            out_u64(2, info.diag_line as u64)
+            if info.diag_col ~= 0 then
+                out_cstr(2, ":")
+                out_u64(2, info.diag_col as u64)
+            end
+        end
+        out_cstr(2, ")\n")
+    end
+
+    // ========================================================================
+    // Directory Creation & Safe Recursive Bundle Collection
+    // ========================================================================
+
+    function mkdir_p(path: *const u8): bool
+        local plen: u64 = cstr_len(path)
+        if plen == 0 or plen >= MAX_PATH_LEN then return false end
+        local tmp: [512]u8
+        grd1.copy_bytes(&tmp[0], path, plen + 1)
+
+        local i: u64 = 1
+        while i < plen do
+            if tmp[i] == 47 then // '/'
+                tmp[i] = 0
+                if io.mkdir_one(&tmp[0]) < 0 then
+                    return false
+                end
+                tmp[i] = 47
+            end
+            i += 1
+        end
+        if tmp[plen - 1] ~= 47 then
+            if io.mkdir_one(&tmp[0]) < 0 then
+                return false
+            end
+        end
+        return true
+    end
+
+    function ensure_parent_dirs(file_path: *const u8): bool
+        local plen: u64 = cstr_len(file_path)
+        if plen == 0 or plen >= MAX_PATH_LEN then return false end
+        local last_slash: i64 = -1
+        local i: u64 = 0
+        while i < plen do
+            if file_path[i] == 47 then
+                last_slash = i as i64
+            end
+            i += 1
+        end
+        if last_slash <= 0 then
+            return true
+        end
+        local dir_buf: [512]u8
+        grd1.copy_bytes(&dir_buf[0], file_path, last_slash as u64)
+        dir_buf[last_slash as u64] = 0
+        return mkdir_p(&dir_buf[0])
+    end
+
+    // Collects all regular files under `src_dir` into `members[0..*out_count]`,
+    // storing file names and contents in `pool_buf`.
+    // Uses O_NOFOLLOW | O_NONBLOCK + fstat S_IFREG on every internal child to reject symlinks & FIFOs.
+    // Tracks true nesting depth (`depth <= MAX_WALK_DEPTH`) separately from queue capacity (`walk_cap`).
+    export function collect_bundle_dir(
+        src_dir: *const u8,
+        bufs: *CliBuffers,
+        out_count: *u32
+    ): u32
+        out_count[0] = 0
+        if bufs == nil or bufs.members_buf == nil or bufs.pool_buf == nil or bufs.walk_buf == nil or bufs.walk_cap == 0 then
+            return grd1.ERR_INVALID_ARG
+        end
+        local members: *grd1.MemberSlice = bufs.members_buf
+        local max_members: u32 = bufs.members_cap as u32
+        local pool: *u8 = bufs.pool_buf
+        local pool_cap: u64 = bufs.pool_cap
+        local frames: *WalkFrame = bufs.walk_buf
+        local walk_cap: u32 = bufs.walk_cap as u32
+
+        local root_fd: i64 = io.open_dir_at(AT_FDCWD_I64, src_dir, 0)
+        if root_fd < 0 then
+            return grd1.ERR_INVALID_ARG
+        end
+
+        local sp: u32 = 1
+        frames[0].dirfd = root_fd
+        frames[0].prefix_len = 0
+        frames[0].depth = 0
+        frames[0].prefix[0] = 0
+
+        local dent_buf: [2048]u8
+        local pool_used: u64 = 0
+        local count: u32 = 0
+        local status: u32 = grd1.OK
+
+        while sp > 0 do
+            local top_idx: u64 = (sp - 1) as u64
+            local cur_fd: i64 = frames[top_idx].dirfd
+            local cur_depth: u32 = frames[top_idx].depth
+            local nread: i64 = io.getdents64(cur_fd, &dent_buf[0], 2048)
+            if nread < 0 then
+                status = grd1.ERR_BAD_LAYOUT
+                break
+            end
+            if nread == 0 then
+                io.close_fd(cur_fd)
+                sp -= 1
+                continue
+            end
+
+            local bpos: u64 = 0
+            local ntot: u64 = nread as u64
+            while bpos < ntot do
+                if bpos + 19 > ntot then
+                    status = grd1.ERR_BAD_LAYOUT
+                    break
+                end
+                local reclen: u64 = (dent_buf[bpos + 16] as u64) | ((dent_buf[bpos + 17] as u64) << 8)
+                if reclen < 20 or bpos + reclen > ntot then
+                    status = grd1.ERR_BAD_LAYOUT
+                    break
+                end
+                local dtype: u8 = dent_buf[bpos + 18]
+                local dname: *const u8 = &dent_buf[bpos + 19]
+                local dlen: u64 = cstr_len(dname)
+                bpos += reclen
+
+                // Skip "." and ".."
+                if (dlen == 1 and dname[0] == 46) or (dlen == 2 and dname[0] == 46 and dname[1] == 46) then
+                    continue
+                end
+
+                // Reject symlinks unconditionally
+                if dtype == DT_LNK then
+                    status = grd1.ERR_BAD_NAME
+                    break
+                end
+
+                // Build relative path in temp buffer
+                local rel_buf: [48]u8
+                local rlen: u64 = 0
+                local pfx_len: u64 = frames[top_idx].prefix_len as u64
+                if pfx_len > 0 then
+                    if pfx_len + 1 + dlen > grd1.MAX_NAME_LEN then
+                        status = grd1.ERR_BAD_NAME
+                        break
+                    end
+                    grd1.copy_bytes(&rel_buf[0], &frames[top_idx].prefix[0], pfx_len)
+                    rel_buf[pfx_len] = 47 // '/'
+                    grd1.copy_bytes(&rel_buf[pfx_len + 1], dname, dlen)
+                    rlen = pfx_len + 1 + dlen
+                else
+                    if dlen > grd1.MAX_NAME_LEN then
+                        status = grd1.ERR_BAD_NAME
+                        break
+                    end
+                    grd1.copy_bytes(&rel_buf[0], dname, dlen)
+                    rlen = dlen
+                end
+                rel_buf[rlen] = 0
+
+                if grd1.validate_relpath(&rel_buf[0], rlen) ~= grd1.OK then
+                    status = grd1.ERR_BAD_NAME
+                    break
+                end
+
+                local is_dir: bool = (dtype == DT_DIR)
+                local child_fd: i64 = -1
+                if is_dir then
+                    child_fd = io.open_dir_at(cur_fd, dname, 1) // O_NOFOLLOW | O_NONBLOCK
+                    if child_fd < 0 then
+                        status = grd1.ERR_BAD_NAME
+                        break
+                    end
+                elseif dtype == DT_UNKNOWN then
+                    child_fd = io.open_dir_at(cur_fd, dname, 1)
+                    if child_fd >= 0 then
+                        is_dir = true
+                    elseif child_fd ~= NEG_ENOTDIR then
+                        status = grd1.ERR_BAD_NAME
+                        break
+                    end
+                elseif dtype ~= DT_REG then
+                    status = grd1.ERR_BAD_NAME
+                    break
+                end
+
+                if is_dir then
+                    if (cur_depth + 1) > MAX_WALK_DEPTH or sp >= walk_cap then
+                        io.close_fd(child_fd)
+                        status = grd1.ERR_BAD_LAYOUT
+                        break
+                    end
+                    frames[sp as u64].dirfd = child_fd
+                    frames[sp as u64].prefix_len = rlen as u32
+                    frames[sp as u64].depth = cur_depth + 1
+                    grd1.copy_bytes(&frames[sp as u64].prefix[0], &rel_buf[0], rlen + 1)
+                    sp += 1
+                    continue
+                end
+
+                // Regular file: store name + payload in pool_buf
+                if count >= max_members then
+                    status = grd1.ERR_TOO_MANY_MEMBERS
+                    break
+                end
+                if pool_used + rlen + 1 > pool_cap then
+                    status = grd1.ERR_BUFFER_TOO_SMALL
+                    break
+                end
+                local name_dst: *u8 = &pool[pool_used]
+                grd1.copy_bytes(name_dst, &rel_buf[0], rlen + 1)
+                pool_used += rlen + 1
+                // Align data start to 8 bytes
+                pool_used = (pool_used + 7) & (~(7 as u64))
+                if pool_used > pool_cap then
+                    status = grd1.ERR_BUFFER_TOO_SMALL
+                    break
+                end
+
+                local data_dst: *u8 = &pool[pool_used]
+                local avail: u64 = pool_cap - pool_used
+                local fsz: i64 = io.read_file_at_nofollow(cur_fd, dname, data_dst, avail)
+                if fsz < 0 then
+                    status = grd1.ERR_BAD_NAME
+                    break
+                end
+                pool_used += (fsz as u64)
+                pool_used = (pool_used + 7) & (~(7 as u64))
+
+                members[count as u64].name_ptr = name_dst
+                members[count as u64].name_len = rlen
+                members[count as u64].data_ptr = data_dst
+                members[count as u64].data_len = fsz as u64
+                count += 1
+            end
+
+            if status ~= grd1.OK then
+                break
+            end
+        end
+
+        // Close any remaining open directory fds on early error
+        while sp > 0 do
+            sp -= 1
+            io.close_fd(frames[sp as u64].dirfd)
+        end
+
+        if status == grd1.OK then
+            out_count[0] = count
+        end
+        return status
+    end
+
+    // Safely extracts verified GRD1 archive `buf[0..len)` into `out_dir` using fd-anchored O_NOFOLLOW ops.
+    // Never follows symlinks (neither `out_dir`, nor intermediate subdirectories, nor leaf files).
+    export function extract_archive_to_dir(buf: *const u8, len: u64, out_dir: *const u8, bufs: *CliBuffers, out_count: *u32): u32
+        if out_count ~= nil then
+            out_count[0] = 0
+        end
+        local members: *grd1.MemberSlice = bufs.members_buf
+        local count: u32 = 0
+        local gerr: u32 = grd1.extract_member_slices(buf, len, members, bufs.members_cap as u32, &count)
+        if gerr ~= grd1.OK then
+            return gerr
+        end
+        local olen: u64 = cstr_len(out_dir)
+        if olen == 0 or olen >= MAX_PATH_LEN then
+            return grd1.ERR_BAD_NAME
+        end
+        local root_path: [512]u8
+        grd1.copy_bytes(&root_path[0], out_dir, olen)
+        while olen > 1 and root_path[olen - 1] == 47 do
+            olen -= 1
+        end
+        root_path[olen] = 0
+
+        if not mkdir_p(&root_path[0]) then
+            return grd1.ERR_BAD_LAYOUT
+        end
+        // Open root out_dir with O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK (rejects symlink out_dir!)
+        local root_fd: i64 = io.open_dir_at(AT_FDCWD_I64, &root_path[0], 1)
+        if root_fd < 0 then
+            return grd1.ERR_BAD_NAME
+        end
+
+        local seg_buf: [36]u8
+        local status: u32 = grd1.OK
+        local i: u32 = 0
+        while i < count do
+            local m: *const grd1.MemberSlice = &members[i as u64]
+            local cur_fd: i64 = root_fd
+            local pos: u64 = 0
+            local mlen: u64 = m.name_len
+
+            while pos < mlen do
+                local sep: u64 = pos
+                while sep < mlen and m.name_ptr[sep] ~= 47 do
+                    sep += 1
+                end
+                local slen: u64 = sep - pos
+                if slen == 0 or slen > grd1.MAX_NAME_LEN then
+                    status = grd1.ERR_BAD_NAME
+                    break
+                end
+                grd1.copy_bytes(&seg_buf[0], &m.name_ptr[pos], slen)
+                seg_buf[slen] = 0
+
+                if sep < mlen then
+                    // Intermediate directory segment: mkdir_at + open_dir_at(nofollow=1)
+                    if io.mkdir_at(cur_fd, &seg_buf[0]) < 0 then
+                        status = grd1.ERR_BAD_LAYOUT
+                        break
+                    end
+                    local next_fd: i64 = io.open_dir_at(cur_fd, &seg_buf[0], 1)
+                    if next_fd < 0 then
+                        status = grd1.ERR_BAD_NAME
+                        break
+                    end
+                    if cur_fd ~= root_fd then
+                        io.close_fd(cur_fd)
+                    end
+                    cur_fd = next_fd
+                    pos = sep + 1
+                else
+                    // Leaf file segment: O_NOFOLLOW | O_NONBLOCK + fstat S_IFREG + ftruncate + write
+                    if io.write_file_at_nofollow(cur_fd, &seg_buf[0], m.data_ptr, m.data_len) < 0 then
+                        status = grd1.ERR_BAD_NAME
+                        break
+                    end
+                    pos = mlen
+                end
+            end
+
+            if cur_fd ~= root_fd then
+                io.close_fd(cur_fd)
+            end
+            if status ~= grd1.OK then
+                break
+            end
+            i += 1
+        end
+
+        io.close_fd(root_fd)
+        if status == grd1.OK and out_count ~= nil then
+            out_count[0] = count
+        end
+        return status
+    end
+
+    // ========================================================================
+    // Subcommand 1: `gpack initrd -o <out.img> <name=path> [<name=path> ...]`
+    // ========================================================================
+
+    function cmd_initrd(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        local out_path: *const u8 = nil
+        local members: *grd1.MemberSlice = bufs.members_buf
+        local count: u32 = 0
+        local pool_used: u64 = 0
+
+        local i: u64 = 2
+        while i < argc do
+            local arg: *const u8 = argv[i]
+            if cstr_eq(arg, "-o") or cstr_eq(arg, "--output") then
+                if i + 1 >= argc then
+                    out_cstr(2, "[gpack] initrd: missing path after -o\n")
+                    return 1
+                end
+                out_path = argv[i + 1]
+                i += 2
+                continue
+            end
+
+            // Parse NAME=PATH
+            local eq_pos: i64 = -1
+            local alen: u64 = cstr_len(arg)
+            local k: u64 = 0
+            while k < alen do
+                if arg[k] == 61 then // '='
+                    eq_pos = k as i64
+                    break
+                end
+                k += 1
+            end
+            if eq_pos <= 0 or ((eq_pos as u64) + 1) >= alen then
+                out_cstr(2, "[gpack] initrd: expected NAME=PATH, got: ")
+                out_cstr(2, arg)
+                out_cstr(2, "\n")
+                return 1
+            end
+            if count >= grd1.MAX_MEMBERS then
+                out_cstr(2, "[gpack] initrd: too many entries\n")
+                return 1
+            end
+
+            local name_len: u64 = eq_pos as u64
+            local file_path: *const u8 = &arg[name_len + 1]
+            pool_used = (pool_used + 7) & (~(7 as u64))
+            if pool_used >= bufs.pool_cap then
+                out_cstr(2, "[gpack] initrd: input pool exhausted\n")
+                return 1
+            end
+            local dst: *u8 = &bufs.pool_buf[pool_used]
+            local fsz: i64 = io.read_entire_file(file_path, dst, bufs.pool_cap - pool_used)
+            if fsz < 0 then
+                out_cstr(2, "[gpack] initrd: failed to read file: ")
+                out_cstr(2, file_path)
+                out_cstr(2, "\n")
+                return 1
+            end
+
+            members[count as u64].name_ptr = arg
+            members[count as u64].name_len = name_len
+            members[count as u64].data_ptr = dst
+            members[count as u64].data_len = fsz as u64
+            pool_used += (fsz as u64)
+            count += 1
+            i += 1
+        end
+
+        if out_path == nil or count == 0 then
+            out_cstr(2, "usage: gpack initrd -o <out.img> <name=path> [<name=path> ...]\n")
+            return 1
+        end
+
+        local out_len: u64 = 0
+        local perr: u32 = grd1.pack_grd1(members, count, bufs.out_buf, bufs.out_cap, &out_len)
+        if perr ~= grd1.OK then
+            print_err("initrd pack failed", perr, nil)
+            return 1
+        end
+
+        local vcnt: u32 = 0
+        local verr: u32 = grd1.verify_grd1(bufs.out_buf, out_len, &vcnt)
+        if verr ~= grd1.OK then
+            print_err("initrd self-verify failed", verr, nil)
+            return 1
+        end
+
+        if not ensure_parent_dirs(out_path) then
+            out_cstr(2, "[gpack] initrd: failed to create parent directory\n")
+            return 1
+        end
+        if io.write_entire_file(out_path, bufs.out_buf, out_len) < 0 then
+            out_cstr(2, "[gpack] initrd: failed to write output file\n")
+            return 1
+        end
+
+        out_cstr(1, "[GRD1] wrote ")
+        out_cstr(1, out_path)
+        out_cstr(1, " (")
+        out_u64(1, count as u64)
+        out_cstr(1, " entries, ")
+        out_u64(1, out_len)
+        out_cstr(1, " B)\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand 2: `gpack app <src_dir> [-o <out.app> | --validate-only]`
+    // ========================================================================
+
+    function cmd_app(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        local src_dir: *const u8 = nil
+        local out_path: *const u8 = nil
+        local validate_only: bool = false
+
+        local i: u64 = 2
+        while i < argc do
+            local arg: *const u8 = argv[i]
+            if cstr_eq(arg, "-o") or cstr_eq(arg, "--output") then
+                if i + 1 >= argc then
+                    out_cstr(2, "[gpack] app: missing output path after -o\n")
+                    return 1
+                end
+                out_path = argv[i + 1]
+                i += 2
+            elseif cstr_eq(arg, "--validate-only") then
+                validate_only = true
+                i += 1
+            else
+                if src_dir ~= nil then
+                    out_cstr(2, "[gpack] app: unexpected extra argument: ")
+                    out_cstr(2, arg)
+                    out_cstr(2, "\n")
+                    return 1
+                end
+                src_dir = arg
+                i += 1
+            end
+        end
+
+        if src_dir == nil or ((not validate_only) and out_path == nil) then
+            out_cstr(2, "usage: gpack app <src_dir> -o <out.app> | gpack app <src_dir> --validate-only\n")
+            return 1
+        end
+
+        local members: *grd1.MemberSlice = bufs.members_buf
+        local count: u32 = 0
+        local cerr: u32 = collect_bundle_dir(src_dir, bufs, &count)
+        if cerr ~= grd1.OK then
+            print_err("failed to collect bundle directory", cerr, nil)
+            return 1
+        end
+
+        local info: bundle.AppInfo
+        if validate_only then
+            local verr: u32 = bundle.validate_app_members(members, count, &info, bufs.scratch_buf, bufs.scratch_cap)
+            if verr ~= grd1.OK then
+                print_err("bundle validation failed", verr, &info)
+                return 1
+            end
+            out_cstr(1, "[gpack] valid ")
+            out_cstr(1, src_dir)
+            out_cstr(1, " (")
+            out_bytes(1, &info.name[0], info.name_len as u64)
+            out_cstr(1, " [")
+            out_bytes(1, &info.identifier[0], info.identifier_len as u64)
+            out_cstr(1, "], runtime=")
+            out_cstr(1, runtime_name(info.runtime))
+            out_cstr(1, ", ")
+            out_u64(1, count as u64)
+            out_cstr(1, " files)\n")
+            return 0
+        end
+
+        local pp: bundle.PackAppParams
+        pp.members = members
+        pp.count = count
+        pp._pad0 = 0
+        pp.out_buf = bufs.out_buf
+        pp.out_cap = bufs.out_cap
+        pp.out_len = 0
+        pp.out_info = &info
+        pp.scratch = bufs.scratch_buf
+        pp.scratch_cap = bufs.scratch_cap
+
+        local perr: u32 = bundle.pack_app_bundle(&pp)
+        if perr ~= grd1.OK then
+            print_err("app pack failed", perr, &info)
+            return 1
+        end
+
+        if not ensure_parent_dirs(out_path) then
+            out_cstr(2, "[gpack] app: failed to create parent directory\n")
+            return 1
+        end
+        if io.write_entire_file(out_path, bufs.out_buf, pp.out_len) < 0 then
+            out_cstr(2, "[gpack] app: failed to write output archive\n")
+            return 1
+        end
+
+        out_cstr(1, "[gpack] packed ")
+        out_cstr(1, out_path)
+        out_cstr(1, " (")
+        out_bytes(1, &info.name[0], info.name_len as u64)
+        out_cstr(1, " [")
+        out_bytes(1, &info.identifier[0], info.identifier_len as u64)
+        out_cstr(1, "], runtime=")
+        out_cstr(1, runtime_name(info.runtime))
+        out_cstr(1, ", ")
+        out_u64(1, count as u64)
+        out_cstr(1, " entries, ")
+        out_u64(1, pp.out_len)
+        out_cstr(1, " B)\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand 3: `gpack verify <file.app | file.grd> [--grd-only]`
+    // ========================================================================
+
+    function cmd_verify(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        local in_path: *const u8 = nil
+        local grd_only: bool = false
+        local i: u64 = 2
+        while i < argc do
+            local arg: *const u8 = argv[i]
+            if cstr_eq(arg, "--grd-only") then
+                grd_only = true
+            elseif in_path == nil then
+                in_path = arg
+            else
+                out_cstr(2, "[gpack] verify: unexpected argument: ")
+                out_cstr(2, arg)
+                out_cstr(2, "\n")
+                return 1
+            end
+            i += 1
+        end
+        if in_path == nil then
+            out_cstr(2, "usage: gpack verify <file.app | file.grd> [--grd-only]\n")
+            return 1
+        end
+
+        local fsz: i64 = io.read_entire_file(in_path, bufs.in_buf, bufs.in_cap)
+        if fsz < 0 then
+            out_cstr(2, "[gpack] verify: failed to read file: ")
+            out_cstr(2, in_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        if grd_only then
+            local cnt: u32 = 0
+            local gerr: u32 = grd1.verify_grd1(bufs.in_buf, fsz as u64, &cnt)
+            if gerr ~= grd1.OK then
+                print_err("GRD1 verification failed", gerr, nil)
+                return 1
+            end
+            out_cstr(1, "[gpack] verified GRD1 ")
+            out_cstr(1, in_path)
+            out_cstr(1, " (")
+            out_u64(1, cnt as u64)
+            out_cstr(1, " entries, ")
+            out_u64(1, fsz as u64)
+            out_cstr(1, " B)\n")
+            return 0
+        end
+
+        local info: bundle.AppInfo
+        local verr: u32 = bundle.verify_app_archive(bufs.in_buf, fsz as u64, &info, bufs.scratch_buf, bufs.scratch_cap)
+        if verr ~= grd1.OK then
+            print_err("app archive verification failed", verr, &info)
+            return 1
+        end
+
+        out_cstr(1, "[gpack] verified ")
+        out_cstr(1, in_path)
+        out_cstr(1, " (")
+        out_bytes(1, &info.name[0], info.name_len as u64)
+        out_cstr(1, " [")
+        out_bytes(1, &info.identifier[0], info.identifier_len as u64)
+        out_cstr(1, "], runtime=")
+        out_cstr(1, runtime_name(info.runtime))
+        out_cstr(1, ", ")
+        out_u64(1, info.entry_count as u64)
+        out_cstr(1, " entries, GRD1 + manifest + icon OK)\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand 4: `gpack inspect <file.app | file.grd>`
+    // ========================================================================
+
+    function print_permissions(fd: u64, mask: u32)
+        if mask == 0 then
+            out_cstr(fd, "(none)")
+            return
+        end
+        local first: bool = true
+        if (mask & bundle.PERM_CONSOLE_STREAM) ~= 0 then
+            out_cstr(fd, "console_stream")
+            first = false
+        end
+        if (mask & bundle.PERM_STORAGE_FOLDER) ~= 0 then
+            if not first then out_cstr(fd, ", ") end
+            out_cstr(fd, "storage_folder")
+            first = false
+        end
+        if (mask & bundle.PERM_SHELL_CONTROL) ~= 0 then
+            if not first then out_cstr(fd, ", ") end
+            out_cstr(fd, "shell_control")
+            first = false
+        end
+        if (mask & bundle.PERM_SYSTEM_SETTINGS) ~= 0 then
+            if not first then out_cstr(fd, ", ") end
+            out_cstr(fd, "system_settings")
+        end
+    end
+
+    function cmd_inspect(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        if argc < 3 then
+            out_cstr(2, "usage: gpack inspect <file.app | file.grd>\n")
+            return 1
+        end
+        local in_path: *const u8 = argv[2]
+        local fsz: i64 = io.read_entire_file(in_path, bufs.in_buf, bufs.in_cap)
+        if fsz < 0 then
+            out_cstr(2, "[gpack] inspect: failed to read file: ")
+            out_cstr(2, in_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local cnt: u32 = 0
+        local gerr: u32 = grd1.verify_grd1(bufs.in_buf, fsz as u64, &cnt)
+        if gerr ~= grd1.OK then
+            print_err("not a valid GRD1 archive", gerr, nil)
+            return 1
+        end
+
+        out_cstr(1, "Archive:     ")
+        out_cstr(1, in_path)
+        out_cstr(1, "\nFormat:      GRD1 v1\nEntries:     ")
+        out_u64(1, cnt as u64)
+        out_cstr(1, "\nTotal Bytes: ")
+        out_u64(1, fsz as u64)
+        out_cstr(1, "\n")
+
+        local info: bundle.AppInfo
+        local aerr: u32 = bundle.verify_app_archive(bufs.in_buf, fsz as u64, &info, bufs.scratch_buf, bufs.scratch_cap)
+        if aerr == grd1.OK then
+            out_cstr(1, "Bundle:      valid .app\nName:        ")
+            out_bytes(1, &info.name[0], info.name_len as u64)
+            out_cstr(1, "\nIdentifier:  ")
+            out_bytes(1, &info.identifier[0], info.identifier_len as u64)
+            out_cstr(1, "\nRuntime:     ")
+            out_cstr(1, runtime_name(info.runtime))
+            if info.runtime == bundle.RUNTIME_GEX then
+                if info.gex_arch == 1 then
+                    out_cstr(1, " (x86_64, W^X verified)")
+                elseif info.gex_arch == 2 then
+                    out_cstr(1, " (aarch64, W^X verified)")
+                end
+            end
+            out_cstr(1, "\nCategory:    ")
+            if info.category_len > 0 then
+                out_bytes(1, &info.category[0], info.category_len as u64)
+            else
+                out_cstr(1, "(default)")
+            end
+            out_cstr(1, "\nIcon:        ")
+            out_bytes(1, &info.icon[0], info.icon_len as u64)
+            out_cstr(1, "\nEntry:       ")
+            out_bytes(1, &info.entry[0], info.entry_len as u64)
+            out_cstr(1, "\nPermissions: ")
+            print_permissions(1, info.permissions)
+            out_cstr(1, "\n")
+        else
+            out_cstr(1, "Bundle:      raw GRD1 archive\n")
+        end
+
+        out_cstr(1, "\nMembers:\n")
+        local i: u32 = 0
+        while i < cnt do
+            local eoff: u64 = grd1.GRD1_HEADER_SIZE + ((i as u64) * grd1.GRD1_ENTRY_SIZE)
+            local nptr: *const u8 = &bufs.in_buf[eoff]
+            local nlen: u64 = cstr_len(nptr)
+            local doff: u64 = grd1.read_le64(&bufs.in_buf[eoff + 32])
+            local dsz: u64 = grd1.read_le64(&bufs.in_buf[eoff + 40])
+            out_cstr(1, "  [")
+            out_u64(1, i as u64)
+            out_cstr(1, "] ")
+            out_bytes(1, nptr, nlen)
+            out_cstr(1, "  off=")
+            out_u64(1, doff)
+            out_cstr(1, "  size=")
+            out_u64(1, dsz)
+            out_cstr(1, "\n")
+            i += 1
+        end
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand 5: `gpack unpack <file.app | file.grd> <out_dir>`
+    // ========================================================================
+
+    function cmd_unpack(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        if argc < 4 then
+            out_cstr(2, "usage: gpack unpack <file.app | file.grd> <out_dir>\n")
+            return 1
+        end
+        local in_path: *const u8 = argv[2]
+        local out_dir: *const u8 = argv[3]
+        local fsz: i64 = io.read_entire_file(in_path, bufs.in_buf, bufs.in_cap)
+        if fsz < 0 then
+            out_cstr(2, "[gpack] unpack: failed to read file: ")
+            out_cstr(2, in_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local cnt: u32 = 0
+        local uerr: u32 = extract_archive_to_dir(bufs.in_buf, fsz as u64, out_dir, bufs, &cnt)
+        if uerr ~= grd1.OK then
+            print_err("unpack failed", uerr, nil)
+            return 1
+        end
+
+        out_cstr(1, "[gpack] unpacked ")
+        out_u64(1, cnt as u64)
+        out_cstr(1, " entries from ")
+        out_cstr(1, in_path)
+        out_cstr(1, " -> ")
+        out_cstr(1, out_dir)
+        out_cstr(1, "\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand 6: `gpack new <out_dir> <AppName> <identifier> [category]`
+    // ========================================================================
+
+    function cmd_new(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        if argc < 5 then
+            out_cstr(2, "usage: gpack new <out_dir> <AppName> <identifier> [category]\n")
+            return 1
+        end
+        local out_dir: *const u8 = argv[2]
+        local name: *const u8 = argv[3]
+        local ident: *const u8 = argv[4]
+        local cat: *const u8 = nil
+        local cat_len: u64 = 0
+        if argc >= 6 then
+            cat = argv[5]
+            cat_len = cstr_len(cat)
+        end
+
+        local info: bundle.AppInfo
+        local sp: bundle.ScaffoldAppParams
+        sp.name_ptr = name
+        sp.name_len = cstr_len(name)
+        sp.ident_ptr = ident
+        sp.ident_len = cstr_len(ident)
+        sp.cat_ptr = cat
+        sp.cat_len = cat_len
+        sp.out_buf = bufs.out_buf
+        sp.out_cap = bufs.out_cap
+        sp.out_len = 0
+        sp.out_info = &info
+        sp.scratch = bufs.scratch_buf
+        sp.scratch_cap = bufs.scratch_cap
+
+        local serr: u32 = bundle.scaffold_kahlua_app(&sp)
+        if serr ~= grd1.OK then
+            print_err("scaffold failed", serr, &info)
+            return 1
+        end
+
+        local cnt: u32 = 0
+        local uerr: u32 = extract_archive_to_dir(bufs.out_buf, sp.out_len, out_dir, bufs, &cnt)
+        if uerr ~= grd1.OK then
+            print_err("failed to write scaffolded project directory", uerr, nil)
+            return 1
+        end
+
+        // Re-collect and re-validate written project directory end-to-end
+        local members: *grd1.MemberSlice = bufs.members_buf
+        local rcnt: u32 = 0
+        local cerr: u32 = collect_bundle_dir(out_dir, bufs, &rcnt)
+        if cerr ~= grd1.OK then
+            print_err("post-scaffold collection failed", cerr, nil)
+            return 1
+        end
+        local verr: u32 = bundle.validate_app_members(members, rcnt, &info, bufs.scratch_buf, bufs.scratch_cap)
+        if verr ~= grd1.OK then
+            print_err("post-scaffold validation failed", verr, &info)
+            return 1
+        end
+
+        out_cstr(1, "[gpack] created starter Kahlua app '")
+        out_cstr(1, name)
+        out_cstr(1, "' (")
+        out_cstr(1, ident)
+        out_cstr(1, ") in ")
+        out_cstr(1, out_dir)
+        out_cstr(1, " (")
+        out_u64(1, cnt as u64)
+        out_cstr(1, " files, validated)\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Entrypoint: run_cli(argc, argv, bufs)
+    // ========================================================================
+
+    function print_usage(fd: u64)
+        out_cstr(fd, "gpack — Groudon .app Bundle & GRD1 Archive Packer (zero-Python, freestanding)\n\n")
+        out_cstr(fd, "Usage:\n")
+        out_cstr(fd, "  gpack initrd -o <out.img> <name=path> [<name=path> ...]\n")
+        out_cstr(fd, "  gpack app <src_dir> -o <out.app>\n")
+        out_cstr(fd, "  gpack app <src_dir> --validate-only\n")
+        out_cstr(fd, "  gpack verify <file.app | file.grd> [--grd-only]\n")
+        out_cstr(fd, "  gpack inspect <file.app | file.grd>\n")
+        out_cstr(fd, "  gpack unpack <file.app | file.grd> <out_dir>\n")
+        out_cstr(fd, "  gpack new <out_dir> <AppName> <identifier> [category]\n")
+    end
+
+    export function run_cli(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        if argc < 2 or argv == nil or bufs == nil then
+            print_usage(2)
+            return 1
+        end
+        local cmd: *const u8 = argv[1]
+        if cstr_eq(cmd, "-h") or cstr_eq(cmd, "--help") or cstr_eq(cmd, "help") then
+            print_usage(1)
+            return 0
+        elseif cstr_eq(cmd, "initrd") then
+            return cmd_initrd(argc, argv, bufs)
+        elseif cstr_eq(cmd, "app") then
+            return cmd_app(argc, argv, bufs)
+        elseif cstr_eq(cmd, "verify") then
+            return cmd_verify(argc, argv, bufs)
+        elseif cstr_eq(cmd, "inspect") then
+            return cmd_inspect(argc, argv, bufs)
+        elseif cstr_eq(cmd, "unpack") then
+            return cmd_unpack(argc, argv, bufs)
+        elseif cstr_eq(cmd, "new") then
+            return cmd_new(argc, argv, bufs)
+        end
+        out_cstr(2, "[gpack] unknown command: ")
+        out_cstr(2, cmd)
+        out_cstr(2, "\n")
+        print_usage(2)
+        return 1
+    end
+
+end

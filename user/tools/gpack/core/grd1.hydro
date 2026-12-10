@@ -1,0 +1,457 @@
+// user/tools/gpack/core/grd1.hydro — Freestanding Dual-Arch GRD1 Archive Packer & Verifier
+// Normative layout (src/l0_abi/sys_types.asm, tools/mkinitrd.py, tools/mkapp.py):
+//   Grd1Header (32 B LE): magic='GRD1' (0x31445247), version=1, entry_count, pad=0, total_bytes, reserved=0
+//   Grd1Entry[N] (48 B LE): name[32] (NUL-terminated ASCII, 1..31 B), data_off (4 KiB-aligned), data_size
+// Compiled by: ../kyogre/hydro compile -t portable -I . user/tools/gpack/core/grd1.hydro -o user/tools/gpack/core/grd1.asm
+
+export const GRD1_MAGIC: u32         = 0x31445247  // "GRD1" little-endian
+export const GRD1_VERSION: u32       = 1
+export const GRD1_HEADER_SIZE: u64   = 32
+export const GRD1_ENTRY_SIZE: u64    = 48
+export const PAGE_SIZE: u64          = 4096
+export const PAGE_MASK: u64          = 4095
+export const MAX_NAME_LEN: u64       = 31
+export const MAX_MEMBERS: u32        = 512
+
+// ---- Unified gpack Error Codes ----
+export const OK: u32                    = 0
+export const ERR_INVALID_ARG: u32       = 1
+export const ERR_BAD_MAGIC: u32         = 2
+export const ERR_BAD_VERSION: u32       = 3
+export const ERR_BAD_HEADER: u32        = 4
+export const ERR_TRUNCATED: u32         = 5
+export const ERR_BAD_NAME: u32          = 6
+export const ERR_DUPLICATE: u32         = 7
+export const ERR_BAD_LAYOUT: u32        = 8
+export const ERR_BUFFER_TOO_SMALL: u32  = 9
+export const ERR_SCRATCH_TOO_SMALL: u32 = 10
+export const ERR_MISSING_MANIFEST: u32  = 11
+export const ERR_BAD_MANIFEST: u32      = 12
+export const ERR_MISSING_KEY: u32       = 13
+export const ERR_BAD_IDENTIFIER: u32    = 14
+export const ERR_BAD_RUNTIME: u32       = 15
+export const ERR_BAD_ICON: u32          = 16
+export const ERR_BAD_PERMISSION: u32    = 17
+export const ERR_MISSING_ENTRY: u32     = 18
+export const ERR_BAD_GEX: u32           = 19
+export const ERR_BAD_UTF8: u32          = 20
+export const ERR_BAD_UIML: u32          = 21
+export const ERR_BAD_CSS: u32           = 22
+export const ERR_TOO_MANY_MEMBERS: u32  = 23
+
+// ---- Wire Structs (matching src/l0_abi/sys_types.asm byte-for-byte) ----
+export struct Grd1Header
+    magic:       u32
+    version:     u32
+    entry_count: u32
+    pad:         u32
+    total_bytes: u64
+    reserved:    u64
+end
+const assert(sizeof(Grd1Header) == 32)
+
+export struct Grd1Entry
+    name:      [32]u8
+    data_off:  u64
+    data_size: u64
+end
+const assert(sizeof(Grd1Entry) == 48)
+
+export struct MemberSlice
+    name_ptr: *const u8
+    name_len: u64
+    data_ptr: *const u8
+    data_len: u64
+end
+const assert(sizeof(MemberSlice) == 32)
+
+region text
+
+    // ---- Shared Freestanding Memory & Byte Helpers ----
+
+    export function zero_bytes(dst: *u8, len: u64)
+        if dst == nil or len == 0 then return end
+        local i: u64 = 0
+        while i < len do
+            dst[i] = 0
+            i += 1
+        end
+    end
+
+    export function copy_bytes(dst: *u8, src: *const u8, len: u64)
+        if dst == nil or src == nil or len == 0 then return end
+        local i: u64 = 0
+        while i < len do
+            dst[i] = src[i]
+            i += 1
+        end
+    end
+
+    export function bytes_eq(a: *const u8, alen: u64, b: *const u8, blen: u64): bool
+        if alen ~= blen then return false end
+        if alen == 0 then return true end
+        if a == nil or b == nil then return false end
+        local i: u64 = 0
+        while i < alen do
+            if a[i] ~= b[i] then return false end
+            i += 1
+        end
+        return true
+    end
+
+    export function bytes_cmp(a: *const u8, alen: u64, b: *const u8, blen: u64): i32
+        local n: u64 = alen
+        if blen < n then n = blen end
+        local i: u64 = 0
+        while i < n do
+            local ca: u8 = a[i]
+            local cb: u8 = b[i]
+            if ca < cb then return -1 end
+            if ca > cb then return 1 end
+            i += 1
+        end
+        if alen < blen then return -1 end
+        if alen > blen then return 1 end
+        return 0
+    end
+
+    // Overflow-safe align up to 4 KiB page boundary.
+    // Returns (aligned, ok). Note: align_up_4k(0) == (0, true) matching mkinitrd.py / mkapp.py!
+    export function align_up_4k(n: u64): (u64, bool)
+        if n > (0xFFFFFFFFFFFFFFFF - PAGE_MASK) then
+            return 0, false
+        end
+        return (n + PAGE_MASK) & (~PAGE_MASK), true
+    end
+
+    export function read_le32(p: *const u8): u32
+        local b0: u32 = p[0] as u32
+        local b1: u32 = (p[1] as u32) << 8
+        local b2: u32 = (p[2] as u32) << 16
+        local b3: u32 = (p[3] as u32) << 24
+        return b0 | b1 | b2 | b3
+    end
+
+    export function read_le64(p: *const u8): u64
+        local lo: u64 = read_le32(p) as u64
+        local hi: u64 = read_le32(&p[4]) as u64
+        return lo | (hi << 32)
+    end
+
+    export function write_le32(p: *u8, v: u32)
+        p[0] = (v & 0xFF) as u8
+        p[1] = ((v >> 8) & 0xFF) as u8
+        p[2] = ((v >> 16) & 0xFF) as u8
+        p[3] = ((v >> 24) & 0xFF) as u8
+    end
+
+    export function write_le64(p: *u8, v: u64)
+        write_le32(p, (v & 0xFFFFFFFF) as u32)
+        write_le32(&p[4], ((v >> 32) & 0xFFFFFFFF) as u32)
+    end
+
+    // Validates a GRD1 member relative path:
+    //   - 1..31 printable ASCII bytes (0x20..0x7E), not whitespace-only
+    //   - No leading '/', no trailing '/', no '\\'
+    //   - No empty ('//'), '.', or '..' path segments
+    export function validate_relpath(name: *const u8, len: u64): u32
+        if name == nil or len == 0 or len > MAX_NAME_LEN then
+            return ERR_BAD_NAME
+        end
+        if name[0] == 47 then // '/'
+            return ERR_BAD_NAME
+        end
+        local has_non_ws: bool = false
+        local seg_start: u64 = 0
+        local i: u64 = 0
+        while i <= len do
+            local is_sep: bool = (i == len)
+            if not is_sep then
+                local c: u8 = name[i]
+                if c < 32 or c >= 127 or c == 92 then // control, non-ASCII, or '\\'
+                    return ERR_BAD_NAME
+                end
+                if c ~= 32 and c ~= 9 then
+                    has_non_ws = true
+                end
+                if c == 47 then // '/'
+                    is_sep = true
+                end
+            end
+            if is_sep then
+                local seg_len: u64 = i - seg_start
+                if seg_len == 0 then
+                    return ERR_BAD_NAME
+                end
+                if seg_len == 1 and name[seg_start] == 46 then // "."
+                    return ERR_BAD_NAME
+                end
+                if seg_len == 2 and name[seg_start] == 46 and name[seg_start + 1] == 46 then // ".."
+                    return ERR_BAD_NAME
+                end
+                seg_start = i + 1
+            end
+            i += 1
+        end
+        if not has_non_ws then
+            return ERR_BAD_NAME
+        end
+        return OK
+    end
+
+    // Validates a raw GRD1 entry's 32-byte name field: NUL-terminated ASCII relpath with zero trailing bytes.
+    function parse_entry_name(raw32: *const u8): (u64, u32)
+        local nlen: u64 = 0
+        while nlen < 32 do
+            if raw32[nlen] == 0 then
+                break
+            end
+            nlen += 1
+        end
+        if nlen == 0 or nlen >= 32 then
+            return 0, ERR_BAD_NAME
+        end
+        // Require zero padding after first NUL
+        local j: u64 = nlen + 1
+        while j < 32 do
+            if raw32[j] ~= 0 then
+                return 0, ERR_BAD_NAME
+            end
+            j += 1
+        end
+        local verr: u32 = validate_relpath(raw32, nlen)
+        if verr ~= OK then
+            return 0, verr
+        end
+        return nlen, OK
+    end
+
+    // ---- GRD1 Packer ----
+    export function pack_grd1(members: *const MemberSlice, count: u32, out_buf: *u8, out_cap: u64, out_len: *u64): u32
+        if out_len ~= nil then
+            out_len[0] = 0
+        end
+        if out_buf == nil or out_len == nil then
+            return ERR_INVALID_ARG
+        end
+        if count > MAX_MEMBERS then
+            return ERR_TOO_MANY_MEMBERS
+        end
+        if count > 0 and members == nil then
+            return ERR_INVALID_ARG
+        end
+
+        // 1. Validate every member name, data pointer, uniqueness, and calculate exact total size
+        local hdr_bytes: u64 = GRD1_HEADER_SIZE + ((count as u64) * GRD1_ENTRY_SIZE)
+        local first_off, ok_hdr = align_up_4k(hdr_bytes)
+        if not ok_hdr then
+            return ERR_BAD_LAYOUT
+        end
+        local cur_off: u64 = first_off
+
+        local i: u32 = 0
+        while i < count do
+            local m: *const MemberSlice = &members[i as u64]
+            local nerr: u32 = validate_relpath(m.name_ptr, m.name_len)
+            if nerr ~= OK then
+                return nerr
+            end
+            if m.data_len > 0 and m.data_ptr == nil then
+                return ERR_INVALID_ARG
+            end
+            // Duplicate check against prior entries
+            local j: u32 = 0
+            while j < i do
+                local prev: *const MemberSlice = &members[j as u64]
+                if bytes_eq(m.name_ptr, m.name_len, prev.name_ptr, prev.name_len) then
+                    return ERR_DUPLICATE
+                end
+                j += 1
+            end
+            local aligned_sz, ok_sz = align_up_4k(m.data_len)
+            if not ok_sz then
+                return ERR_BAD_LAYOUT
+            end
+            if cur_off > (0xFFFFFFFFFFFFFFFF - aligned_sz) then
+                return ERR_BAD_LAYOUT
+            end
+            cur_off += aligned_sz
+            i += 1
+        end
+
+        local total_bytes: u64 = cur_off
+        if total_bytes > out_cap then
+            return ERR_BUFFER_TOO_SMALL
+        end
+
+        // 2. Write Grd1Header (32 B LE)
+        write_le32(&out_buf[0], GRD1_MAGIC)
+        write_le32(&out_buf[4], GRD1_VERSION)
+        write_le32(&out_buf[8], count)
+        write_le32(&out_buf[12], 0)
+        write_le64(&out_buf[16], total_bytes)
+        write_le64(&out_buf[24], 0)
+
+        // Zero header tail [hdr_bytes .. first_off)
+        if first_off > hdr_bytes then
+            zero_bytes(&out_buf[hdr_bytes], first_off - hdr_bytes)
+        end
+
+        // 3. Write Grd1Entry[i] + 4 KiB-aligned payload + zero tail
+        cur_off = first_off
+        i = 0
+        while i < count do
+            local m: *const MemberSlice = &members[i as u64]
+            local eoff: u64 = GRD1_HEADER_SIZE + ((i as u64) * GRD1_ENTRY_SIZE)
+            zero_bytes(&out_buf[eoff], 32)
+            copy_bytes(&out_buf[eoff], m.name_ptr, m.name_len)
+            write_le64(&out_buf[eoff + 32], cur_off)
+            write_le64(&out_buf[eoff + 40], m.data_len)
+
+            if m.data_len > 0 then
+                copy_bytes(&out_buf[cur_off], m.data_ptr, m.data_len)
+            end
+            local aligned_sz, _ = align_up_4k(m.data_len)
+            local pad_len: u64 = aligned_sz - m.data_len
+            if pad_len > 0 then
+                zero_bytes(&out_buf[cur_off + m.data_len], pad_len)
+            end
+            cur_off += aligned_sz
+            i += 1
+        end
+
+        out_len[0] = total_bytes
+        return OK
+    end
+
+    // ---- GRD1 Strict Verifier ----
+    export function verify_grd1(buf: *const u8, len: u64, out_count: *u32): u32
+        if out_count ~= nil then
+            out_count[0] = 0
+        end
+        if buf == nil then
+            return ERR_INVALID_ARG
+        end
+        if len < GRD1_HEADER_SIZE then
+            return ERR_TRUNCATED
+        end
+
+        local magic: u32 = read_le32(&buf[0])
+        if magic ~= GRD1_MAGIC then
+            return ERR_BAD_MAGIC
+        end
+        local version: u32 = read_le32(&buf[4])
+        if version ~= GRD1_VERSION then
+            return ERR_BAD_VERSION
+        end
+        local count: u32 = read_le32(&buf[8])
+        local pad: u32 = read_le32(&buf[12])
+        local total_bytes: u64 = read_le64(&buf[16])
+        local reserved: u64 = read_le64(&buf[24])
+
+        if pad ~= 0 or reserved ~= 0 then
+            return ERR_BAD_HEADER
+        end
+        if total_bytes ~= len or (total_bytes & PAGE_MASK) ~= 0 then
+            return ERR_BAD_HEADER
+        end
+        if count > MAX_MEMBERS then
+            return ERR_TOO_MANY_MEMBERS
+        end
+
+        local hdr_bytes: u64 = GRD1_HEADER_SIZE + ((count as u64) * GRD1_ENTRY_SIZE)
+        local hdr_end, ok_hdr = align_up_4k(hdr_bytes)
+        if not ok_hdr or hdr_end > total_bytes then
+            return ERR_TRUNCATED
+        end
+
+        local prev_end: u64 = hdr_end
+        local i: u32 = 0
+        while i < count do
+            local eoff: u64 = GRD1_HEADER_SIZE + ((i as u64) * GRD1_ENTRY_SIZE)
+            local name_ptr: *const u8 = &buf[eoff]
+            local name_len, nerr = parse_entry_name(name_ptr)
+            if nerr ~= OK then
+                return nerr
+            end
+
+            // Duplicate check against prior entries
+            local j: u32 = 0
+            while j < i do
+                local peoff: u64 = GRD1_HEADER_SIZE + ((j as u64) * GRD1_ENTRY_SIZE)
+                local pname: *const u8 = &buf[peoff]
+                local plen: u64 = 0
+                while plen < 32 and pname[plen] ~= 0 do
+                    plen += 1
+                end
+                if bytes_eq(name_ptr, name_len, pname, plen) then
+                    return ERR_DUPLICATE
+                end
+                j += 1
+            end
+
+            local data_off: u64 = read_le64(&buf[eoff + 32])
+            local data_size: u64 = read_le64(&buf[eoff + 40])
+
+            if (data_off & PAGE_MASK) ~= 0 then
+                return ERR_BAD_LAYOUT
+            end
+            if data_off < prev_end then
+                return ERR_BAD_LAYOUT
+            end
+            if data_off > total_bytes or data_size > (total_bytes - data_off) then
+                return ERR_BAD_LAYOUT
+            end
+            local next_end, ok_ne = align_up_4k(data_off + data_size)
+            if not ok_ne or next_end > total_bytes then
+                return ERR_BAD_LAYOUT
+            end
+            prev_end = next_end
+            i += 1
+        end
+
+        if out_count ~= nil then
+            out_count[0] = count
+        end
+        return OK
+    end
+
+    // Zero-copy extraction of verified GRD1 archive members into caller's MemberSlice array.
+    export function extract_member_slices(buf: *const u8, len: u64, out_members: *MemberSlice, cap: u32, out_count: *u32): u32
+        if out_count ~= nil then
+            out_count[0] = 0
+        end
+        if out_members == nil or out_count == nil then
+            return ERR_INVALID_ARG
+        end
+        local cnt: u32 = 0
+        local verr: u32 = verify_grd1(buf, len, &cnt)
+        if verr ~= OK then
+            return verr
+        end
+        if cnt > cap then
+            return ERR_TOO_MANY_MEMBERS
+        end
+        local i: u32 = 0
+        while i < cnt do
+            local eoff: u64 = GRD1_HEADER_SIZE + ((i as u64) * GRD1_ENTRY_SIZE)
+            local name_ptr: *const u8 = &buf[eoff]
+            local name_len: u64 = 0
+            while name_len < 32 and name_ptr[name_len] ~= 0 do
+                name_len += 1
+            end
+            local data_off: u64 = read_le64(&buf[eoff + 32])
+            local data_size: u64 = read_le64(&buf[eoff + 40])
+
+            local dst: *MemberSlice = &out_members[i as u64]
+            dst.name_ptr = name_ptr
+            dst.name_len = name_len
+            dst.data_ptr = &buf[data_off]
+            dst.data_len = data_size
+            i += 1
+        end
+        out_count[0] = cnt
+        return OK
+    end
+
+end

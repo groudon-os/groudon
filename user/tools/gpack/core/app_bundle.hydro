@@ -1,0 +1,1237 @@
+// user/tools/gpack/core/app_bundle.hydro — Freestanding Dual-Arch `.app` Bundle Validator, Packer & Scaffolder
+// Reuses:
+//   - user/tools/gpack/core/grd1.hydro (GRD1 packing & strict verification)
+//   - std/toml.asm (app.toml manifest parsing)
+//   - std/enc/codec.asm (RFC 3629 strict UTF-8 validation)
+//   - std/gex.asm (full GEX1 structural + CRC32C + strict W^X verification)
+//   - user/gvec/vector.asm (native GVEC v1.1 icon validation)
+//   - user/lib/milotic/{types,uiml,css}.hydro (strict Spec 15 UIML & CSS validation)
+// Compiled by: ../kyogre/hydro compile -t portable -I . user/tools/gpack/core/app_bundle.hydro -o user/tools/gpack/core/app_bundle.asm
+
+import "user/tools/gpack/core/grd1.hydro" as grd1
+import "std/toml.asm" as toml
+import "std/enc/codec.asm" as codec
+import "std/abi/gex.asm" as gex
+import "user/tools/gpack/core/gex_bridge.asm" as gexb
+import "user/gvec/vector.asm" as vec
+import "user/lib/milotic/types.hydro" as mtypes
+import "user/lib/milotic/uiml.hydro" as muiml
+import "user/lib/milotic/css.hydro" as mcss
+
+// ---- Runtime & Permission Constants (aligned with user/rayquaza/session/session_core.hydro) ----
+export const RUNTIME_INVALID: u32       = 0
+export const RUNTIME_GEX: u32           = 1
+export const RUNTIME_KAHLUA: u32        = 2
+
+export const PERM_CONSOLE_STREAM: u32   = 1 << 0
+export const PERM_STORAGE_FOLDER: u32   = 1 << 1
+export const PERM_SHELL_CONTROL: u32    = 1 << 2
+export const PERM_SYSTEM_SETTINGS: u32  = 1 << 3
+
+// ---- Scratch Arena Sizing ----
+export const MIN_SCRATCH_BYTES: u64     = 1048576   // 1 MiB covers member table + Milotic UIML/CSS + scaffold
+const MILOTIC_ARENA_MIN: u64            = 786432    // 768 KiB for Tree(1024 nodes, 128 KiB strings) or Stylesheet
+const MEMBER_TABLE_BYTES: u64           = 16384     // 512 * 32 B MemberSlice
+const SCAFFOLD_FILES_BYTES: u64         = 16384     // 16 KiB staging for 5 generated starter files
+
+const VALIDATE_NODE_CAP: u32            = 1024
+const VALIDATE_STR_CAP: u32             = 131072
+const VALIDATE_RULE_CAP: u32            = 1024
+const VALIDATE_DECL_CAP: u32            = 4096
+const VALIDATE_TRACK_CAP: u32           = 256
+
+// ---- Seen-Key Bitmask for Duplicate Detection in app.toml ----
+const KEY_NAME: u32        = 1 << 0
+const KEY_IDENTIFIER: u32  = 1 << 1
+const KEY_RUNTIME: u32     = 1 << 2
+const KEY_ICON: u32        = 1 << 3
+const KEY_PERMISSIONS: u32 = 1 << 4
+const KEY_SUMMARY: u32     = 1 << 5
+const KEY_CATEGORY: u32    = 1 << 6
+const KEY_ENTRY: u32       = 1 << 7
+const KEY_VIEW: u32        = 1 << 8
+const KEY_STYLE: u32       = 1 << 9
+
+// ---- Caller-Owned Parameter Structs (1-register portable ABI for Hydro & Kyogre asm) ----
+export struct PackAppParams
+    members:     *const grd1.MemberSlice    // +0
+    count:       u32                        // +8
+    _pad0:       u32                        // +12
+    out_buf:     *u8                        // +16
+    out_cap:     u64                        // +24
+    out_len:     u64                        // +32  [out] exact packed archive size
+    out_info:    *AppInfo                   // +40  optional validated AppInfo
+    scratch:     *u8                        // +48  >= MIN_SCRATCH_BYTES
+    scratch_cap: u64                        // +56
+end
+const assert(sizeof(PackAppParams) == 64)
+
+export struct ScaffoldAppParams
+    name_ptr:    *const u8                  // +0
+    name_len:    u64                        // +8
+    ident_ptr:   *const u8                  // +16
+    ident_len:   u64                        // +24
+    cat_ptr:     *const u8                  // +32  optional (nil/0 -> "Accessories")
+    cat_len:     u64                        // +40
+    out_buf:     *u8                        // +48
+    out_cap:     u64                        // +56
+    out_len:     u64                        // +64  [out] exact packed archive size
+    out_info:    *AppInfo                   // +72  optional validated AppInfo
+    scratch:     *u8                        // +80  >= MIN_SCRATCH_BYTES
+    scratch_cap: u64                        // +88
+end
+const assert(sizeof(ScaffoldAppParams) == 96)
+
+// ---- Validated Application Bundle Summary (480 bytes, align 8) ----
+export struct AppInfo
+    runtime:        u32         // +0   RUNTIME_GEX / RUNTIME_KAHLUA
+    permissions:    u32         // +4   PERM_* bitmask
+    entry_count:    u32         // +8   member count in bundle
+    gex_arch:       u8          // +12  0 (kahlua), 1 (x86_64), 2 (aarch64)
+    has_style:      u8          // +13  1 if style.css (or declared style) present
+    _pad0:          u16         // +14
+    diag_line:      u32         // +16  diagnostic line on parse failure
+    diag_col:       u32         // +20  diagnostic column on parse failure
+    name_len:       u32         // +24
+    identifier_len: u32         // +28
+    summary_len:    u32         // +32
+    category_len:   u32         // +36
+    icon_len:       u32         // +40
+    entry_len:      u32         // +44
+    view_len:       u32         // +48
+    style_len:      u32         // +52
+    _pad1:          u64         // +56
+    name:           [64]u8      // +64
+    identifier:     [64]u8      // +128
+    summary:        [128]u8     // +192
+    category:       [32]u8      // +320
+    icon:           [32]u8      // +352
+    entry:          [32]u8      // +384
+    view:           [32]u8      // +416
+    style:          [32]u8      // +448
+end
+const assert(sizeof(AppInfo) == 480)
+
+region text
+
+    // ========================================================================
+    // Internal Helpers
+    // ========================================================================
+
+    function align16(v: u64): u64
+        return (v + 15) & (~(15 as u64))
+    end
+
+    function is_alpha(c: u8): bool
+        return (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+    end
+
+    function is_digit(c: u8): bool
+        return c >= 48 and c <= 57
+    end
+
+    // Regex: ^[A-Za-z][A-Za-z0-9_.-]{1,62}$
+    export function validate_identifier(ptr: *const u8, len: u64): bool
+        if ptr == nil or len < 2 or len > 63 then
+            return false
+        end
+        if not is_alpha(ptr[0]) then
+            return false
+        end
+        local i: u64 = 1
+        while i < len do
+            local c: u8 = ptr[i]
+            if not (is_alpha(c) or is_digit(c) or c == 95 or c == 46 or c == 45) then
+                return false
+            end
+            i += 1
+        end
+        return true
+    end
+
+    function is_non_blank(ptr: *const u8, len: u64): bool
+        if ptr == nil or len == 0 then return false end
+        local i: u64 = 0
+        while i < len do
+            local c: u8 = ptr[i]
+            if c ~= 32 and c ~= 9 and c ~= 10 and c ~= 13 then
+                return true
+            end
+            i += 1
+        end
+        return false
+    end
+
+    // Rejects characters that could break generated TOML/UIML/Lua templates during scaffolding.
+    function is_safe_template_text(ptr: *const u8, len: u64, max_len: u64): bool
+        if ptr == nil or len == 0 or len > max_len then return false end
+        if not is_non_blank(ptr, len) then return false end
+        local i: u64 = 0
+        while i < len do
+            local c: u8 = ptr[i]
+            if c < 32 or c >= 127 then return false end
+            if c == 34 or c == 92 or c == 60 or c == 62 or c == 38 then // '"', '\\', '<', '>', '&'
+                return false
+            end
+            i += 1
+        end
+        return true
+    end
+
+    function find_member(members: *const grd1.MemberSlice, count: u32, name: *const u8, nlen: u64): i32
+        local i: u32 = 0
+        while i < count do
+            local m: *const grd1.MemberSlice = &members[i as u64]
+            if grd1.bytes_eq(m.name_ptr, m.name_len, name, nlen) then
+                return i as i32
+            end
+            i += 1
+        end
+        return -1
+    end
+
+    function copy_field_str(dst: *u8, cap: u64, src: *const u8, len: u64): (u32, bool)
+        if cap == 0 or len >= cap then
+            return 0, false
+        end
+        grd1.copy_bytes(dst, src, len)
+        dst[len] = 0
+        return len as u32, true
+    end
+
+    // Decodes a TOML string value from TomlEvent (unescapes basic "...", copies literal '...').
+    function decode_toml_str(val_ptr: *const u8, val_len: u64, dst: *u8, cap: u64): (u32, bool)
+        if cap == 0 then return 0, false end
+        if val_len == 0 then
+            dst[0] = 0
+            return 0, true
+        end
+        local quote_ptr: *const u8 = ((val_ptr as u64) - 1) as *const u8
+        if quote_ptr[0] == 34 then // basic string "..."
+            local written, ok = toml.unescape(val_ptr, val_len as usize, dst, (cap - 1) as usize)
+            if not ok then
+                return 0, false
+            end
+            dst[written as u64] = 0
+            return written as u32, true
+        end
+        local cn, cok = copy_field_str(dst, cap, val_ptr, val_len)
+        return cn, cok
+    end
+
+    function match_permission(tok: *const u8, len: u64): u32
+        if grd1.bytes_eq(tok, len, "console_stream", 14) then return PERM_CONSOLE_STREAM end
+        if grd1.bytes_eq(tok, len, "storage_folder", 14) then return PERM_STORAGE_FOLDER end
+        if grd1.bytes_eq(tok, len, "shell_control", 13) then return PERM_SHELL_CONTROL end
+        if grd1.bytes_eq(tok, len, "system_settings", 15) then return PERM_SYSTEM_SETTINGS end
+        return 0
+    end
+
+    function skip_comment_to_eol(src: *const u8, len: u64, pos: u64): u64
+        local cur: u64 = pos
+        while cur < len do
+            local c: u8 = src[cur]
+            cur += 1
+            if c == 10 then
+                break
+            end
+        end
+        return cur
+    end
+
+    function is_permissions_array_start(src: *const u8, len: u64, line_start: u64, bracket_pos: u64): bool
+        local p: u64 = line_start
+        while p < len and (src[p] == 32 or src[p] == 9) do
+            p += 1
+        end
+        if p + 11 > len then return false end
+        if not grd1.bytes_eq(&src[p], 11, "permissions", 11) then
+            return false
+        end
+        p += 11
+        while p < len and (src[p] == 32 or src[p] == 9) do
+            p += 1
+        end
+        if p >= len or src[p] ~= 61 then // '='
+            return false
+        end
+        p += 1
+        while p < len and (src[p] == 32 or src[p] == 9) do
+            p += 1
+        end
+        return p == bracket_pos and p < len and src[p] == 91 // '['
+    end
+
+    // Strictly parses a TOML string array `permissions = [ "a", "b" ]` starting at '['.
+    // Supports multiline arrays, comments, basic/literal strings, trailing comma.
+    // Rejects non-string items, unknown permissions, duplicate permissions, unclosed '[', trailing junk.
+    function parse_permissions_array(p: *toml.TomlParser, out_mask: *u32): u32
+        local src: *const u8 = p.src as *const u8
+        local len: u64 = p.len
+        local pos: u64 = p.pos
+        local ln: u64 = p.line
+        if pos >= len or src[pos] ~= 91 then // '['
+            return grd1.ERR_BAD_PERMISSION
+        end
+        pos += 1
+
+        local mask: u32 = 0
+        local expect_elem: bool = true
+        local closed: bool = false
+        local tok_buf: [32]u8
+
+        while pos < len do
+            // Skip whitespace, newlines, and # comments
+            while pos < len do
+                local ws: u8 = src[pos]
+                if ws == 32 or ws == 9 then
+                    pos += 1
+                elseif ws == 10 then
+                    pos += 1
+                    ln += 1
+                elseif ws == 13 then
+                    if (pos + 1) < len and src[pos + 1] == 10 then
+                        pos += 2
+                        ln += 1
+                    else
+                        p.pos = pos
+                        p.line = ln
+                        return grd1.ERR_BAD_MANIFEST
+                    end
+                elseif ws == 35 then // '#'
+                    while pos < len do
+                        local ch: u8 = src[pos]
+                        pos += 1
+                        if ch == 10 then
+                            ln += 1
+                            break
+                        end
+                    end
+                else
+                    break
+                end
+            end
+
+            if pos >= len then
+                break
+            end
+
+            local c: u8 = src[pos]
+            if c == 93 then // ']'
+                pos += 1
+                closed = true
+                break
+            end
+
+            if not expect_elem then
+                if c == 44 then // ','
+                    pos += 1
+                    expect_elem = true
+                    continue
+                end
+                p.pos = pos
+                p.line = ln
+                return grd1.ERR_BAD_PERMISSION
+            end
+
+            // Must be basic string "..." or literal string '...'
+            if c ~= 34 and c ~= 39 then
+                p.pos = pos
+                p.line = ln
+                return grd1.ERR_BAD_PERMISSION
+            end
+
+            local q: u8 = c
+            pos += 1
+            local s0: u64 = pos
+            local found_end: bool = false
+            while pos < len do
+                local sc: u8 = src[pos]
+                if sc == q then
+                    found_end = true
+                    break
+                elseif sc == 10 or sc == 13 then
+                    break
+                elseif q == 34 and sc == 92 then
+                    pos += 2
+                    continue
+                end
+                pos += 1
+            end
+            if not found_end then
+                p.pos = pos
+                p.line = ln
+                return grd1.ERR_BAD_PERMISSION
+            end
+            local raw_len: u64 = pos - s0
+            pos += 1 // consume closing quote
+
+            local tlen: u64 = 0
+            if q == 34 then
+                local w, ok = toml.unescape(&src[s0], raw_len as usize, &tok_buf[0], 31)
+                if not ok then
+                    p.pos = pos
+                    p.line = ln
+                    return grd1.ERR_BAD_PERMISSION
+                end
+                tlen = w as u64
+            else
+                if raw_len > 31 then
+                    p.pos = pos
+                    p.line = ln
+                    return grd1.ERR_BAD_PERMISSION
+                end
+                grd1.copy_bytes(&tok_buf[0], &src[s0], raw_len)
+                tlen = raw_len
+            end
+
+            local bit: u32 = match_permission(&tok_buf[0], tlen)
+            if bit == 0 then
+                p.pos = pos
+                p.line = ln
+                return grd1.ERR_BAD_PERMISSION
+            end
+            if (mask & bit) ~= 0 then
+                p.pos = pos
+                p.line = ln
+                return grd1.ERR_BAD_PERMISSION
+            end
+            mask |= bit
+            expect_elem = false
+        end
+
+        if not closed then
+            p.pos = pos
+            p.line = ln
+            return grd1.ERR_BAD_PERMISSION
+        end
+
+        // Consume trailing horizontal whitespace, optional # comment, and EOL/EOF
+        while pos < len and (src[pos] == 32 or src[pos] == 9) do
+            pos += 1
+        end
+        if pos < len then
+            local tail: u8 = src[pos]
+            if tail == 35 then
+                while pos < len do
+                    local ch: u8 = src[pos]
+                    pos += 1
+                    if ch == 10 then
+                        ln += 1
+                        break
+                    end
+                end
+            elseif tail == 10 then
+                pos += 1
+                ln += 1
+            elseif tail == 13 then
+                if (pos + 1) < len and src[pos + 1] == 10 then
+                    pos += 2
+                    ln += 1
+                else
+                    p.pos = pos
+                    p.line = ln
+                    return grd1.ERR_BAD_MANIFEST
+                end
+            else
+                p.pos = pos
+                p.line = ln
+                return grd1.ERR_BAD_MANIFEST
+            end
+        end
+
+        p.pos = pos
+        p.line = ln
+        out_mask[0] = mask
+        return grd1.OK
+    end
+
+    // ========================================================================
+    // Manifest (`app.toml`) Parser & Strict Validator
+    // ========================================================================
+
+    function parse_and_validate_manifest(src: *const u8, len: u64, info: *AppInfo): u32
+        if not codec.utf8_validate(src, len as usize) then
+            return grd1.ERR_BAD_UTF8
+        end
+
+        local p: toml.TomlParser
+        local ev: toml.TomlEvent
+        toml.init(&p, src, len as usize)
+
+        local seen_keys: u32 = 0
+        local in_table: bool = false
+        local val_tmp: [128]u8
+
+        while true do
+            // Record start of next non-blank/non-comment line for permissions array recovery
+            local scan: u64 = p.pos
+            while scan < len do
+                local c: u8 = src[scan]
+                if c == 32 or c == 9 or c == 10 or c == 13 then
+                    scan += 1
+                elseif c == 35 then
+                    scan = skip_comment_to_eol(src, len, scan)
+                else
+                    break
+                end
+            end
+            local line_start: u64 = scan
+
+            local kind: i64 = toml.next(&p, &ev)
+            if kind == toml.TOML_EOF then
+                break
+            elseif kind == toml.TOML_TABLE then
+                in_table = true
+                continue
+            elseif kind == toml.TOML_ERR then
+                if (not in_table) and p.pos < len and src[p.pos] == 91 and is_permissions_array_start(src, len, line_start, p.pos) then
+                    if (seen_keys & KEY_PERMISSIONS) ~= 0 then
+                        info.diag_line = p.line as u32
+                        return grd1.ERR_BAD_MANIFEST
+                    end
+                    seen_keys |= KEY_PERMISSIONS
+                    local pmask: u32 = 0
+                    local perr: u32 = parse_permissions_array(&p, &pmask)
+                    if perr ~= grd1.OK then
+                        info.diag_line = p.line as u32
+                        return perr
+                    end
+                    info.permissions = pmask
+                    continue
+                end
+                info.diag_line = ev.line as u32
+                return grd1.ERR_BAD_MANIFEST
+            end
+
+            // Ignore keys nested under a [subtable]
+            if in_table then
+                continue
+            end
+
+            local kp: *const u8 = ev.key_ptr as *const u8
+            local kl: u64 = ev.key_len
+
+            if grd1.bytes_eq(kp, kl, "permissions", 11) then
+                // Must be an array, not string/int/bool
+                info.diag_line = ev.line as u32
+                return grd1.ERR_BAD_PERMISSION
+            end
+
+            if grd1.bytes_eq(kp, kl, "name", 4) then
+                if (seen_keys & KEY_NAME) ~= 0 or kind ~= toml.TOML_KV_STR then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_MANIFEST
+                end
+                seen_keys |= KEY_NAME
+                local nlen, ok = decode_toml_str(ev.val_ptr as *const u8, ev.val_len, &info.name[0], 64)
+                if (not ok) or (not is_non_blank(&info.name[0], nlen as u64)) then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_MANIFEST
+                end
+                info.name_len = nlen
+            elseif grd1.bytes_eq(kp, kl, "identifier", 10) then
+                if (seen_keys & KEY_IDENTIFIER) ~= 0 or kind ~= toml.TOML_KV_STR then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_IDENTIFIER
+                end
+                seen_keys |= KEY_IDENTIFIER
+                local ilen, ok = decode_toml_str(ev.val_ptr as *const u8, ev.val_len, &info.identifier[0], 64)
+                if (not ok) or (not validate_identifier(&info.identifier[0], ilen as u64)) then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_IDENTIFIER
+                end
+                info.identifier_len = ilen
+            elseif grd1.bytes_eq(kp, kl, "runtime", 7) then
+                if (seen_keys & KEY_RUNTIME) ~= 0 or kind ~= toml.TOML_KV_STR then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_RUNTIME
+                end
+                seen_keys |= KEY_RUNTIME
+                local rlen, ok = decode_toml_str(ev.val_ptr as *const u8, ev.val_len, &val_tmp[0], 32)
+                if not ok then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_RUNTIME
+                end
+                if grd1.bytes_eq(&val_tmp[0], rlen as u64, "gex", 3) then
+                    info.runtime = RUNTIME_GEX
+                elseif grd1.bytes_eq(&val_tmp[0], rlen as u64, "kahlua", 6) then
+                    info.runtime = RUNTIME_KAHLUA
+                else
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_RUNTIME
+                end
+            elseif grd1.bytes_eq(kp, kl, "icon", 4) then
+                if (seen_keys & KEY_ICON) ~= 0 or kind ~= toml.TOML_KV_STR then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_ICON
+                end
+                seen_keys |= KEY_ICON
+                local iclen, ok = decode_toml_str(ev.val_ptr as *const u8, ev.val_len, &info.icon[0], 32)
+                if (not ok) or grd1.validate_relpath(&info.icon[0], iclen as u64) ~= grd1.OK then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_ICON
+                end
+                info.icon_len = iclen
+            elseif grd1.bytes_eq(kp, kl, "summary", 7) then
+                if (seen_keys & KEY_SUMMARY) ~= 0 or kind ~= toml.TOML_KV_STR then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_MANIFEST
+                end
+                seen_keys |= KEY_SUMMARY
+                local slen, ok = decode_toml_str(ev.val_ptr as *const u8, ev.val_len, &info.summary[0], 128)
+                if not ok then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_MANIFEST
+                end
+                info.summary_len = slen
+            elseif grd1.bytes_eq(kp, kl, "category", 8) then
+                if (seen_keys & KEY_CATEGORY) ~= 0 or kind ~= toml.TOML_KV_STR then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_MANIFEST
+                end
+                seen_keys |= KEY_CATEGORY
+                local clen, ok = decode_toml_str(ev.val_ptr as *const u8, ev.val_len, &info.category[0], 32)
+                if not ok then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_MANIFEST
+                end
+                info.category_len = clen
+            elseif grd1.bytes_eq(kp, kl, "entry", 5) then
+                if (seen_keys & KEY_ENTRY) ~= 0 or kind ~= toml.TOML_KV_STR then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_MISSING_ENTRY
+                end
+                seen_keys |= KEY_ENTRY
+                local elen, ok = decode_toml_str(ev.val_ptr as *const u8, ev.val_len, &info.entry[0], 32)
+                if (not ok) or grd1.validate_relpath(&info.entry[0], elen as u64) ~= grd1.OK then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_NAME
+                end
+                info.entry_len = elen
+            elseif grd1.bytes_eq(kp, kl, "view", 4) then
+                if (seen_keys & KEY_VIEW) ~= 0 or kind ~= toml.TOML_KV_STR then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_MANIFEST
+                end
+                seen_keys |= KEY_VIEW
+                local vlen, ok = decode_toml_str(ev.val_ptr as *const u8, ev.val_len, &info.view[0], 32)
+                if (not ok) or grd1.validate_relpath(&info.view[0], vlen as u64) ~= grd1.OK then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_NAME
+                end
+                info.view_len = vlen
+            elseif grd1.bytes_eq(kp, kl, "style", 5) then
+                if (seen_keys & KEY_STYLE) ~= 0 or kind ~= toml.TOML_KV_STR then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_MANIFEST
+                end
+                seen_keys |= KEY_STYLE
+                local stlen, ok = decode_toml_str(ev.val_ptr as *const u8, ev.val_len, &info.style[0], 32)
+                if (not ok) or grd1.validate_relpath(&info.style[0], stlen as u64) ~= grd1.OK then
+                    info.diag_line = ev.line as u32
+                    return grd1.ERR_BAD_NAME
+                end
+                info.style_len = stlen
+                info.has_style = 1
+            end
+        end
+
+        // Enforce all 4 required keys
+        local req_mask: u32 = KEY_NAME | KEY_IDENTIFIER | KEY_RUNTIME | KEY_ICON
+        if (seen_keys & req_mask) ~= req_mask then
+            return grd1.ERR_MISSING_KEY
+        end
+
+        // Fill canonical runtime defaults
+        if info.runtime == RUNTIME_GEX then
+            if info.entry_len == 0 then
+                local el, _ = copy_field_str(&info.entry[0], 32, "main.gex", 8)
+                info.entry_len = el
+            end
+        else
+            if info.entry_len == 0 then
+                local el, _ = copy_field_str(&info.entry[0], 32, "main.lua", 8)
+                info.entry_len = el
+            end
+            if info.view_len == 0 then
+                local vl, _ = copy_field_str(&info.view[0], 32, "view.uiml", 9)
+                info.view_len = vl
+            end
+        end
+
+        return grd1.OK
+    end
+
+    // ========================================================================
+    // Milotic UIML & CSS Validators (using caller-owned scratch arena)
+    // ========================================================================
+
+    function validate_uiml_with_scratch(src: *const u8, len: u64, info: *AppInfo, scratch: *u8, scratch_cap: u64): u32
+        local base: u64 = align16(scratch as u64)
+        local tree_sz: u64 = align16(sizeof(mtypes.Tree) as u64)
+        local nodes_sz: u64 = align16((VALIDATE_NODE_CAP as u64) * (sizeof(mtypes.Node) as u64))
+        local str_sz: u64 = VALIDATE_STR_CAP as u64
+        local needed: u64 = (base - (scratch as u64)) + tree_sz + nodes_sz + str_sz
+        if needed > scratch_cap then
+            return grd1.ERR_SCRATCH_TOO_SMALL
+        end
+
+        local tree: *mtypes.Tree = base as *mtypes.Tree
+        local nodes: *mtypes.Node = (base + tree_sz) as *mtypes.Node
+        local strings: *u8 = (base + tree_sz + nodes_sz) as *u8
+
+        mtypes.tree_init(tree, nodes, VALIDATE_NODE_CAP, strings, VALIDATE_STR_CAP)
+        local diag: mtypes.Diagnostic
+        diag.error_code = 0
+        diag.line = 0
+        diag.column = 0
+        diag.detail = 0
+
+        local perr: u32 = muiml.parse(tree, src, len, &diag)
+        if perr ~= mtypes.OK then
+            info.diag_line = diag.line
+            info.diag_col = diag.column
+            return grd1.ERR_BAD_UIML
+        end
+        return grd1.OK
+    end
+
+    function validate_css_with_scratch(src: *const u8, len: u64, info: *AppInfo, scratch: *u8, scratch_cap: u64): u32
+        local base: u64 = align16(scratch as u64)
+        local sheet_sz: u64 = align16(sizeof(mtypes.Stylesheet) as u64)
+        local rules_sz: u64 = align16((VALIDATE_RULE_CAP as u64) * (sizeof(mtypes.CssRule) as u64))
+        local decls_sz: u64 = align16((VALIDATE_DECL_CAP as u64) * (sizeof(mtypes.StyleDecl) as u64))
+        local tracks_sz: u64 = align16((VALIDATE_TRACK_CAP as u64) * (sizeof(mtypes.GridTrack) as u64))
+        local needed: u64 = (base - (scratch as u64)) + sheet_sz + rules_sz + decls_sz + tracks_sz
+        if needed > scratch_cap then
+            return grd1.ERR_SCRATCH_TOO_SMALL
+        end
+
+        local sheet: *mtypes.Stylesheet = base as *mtypes.Stylesheet
+        local rules: *mtypes.CssRule = (base + sheet_sz) as *mtypes.CssRule
+        local decls: *mtypes.StyleDecl = (base + sheet_sz + rules_sz) as *mtypes.StyleDecl
+        local tracks: *mtypes.GridTrack = (base + sheet_sz + rules_sz + decls_sz) as *mtypes.GridTrack
+
+        mtypes.stylesheet_init(sheet, rules, VALIDATE_RULE_CAP, decls, VALIDATE_DECL_CAP)
+        mtypes.stylesheet_set_tracks(sheet, tracks, VALIDATE_TRACK_CAP)
+
+        local diag: mtypes.Diagnostic
+        diag.error_code = 0
+        diag.line = 0
+        diag.column = 0
+        diag.detail = 0
+
+        local perr: u32 = mcss.parse(sheet, src, len, &diag)
+        if perr ~= mtypes.OK then
+            info.diag_line = diag.line
+            info.diag_col = diag.column
+            return grd1.ERR_BAD_CSS
+        end
+        return grd1.OK
+    end
+
+    // ========================================================================
+    // Public API: validate_app_members
+    // ========================================================================
+
+    export function validate_app_members(
+        members: *const grd1.MemberSlice,
+        count: u32,
+        out_info: *AppInfo,
+        scratch: *u8,
+        scratch_cap: u64
+    ): u32
+        local local_info: AppInfo
+        local info: *AppInfo = out_info
+        if info == nil then
+            info = &local_info
+        end
+        grd1.zero_bytes(info as *u8, sizeof(AppInfo) as u64)
+
+        if count == 0 or members == nil then
+            return grd1.ERR_MISSING_MANIFEST
+        end
+        if count > grd1.MAX_MEMBERS then
+            return grd1.ERR_TOO_MANY_MEMBERS
+        end
+        info.entry_count = count
+
+        // 1. Validate every member path and uniqueness
+        local i: u32 = 0
+        while i < count do
+            local m: *const grd1.MemberSlice = &members[i as u64]
+            local nerr: u32 = grd1.validate_relpath(m.name_ptr, m.name_len)
+            if nerr ~= grd1.OK then
+                return nerr
+            end
+            if m.data_len > 0 and m.data_ptr == nil then
+                return grd1.ERR_INVALID_ARG
+            end
+            local j: u32 = 0
+            while j < i do
+                local prev: *const grd1.MemberSlice = &members[j as u64]
+                if grd1.bytes_eq(m.name_ptr, m.name_len, prev.name_ptr, prev.name_len) then
+                    return grd1.ERR_DUPLICATE
+                end
+                j += 1
+            end
+            i += 1
+        end
+
+        // 2. Locate and validate `app.toml` via std/toml.asm
+        local mf_idx: i32 = find_member(members, count, "app.toml", 8)
+        if mf_idx < 0 then
+            return grd1.ERR_MISSING_MANIFEST
+        end
+        local mf: *const grd1.MemberSlice = &members[mf_idx as u64]
+        local merr: u32 = parse_and_validate_manifest(mf.data_ptr, mf.data_len, info)
+        if merr ~= grd1.OK then
+            return merr
+        end
+
+        // 3. Locate and validate declared GVEC v1.1 icon using native user/gvec/vector.asm!
+        local ic_idx: i32 = find_member(members, count, &info.icon[0], info.icon_len as u64)
+        if ic_idx < 0 then
+            return grd1.ERR_BAD_ICON
+        end
+        local ic: *const grd1.MemberSlice = &members[ic_idx as u64]
+        if not codec.utf8_validate(ic.data_ptr, ic.data_len as usize) then
+            return grd1.ERR_BAD_ICON
+        end
+        local vdiag: vec.Diagnostic
+        vdiag.error_code = 0
+        vdiag.line = 0
+        vdiag.column = 0
+        vdiag._pad = 0
+        local verr: u64 = vec.validate(ic.data_ptr, ic.data_len, &vdiag)
+        if verr ~= vec.ERR_OK then
+            info.diag_line = vdiag.line
+            info.diag_col = vdiag.column
+            return grd1.ERR_BAD_ICON
+        end
+
+        // 4. Runtime-specific entry & asset verification
+        if info.runtime == RUNTIME_GEX then
+            local e_idx: i32 = find_member(members, count, &info.entry[0], info.entry_len as u64)
+            if e_idx < 0 then
+                return grd1.ERR_MISSING_ENTRY
+            end
+            local em: *const grd1.MemberSlice = &members[e_idx as u64]
+            local garch: u8 = 0
+            local gerr: i64 = gexb.validate_user_gex(em.data_ptr, em.data_len, &garch)
+            if gerr ~= gex.GEX_OK then
+                return grd1.ERR_BAD_GEX
+            end
+            info.gex_arch = garch
+            return grd1.OK
+        end
+
+        // Kahlua runtime: validate entry (UTF-8), view (UTF-8 + UIML), optional style (UTF-8 + CSS)
+        if scratch == nil or scratch_cap < MILOTIC_ARENA_MIN then
+            return grd1.ERR_SCRATCH_TOO_SMALL
+        end
+
+        local ke_idx: i32 = find_member(members, count, &info.entry[0], info.entry_len as u64)
+        if ke_idx < 0 then
+            return grd1.ERR_MISSING_ENTRY
+        end
+        local kem: *const grd1.MemberSlice = &members[ke_idx as u64]
+        if not codec.utf8_validate(kem.data_ptr, kem.data_len as usize) then
+            return grd1.ERR_BAD_UTF8
+        end
+
+        local kv_idx: i32 = find_member(members, count, &info.view[0], info.view_len as u64)
+        if kv_idx < 0 then
+            return grd1.ERR_MISSING_ENTRY
+        end
+        local kvm: *const grd1.MemberSlice = &members[kv_idx as u64]
+        if not codec.utf8_validate(kvm.data_ptr, kvm.data_len as usize) then
+            return grd1.ERR_BAD_UTF8
+        end
+        local uerr: u32 = validate_uiml_with_scratch(kvm.data_ptr, kvm.data_len, info, scratch, scratch_cap)
+        if uerr ~= grd1.OK then
+            return uerr
+        end
+
+        // Style: required if explicitly declared in app.toml, otherwise validated if `style.css` is present
+        local st_idx: i32 = -1
+        if info.has_style ~= 0 then
+            st_idx = find_member(members, count, &info.style[0], info.style_len as u64)
+            if st_idx < 0 then
+                return grd1.ERR_MISSING_ENTRY
+            end
+        else
+            st_idx = find_member(members, count, "style.css", 9)
+            if st_idx >= 0 then
+                local sl, _ = copy_field_str(&info.style[0], 32, "style.css", 9)
+                info.style_len = sl
+                info.has_style = 1
+            end
+        end
+
+        if st_idx >= 0 then
+            local stm: *const grd1.MemberSlice = &members[st_idx as u64]
+            if not codec.utf8_validate(stm.data_ptr, stm.data_len as usize) then
+                return grd1.ERR_BAD_UTF8
+            end
+            local cerr: u32 = validate_css_with_scratch(stm.data_ptr, stm.data_len, info, scratch, scratch_cap)
+            if cerr ~= grd1.OK then
+                return cerr
+            end
+        end
+
+        return grd1.OK
+    end
+
+    // ========================================================================
+    // Public API: verify_app_archive (Zero-Copy)
+    // ========================================================================
+
+    export function verify_app_archive(
+        buf: *const u8,
+        len: u64,
+        out_info: *AppInfo,
+        scratch: *u8,
+        scratch_cap: u64
+    ): u32
+        if out_info ~= nil then
+            grd1.zero_bytes(out_info as *u8, sizeof(AppInfo) as u64)
+        end
+        if scratch == nil or scratch_cap < (MEMBER_TABLE_BYTES + MILOTIC_ARENA_MIN) then
+            return grd1.ERR_SCRATCH_TOO_SMALL
+        end
+        local members: *grd1.MemberSlice = scratch as *grd1.MemberSlice
+        local count: u32 = 0
+        local gerr: u32 = grd1.extract_member_slices(buf, len, members, grd1.MAX_MEMBERS, &count)
+        if gerr ~= grd1.OK then
+            return gerr
+        end
+        return validate_app_members(
+            members,
+            count,
+            out_info,
+            &scratch[MEMBER_TABLE_BYTES],
+            scratch_cap - MEMBER_TABLE_BYTES
+        )
+    end
+
+    // ========================================================================
+    // Public API: pack_app_bundle (Canonical Deterministic Ordering + Self-Verify)
+    // ========================================================================
+
+    function copy_member(dst: *grd1.MemberSlice, src: *const grd1.MemberSlice)
+        dst.name_ptr = src.name_ptr
+        dst.name_len = src.name_len
+        dst.data_ptr = src.data_ptr
+        dst.data_len = src.data_len
+    end
+
+    export function pack_app_bundle(params: *PackAppParams): u32
+        if params == nil then
+            return grd1.ERR_INVALID_ARG
+        end
+        params.out_len = 0
+        if params.out_info ~= nil then
+            grd1.zero_bytes(params.out_info as *u8, sizeof(AppInfo) as u64)
+        end
+        if params.out_buf == nil then
+            return grd1.ERR_INVALID_ARG
+        end
+        if params.scratch == nil or params.scratch_cap < (MEMBER_TABLE_BYTES + MILOTIC_ARENA_MIN) then
+            return grd1.ERR_SCRATCH_TOO_SMALL
+        end
+
+        local members: *const grd1.MemberSlice = params.members
+        local count: u32 = params.count
+        local scratch: *u8 = params.scratch
+        local scratch_cap: u64 = params.scratch_cap
+
+        local info_tmp: AppInfo
+        local info_ptr: *AppInfo = params.out_info
+        if info_ptr == nil then
+            info_ptr = &info_tmp
+        end
+
+        local verr: u32 = validate_app_members(
+            members,
+            count,
+            info_ptr,
+            &scratch[MEMBER_TABLE_BYTES],
+            scratch_cap - MEMBER_TABLE_BYTES
+        )
+        if verr ~= grd1.OK then
+            return verr
+        end
+
+        // Deterministic canonical order (byte-for-byte identical to tools/mkapp.py):
+        //   [0] app.toml
+        //   [1] <icon> (if distinct from app.toml)
+        //   [2..] remaining members sorted lexicographically by ASCII byte order
+        local ordered: *grd1.MemberSlice = scratch as *grd1.MemberSlice
+        local out_n: u32 = 0
+
+        local mf_idx: i32 = find_member(members, count, "app.toml", 8)
+        copy_member(&ordered[out_n as u64], &members[mf_idx as u64])
+        out_n += 1
+
+        local ic_idx: i32 = find_member(members, count, &info_ptr.icon[0], info_ptr.icon_len as u64)
+        if ic_idx ~= mf_idx then
+            copy_member(&ordered[out_n as u64], &members[ic_idx as u64])
+            out_n += 1
+        end
+
+        local rest_start: u32 = out_n
+        local i: u32 = 0
+        while i < count do
+            if (i as i32) ~= mf_idx and (i as i32) ~= ic_idx then
+                copy_member(&ordered[out_n as u64], &members[i as u64])
+                out_n += 1
+            end
+            i += 1
+        end
+
+        // Insertion sort remaining members [rest_start .. out_n) lexicographically
+        local k: u32 = rest_start + 1
+        while k < out_n do
+            local key: grd1.MemberSlice
+            copy_member(&key, &ordered[k as u64])
+            local j: u32 = k
+            while j > rest_start do
+                local prev: *const grd1.MemberSlice = &ordered[(j - 1) as u64]
+                if grd1.bytes_cmp(prev.name_ptr, prev.name_len, key.name_ptr, key.name_len) <= 0 then
+                    break
+                end
+                copy_member(&ordered[j as u64], &ordered[(j - 1) as u64])
+                j -= 1
+            end
+            copy_member(&ordered[j as u64], &key)
+            k += 1
+        end
+
+        // Pack deterministic GRD1 archive
+        local packed_len: u64 = 0
+        local perr: u32 = grd1.pack_grd1(ordered, out_n, params.out_buf, params.out_cap, &packed_len)
+        if perr ~= grd1.OK then
+            return perr
+        end
+
+        // Immediately self-verify produced archive
+        local self_err: u32 = verify_app_archive(params.out_buf, packed_len, info_ptr, scratch, scratch_cap)
+        if self_err ~= grd1.OK then
+            return self_err
+        end
+
+        params.out_len = packed_len
+        return grd1.OK
+    end
+
+    // Validates a raw staged GRD1 archive and re-packs it in canonical `.app` order.
+    export function pack_app_from_grd1(in_buf: *const u8, in_len: u64, params: *PackAppParams): u32
+        if params == nil then
+            return grd1.ERR_INVALID_ARG
+        end
+        params.out_len = 0
+        if params.out_info ~= nil then
+            grd1.zero_bytes(params.out_info as *u8, sizeof(AppInfo) as u64)
+        end
+        if in_buf == nil then
+            return grd1.ERR_INVALID_ARG
+        end
+        if params.scratch == nil or params.scratch_cap < (MEMBER_TABLE_BYTES + MEMBER_TABLE_BYTES + MILOTIC_ARENA_MIN) then
+            return grd1.ERR_SCRATCH_TOO_SMALL
+        end
+        local raw_members: *grd1.MemberSlice = params.scratch as *grd1.MemberSlice
+        local count: u32 = 0
+        local gerr: u32 = grd1.extract_member_slices(in_buf, in_len, raw_members, grd1.MAX_MEMBERS, &count)
+        if gerr ~= grd1.OK then
+            return gerr
+        end
+        local sub: PackAppParams
+        sub.members = raw_members
+        sub.count = count
+        sub._pad0 = 0
+        sub.out_buf = params.out_buf
+        sub.out_cap = params.out_cap
+        sub.out_len = 0
+        sub.out_info = params.out_info
+        sub.scratch = &params.scratch[MEMBER_TABLE_BYTES]
+        sub.scratch_cap = params.scratch_cap - MEMBER_TABLE_BYTES
+        local err: u32 = pack_app_bundle(&sub)
+        params.out_len = sub.out_len
+        return err
+    end
+
+    // ========================================================================
+    // Public API: scaffold_kahlua_app (Complete 5-File Pantheon Starter Bundle)
+    // ========================================================================
+
+    function append_slice(dst: *u8, cap: u64, pos_ptr: *u64, src: *const u8, len: u64): bool
+        local pos: u64 = pos_ptr[0]
+        if pos > cap or len > (cap - pos) then
+            return false
+        end
+        grd1.copy_bytes(&dst[pos], src, len)
+        pos_ptr[0] = pos + len
+        return true
+    end
+
+    function append_cstr(dst: *u8, cap: u64, pos_ptr: *u64, src: *const u8): bool
+        local n: u64 = 0
+        while src[n] ~= 0 do n += 1 end
+        return append_slice(dst, cap, pos_ptr, src, n)
+    end
+
+    export function scaffold_kahlua_app(params: *ScaffoldAppParams): u32
+        if params == nil then
+            return grd1.ERR_INVALID_ARG
+        end
+        params.out_len = 0
+        if params.out_info ~= nil then
+            grd1.zero_bytes(params.out_info as *u8, sizeof(AppInfo) as u64)
+        end
+        if params.out_buf == nil then
+            return grd1.ERR_INVALID_ARG
+        end
+        local name: *const u8 = params.name_ptr
+        local name_len: u64 = params.name_len
+        local ident: *const u8 = params.ident_ptr
+        local ident_len: u64 = params.ident_len
+
+        if not is_safe_template_text(name, name_len, 48) then
+            return grd1.ERR_BAD_MANIFEST
+        end
+        if not validate_identifier(ident, ident_len) then
+            return grd1.ERR_BAD_IDENTIFIER
+        end
+
+        local cat_ptr: *const u8 = params.cat_ptr
+        local cat_n: u64 = params.cat_len
+        if cat_ptr == nil or cat_n == 0 then
+            cat_ptr = "Accessories"
+            cat_n = 11
+        end
+        if not is_safe_template_text(cat_ptr, cat_n, 24) then
+            return grd1.ERR_BAD_MANIFEST
+        end
+
+        local scratch: *u8 = params.scratch
+        local scratch_cap: u64 = params.scratch_cap
+        if scratch == nil or scratch_cap < (SCAFFOLD_FILES_BYTES + MEMBER_TABLE_BYTES + MILOTIC_ARENA_MIN) then
+            return grd1.ERR_SCRATCH_TOO_SMALL
+        end
+
+        local stage: *u8 = scratch
+        local stage_cap: u64 = SCAFFOLD_FILES_BYTES
+        local pos: u64 = 0
+
+        // ---- 1. app.toml ----
+        local toml_start: u64 = pos
+        if not append_cstr(stage, stage_cap, &pos, "name = \"") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_slice(stage, stage_cap, &pos, name, name_len) then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "\"\nidentifier = \"") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_slice(stage, stage_cap, &pos, ident, ident_len) then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "\"\nsummary = \"") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_slice(stage, stage_cap, &pos, name, name_len) then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, " for Groudon OS\"\ncategory = \"") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_slice(stage, stage_cap, &pos, cat_ptr, cat_n) then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "\"\nruntime = \"kahlua\"\nentry = \"main.lua\"\nview = \"view.uiml\"\nstyle = \"style.css\"\nicon = \"icon.gvec\"\npermissions = []\n") then
+            return grd1.ERR_SCRATCH_TOO_SMALL
+        end
+        local toml_len: u64 = pos - toml_start
+
+        // ---- 2. icon.gvec (Pantheon 64x64 Aqua Blue rounded tile) ----
+        local icon_start: u64 = pos
+        if not append_cstr(stage, stage_cap, &pos, "gvec 1\ncanvas 64 64\n\nradial g_shadow 32 58 20\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "    stop 0 #00000048\n    stop 0.7 #00000014\n    stop 1 #00000000\nend\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "linear g_tile 32 6 32 58\n    stop 0 #64BAFF\n    stop 0.5 #3689E6\n    stop 1 #0D52BF\nend\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "linear g_rim 32 7 32 57\n    stop 0 #FFFFFF52\n    stop 0.3 #FFFFFF18\n    stop 1 #FFFFFF24\nend\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "push\ntranslate 32 58\nscale 1 0.18\ntranslate -32 -58\nfill @g_shadow\ncircle 32 58 20\npop\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "fill @g_tile\nstroke #002E99CC\nwidth 1\nroundrect 8 6 48 52 10\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "fill none\nstroke @g_rim\nwidth 1\nroundrect 9 7 46 50 9\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "fill #FFFFFF\nstroke none\ncircle 32 28 8\nroundrect 20 40 24 6 3\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        local icon_len: u64 = pos - icon_start
+
+        // ---- 3. view.uiml (Pantheon CSD Window + HeaderBar + Card) ----
+        local view_start: u64 = pos
+        if not append_cstr(stage, stage_cap, &pos, "<window title=\"") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_slice(stage, stage_cap, &pos, name, name_len) then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "\" width=\"520\" height=\"360\" min-width=\"360\" min-height=\"260\" resizable=\"true\">\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "    <header-bar>\n        <label slot=\"center\" class=\"header-title\">") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_slice(stage, stage_cap, &pos, name, name_len) then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "</label>\n    </header-bar>\n\n    <box class=\"app-body\">\n        <box class=\"hero-card\">\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "            <label class=\"hero-title\">") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_slice(stage, stage_cap, &pos, name, name_len) then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "</label>\n            <label id=\"status-label\" class=\"hero-subtitle\">Ready on Groudon OS.</label>\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "            <box class=\"action-row\">\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "                <button id=\"btn-action\" class=\"suggested\" on-click=\"on_primary_action\">Get Started</button>\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "            </box>\n        </box>\n    </box>\n</window>\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        local view_len: u64 = pos - view_start
+
+        // ---- 4. style.css (Pantheon Scoped CSS, Spec 15) ----
+        local css_start: u64 = pos
+        if not append_cstr(stage, stage_cap, &pos, "/* Pantheon Scoped Stylesheet (Spec 15) */\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, ".header-title {\n    font-size: 13pt;\n    font-weight: semibold;\n    color: @text-primary;\n}\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, ".app-body {\n    display: flex;\n    direction: column;\n    grow: 1;\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "    padding: 18pt;\n    gap: 12pt;\n    background: @window-bg;\n}\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, ".hero-card {\n    display: flex;\n    direction: column;\n    padding: 18pt;\n    gap: 10pt;\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "    background: @view-bg;\n    border: 1pt @border-subtle;\n    border-radius: 6pt;\n}\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, ".hero-title {\n    font-size: 18pt;\n    font-weight: semibold;\n    color: @text-primary;\n}\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, ".hero-subtitle {\n    font-size: 13pt;\n    color: @text-secondary;\n}\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, ".action-row {\n    display: flex;\n    direction: row;\n    gap: 8pt;\n    margin: 6pt 0pt 0pt 0pt;\n}\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        local css_len: u64 = pos - css_start
+
+        // ---- 5. main.lua (Kahlua Lua 5.5 Controller) ----
+        local lua_start: u64 = pos
+        if not append_cstr(stage, stage_cap, &pos, "-- ") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_slice(stage, stage_cap, &pos, name, name_len) then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, " controller (Kahlua Lua 5.5)\n\nlocal clicks = 0\n\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "function on_primary_action()\n    clicks = clicks + 1\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "    if clicks == 1 then\n        ui_set_text(\"status-label\", \"Clicked 1 time.\")\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        if not append_cstr(stage, stage_cap, &pos, "    else\n        ui_set_text(\"status-label\", \"Clicked \" .. tostring(clicks) .. \" times.\")\n    end\nend\n") then return grd1.ERR_SCRATCH_TOO_SMALL end
+        local lua_len: u64 = pos - lua_start
+
+        // Assemble 5-member table and pack + self-verify via pack_app_bundle!
+        local members: [5]grd1.MemberSlice
+        members[0].name_ptr = "app.toml"
+        members[0].name_len = 8
+        members[0].data_ptr = &stage[toml_start]
+        members[0].data_len = toml_len
+
+        members[1].name_ptr = "icon.gvec"
+        members[1].name_len = 9
+        members[1].data_ptr = &stage[icon_start]
+        members[1].data_len = icon_len
+
+        members[2].name_ptr = "view.uiml"
+        members[2].name_len = 9
+        members[2].data_ptr = &stage[view_start]
+        members[2].data_len = view_len
+
+        members[3].name_ptr = "style.css"
+        members[3].name_len = 9
+        members[3].data_ptr = &stage[css_start]
+        members[3].data_len = css_len
+
+        members[4].name_ptr = "main.lua"
+        members[4].name_len = 8
+        members[4].data_ptr = &stage[lua_start]
+        members[4].data_len = lua_len
+
+        local pp: PackAppParams
+        pp.members = &members[0]
+        pp.count = 5
+        pp._pad0 = 0
+        pp.out_buf = params.out_buf
+        pp.out_cap = params.out_cap
+        pp.out_len = 0
+        pp.out_info = params.out_info
+        pp.scratch = &scratch[SCAFFOLD_FILES_BYTES]
+        pp.scratch_cap = scratch_cap - SCAFFOLD_FILES_BYTES
+
+        local perr: u32 = pack_app_bundle(&pp)
+        params.out_len = pp.out_len
+        return perr
+    end
+
+end

@@ -58,6 +58,12 @@ GFNT_TOOL        := $(BUILD_DIR)/gfnt-tool
 GIMG_X64         := $(BUILD_DIR)/x64/gimg.gex
 GIMG_ARM64       := $(BUILD_DIR)/arm64/gimg.gex
 GIMG_TOOL        := $(BUILD_DIR)/gimg-tool
+GVEC_X64         := $(BUILD_DIR)/x64/gvec.gex
+GVEC_ARM64       := $(BUILD_DIR)/arm64/gvec.gex
+GVEC_TOOL        := $(BUILD_DIR)/gvec-tool
+GPACK_X64        := $(BUILD_DIR)/x64/gpack.gex
+GPACK_ARM64      := $(BUILD_DIR)/arm64/gpack.gex
+GPACK_TOOL       := $(BUILD_DIR)/gpack-tool
 PORYGON_X64      := $(BUILD_DIR)/x64/porygon.gex
 PORYGON_ARM64    := $(BUILD_DIR)/arm64/porygon.gex
 WINGULL_X64      := $(BUILD_DIR)/x64/wingull.gex
@@ -131,7 +137,7 @@ export KYOGRE HYDRO OVMF_CODE OVMF_VARS AAVMF_CODE AAVMF_VARS QEMU_X64 QEMU_ARM6
 
 KAHLUA_SENTINEL  := user/kahlua/kahlua/kahlua_lib.asm
 
-.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui fonts icons test-gfx test-font test-gfnt test-gimg test-gvec test-phase1 test-milotic test-porygon test-rayquaza test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-unit test-gfs-exec test-tls test-panes test-reclaim test-hw-stress test-sec test-k3 test-k4-baremetal test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui fonts icons test-gfx test-font test-gfnt test-gimg test-gpack test-gvec test-phase1 test-milotic test-porygon test-rayquaza test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-unit test-gfs-exec test-tls test-panes test-reclaim test-hw-stress test-sec test-k3 test-k4-baremetal test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
@@ -198,7 +204,7 @@ define BUILD_USER_ARM64
 	$(KYOGRE) build --emit gex --target aapcs64 --prune -o $@ $<
 endef
 
-user: $(OVERSEER_X64) $(OVERSEER_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(STORAGE_X64) $(STORAGE_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64) $(GFNT_X64) $(GFNT_ARM64) $(GIMG_X64) $(GIMG_ARM64) $(PORYGON_X64) $(PORYGON_ARM64) $(WINGULL_X64) $(WINGULL_ARM64) $(PELIPPER_X64) $(PELIPPER_ARM64) $(RAYQUAZA_X64) $(RAYQUAZA_ARM64) $(MILOTIC_X64) $(MILOTIC_ARM64) $(TERMINAL_X64) $(TERMINAL_ARM64) $(CODE_X64) $(CODE_ARM64)
+user: $(OVERSEER_X64) $(OVERSEER_ARM64) $(M4CHK_X64) $(M4CHK_ARM64) $(NETWORK_X64) $(NETWORK_ARM64) $(STORAGE_X64) $(STORAGE_ARM64) $(SHELL_X64) $(SHELL_ARM64) $(AGENT_X64) $(AGENT_ARM64) $(CLOCK_X64) $(CLOCK_ARM64) $(LUA_X64) $(LUA_ARM64) $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64) $(GFNT_X64) $(GFNT_ARM64) $(GIMG_X64) $(GIMG_ARM64) $(GVEC_X64) $(GVEC_ARM64) $(GPACK_X64) $(GPACK_ARM64) $(PORYGON_X64) $(PORYGON_ARM64) $(WINGULL_X64) $(WINGULL_ARM64) $(PELIPPER_X64) $(PELIPPER_ARM64) $(RAYQUAZA_X64) $(RAYQUAZA_ARM64) $(MILOTIC_X64) $(MILOTIC_ARM64) $(TERMINAL_X64) $(TERMINAL_ARM64) $(CODE_X64) $(CODE_ARM64)
 
 # ---- Userspace Hydro -> Portable Kyogre .asm Modules ----
 user/network/tcp_core.asm: user/network/tcp_core.hydro
@@ -346,6 +352,30 @@ $(GIMG_TOOL): user/tools/gimg/cli/gimg_host.asm user/tools/gimg/cli/host_io.asm 
 	$(KYOGRE) build --target sysv_x64 -I . -o $@ $<
 	@chmod +x $@
 
+$(GVEC_X64): user/gvec/cli/gvec_groudon.asm $(wildcard user/gvec/*.asm) $(wildcard user/gvec/pack/*.asm) $(wildcard user/lib/gfx/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_X64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+
+$(GVEC_ARM64): user/gvec/cli/gvec_groudon.asm $(wildcard user/gvec/*.asm) $(wildcard user/gvec/pack/*.asm) $(wildcard user/lib/gfx/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_ARM64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+
+$(GVEC_TOOL): user/gvec/cli/gvec_host.asm user/gvec/cli/host_io.asm user/gvec/cli/cli_core.asm $(wildcard user/gvec/*.asm) $(wildcard user/gvec/pack/*.asm) $(wildcard user/lib/gfx/*.asm) | $(BUILD_DIR)
+	$(KYOGRE) build --target sysv_x64 -I . -o $@ $<
+	@chmod +x $@
+
+$(GPACK_X64): user/tools/gpack/cli/gpack_groudon.asm $(wildcard user/tools/gpack/core/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/milotic/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_X64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+
+$(GPACK_ARM64): user/tools/gpack/cli/gpack_groudon.asm $(wildcard user/tools/gpack/core/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/milotic/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+	$(BUILD_USER_ARM64)
+	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+
+$(GPACK_TOOL): user/tools/gpack/cli/gpack_host.asm user/tools/gpack/cli/host_io.asm user/tools/gpack/cli/cli_core.asm $(wildcard user/tools/gpack/core/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/milotic/*.asm) | $(BUILD_DIR)
+	$(KYOGRE) build --target sysv_x64 -I . -o $@ $<
+	@chmod +x $@
+
 $(PORYGON_X64): user/rayquaza/porygon/porygon.asm $(wildcard user/rayquaza/porygon/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/rayquaza/*.asm) user/lib/grd1.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
 
@@ -395,68 +425,68 @@ $(BUILD_DIR)/default_light.qoi: assets/rayquaza/wallpapers/default_light.png $(G
 $(BUILD_DIR)/default_dark.qoi: assets/rayquaza/wallpapers/default_dark.png $(GIMG_TOOL) | $(BUILD_DIR)
 	./$(GIMG_TOOL) png-to-qoi $< $@
 
-$(RAYQUAZA_GRD): assets/rayquaza/fonts/fonts.gfnt assets/rayquaza/icons/icons.gvp $(BUILD_DIR)/default_light.qoi $(BUILD_DIR)/default_dark.qoi tools/mkinitrd.py | $(BUILD_DIR)
-	$(PYTHON) tools/mkinitrd.py -o $@ \
+$(RAYQUAZA_GRD): assets/rayquaza/fonts/fonts.gfnt assets/rayquaza/icons/icons.gvp $(BUILD_DIR)/default_light.qoi $(BUILD_DIR)/default_dark.qoi $(GPACK_TOOL) | $(BUILD_DIR)
+	./$(GPACK_TOOL) initrd -o $@ \
 		fonts.gfnt=assets/rayquaza/fonts/fonts.gfnt \
 		icons.gvp=assets/rayquaza/icons/icons.gvp \
 		default_light.qoi=$(BUILD_DIR)/default_light.qoi \
 		default_dark.qoi=$(BUILD_DIR)/default_dark.qoi
 
-$(SHOWCASE_APP): $(wildcard user/apps/showcase/*) tools/mkapp.py | $(BUILD_DIR)
+$(SHOWCASE_APP): $(wildcard user/apps/showcase/*) $(GPACK_TOOL) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/apps
-	$(PYTHON) tools/mkapp.py user/apps/showcase -o $@
+	./$(GPACK_TOOL) app user/apps/showcase -o $@
 
-$(SETTINGS_APP): $(wildcard user/apps/klink/*) tools/mkapp.py | $(BUILD_DIR)
+$(SETTINGS_APP): $(wildcard user/apps/klink/*) $(GPACK_TOOL) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/apps
-	$(PYTHON) tools/mkapp.py user/apps/klink -o $@
+	./$(GPACK_TOOL) app user/apps/klink -o $@
 
-$(FILES_APP): $(wildcard user/apps/files/*) tools/mkapp.py | $(BUILD_DIR)
+$(FILES_APP): $(wildcard user/apps/files/*) $(GPACK_TOOL) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/apps
-	$(PYTHON) tools/mkapp.py user/apps/files -o $@
+	./$(GPACK_TOOL) app user/apps/files -o $@
 
-$(ONBOARDING_APP): $(wildcard user/apps/onboarding/*) tools/mkapp.py | $(BUILD_DIR)
+$(ONBOARDING_APP): $(wildcard user/apps/onboarding/*) $(GPACK_TOOL) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/apps
-	$(PYTHON) tools/mkapp.py user/apps/onboarding -o $@
+	./$(GPACK_TOOL) app user/apps/onboarding -o $@
 
-$(CALCULATOR_APP): $(wildcard user/apps/calculator/*) tools/mkapp.py | $(BUILD_DIR)
+$(CALCULATOR_APP): $(wildcard user/apps/calculator/*) $(GPACK_TOOL) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/apps
-	$(PYTHON) tools/mkapp.py user/apps/calculator -o $@
+	./$(GPACK_TOOL) app user/apps/calculator -o $@
 
-$(MONITOR_APP): $(wildcard user/apps/monitor/*) tools/mkapp.py | $(BUILD_DIR)
+$(MONITOR_APP): $(wildcard user/apps/monitor/*) $(GPACK_TOOL) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/apps
-	$(PYTHON) tools/mkapp.py user/apps/monitor -o $@
+	./$(GPACK_TOOL) app user/apps/monitor -o $@
 
-$(VIEWER_APP): $(wildcard user/apps/viewer/*) tools/mkapp.py | $(BUILD_DIR)
+$(VIEWER_APP): $(wildcard user/apps/viewer/*) $(GPACK_TOOL) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/apps
-	$(PYTHON) tools/mkapp.py user/apps/viewer -o $@
+	./$(GPACK_TOOL) app user/apps/viewer -o $@
 
-$(TERMINAL_APP_X64): user/apps/terminal/app.toml user/apps/terminal/icon.gvec $(TERMINAL_X64) tools/mkapp.py | $(BUILD_DIR)
+$(TERMINAL_APP_X64): user/apps/terminal/app.toml user/apps/terminal/icon.gvec $(TERMINAL_X64) $(GPACK_TOOL) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64/apps $(BUILD_DIR)/stage/x64/Terminal.app
 	@cp user/apps/terminal/app.toml user/apps/terminal/icon.gvec $(BUILD_DIR)/stage/x64/Terminal.app/
 	@cp $(TERMINAL_X64) $(BUILD_DIR)/stage/x64/Terminal.app/main.gex
-	$(PYTHON) tools/mkapp.py $(BUILD_DIR)/stage/x64/Terminal.app -o $@
+	./$(GPACK_TOOL) app $(BUILD_DIR)/stage/x64/Terminal.app -o $@
 
-$(TERMINAL_APP_ARM64): user/apps/terminal/app.toml user/apps/terminal/icon.gvec $(TERMINAL_ARM64) tools/mkapp.py | $(BUILD_DIR)
+$(TERMINAL_APP_ARM64): user/apps/terminal/app.toml user/apps/terminal/icon.gvec $(TERMINAL_ARM64) $(GPACK_TOOL) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64/apps $(BUILD_DIR)/stage/arm64/Terminal.app
 	@cp user/apps/terminal/app.toml user/apps/terminal/icon.gvec $(BUILD_DIR)/stage/arm64/Terminal.app/
 	@cp $(TERMINAL_ARM64) $(BUILD_DIR)/stage/arm64/Terminal.app/main.gex
-	$(PYTHON) tools/mkapp.py $(BUILD_DIR)/stage/arm64/Terminal.app -o $@
+	./$(GPACK_TOOL) app $(BUILD_DIR)/stage/arm64/Terminal.app -o $@
 
-$(CODE_APP_X64): user/apps/code/app.toml user/apps/code/icon.gvec $(CODE_X64) tools/mkapp.py | $(BUILD_DIR)
+$(CODE_APP_X64): user/apps/code/app.toml user/apps/code/icon.gvec $(CODE_X64) $(GPACK_TOOL) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/x64/apps $(BUILD_DIR)/stage/x64/Code.app
 	@cp user/apps/code/app.toml user/apps/code/icon.gvec $(BUILD_DIR)/stage/x64/Code.app/
 	@cp $(CODE_X64) $(BUILD_DIR)/stage/x64/Code.app/main.gex
-	$(PYTHON) tools/mkapp.py $(BUILD_DIR)/stage/x64/Code.app -o $@
+	./$(GPACK_TOOL) app $(BUILD_DIR)/stage/x64/Code.app -o $@
 
-$(CODE_APP_ARM64): user/apps/code/app.toml user/apps/code/icon.gvec $(CODE_ARM64) tools/mkapp.py | $(BUILD_DIR)
+$(CODE_APP_ARM64): user/apps/code/app.toml user/apps/code/icon.gvec $(CODE_ARM64) $(GPACK_TOOL) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/arm64/apps $(BUILD_DIR)/stage/arm64/Code.app
 	@cp user/apps/code/app.toml user/apps/code/icon.gvec $(BUILD_DIR)/stage/arm64/Code.app/
 	@cp $(CODE_ARM64) $(BUILD_DIR)/stage/arm64/Code.app/main.gex
-	$(PYTHON) tools/mkapp.py $(BUILD_DIR)/stage/arm64/Code.app -o $@
+	./$(GPACK_TOOL) app $(BUILD_DIR)/stage/arm64/Code.app -o $@
 
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETWORK_X64) $(STORAGE_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(RAYQUAZA_X64) $(PORYGON_X64) $(WINGULL_X64) $(PELIPPER_X64) $(MILOTIC_X64) $(TERMINAL_X64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua tools/mkinitrd.py
+$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETWORK_X64) $(STORAGE_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(RAYQUAZA_X64) $(PORYGON_X64) $(WINGULL_X64) $(PELIPPER_X64) $(MILOTIC_X64) $(TERMINAL_X64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua $(GPACK_TOOL)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(OVERSEER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETWORK_X64)
@@ -471,9 +501,9 @@ $(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETWORK_X64) $(STORAGE_X64) $(SHEL
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(PELIPPER_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(MILOTIC_X64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(TERMINAL_X64)
-	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) storage.gex=$(STORAGE_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) rayquaza.gex=$(RAYQUAZA_X64) porygon.gex=$(PORYGON_X64) wingull.gex=$(WINGULL_X64) pelipper.gex=$(PELIPPER_X64) milotic.gex=$(MILOTIC_X64) terminal.gex=$(TERMINAL_X64) rayquaza.grd=$(RAYQUAZA_GRD) boot.toml=user/boot.toml startup.lua=user/startup.lua
+	./$(GPACK_TOOL) initrd -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) storage.gex=$(STORAGE_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) rayquaza.gex=$(RAYQUAZA_X64) porygon.gex=$(PORYGON_X64) wingull.gex=$(WINGULL_X64) pelipper.gex=$(PELIPPER_X64) milotic.gex=$(MILOTIC_X64) terminal.gex=$(TERMINAL_X64) rayquaza.grd=$(RAYQUAZA_GRD) boot.toml=user/boot.toml startup.lua=user/startup.lua
 
-$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(STORAGE_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(RAYQUAZA_ARM64) $(PORYGON_ARM64) $(WINGULL_ARM64) $(PELIPPER_ARM64) $(MILOTIC_ARM64) $(TERMINAL_ARM64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua tools/mkinitrd.py
+$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(STORAGE_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(RAYQUAZA_ARM64) $(PORYGON_ARM64) $(WINGULL_ARM64) $(PELIPPER_ARM64) $(MILOTIC_ARM64) $(TERMINAL_ARM64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua $(GPACK_TOOL)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(OVERSEER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETWORK_ARM64)
@@ -488,7 +518,7 @@ $(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(STORAGE_ARM
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(PELIPPER_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(MILOTIC_ARM64)
 	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(TERMINAL_ARM64)
-	$(PYTHON) tools/mkinitrd.py -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) storage.gex=$(STORAGE_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) rayquaza.gex=$(RAYQUAZA_ARM64) porygon.gex=$(PORYGON_ARM64) wingull.gex=$(WINGULL_ARM64) pelipper.gex=$(PELIPPER_ARM64) milotic.gex=$(MILOTIC_ARM64) terminal.gex=$(TERMINAL_ARM64) rayquaza.grd=$(RAYQUAZA_GRD) boot.toml=user/boot.toml startup.lua=user/startup.lua
+	./$(GPACK_TOOL) initrd -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) storage.gex=$(STORAGE_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) rayquaza.gex=$(RAYQUAZA_ARM64) porygon.gex=$(PORYGON_ARM64) wingull.gex=$(WINGULL_ARM64) pelipper.gex=$(PELIPPER_ARM64) milotic.gex=$(MILOTIC_ARM64) terminal.gex=$(TERMINAL_ARM64) rayquaza.grd=$(RAYQUAZA_GRD) boot.toml=user/boot.toml startup.lua=user/startup.lua
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
 lint:
@@ -767,8 +797,10 @@ fonts: $(GFNT_TOOL)
 		assets/rayquaza/fonts/RobotoMono-Regular.ttf
 	./$(GFNT_TOOL) verify assets/rayquaza/fonts/fonts.gfnt
 
-icons:
-	$(PYTHON) user/gvec/tools/mkicons.py
+icons: $(GVEC_TOOL)
+	./$(GVEC_TOOL) pack --src assets/rayquaza/icons/src --aliases assets/rayquaza/icons/aliases.toml \
+		--out assets/rayquaza/icons/icons.gvp --core-out assets/rayquaza/icons/core_icons.gvp
+	./$(GVEC_TOOL) verify assets/rayquaza/icons/core_icons.gvp assets/rayquaza/icons/icons.gvp
 
 test-gfnt: $(GFNT_TOOL) | $(BUILD_DIR)
 	$(KYOGRE) check --no-simd --contracts --target sysv_x64,aapcs64 -I . user/gfnt/core/check_all.asm
@@ -784,6 +816,13 @@ test-gimg: $(GIMG_TOOL) | $(BUILD_DIR)
 	@chmod +x $(BUILD_DIR)/gimg_host_test
 	./$(BUILD_DIR)/gimg_host_test
 
+test-gpack: $(GPACK_TOOL) $(SETTINGS_APP) $(TERMINAL_APP_X64) $(HELLO_X64) $(GPACK_ARM64) | $(BUILD_DIR)
+	$(KYOGRE) check --no-simd --contracts --target sysv_x64,aapcs64 -I . user/tools/gpack/core/check_all.asm
+	$(KYOGRE) check --emit gex --no-simd --contracts --target sysv_x64,aapcs64 -I . -I src/l0_abi user/tools/gpack/cli/gpack_groudon.asm
+	$(KYOGRE) build --target sysv_x64 -I . -o $(BUILD_DIR)/gpack_host_test user/tools/gpack/tests/gpack_host_test.asm
+	@chmod +x $(BUILD_DIR)/gpack_host_test
+	./$(BUILD_DIR)/gpack_host_test
+
 test-gfx: | $(BUILD_DIR)
 	$(KYOGRE) build --target sysv_x64 -I . -o $(BUILD_DIR)/gfx_host_test user/tests/gfx_host_test.asm
 	@chmod +x $(BUILD_DIR)/gfx_host_test
@@ -794,12 +833,17 @@ test-font: | $(BUILD_DIR)
 	@chmod +x $(BUILD_DIR)/font_host_test
 	./$(BUILD_DIR)/font_host_test
 
-test-gvec: | $(BUILD_DIR)
+test-gvec: $(GVEC_TOOL) | $(BUILD_DIR)
+	$(KYOGRE) check --no-simd --contracts --target sysv_x64,aapcs64 -I . user/gvec/pack/check_all.asm
+	$(KYOGRE) check --emit gex --no-simd --contracts --target sysv_x64,aapcs64 -I . user/gvec/cli/gvec_groudon.asm
+	$(KYOGRE) build --target sysv_x64 -I . -o $(BUILD_DIR)/gvp2_host_test user/gvec/tests/gvp2_host_test.asm
+	@chmod +x $(BUILD_DIR)/gvp2_host_test
+	./$(BUILD_DIR)/gvp2_host_test
 	$(PYTHON) user/gvec/tools/test_gvec.py
 
-test-phase1: $(GFNT_TOOL) test-gfx test-gfnt test-font test-gvec
+test-phase1: $(GFNT_TOOL) $(GVEC_TOOL) $(GPACK_TOOL) test-gfx test-gfnt test-gimg test-gpack test-font test-gvec
 	./$(GFNT_TOOL) verify assets/rayquaza/fonts/fonts.gfnt
-	$(PYTHON) user/gvec/tools/mkicons.py --verify
+	./$(GVEC_TOOL) verify assets/rayquaza/icons/core_icons.gvp assets/rayquaza/icons/icons.gvp
 
 test-milotic: | $(BUILD_DIR)
 	$(KYOGRE) build --target sysv_x64 -I . -o $(BUILD_DIR)/milotic_host_test user/tests/milotic_host_test.asm
@@ -832,7 +876,7 @@ define MKGFS_DISK_RECIPE
 			Home/Pictures/calculator-icon.gvec=user/apps/calculator/icon.gvec \
 			$(LOCAL_WP_SEEDS) \
 		--seed-ro System/Commands/hello.gex=$(1) System/Commands/info.gex=$(2) System/Commands/lua.gex=$(3) \
-			System/Commands/gfnt.gex=$(6) System/Commands/gimg.gex=$(7) \
+			System/Commands/gfnt.gex=$(6) System/Commands/gimg.gex=$(7) System/Commands/gvec.gex=$(8) System/Commands/gpack.gex=$(9) \
 			System/Fonts/default.gfnt=assets/rayquaza/fonts/fonts.gfnt \
 			System/Fonts/RobotoMono-Regular.ttf=assets/rayquaza/fonts/RobotoMono-Regular.ttf \
 		--seed-dir-ro Applications/Showcase.app=user/apps/showcase \
@@ -846,11 +890,11 @@ define MKGFS_DISK_RECIPE
 			Applications/ImageViewer.app=user/apps/viewer
 endef
 
-$(DISK_IMG_X64): user/gfs/tools/gfs_tool.py user/startup.lua assets/rayquaza/fonts/fonts.gfnt user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(GFNT_X64) $(GIMG_X64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_X64) $(CODE_APP_X64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
-	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(BUILD_DIR)/stage/x64/Terminal.app,$(BUILD_DIR)/stage/x64/Code.app,$(GFNT_X64),$(GIMG_X64))
+$(DISK_IMG_X64): user/gfs/tools/gfs_tool.py user/startup.lua assets/rayquaza/fonts/fonts.gfnt user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_X64) $(INFO_X64) $(LUA_X64) $(GFNT_X64) $(GIMG_X64) $(GVEC_X64) $(GPACK_X64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_X64) $(CODE_APP_X64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
+	$(call MKGFS_DISK_RECIPE,$(HELLO_X64),$(INFO_X64),$(LUA_X64),$(BUILD_DIR)/stage/x64/Terminal.app,$(BUILD_DIR)/stage/x64/Code.app,$(GFNT_X64),$(GIMG_X64),$(GVEC_X64),$(GPACK_X64))
 
-$(DISK_IMG_ARM64): user/gfs/tools/gfs_tool.py user/startup.lua assets/rayquaza/fonts/fonts.gfnt user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(GFNT_ARM64) $(GIMG_ARM64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_ARM64) $(CODE_APP_ARM64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
-	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(BUILD_DIR)/stage/arm64/Terminal.app,$(BUILD_DIR)/stage/arm64/Code.app,$(GFNT_ARM64),$(GIMG_ARM64))
+$(DISK_IMG_ARM64): user/gfs/tools/gfs_tool.py user/startup.lua assets/rayquaza/fonts/fonts.gfnt user/apps/onboarding/icon.gvec user/apps/calculator/icon.gvec $(LOCAL_WALLPAPERS) $(HELLO_ARM64) $(INFO_ARM64) $(LUA_ARM64) $(GFNT_ARM64) $(GIMG_ARM64) $(GVEC_ARM64) $(GPACK_ARM64) $(SHOWCASE_APP) $(SETTINGS_APP) $(FILES_APP) $(TERMINAL_APP_ARM64) $(CODE_APP_ARM64) $(ONBOARDING_APP) $(CALCULATOR_APP) $(MONITOR_APP) $(VIEWER_APP) | $(BUILD_DIR)
+	$(call MKGFS_DISK_RECIPE,$(HELLO_ARM64),$(INFO_ARM64),$(LUA_ARM64),$(BUILD_DIR)/stage/arm64/Terminal.app,$(BUILD_DIR)/stage/arm64/Code.app,$(GFNT_ARM64),$(GIMG_ARM64),$(GVEC_ARM64),$(GPACK_ARM64))
 
 _HOST_OS   := $(shell uname -s)
 _HOST_M    := $(shell uname -m)
