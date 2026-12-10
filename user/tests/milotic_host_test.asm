@@ -4043,6 +4043,166 @@ test_enablers_suite:
     ret
 
 // ============================================================================
+// Suite 12: Wave 1B 24-Cursor CSS Resolution, Prefix Safety & Rejection
+// ============================================================================
+
+test_wave1b_cursors_suite:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 32
+
+    // 12.1: Parse all 24 canonical cursor keywords (0..23) & assert exact 1-to-1 protocol mapping
+    call reset_sheet_arena
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_s12_all24]
+    mov rdx, css_s12_all24_end - css_s12_all24
+    lea rcx, [rip + diag_buf]
+    call milotic.load_css
+    test eax, eax
+    jnz .fail
+
+    call reset_tree_arena
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + uiml_s12_all24]
+    mov rdx, uiml_s12_all24_end - uiml_s12_all24
+    lea rcx, [rip + diag_buf]
+    call milotic.load_uiml
+    test eax, eax
+    jnz .fail
+
+    lea rdi, [rip + ui_tree]
+    lea rsi, [rip + ui_sheet]
+    mov edx, color.THEME_LIGHT
+    mov ecx, color.ACCENT_BLUE
+    call milotic.resolve
+
+    lea rdi, [rip + ui_tree]
+    mov esi, 640
+    mov edx, 240
+    mov ecx, 65536
+    lea r8, [rip + font_svc]
+    call milotic.layout
+
+    // Nodes 1..24 correspond to cursor IDs 0..23
+    xor ebx, ebx
+.chk_all24:
+    cmp ebx, 24
+    jae .chk_prefixes
+    lea edi, [ebx + 1]
+    call node_ptr_by_id
+    movzx ecx, byte [rax + mtypes.Node.style + mtypes.ComputedStyle.cursor]
+    cmp ecx, ebx
+    jne .fail
+    inc ebx
+    jmp .chk_all24
+
+.chk_prefixes:
+    // 12.2: Explicit prefix-overlap safety checks:
+    //   resize-ew (4), resize-ns (5), resize-nwse (6), resize-nesw (7),
+    //   grab (8) vs grabbing (9), zoom-in (22) vs zoom-out (23)
+    mov edi, 5                      // node 5 -> c4 (resize-ew)
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.cursor], proto.CURSOR_EW_RESIZE
+    jne .fail
+    mov edi, 6                      // node 6 -> c5 (resize-ns)
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.cursor], proto.CURSOR_NS_RESIZE
+    jne .fail
+    mov edi, 7                      // node 7 -> c6 (resize-nwse)
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.cursor], proto.CURSOR_NWSE_RESIZE
+    jne .fail
+    mov edi, 8                      // node 8 -> c7 (resize-nesw)
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.cursor], proto.CURSOR_NESW_RESIZE
+    jne .fail
+    mov edi, 9                      // node 9 -> c8 (grab)
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.cursor], proto.CURSOR_GRAB
+    jne .fail
+    mov edi, 10                     // node 10 -> c9 (grabbing)
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.cursor], proto.CURSOR_GRABBING
+    jne .fail
+    mov edi, 23                     // node 23 -> c22 (zoom-in)
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.cursor], proto.CURSOR_ZOOM_IN
+    jne .fail
+    mov edi, 24                     // node 24 -> c23 (zoom-out)
+    call node_ptr_by_id
+    cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.cursor], proto.CURSOR_ZOOM_OUT
+    jne .fail
+
+    // 12.3: Live hover cursor propagation for animated & extended shapes (progress=14, wait=13, zoom-out=23)
+    mov edi, 15                     // node 15 -> c14 (progress)
+    call node_ptr_by_id
+    mov esi, dword [rax + mtypes.Node.box_pt + mtypes.Rect.x]
+    add esi, 4
+    mov edx, dword [rax + mtypes.Node.box_pt + mtypes.Rect.y]
+    add edx, 4
+    lea rdi, [rip + ui_tree]
+    call milotic.on_pointer_move
+    cmp byte [rip + ui_tree + mtypes.Tree.active_cursor], proto.CURSOR_PROGRESS
+    jne .fail
+
+    mov edi, 14                     // node 14 -> c13 (wait)
+    call node_ptr_by_id
+    mov esi, dword [rax + mtypes.Node.box_pt + mtypes.Rect.x]
+    add esi, 4
+    mov edx, dword [rax + mtypes.Node.box_pt + mtypes.Rect.y]
+    add edx, 4
+    lea rdi, [rip + ui_tree]
+    call milotic.on_pointer_move
+    cmp byte [rip + ui_tree + mtypes.Tree.active_cursor], proto.CURSOR_WAIT
+    jne .fail
+
+    mov edi, 24                     // node 24 -> c23 (zoom-out)
+    call node_ptr_by_id
+    mov esi, dword [rax + mtypes.Node.box_pt + mtypes.Rect.x]
+    add esi, 4
+    mov edx, dword [rax + mtypes.Node.box_pt + mtypes.Rect.y]
+    add edx, 4
+    lea rdi, [rip + ui_tree]
+    call milotic.on_pointer_move
+    cmp byte [rip + ui_tree + mtypes.Tree.active_cursor], proto.CURSOR_ZOOM_OUT
+    jne .fail
+
+    // 12.4: Invalid cursor keyword rejection (must return ERR_CSS_BAD_VALUE)
+    call reset_sheet_arena
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_s12_bad_cur]
+    mov rdx, css_s12_bad_cur_end - css_s12_bad_cur
+    lea rcx, [rip + diag_buf]
+    call milotic.load_css
+    cmp eax, mtypes.ERR_CSS_BAD_VALUE
+    jne .fail
+
+    call reset_sheet_arena
+    lea rdi, [rip + ui_sheet]
+    lea rsi, [rip + css_s12_bad_pfx]
+    mov rdx, css_s12_bad_pfx_end - css_s12_bad_pfx
+    lea rcx, [rip + diag_buf]
+    call milotic.load_css
+    cmp eax, mtypes.ERR_CSS_BAD_VALUE
+    jne .fail
+
+    lea rdi, [rip + t_s12_suite]
+    mov rsi, t_s12_suite_end - t_s12_suite
+    call record_pass
+    jmp .done
+.fail:
+    lea rdi, [rip + t_s12_suite]
+    mov rsi, t_s12_suite_end - t_s12_suite
+    call record_fail
+.done:
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+// ============================================================================
 // Entry Point
 // ============================================================================
 
@@ -4076,6 +4236,7 @@ _start:
     call test_plan03_suite
     call test_fix2a_suite
     call test_enablers_suite
+    call test_wave1b_cursors_suite
 
     // Summary line
     lea rdi, [rip + s_sum_pre]
@@ -4549,6 +4710,39 @@ uiml_s11:
     byte "  <text-field id=\"s11-tf\" class=\"tf-end\" value=\"\"/>", 10
     byte "</window>", 10
 uiml_s11_end:
+
+t_s12_suite:    byte "12. Wave 1B 24-Cursor CSS Resolution (0..23, Prefix Safety, Hover & Invalid Rejection)"
+t_s12_suite_end:
+
+css_s12_all24:
+    byte "window { padding: 12pt; direction: row; wrap: wrap; gap: 4pt; }", 10
+    byte "box { width: 20pt; height: 20pt; }", 10
+    byte ".c0 { cursor: default; } .c1 { cursor: pointer; } .c2 { cursor: text; } .c3 { cursor: move; }", 10
+    byte ".c4 { cursor: resize-ew; } .c5 { cursor: resize-ns; } .c6 { cursor: resize-nwse; } .c7 { cursor: resize-nesw; }", 10
+    byte ".c8 { cursor: grab; } .c9 { cursor: grabbing; } .c10 { cursor: crosshair; } .c11 { cursor: copy; }", 10
+    byte ".c12 { cursor: not-allowed; } .c13 { cursor: wait; } .c14 { cursor: progress; } .c15 { cursor: help; }", 10
+    byte ".c16 { cursor: alias; } .c17 { cursor: cell; } .c18 { cursor: context-menu; } .c19 { cursor: no-drop; }", 10
+    byte ".c20 { cursor: all-scroll; } .c21 { cursor: vertical-text; } .c22 { cursor: zoom-in; } .c23 { cursor: zoom-out; }", 10
+css_s12_all24_end:
+
+uiml_s12_all24:
+    byte "<window title=\"Cursors\" width=\"640\" height=\"240\">"
+    byte "<box class=\"c0\"/><box class=\"c1\"/><box class=\"c2\"/><box class=\"c3\"/>"
+    byte "<box class=\"c4\"/><box class=\"c5\"/><box class=\"c6\"/><box class=\"c7\"/>"
+    byte "<box class=\"c8\"/><box class=\"c9\"/><box class=\"c10\"/><box class=\"c11\"/>"
+    byte "<box class=\"c12\"/><box class=\"c13\"/><box class=\"c14\"/><box class=\"c15\"/>"
+    byte "<box class=\"c16\"/><box class=\"c17\"/><box class=\"c18\"/><box class=\"c19\"/>"
+    byte "<box class=\"c20\"/><box class=\"c21\"/><box class=\"c22\"/><box class=\"c23\"/>"
+    byte "</window>", 10
+uiml_s12_all24_end:
+
+css_s12_bad_cur:
+    byte ".x { cursor: bogus-cursor; }", 10
+css_s12_bad_cur_end:
+
+css_s12_bad_pfx:
+    byte ".x { cursor: grab-bad; }", 10
+css_s12_bad_pfx_end:
 
 align 4096
 text_end:

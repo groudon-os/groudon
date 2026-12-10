@@ -109,6 +109,16 @@ CURSOR_CROSSHAIR       = 10
 CURSOR_COPY            = 11
 CURSOR_NOT_ALLOWED     = 12
 CURSOR_WAIT            = 13
+CURSOR_PROGRESS        = 14
+CURSOR_HELP            = 15
+CURSOR_ALIAS           = 16
+CURSOR_CELL            = 17
+CURSOR_CONTEXT_MENU    = 18
+CURSOR_NO_DROP         = 19
+CURSOR_ALL_SCROLL      = 20
+CURSOR_VERTICAL_TEXT   = 21
+CURSOR_ZOOM_IN         = 22
+CURSOR_ZOOM_OUT        = 23
 
 // ---- Porygon -> Client Event Kinds ----
 EVENT_CONFIGURED       = 101                    // ConfigureEvent (size, scale, theme, accent, states)

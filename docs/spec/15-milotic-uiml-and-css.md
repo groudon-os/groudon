@@ -147,7 +147,7 @@ Every element uses **`box-sizing: border-box`** unconditionally. Coordinates and
 | `font-weight` | `regular` (400) \| `medium` (500) \| `semibold` (600) \| `bold` (700) |
 | `text-align` | `start` \| `center` \| `end` |
 | `text-overflow` | `clip` \| `ellipsis` \| `wrap` |
-| `cursor` | `default` \| `pointer` \| `text` \| `move` \| `resize-*` |
+| `cursor` | `default` \| `pointer` \| `text` \| `move` \| `resize-ew` \| `resize-ns` \| `resize-nwse` \| `resize-nesw` \| `grab` \| `grabbing` \| `crosshair` \| `copy` \| `not-allowed` \| `wait` \| `progress` \| `help` \| `alias` \| `cell` \| `context-menu` \| `no-drop` \| `all-scroll` \| `vertical-text` \| `zoom-in` \| `zoom-out` |
 
 ---
 
