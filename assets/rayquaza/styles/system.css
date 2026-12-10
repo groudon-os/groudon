@@ -16,12 +16,13 @@
 @color view-bg            #FFFFFF;
 @color sidebar-bg         #F2F2F2;
 @color header-bg          #ECECEC;
-@color header-bg-top      #F5F5F5;
-@color header-bg-bottom   #E5E5E5;
+@color header-bg-top      #F4F4F4;
+@color header-bg-bottom   #EFEFEF;
 @color header-backdrop-bg #F4F4F4;
 @color border-subtle      rgba(0, 0, 0, 0.18);
 @color border-strong      rgba(0, 0, 0, 0.28);
 @color inner-highlight    rgba(255, 255, 255, 0.80);
+@color entry-inset-shadow rgba(0, 0, 0, 0.08);
 @color text-primary       #262626;
 @color text-secondary     #666666;
 @color text-backdrop      #7A7A7A;
@@ -141,8 +142,8 @@ header-bar {
     display: flex;
     direction: row;
     align: center;
-    height: 42pt;
-    min-height: 42pt;
+    height: 44pt;
+    min-height: 44pt;
     padding: 0pt 10pt;
     gap: 6pt;
     background: linear-gradient(vertical, @header-bg-top, @header-bg-bottom);
@@ -151,13 +152,18 @@ header-bar {
     inner-highlight: 1pt @inner-highlight;
     font-size: 13pt;
     font-weight: semibold;
-    cursor: move;
+    cursor: default;
 }
 
 header-bar:backdrop {
     background: @header-backdrop-bg;
     color: @text-backdrop;
     inner-highlight: none;
+}
+
+header-bar > button:backdrop {
+    opacity: 0.65;
+    shadow: none;
 }
 
 header-bar.flat {
@@ -215,13 +221,8 @@ button:active {
     shadow: none;
 }
 
-button:focus {
-    border: 1pt @accent;
-}
-
 button:disabled {
     opacity: 0.45;
-    color: @text-disabled;
     shadow: none;
     cursor: default;
 }
@@ -245,29 +246,37 @@ button.flat:active {
 }
 
 /* elementary OS 8 HIG: Suggested action uses vibrant solid Aqua gradient + contrast-calibrated ink */
-button.suggested {
-    background: linear-gradient(vertical, @accent-500, @accent-700);
-    color: @accent-on-fill;
-    border: 1pt @accent-700;
-    inner-highlight: 1pt rgba(255, 255, 255, 0.30);
-    font-weight: semibold;
-}
-
-button.suggested:hover {
+button.suggested, button.suggested-action {
     background: linear-gradient(vertical, @accent-300, @accent-500);
     color: @accent-on-fill;
     border: 1pt @accent-700;
+    inner-highlight: 1pt rgba(255, 255, 255, 0.267);
+    font-weight: semibold;
 }
 
-button.suggested:active {
+button.suggested:hover, button.suggested-action:hover {
+    background: linear-gradient(vertical, @accent-100, @accent-300);
+    color: @accent-on-fill;
+    border: 1pt @accent-700;
+}
+
+button.suggested:active, button.suggested-action:active {
     background: @accent-700;
     color: @accent-on-fill;
     border: 1pt @accent-900;
     inner-highlight: none;
 }
 
+button.suggested:backdrop, button.suggested-action:backdrop {
+    background: @button-bg-bottom;
+    color: @text-backdrop;
+    border: 1pt @border-subtle;
+    inner-highlight: none;
+    shadow: none;
+}
+
 /* Destructive action uses vibrant solid Red gradient + crisp white bold text */
-button.destructive {
+button.destructive, button.destructive-action {
     background: linear-gradient(vertical, @destructive, #A10705);
     color: #FFFFFF;
     border: 1pt #A10705;
@@ -275,17 +284,25 @@ button.destructive {
     font-weight: semibold;
 }
 
-button.destructive:hover {
+button.destructive:hover, button.destructive-action:hover {
     background: linear-gradient(vertical, #ED5353, @destructive);
     color: #FFFFFF;
     border: 1pt #A10705;
 }
 
-button.destructive:active {
+button.destructive:active, button.destructive-action:active {
     background: #A10705;
     color: #FFFFFF;
     border: 1pt #7A0000;
     inner-highlight: none;
+}
+
+button.destructive:backdrop, button.destructive-action:backdrop {
+    background: @button-bg-bottom;
+    color: @text-backdrop;
+    border: 1pt @border-subtle;
+    inner-highlight: none;
+    shadow: none;
 }
 
 /* Linked segmented button groups */
@@ -340,7 +357,6 @@ back-button:active {
 
 back-button:disabled {
     opacity: 0.45;
-    color: @text-disabled;
     shadow: none;
     cursor: default;
 }
@@ -372,12 +388,12 @@ mode-buttons:disabled {
 /* ---- Toggle Controls: Switch, CheckBox, RadioButton ---- */
 
 switch {
-    width: 40pt;
-    height: 22pt;
-    min-width: 40pt;
-    min-height: 22pt;
+    width: 44pt;
+    height: 24pt;
+    min-width: 44pt;
+    min-height: 24pt;
     shrink: 0;
-    border-radius: 11pt;
+    border-radius: 12pt;
     cursor: pointer;
 }
 
@@ -400,7 +416,6 @@ check-box, radio-button {
 
 check-box:disabled, radio-button:disabled {
     opacity: 0.45;
-    color: @text-disabled;
     cursor: default;
 }
 
@@ -416,7 +431,7 @@ text-field, search-field {
     color: @text-primary;
     border: 1pt @border-subtle;
     border-radius: 4pt;
-    inner-highlight: 1pt rgba(0, 0, 0, 0.08);
+    inner-highlight: 1pt @entry-inset-shadow;
     font-size: 13pt;
     cursor: text;
 }
@@ -431,12 +446,11 @@ text-field:focus, search-field:focus {
 
 text-field:disabled, search-field:disabled {
     opacity: 0.45;
-    color: @text-disabled;
     cursor: default;
 }
 
 search-field {
-    border-radius: 15pt;
+    border-radius: 5pt;
     padding: 4pt 12pt;
 }
 
@@ -477,13 +491,8 @@ spin-button {
     cursor: pointer;
 }
 
-spin-button:focus {
-    border: 1pt @accent;
-}
-
 spin-button:disabled {
     opacity: 0.45;
-    color: @text-disabled;
     cursor: default;
 }
 
@@ -503,6 +512,7 @@ list-box > box {
     min-height: 32pt;
     padding: 6pt 10pt;
     gap: 8pt;
+    border: 1pt transparent;
     border-radius: 4pt;
     color: @text-primary;
     cursor: pointer;
@@ -518,9 +528,14 @@ list-box > box:checked {
     border: 1pt @accent-border;
 }
 
+list-box > box:checked:backdrop {
+    background: @hover-tint;
+    color: @text-backdrop;
+    border: 1pt @border-subtle;
+}
+
 list-box > box:disabled {
     opacity: 0.45;
-    color: @text-disabled;
     cursor: default;
 }
 
@@ -607,6 +622,55 @@ label {
     border: 1pt @accent-border;
     font-size: 11pt;
     font-weight: semibold;
+}
+
+/* ---- Granite 7 InfoBar & Empty-State Placeholder ---- */
+
+.info-bar {
+    display: flex;
+    direction: row;
+    align: center;
+    padding: 8pt 12pt;
+    gap: 8pt;
+    background: @sidebar-bg;
+    color: @text-primary;
+    border-bottom: 1pt @border-subtle;
+    font-size: 13pt;
+}
+
+.info-bar.info {
+    background: @accent-bg;
+    color: @accent-text;
+    border-bottom: 1pt @accent-border;
+}
+
+.info-bar.warning {
+    background: rgba(249, 196, 64, 0.22);
+    color: #7A4E00;
+    border-bottom: 1pt rgba(212, 142, 21, 0.55);
+}
+
+.info-bar.error {
+    background: @destructive-bg;
+    color: @destructive-text;
+    border-bottom: 1pt @destructive-border;
+}
+
+.info-bar.question {
+    background: @accent-bg;
+    color: @accent-text;
+    border-bottom: 1pt @accent-border;
+}
+
+.placeholder {
+    display: flex;
+    direction: column;
+    align: center;
+    justify: center;
+    gap: 8pt;
+    padding: 24pt;
+    color: @text-secondary;
+    text-align: center;
 }
 
 icon {

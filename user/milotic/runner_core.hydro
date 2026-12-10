@@ -18,6 +18,7 @@ import "std/gfx/blit.asm" as blit
 import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
 import "user/lib/gfx/surface.asm" as surf
+import "user/lib/gfx/blur_shadow.asm" as effects
 import "user/lib/gfx/font.asm" as font
 import "user/lib/gfx/jpeg.asm" as jpeg
 import "user/lib/grd1.asm" as grd1
@@ -635,7 +636,7 @@ region text
         end
 
         out_req.role = proto.ROLE_WINDOW as u32
-        out_req.corner_radius = 6
+        out_req.corner_radius = 9
         out_req.width = 800
         out_req.height = 540
         out_req.min_width = 400
@@ -896,18 +897,45 @@ region text
         local nh: i32 = ctx.surface.height as i32
         local pad_x: i32 = math.scale_q16(16, sc)
         local pill_h: i32 = math.scale_q16(36, sc)
-        local est_w: i32 = math.scale_q16((runner.toast_len as i32) * 8, sc)
-        local pill_w: i32 = est_w + (pad_x << 1)
+        local ppem_q6: u32 = ((13 * sc) + 512) >> 10
+        local face: u32 = font.FACE_SANS_MEDIUM as u32
+
+        local dp: font.DrawParams = {
+            face = face,
+            ppem_q6 = ppem_q6,
+            fg_argb = 0xFFFFFFFF,
+            ..0,
+        }
+
+        local text_w: i32 = math.scale_q16((runner.toast_len as i32) * 7, sc)
+        if (ctx.fonts as u64) ~= 0 then
+            local tw_q6: i32 = font.measure_text(ctx.fonts, &dp, &runner.toast_buf[0], runner.toast_len as u64)
+            if tw_q6 > 0 then
+                text_w = (tw_q6 + 63) >> 6
+            end
+        end
+
+        local pill_w: i32 = text_w + (pad_x << 1)
         if pill_w > nw - 32 then pill_w = nw - 32 end
-        if pill_w < 80 then pill_w = 80 end
+        if pill_w < math.scale_q16(80, sc) then pill_w = math.scale_q16(80, sc) end
 
         local px: i32 = (nw - pill_w) >> 1
         local py: i32 = nh - pill_h - math.scale_q16(20, sc)
         if py < 8 then py = 8 end
 
+        local rad: i32 = pill_h >> 1
+        local sh: effects.ShadowSpec = {
+            x = px, y = py, width = pill_w, height = pill_h,
+            corner_radius = rad,
+            offset_y = math.scale_q16_min1(4, sc),
+            spread = math.scale_q16_min1(12, sc),
+            alpha = 96,
+        }
+        effects.draw_elevation_shadow(ctx.surface, &sh)
+
         local box: surf.RoundedBoxSpec = {
             x = px, y = py, width = pill_w, height = pill_h,
-            radius_px = pill_h >> 1,
+            radius_px = rad,
             fill_top = 0xEB222222, fill_bottom = 0xEB1A1A1A,
             border_color = 0x24FFFFFF, highlight_color = 0x18FFFFFF,
             ..0,
@@ -915,15 +943,46 @@ region text
         surf.draw_bordered_box(ctx.surface, &box)
 
         if (ctx.fonts as u64) ~= 0 then
-            local dp: font.DrawParams = {
-                face = font.FACE_SANS_MEDIUM as u32,
-                ppem_q6 = ((13 * sc) + 512) >> 10,
-                x_q6 = (px + pad_x) << 6,
-                base_y = py + ((pill_h * 2) >> 2) + math.scale_q16(5, sc),
-                fg_argb = 0xFFFFFFFF,
-                ..0,
-            }
-            font.draw_text(ctx.fonts, ctx.surface, &dp, &runner.toast_buf[0], runner.toast_len as u64)
+            local lm: font.LineMetrics
+            local asc: i32 = (ppem_q6 >> 6) as i32
+            local lh: i32 = asc + 4
+            local cap_h: i32 = 0
+            if font.line_metrics(ctx.fonts, face, ppem_q6, &lm) == 0 then
+                asc = lm.ascent_px
+                if lm.line_h_px > 0 then lh = lm.line_h_px end
+                if lm.cap_height > 0 then cap_h = lm.cap_height end
+            end
+            local base_y: i32 = py + ((pill_h - lh) >> 1) + asc
+            if cap_h > 0 then
+                base_y = py + ((pill_h + cap_h) >> 1)
+                if base_y < py + asc then base_y = py + asc end
+                if base_y > py + pill_h then base_y = py + pill_h end
+            end
+            local draw_x: i32 = px + pad_x
+            local avail_w: i32 = pill_w - (pad_x << 1)
+            if text_w < avail_w then
+                draw_x = px + pad_x + ((avail_w - text_w) >> 1)
+            end
+            dp.x_q6 = draw_x << 6
+            dp.base_y = base_y
+            local s: *blit.BlitSurface = ctx.surface
+            local old_x0: i32 = s.clip_x0
+            local old_y0: i32 = s.clip_y0
+            local old_x1: i32 = s.clip_x1
+            local old_y1: i32 = s.clip_y1
+            local cx0: i32 = px + pad_x
+            local cy0: i32 = py
+            local cx1: i32 = px + pill_w - pad_x
+            local cy1: i32 = py + pill_h
+            if cx0 < old_x0 then cx0 = old_x0 end
+            if cy0 < old_y0 then cy0 = old_y0 end
+            if cx1 > old_x1 then cx1 = old_x1 end
+            if cy1 > old_y1 then cy1 = old_y1 end
+            if cx0 < cx1 and cy0 < cy1 then
+                blit.set_clip(s, cx0, cy0, cx1, cy1)
+                font.draw_text(ctx.fonts, s, &dp, &runner.toast_buf[0], runner.toast_len as u64)
+                blit.set_clip(s, old_x0, old_y0, old_x1, old_y1)
+            end
         end
     end
 

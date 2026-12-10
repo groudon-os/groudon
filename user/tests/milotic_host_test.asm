@@ -3023,7 +3023,9 @@ test_fix2a_suite:
     call node_ptr_by_id
     cmp byte [rax + mtypes.Node.style + mtypes.ComputedStyle.bg_kind], mtypes.BG_GRAD_V
     jne .fail
-    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.bg_color0], 0xFF3689E6
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.bg_color0], 0xFF64BAFF
+    jne .fail
+    cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.bg_color1], 0xFF3689E6
     jne .fail
     cmp dword [rax + mtypes.Node.style + mtypes.ComputedStyle.color], 0xFFFFFFFF
     jne .fail
@@ -3114,7 +3116,7 @@ test_fix2a_suite:
     cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.y], r14d
     jl .fail
 
-    // 10.6: HeaderBar 42pt height & center grow: 1 expansion
+    // 10.6: HeaderBar 44pt height & center grow: 1 expansion
     lea rdi, [rip + ui_tree]
     lea rsi, [rip + id_f2a_hdr]
     mov edx, 7
@@ -3123,7 +3125,7 @@ test_fix2a_suite:
     js .fail
     mov edi, eax
     call node_ptr_by_id
-    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.h], 42
+    cmp dword [rax + mtypes.Node.box_pt + mtypes.Rect.h], 44
     jne .fail
 
     lea rdi, [rip + ui_tree]
