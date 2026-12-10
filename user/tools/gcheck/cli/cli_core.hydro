@@ -1,0 +1,1421 @@
+// user/tools/gcheck/cli/cli_core.hydro — Freestanding Dual-Arch CLI Logic for `gcheck`
+// Subcommands: gex, uefi, arm64-image, g1, lint
+// Compiled by: .kyogre-pinned/hydro compile -t portable -I . user/tools/gcheck/cli/cli_core.hydro -o user/tools/gcheck/cli/cli_core.asm
+
+import "user/tools/gcheck/core/check_bins.hydro" as bins
+import "user/tools/gcheck/core/lint_and_g1.hydro" as lg1
+import "user/tools/gcheck/cli/host_io.asm" as io
+
+const AT_FDCWD_I64: i64    = -100
+const NEG_E2BIG: i64       = -7
+const DT_UNKNOWN: u8       = 0
+const DT_DIR: u8           = 4
+const DT_REG: u8           = 8
+const DT_LNK: u8           = 10
+const MAX_WALK_DEPTH: u32  = 32
+const MAX_DIR_QUEUE: u32   = 512
+const MAX_REL_LEN: u64     = 512
+const MAX_LINT_FILES: u32  = 2048
+const MAX_LINT_ERRORS: u32 = 2048
+
+export struct CliBuffers
+    in_buf:      *u8
+    in_cap:      u64
+    in2_buf:     *u8
+    in2_cap:     u64
+    scratch_buf: *u8
+    scratch_cap: u64
+    envp:        *const u64
+end
+const assert(sizeof(CliBuffers) == 56)
+
+struct DirQueueEntry
+    off:   u32
+    len:   u32
+    depth: u32
+    _pad0: u32
+end
+const assert(sizeof(DirQueueEntry) == 16)
+
+struct DirQueue
+    entries:   *DirQueueEntry
+    head:      u32
+    tail:      u32
+    cap:       u32
+    overflow:  u32
+    pool:      *u8
+    pool_used: u64
+    pool_cap:  u64
+end
+const assert(sizeof(DirQueue) == 48)
+
+struct PathSlice
+    off: u32
+    len: u32
+end
+const assert(sizeof(PathSlice) == 8)
+
+struct PathList
+    entries:   *PathSlice
+    count:     u32
+    cap:       u32
+    pool:      *u8
+    pool_used: u64
+    pool_cap:  u64
+    overflow:  u32
+    _pad0:     u32
+end
+const assert(sizeof(PathList) == 48)
+
+region text
+
+    // ========================================================================
+    // Low-Level Formatting & String Helpers
+    // ========================================================================
+
+    function cstr_len(s: *const u8): u64
+        if s == nil then return 0 end
+        local n: u64 = 0
+        while s[n] ~= 0 do n += 1 end
+        return n
+    end
+
+    function cstr_eq(a: *const u8, b: *const u8): bool
+        if a == nil or b == nil then return false end
+        local i: u64 = 0
+        while true do
+            local ca: u8 = a[i]
+            local cb: u8 = b[i]
+            if ca ~= cb then return false end
+            if ca == 0 then return true end
+            i += 1
+        end
+        return false
+    end
+
+    function out_bytes(fd: u64, ptr: *const u8, len: u64)
+        if ptr ~= nil and len > 0 then
+            io.write_fd(fd, ptr, len)
+        end
+    end
+
+    function out_cstr(fd: u64, s: *const u8)
+        out_bytes(fd, s, cstr_len(s))
+    end
+
+    function out_spaces(fd: u64, n: u64)
+        local sp: [16]u8
+        local i: u64 = 0
+        while i < 16 do
+            sp[i] = 32
+            i += 1
+        end
+        local rem: u64 = n
+        while rem > 0 do
+            local chunk: u64 = rem
+            if chunk > 16 then chunk = 16 end
+            out_bytes(fd, &sp[0], chunk)
+            rem -= chunk
+        end
+    end
+
+    function divmod_u64(v: u64, d: u64): (u64, u64)
+        if d == 0 then return 0, 0 end
+        local n: u64 = v
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u32 = 64
+        while i > 0 do
+            i -= 1
+            r = (r << 1) | ((n >> 63) & 1)
+            n = n << 1
+            q = q << 1
+            if r >= d then
+                r -= d
+                q = q | 1
+            end
+        end
+        return q, r
+    end
+
+    function out_u64(fd: u64, v: u64)
+        local buf: [32]u8
+        local pos: u64 = 32
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            buf[pos] = 48
+        else
+            while cur > 0 do
+                local q, r = divmod_u64(cur, 10)
+                pos -= 1
+                buf[pos] = (48 + r) as u8
+                cur = q
+            end
+        end
+        out_bytes(fd, &buf[pos], 32 - pos)
+    end
+
+    function out_u64_width(fd: u64, v: u64, width: u64)
+        local buf: [32]u8
+        local pos: u64 = 32
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            buf[pos] = 48
+        else
+            while cur > 0 do
+                local q, r = divmod_u64(cur, 10)
+                pos -= 1
+                buf[pos] = (48 + r) as u8
+                cur = q
+            end
+        end
+        local dlen: u64 = 32 - pos
+        if width > dlen then
+            out_spaces(fd, width - dlen)
+        end
+        out_bytes(fd, &buf[pos], dlen)
+    end
+
+    function hex_nibble(n: u64): u8
+        local d: u64 = n & 15
+        if d < 10 then return (48 + d) as u8 end
+        return (87 + d) as u8  // 'a' - 10
+    end
+
+    function out_hex_u64(fd: u64, v: u64)
+        local buf: [20]u8
+        local pos: u64 = 20
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            buf[pos] = 48
+        else
+            while cur > 0 do
+                pos -= 1
+                buf[pos] = hex_nibble(cur)
+                cur = cur >> 4
+            end
+        end
+        out_cstr(fd, "0x")
+        out_bytes(fd, &buf[pos], 20 - pos)
+    end
+
+    function out_hex_fixed(fd: u64, v: u64, digits: u32)
+        local buf: [16]u8
+        local d: u32 = digits
+        if d > 16 then d = 16 end
+        local i: u32 = d
+        local cur: u64 = v
+        while i > 0 do
+            i -= 1
+            buf[i] = hex_nibble(cur)
+            cur = cur >> 4
+        end
+        out_cstr(fd, "0x")
+        out_bytes(fd, &buf[0], d as u64)
+    end
+
+    function parse_arch(s: *const u8): u32
+        if cstr_eq(s, "x86_64") then return bins.ARCH_X86_64 end
+        if cstr_eq(s, "aarch64") then return bins.ARCH_AARCH64 end
+        return 0
+    end
+
+    function arch_name(arch: u32): *const u8
+        if arch == bins.ARCH_X86_64 then return "x86_64" end
+        if arch == bins.ARCH_AARCH64 then return "aarch64" end
+        return "unknown"
+    end
+
+    function seg_kind_name(k: u8): *const u8
+        if k == bins.SEG_RX then return "SEG_RX" end
+        if k == bins.SEG_RO then return "SEG_RO" end
+        if k == bins.SEG_RO_REL then return "SEG_RO_REL" end
+        if k == bins.SEG_RW then return "SEG_RW" end
+        return "SEG_BAD"
+    end
+
+    function copy_bytes(dst: *u8, src: *const u8, len: u64)
+        local i: u64 = 0
+        while i < len do
+            dst[i] = src[i]
+            i += 1
+        end
+    end
+
+    function bytes_cmp(a: *const u8, alen: u64, b: *const u8, blen: u64): i32
+        local n: u64 = alen
+        if blen < n then n = blen end
+        local i: u64 = 0
+        while i < n do
+            if a[i] < b[i] then return -1 end
+            if a[i] > b[i] then return 1 end
+            i += 1
+        end
+        if alen < blen then return -1 end
+        if alen > blen then return 1 end
+        return 0
+    end
+
+    function read_le16(p: *const u8): u16
+        return (p[0] as u16) | ((p[1] as u16) << 8)
+    end
+
+    export function ends_with_asm(name: *const u8, len: u64): bool
+        if len < 4 then return false end
+        return name[len - 4] == 46
+            and name[len - 3] == 97
+            and name[len - 2] == 115
+            and name[len - 1] == 109
+    end
+
+    // ========================================================================
+    // 1. Subcommand: `gcheck gex`
+    // ========================================================================
+
+    function print_gex_err(path: *const u8, rep: *const bins.GexReport)
+        out_cstr(2, "[G3 GEX1 FAIL] ")
+        out_cstr(2, path)
+        out_cstr(2, ": ")
+        local e: u32 = rep.err
+        if e == bins.ERR_GEX_TOO_SMALL then
+            out_cstr(2, "file too small (")
+            out_u64(2, rep.got_u64)
+            out_cstr(2, " B)\n")
+        elseif e == bins.ERR_GEX_BAD_MAGIC then
+            out_cstr(2, "bad magic ")
+            out_hex_u64(2, rep.got_u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_GEX_BAD_ARCH then
+            out_cstr(2, "expected arch=")
+            out_u64(2, rep.exp_u64)
+            out_cstr(2, ", got ")
+            out_u64(2, rep.got_u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_GEX_BAD_KIND then
+            out_cstr(2, "expected kind=")
+            out_u64(2, rep.exp_u64)
+            out_cstr(2, ", got ")
+            out_u64(2, rep.got_u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_GEX_BAD_PAGE_SHIFT then
+            out_cstr(2, "expected page_shift=12, got ")
+            out_u64(2, rep.got_u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_GEX_BAD_COUNTS then
+            out_cstr(2, "invalid seg_count=")
+            out_u64(2, rep.got_u64)
+            out_cstr(2, " or ext_count=")
+            out_u64(2, rep.exp_u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_GEX_NONZERO_RESERVED then
+            out_cstr(2, "non-zero reserved/pad fields\n")
+        elseif e == bins.ERR_GEX_BAD_FLAGS then
+            out_cstr(2, "expected flags=")
+            out_hex_u64(2, rep.exp_u64)
+            out_cstr(2, ", got ")
+            out_hex_u64(2, rep.got_u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_GEX_BAD_ABI then
+            out_cstr(2, "unsupported abi_version=")
+            out_hex_u64(2, rep.got_u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_GEX_BAD_STACK then
+            out_cstr(2, "kernel image must have stack_bytes=0, got ")
+            out_u64(2, rep.got_u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_GEX_BAD_IMAGE_BASE then
+            out_cstr(2, "expected image_base=")
+            out_hex_u64(2, rep.exp_u64)
+            out_cstr(2, ", got ")
+            out_hex_u64(2, rep.got_u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_GEX_BAD_FILE_BYTES then
+            out_cstr(2, "file_bytes=")
+            out_u64(2, rep.got_u64)
+            out_cstr(2, " != actual ")
+            out_u64(2, rep.exp_u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_GEX_META_OOB then
+            out_cstr(2, "meta_end=")
+            out_u64(2, rep.got_u64)
+            out_cstr(2, " out of bounds\n")
+        elseif e == bins.ERR_GEX_BAD_CRC then
+            out_cstr(2, "CRC32C mismatch (header=")
+            out_hex_u64(2, rep.exp_u64)
+            out_cstr(2, ", computed=")
+            out_hex_u64(2, rep.got_u64)
+            out_cstr(2, ")\n")
+        elseif e == bins.ERR_GEX_BAD_SEG then
+            out_cstr(2, "bad segment[")
+            out_u64(2, rep.err_idx as u64)
+            out_cstr(2, "] kind=")
+            out_u64(2, rep.got_u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_GEX_SEG_UNALIGNED then
+            out_cstr(2, "segment[")
+            out_u64(2, rep.err_idx as u64)
+            out_cstr(2, "] not 4 KiB page-aligned\n")
+        elseif e == bins.ERR_GEX_SEG_VA_LAYOUT then
+            out_cstr(2, "segment[")
+            out_u64(2, rep.err_idx as u64)
+            out_cstr(2, "] VA overlap or exceeds image_span\n")
+        elseif e == bins.ERR_GEX_SEG_FILE_BACKING then
+            out_cstr(2, "segment[")
+            out_u64(2, rep.err_idx as u64)
+            out_cstr(2, "] invalid file backing\n")
+        elseif e == bins.ERR_GEX_SEG_FILE_OVERLAP then
+            out_cstr(2, "segment[")
+            out_u64(2, rep.err_idx as u64)
+            out_cstr(2, "] file range overlaps header or prior segment\n")
+        elseif e == bins.ERR_GEX_ENTRY_OUTSIDE_RX then
+            out_cstr(2, "entry_rva=")
+            out_hex_u64(2, rep.got_u64)
+            out_cstr(2, " not inside any SEG_RX segment\n")
+        else
+            out_cstr(2, "error code ")
+            out_u64(2, e as u64)
+            out_cstr(2, "\n")
+        end
+    end
+
+    function cmd_gex(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        local arch: u32 = 0
+        local kind: u32 = bins.KIND_KERNEL
+        local files: [64]*const u8
+        local nfiles: u32 = 0
+
+        local i: u64 = 2
+        while i < argc do
+            local arg: *const u8 = argv[i]
+            if cstr_eq(arg, "--arch") then
+                if (i + 1) >= argc then
+                    out_cstr(2, "[G3 GEX1 FAIL] --arch requires a value (x86_64|aarch64)\n")
+                    return 1
+                end
+                i += 1
+                arch = parse_arch(argv[i])
+                if arch == 0 then
+                    out_cstr(2, "[G3 GEX1 FAIL] unknown --arch value: ")
+                    out_cstr(2, argv[i])
+                    out_cstr(2, "\n")
+                    return 1
+                end
+            elseif cstr_eq(arg, "--kind") then
+                if (i + 1) >= argc then
+                    out_cstr(2, "[G3 GEX1 FAIL] --kind requires a value (kernel|user)\n")
+                    return 1
+                end
+                i += 1
+                if cstr_eq(argv[i], "kernel") then
+                    kind = bins.KIND_KERNEL
+                elseif cstr_eq(argv[i], "user") then
+                    kind = bins.KIND_USER
+                else
+                    out_cstr(2, "[G3 GEX1 FAIL] unknown --kind value: ")
+                    out_cstr(2, argv[i])
+                    out_cstr(2, "\n")
+                    return 1
+                end
+            elseif arg[0] == 45 then
+                out_cstr(2, "[G3 GEX1 FAIL] unknown option: ")
+                out_cstr(2, arg)
+                out_cstr(2, "\n")
+                return 1
+            else
+                if nfiles >= 64 then
+                    out_cstr(2, "[G3 GEX1 FAIL] too many input files (max 64)\n")
+                    return 1
+                end
+                files[nfiles] = arg
+                nfiles += 1
+            end
+            i += 1
+        end
+
+        if arch == 0 or nfiles == 0 then
+            out_cstr(2, "usage: gcheck gex --arch <x86_64|aarch64> [--kind <kernel|user>] <file.gex> [...]\n")
+            return 1
+        end
+
+        local failed: u32 = 0
+        local fi: u32 = 0
+        while fi < nfiles do
+            local path: *const u8 = files[fi]
+            local flen: i64 = io.read_entire_file(path, bufs.in_buf, bufs.in_cap)
+            if flen < 0 then
+                out_cstr(2, "[G3 GEX1 FAIL] ")
+                out_cstr(2, path)
+                out_cstr(2, ": failed to read file\n")
+                failed += 1
+            else
+                local rep: bins.GexReport
+                local rc: u32 = bins.check_gex_wx(bufs.in_buf, flen as u64, arch, kind, &rep)
+                if rc ~= bins.OK then
+                    print_gex_err(path, &rep)
+                    failed += 1
+                else
+                    out_cstr(1, "[G3 GEX1 PASS] ")
+                    out_cstr(1, path)
+                    out_cstr(1, " (")
+                    out_cstr(1, arch_name(arch))
+                    out_cstr(1, "): crc32c=")
+                    out_hex_fixed(1, rep.hdr_crc as u64, 8)
+                    out_cstr(1, ", segs=[")
+                    local si: u32 = 0
+                    while si < (rep.seg_count as u32) do
+                        if si > 0 then out_cstr(1, ", ") end
+                        out_cstr(1, seg_kind_name(rep.segs[si].kind))
+                        out_cstr(1, "@")
+                        out_hex_u64(1, rep.segs[si].vaddr_rva)
+                        out_cstr(1, "(")
+                        out_hex_u64(1, rep.segs[si].file_size as u64)
+                        out_cstr(1, "/")
+                        out_hex_u64(1, rep.segs[si].mem_size)
+                        out_cstr(1, ")")
+                        si += 1
+                    end
+                    out_cstr(1, "], exts=")
+                    out_u64(1, rep.ext_count as u64)
+                    out_cstr(1, ", entry=")
+                    out_hex_u64(1, rep.image_base + rep.entry_rva)
+                    out_cstr(1, ", size=")
+                    out_u64(1, flen as u64)
+                    out_cstr(1, " B\n")
+                end
+            end
+            fi += 1
+        end
+
+        if failed > 0 then return 1 end
+        return 0
+    end
+
+    // ========================================================================
+    // 2. Subcommand: `gcheck uefi`
+    // ========================================================================
+
+    function print_uefi_err(path: *const u8, rep: *const bins.UefiReport)
+        out_cstr(2, "[UEFI-PE FAIL] ")
+        out_cstr(2, path)
+        out_cstr(2, ": ")
+        local e: u32 = rep.err
+        if e == bins.ERR_PE_BAD_SIZE then
+            out_cstr(2, "invalid file size (must be >= 4096 and 4 KiB-aligned)\n")
+        elseif e == bins.ERR_PE_NO_MZ then
+            out_cstr(2, "missing DOS MZ signature\n")
+        elseif e == bins.ERR_PE_NO_SIGNATURE then
+            out_cstr(2, "missing PE signature\n")
+        elseif e == bins.ERR_PE_BAD_MACHINE then
+            out_cstr(2, "wrong Machine ")
+            out_hex_fixed(2, rep.machine as u64, 4)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_PE_BAD_SEC_COUNT then
+            out_cstr(2, "expected 4 sections (.text/.rdata/.data/.reloc), got ")
+            out_u64(2, rep.num_sec as u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_PE_BAD_CHARS then
+            out_cstr(2, "invalid COFF Characteristics=")
+            out_hex_fixed(2, rep.bad_flags as u64, 4)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_PE_BAD_OPT_MAGIC then
+            out_cstr(2, "not PE32+ optional header\n")
+        elseif e == bins.ERR_PE_BAD_SUBSYSTEM then
+            out_cstr(2, "Subsystem=")
+            out_u64(2, rep.subsystem as u64)
+            out_cstr(2, ", expected 10 (EFI_APPLICATION)\n")
+        elseif e == bins.ERR_PE_BAD_DLLCHARS then
+            out_cstr(2, "DllCharacteristics=")
+            out_hex_fixed(2, rep.dll_chars as u64, 4)
+            out_cstr(2, " missing HIGH_ENTROPY_VA|DYNAMIC_BASE|NX_COMPAT\n")
+        elseif e == bins.ERR_PE_BAD_ALIGN then
+            out_cstr(2, "non-identity section/file/header alignment\n")
+        elseif e == bins.ERR_PE_BAD_IMAGE_SIZE then
+            out_cstr(2, "SizeOfImage mismatch with file size\n")
+        elseif e == bins.ERR_PE_BAD_RVA_COUNT then
+            out_cstr(2, "NumberOfRvaAndSizes < 16\n")
+        elseif e == bins.ERR_PE_HAS_IMPORTS then
+            out_cstr(2, "UEFI loader must have 0 imports\n")
+        elseif e == bins.ERR_PE_BAD_SEC_NAME then
+            out_cstr(2, "section[")
+            out_u64(2, rep.err_idx as u64)
+            out_cstr(2, "] unexpected name\n")
+        elseif e == bins.ERR_PE_BAD_SEC_LAYOUT then
+            out_cstr(2, "section[")
+            out_u64(2, rep.err_idx as u64)
+            out_cstr(2, "] bad identity layout\n")
+        elseif e == bins.ERR_PE_BAD_SEC_WX then
+            out_cstr(2, "section[")
+            out_u64(2, rep.err_idx as u64)
+            out_cstr(2, "] violates W^X flags=")
+            out_hex_fixed(2, rep.bad_flags as u64, 8)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_PE_SEC_END_MISMATCH then
+            out_cstr(2, "sections end != SizeOfImage\n")
+        elseif e == bins.ERR_PE_ENTRY_OUTSIDE_TEXT then
+            out_cstr(2, "EntryPoint ")
+            out_hex_u64(2, rep.entry_rva as u64)
+            out_cstr(2, " outside .text\n")
+        elseif e == bins.ERR_PE_BAD_RELOC_DIR then
+            out_cstr(2, "BASERELOC dir outside .reloc\n")
+        elseif e == bins.ERR_PE_BAD_RELOC_BLOCK then
+            out_cstr(2, "invalid .reloc block at ")
+            out_hex_u64(2, rep.bad_reloc_off as u64)
+            out_cstr(2, "\n")
+        elseif e == bins.ERR_PE_ABS_RELOC then
+            out_cstr(2, "non-PIC relocation type=")
+            out_u64(2, rep.bad_reloc_type as u64)
+            out_cstr(2, " found at ")
+            out_hex_u64(2, rep.bad_reloc_off as u64)
+            out_cstr(2, "\n")
+        else
+            out_cstr(2, "error code ")
+            out_u64(2, e as u64)
+            out_cstr(2, "\n")
+        end
+    end
+
+    function cmd_uefi(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        local arch: u32 = 0
+        local files: [16]*const u8
+        local nfiles: u32 = 0
+
+        local i: u64 = 2
+        while i < argc do
+            local arg: *const u8 = argv[i]
+            if cstr_eq(arg, "--arch") then
+                if (i + 1) >= argc then
+                    out_cstr(2, "[UEFI-PE FAIL] --arch requires a value (x86_64|aarch64)\n")
+                    return 1
+                end
+                i += 1
+                arch = parse_arch(argv[i])
+                if arch == 0 then
+                    out_cstr(2, "[UEFI-PE FAIL] unknown --arch value: ")
+                    out_cstr(2, argv[i])
+                    out_cstr(2, "\n")
+                    return 1
+                end
+            elseif arg[0] == 45 then
+                out_cstr(2, "[UEFI-PE FAIL] unknown option: ")
+                out_cstr(2, arg)
+                out_cstr(2, "\n")
+                return 1
+            else
+                if nfiles >= 16 then
+                    out_cstr(2, "[UEFI-PE FAIL] too many input files\n")
+                    return 1
+                end
+                files[nfiles] = arg
+                nfiles += 1
+            end
+            i += 1
+        end
+
+        if arch == 0 or nfiles == 0 then
+            out_cstr(2, "usage: gcheck uefi --arch <x86_64|aarch64> <BOOT.EFI>\n")
+            return 1
+        end
+
+        local failed: u32 = 0
+        local fi: u32 = 0
+        while fi < nfiles do
+            local path: *const u8 = files[fi]
+            local flen: i64 = io.read_entire_file(path, bufs.in_buf, bufs.in_cap)
+            if flen < 0 then
+                out_cstr(2, "[UEFI-PE FAIL] ")
+                out_cstr(2, path)
+                out_cstr(2, ": failed to read file\n")
+                failed += 1
+            else
+                local rep: bins.UefiReport
+                local rc: u32 = bins.check_pe_uefi(bufs.in_buf, flen as u64, arch, &rep)
+                if rc ~= bins.OK then
+                    print_uefi_err(path, &rep)
+                    failed += 1
+                else
+                    out_cstr(1, "[UEFI-PE PASS] ")
+                    out_cstr(1, path)
+                    out_cstr(1, " (")
+                    out_cstr(1, arch_name(arch))
+                    out_cstr(1, "): machine=")
+                    out_hex_fixed(1, rep.machine as u64, 4)
+                    out_cstr(1, ", subsystem=10 (EFI_APP), entry=")
+                    out_hex_u64(1, rep.entry_rva as u64)
+                    out_cstr(1, ", sections=[.text@")
+                    out_hex_u64(1, rep.text_va as u64)
+                    out_cstr(1, "(")
+                    out_hex_u64(1, rep.text_sz as u64)
+                    out_cstr(1, ") .rdata .data .reloc@")
+                    out_hex_u64(1, rep.reloc_va as u64)
+                    out_cstr(1, "], relocs=0 (")
+                    out_u64(1, rep.reloc_blocks as u64)
+                    out_cstr(1, " no-op block, dir=")
+                    out_u64(1, rep.reloc_sz as u64)
+                    out_cstr(1, " B), size=")
+                    out_u64(1, flen as u64)
+                    out_cstr(1, " B\n")
+                end
+            end
+            fi += 1
+        end
+
+        if failed > 0 then return 1 end
+        return 0
+    end
+
+    // ========================================================================
+    // 3. Subcommand: `gcheck arm64-image`
+    // ========================================================================
+
+    function cmd_arm64_image(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        local img_path: *const u8 = nil
+        local kern_path: *const u8 = nil
+
+        local i: u64 = 2
+        while i < argc do
+            local arg: *const u8 = argv[i]
+            if cstr_eq(arg, "--image") then
+                if (i + 1) >= argc then
+                    out_cstr(2, "[ARM64-IMAGE FAIL] --image requires a path\n")
+                    return 1
+                end
+                i += 1
+                img_path = argv[i]
+            elseif cstr_eq(arg, "--kernel-elf") then
+                if (i + 1) >= argc then
+                    out_cstr(2, "[ARM64-IMAGE FAIL] --kernel-elf requires a path\n")
+                    return 1
+                end
+                i += 1
+                kern_path = argv[i]
+            else
+                out_cstr(2, "[ARM64-IMAGE FAIL] unknown argument: ")
+                out_cstr(2, arg)
+                out_cstr(2, "\n")
+                return 1
+            end
+            i += 1
+        end
+
+        if img_path == nil or kern_path == nil then
+            out_cstr(2, "usage: gcheck arm64-image --image <Image> --kernel-elf <groudon-arm64.gex>\n")
+            return 1
+        end
+
+        local img_len: i64 = io.read_entire_file(img_path, bufs.in_buf, bufs.in_cap)
+        if img_len < 0 then
+            out_cstr(2, "[ARM64-IMAGE FAIL] failed to read ")
+            out_cstr(2, img_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+        local kern_len: i64 = io.read_entire_file(kern_path, bufs.in2_buf, bufs.in2_cap)
+        if kern_len < 0 then
+            out_cstr(2, "[ARM64-IMAGE FAIL] failed to read ")
+            out_cstr(2, kern_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local rep: bins.Arm64ImageReport
+        local rc: u32 = bins.check_arm64_image(
+            bufs.in_buf, img_len as u64,
+            bufs.in2_buf, kern_len as u64,
+            &rep
+        )
+        if rc ~= bins.OK then
+            out_cstr(2, "[ARM64-IMAGE FAIL] ")
+            if rc == bins.ERR_IMG_TOO_SMALL then
+                out_cstr(2, "Image smaller than 64 bytes\n")
+            elseif rc == bins.ERR_IMG_BAD_CODE0 then
+                out_cstr(2, "code0 (")
+                out_hex_u64(2, rep.code0 as u64)
+                out_cstr(2, ") is not an AArch64 unconditional branch `b`\n")
+            elseif rc == bins.ERR_IMG_BAD_MAGIC then
+                out_cstr(2, "bad ARM64 Image magic ")
+                out_hex_u64(2, rep.magic as u64)
+                out_cstr(2, " (expected 0x644d5241)\n")
+            elseif rc == bins.ERR_IMG_BAD_TEXT_OFF then
+                out_cstr(2, "expected text_offset=0, got ")
+                out_hex_u64(2, rep.text_off)
+                out_cstr(2, "\n")
+            elseif rc == bins.ERR_IMG_BAD_SIZE then
+                out_cstr(2, "image_size (")
+                out_hex_u64(2, rep.img_size)
+                out_cstr(2, ") must cover trailing BSS beyond file size (")
+                out_hex_u64(2, img_len as u64)
+                out_cstr(2, ")\n")
+            elseif rc == bins.ERR_IMG_BAD_FLAGS then
+                out_cstr(2, "expected flags=0x0a (LE, 4K, anywhere), got ")
+                out_hex_u64(2, rep.flags)
+                out_cstr(2, "\n")
+            elseif rc == bins.ERR_IMG_KERNEL_MISSING then
+                out_cstr(2, "embedded kernel ")
+                out_cstr(2, kern_path)
+                out_cstr(2, " bytes not found verbatim inside ")
+                out_cstr(2, img_path)
+                out_cstr(2, "\n")
+            else
+                out_cstr(2, "error code ")
+                out_u64(2, rc as u64)
+                out_cstr(2, "\n")
+            end
+            return 1
+        end
+
+        out_cstr(1, "[ARM64-IMAGE PASS] ")
+        out_cstr(1, img_path)
+        out_cstr(1, ": magic=ARMd, file=")
+        out_u64(1, img_len as u64)
+        out_cstr(1, " B, image_size=")
+        out_hex_u64(1, rep.img_size)
+        out_cstr(1, ", flags=0x0a, embedded ")
+        out_cstr(1, kern_path)
+        out_cstr(1, " verified verbatim.\n")
+        return 0
+    end
+
+    // ========================================================================
+    // 4. Subcommand: `gcheck g1`
+    // ========================================================================
+
+    function print_g1_pass(tgt_label: *const u8, t: *const lg1.G1TargetReport)
+        out_cstr(1, "[G1 PASS] ")
+        out_cstr(1, tgt_label)
+        out_cstr(1, ": ")
+        out_u64(1, t.proven)
+        out_cstr(1, " proven, 0 findings | fg=")
+        out_u64(1, t.max_fg)
+        out_cstr(1, " B + irq=")
+        out_u64(1, t.max_irq)
+        out_cstr(1, " B + 2*TF=")
+        out_u64(1, t.tf2)
+        out_cstr(1, " B = ")
+        out_u64(1, t.total)
+        out_cstr(1, " B <= 12288 B (headroom=")
+        out_u64(1, t.headroom)
+        out_cstr(1, " B + 4096 B hard reserve)\n")
+    end
+
+    function print_g1_fail(tgt_name: *const u8, is_arm64: bool, t: *const lg1.G1TargetReport)
+        out_cstr(2, "[G1 FAIL] ")
+        out_cstr(2, tgt_name)
+        out_cstr(2, ": ")
+        if t.err == lg1.G1_ERR_MISSING_SUMMARY then
+            out_cstr(2, "missing check summary for target\n")
+        elseif t.err == lg1.G1_ERR_CONTRACT_FAIL then
+            out_cstr(2, "non-zero violations/unproven/findings (proven=")
+            out_u64(2, t.proven)
+            out_cstr(2, ", violated=")
+            out_u64(2, t.violated)
+            out_cstr(2, ", unproven=")
+            out_u64(2, t.unproven)
+            out_cstr(2, ", findings=")
+            out_u64(2, t.findings)
+            out_cstr(2, ")\n")
+        elseif t.err == lg1.G1_ERR_MISSING_FG_ROOT then
+            out_cstr(2, "required foreground root missing from contract proof (idx=")
+            out_u64(2, t.missing_idx as u64)
+            out_cstr(2, ")\n")
+        elseif t.err == lg1.G1_ERR_MISSING_IRQ_ROOT then
+            out_cstr(2, "required trap/IRQ root missing from contract proof (idx=")
+            out_u64(2, t.missing_idx as u64)
+            if is_arm64 then out_cstr(2, ", arm64)\n") else out_cstr(2, ", x64)\n") end
+        elseif t.err == lg1.G1_ERR_STACK_EXCEEDED then
+            out_cstr(2, "G1 stack bound EXCEEDED: fg(")
+            out_u64(2, t.max_fg)
+            out_cstr(2, ") + irq(")
+            out_u64(2, t.max_irq)
+            out_cstr(2, ") + 2*TF(")
+            out_u64(2, t.tf2)
+            out_cstr(2, ") = ")
+            out_u64(2, t.total)
+            out_cstr(2, " B > 12288 B\n")
+        else
+            out_cstr(2, "error code ")
+            out_u64(2, t.err as u64)
+            out_cstr(2, "\n")
+        end
+    end
+
+    export function run_g1_check(
+        kyogre_path: *const u8,
+        spine_path: *const u8,
+        bufs: *CliBuffers,
+        out_rep: *lg1.G1Report,
+        quiet: bool
+    ): i64
+        local child_argv: [13]u64
+        child_argv[0] = kyogre_path as u64
+        child_argv[1] = ("check" as *const u8) as u64
+        child_argv[2] = ("--emit" as *const u8) as u64
+        child_argv[3] = ("gex" as *const u8) as u64
+        child_argv[4] = ("--prune" as *const u8) as u64
+        child_argv[5] = ("--no-simd" as *const u8) as u64
+        child_argv[6] = ("-I" as *const u8) as u64
+        child_argv[7] = ("build" as *const u8) as u64
+        child_argv[8] = ("--target" as *const u8) as u64
+        child_argv[9] = ("sysv_x64,aapcs64" as *const u8) as u64
+        child_argv[10] = ("--contracts" as *const u8) as u64
+        child_argv[11] = spine_path as u64
+        child_argv[12] = 0
+
+        local wstat: i32 = 0
+        local captured: i64 = io.spawn_capture(
+            kyogre_path,
+            &child_argv[0],
+            bufs.envp,
+            bufs.in2_buf,
+            bufs.in2_cap,
+            &wstat
+        )
+        if captured < 0 then
+            if not quiet then
+                if captured == NEG_E2BIG then
+                    out_cstr(2, "[G1 FAIL] kyogre output exceeded buffer capacity\n")
+                else
+                    out_cstr(2, "[G1 FAIL] failed to spawn kyogre binary: ")
+                    out_cstr(2, kyogre_path)
+                    out_cstr(2, "\n")
+                end
+            end
+            return 1
+        end
+
+        local sig: u32 = (wstat as u32) & 0x7F
+        local code: u32 = ((wstat as u32) >> 8) & 0xFF
+        if sig ~= 0 or code ~= 0 then
+            if not quiet then
+                if captured > 0 then
+                    out_bytes(2, bufs.in2_buf, captured as u64)
+                end
+                out_cstr(2, "[G1 FAIL] kyogre check exited ")
+                if sig ~= 0 then
+                    out_u64(2, (128 + sig) as u64)
+                else
+                    out_u64(2, code as u64)
+                end
+                out_cstr(2, "\n")
+            end
+            return 1
+        end
+
+        local rc: u32 = lg1.parse_and_check_g1(bufs.in2_buf, captured as u64, out_rep)
+        if rc ~= lg1.G1_OK then
+            if not quiet then
+                if out_rep.bad_target == 0 then
+                    print_g1_fail("sysv_x64", false, &out_rep.x64)
+                else
+                    print_g1_fail("aapcs64", true, &out_rep.arm64)
+                end
+            end
+            return 1
+        end
+
+        if not quiet then
+            print_g1_pass("sysv_x64", &out_rep.x64)
+            print_g1_pass("aapcs64 ", &out_rep.arm64)
+        end
+        return 0
+    end
+
+    function cmd_g1(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        local kyogre_path: *const u8 = ".kyogre-pinned/kyogre"
+        local spine_path: *const u8  = "src/spine.asm"
+
+        local i: u64 = 2
+        while i < argc do
+            local arg: *const u8 = argv[i]
+            if cstr_eq(arg, "--kyogre") then
+                if (i + 1) >= argc then
+                    out_cstr(2, "[G1 FAIL] --kyogre requires a path\n")
+                    return 1
+                end
+                i += 1
+                kyogre_path = argv[i]
+            elseif cstr_eq(arg, "--spine") then
+                if (i + 1) >= argc then
+                    out_cstr(2, "[G1 FAIL] --spine requires a path\n")
+                    return 1
+                end
+                i += 1
+                spine_path = argv[i]
+            else
+                out_cstr(2, "[G1 FAIL] unknown argument: ")
+                out_cstr(2, arg)
+                out_cstr(2, "\n")
+                return 1
+            end
+            i += 1
+        end
+
+        local rep: lg1.G1Report
+        return run_g1_check(kyogre_path, spine_path, bufs, &rep, false)
+    end
+
+    // ========================================================================
+    // 5. Subcommand: `gcheck lint`
+    // ========================================================================
+
+    function path_list_push(pl: *PathList, rel: *const u8, rel_len: u64)
+        if pl.count >= pl.cap then
+            pl.overflow = 1
+            return
+        end
+        if pl.pool_used >= pl.pool_cap or (pl.pool_cap - pl.pool_used) < (rel_len + 1) then
+            pl.overflow = 1
+            return
+        end
+        local off: u64 = pl.pool_used
+        copy_bytes(&pl.pool[off], rel, rel_len)
+        pl.pool[off + rel_len] = 0
+        pl.entries[pl.count].off = off as u32
+        pl.entries[pl.count].len = rel_len as u32
+        pl.count += 1
+        pl.pool_used = off + rel_len + 1
+    end
+
+    // Insertion sort on PathList entries (lexicographic, matches Python sorted())
+    function sort_path_list(pl: *PathList)
+        local i: u32 = 1
+        while i < pl.count do
+            local key_off: u32 = pl.entries[i].off
+            local key_len: u32 = pl.entries[i].len
+            local key_ptr: *const u8 = &pl.pool[key_off as u64]
+            local j: u32 = i
+            while j > 0 do
+                local prev_off: u32 = pl.entries[j - 1].off
+                local prev_len: u32 = pl.entries[j - 1].len
+                local prev_ptr: *const u8 = &pl.pool[prev_off as u64]
+                if bytes_cmp(prev_ptr, prev_len as u64, key_ptr, key_len as u64) <= 0 then
+                    break
+                end
+                pl.entries[j].off = prev_off
+                pl.entries[j].len = prev_len
+                j -= 1
+            end
+            pl.entries[j].off = key_off
+            pl.entries[j].len = key_len
+            i += 1
+        end
+    end
+
+    function dir_queue_push(dq: *DirQueue, rel: *const u8, rel_len: u64, depth: u32): bool
+        if depth > MAX_WALK_DEPTH then
+            dq.overflow = 1
+            return false
+        end
+        if dq.tail >= dq.cap then
+            dq.overflow = 1
+            return false
+        end
+        if dq.pool_used >= dq.pool_cap or (dq.pool_cap - dq.pool_used) < (rel_len + 1) then
+            dq.overflow = 1
+            return false
+        end
+        local off: u64 = dq.pool_used
+        copy_bytes(&dq.pool[off], rel, rel_len)
+        dq.pool[off + rel_len] = 0
+        dq.entries[dq.tail].off = off as u32
+        dq.entries[dq.tail].len = rel_len as u32
+        dq.entries[dq.tail].depth = depth
+        dq.entries[dq.tail]._pad0 = 0
+        dq.tail += 1
+        dq.pool_used = off + rel_len + 1
+        return true
+    end
+
+    // Flat BFS path-queue directory walker: opens ONE child dirfd at a time (with O_NOFOLLOW | O_CLOEXEC),
+    // closes it before moving to the next queued directory, handles 512 queued dirs & depth <= 32,
+    // never follows symlinked directories, and collects DT_REG + DT_LNK `*.asm` entries.
+    function collect_asm_tree(
+        root_fd: i64,
+        subdir: *const u8,
+        dirent_buf: *u8,
+        dirent_cap: u64,
+        dq: *DirQueue,
+        pl: *PathList
+    ): bool
+        dq.head = 0
+        dq.tail = 0
+        dq.pool_used = 0
+        dq.overflow = 0
+
+        local slen: u64 = cstr_len(subdir)
+        if slen == 0 or slen >= MAX_REL_LEN then
+            return false
+        end
+        if not dir_queue_push(dq, subdir, slen, 0) then
+            return false
+        end
+
+        local ok: bool = true
+        while dq.head < dq.tail do
+            local idx: u32 = dq.head
+            dq.head += 1
+
+            local dir_off: u64 = dq.entries[idx].off as u64
+            local dir_len: u64 = dq.entries[idx].len as u64
+            local dir_depth: u32 = dq.entries[idx].depth
+            local dir_rel: *const u8 = &dq.pool[dir_off]
+
+            local cur_fd: i64 = io.open_dir_at(root_fd, dir_rel, 1)
+            if cur_fd < 0 then
+                ok = false
+            else
+                while true do
+                    local nread: i64 = io.getdents64(cur_fd, dirent_buf, dirent_cap)
+                    if nread < 0 then
+                        ok = false
+                        break
+                    elseif nread == 0 then
+                        break
+                    end
+
+                    local off: u64 = 0
+                    local nread_u: u64 = nread as u64
+                    while off < nread_u do
+                        local reclen: u64 = read_le16(&dirent_buf[off + 16]) as u64
+                        if reclen == 0 or (off + reclen) > nread_u then
+                            ok = false
+                            break
+                        end
+                        local dtype: u8 = dirent_buf[off + 18]
+                        local dname: *const u8 = &dirent_buf[off + 19]
+                        local dlen: u64 = cstr_len(dname)
+
+                        local is_dot: bool = (dlen == 1 and dname[0] == 46)
+                            or (dlen == 2 and dname[0] == 46 and dname[1] == 46)
+                        if not is_dot and dlen > 0 then
+                            local child_len: u64 = dir_len + 1 + dlen
+                            if child_len >= MAX_REL_LEN then
+                                ok = false
+                            else
+                                local child_buf: [512]u8
+                                copy_bytes(&child_buf[0], dir_rel, dir_len)
+                                child_buf[dir_len] = 47  // '/'
+                                copy_bytes(&child_buf[dir_len + 1], dname, dlen)
+                                child_buf[child_len] = 0
+
+                                if dtype == DT_DIR then
+                                    if not dir_queue_push(dq, &child_buf[0], child_len, dir_depth + 1) then
+                                        ok = false
+                                    end
+                                elseif dtype == DT_REG or dtype == DT_LNK then
+                                    if ends_with_asm(dname, dlen) then
+                                        path_list_push(pl, &child_buf[0], child_len)
+                                    end
+                                elseif dtype == DT_UNKNOWN then
+                                    // Probe with O_NOFOLLOW: real directories enqueue; symlinks/files fall through to *.asm check
+                                    local probe_fd: i64 = io.open_dir_at(root_fd, &child_buf[0], 1)
+                                    if probe_fd >= 0 then
+                                        io.close_fd(probe_fd)
+                                        if not dir_queue_push(dq, &child_buf[0], child_len, dir_depth + 1) then
+                                            ok = false
+                                        end
+                                    elseif ends_with_asm(dname, dlen) then
+                                        path_list_push(pl, &child_buf[0], child_len)
+                                    end
+                                end
+                            end
+                        end
+                        off += reclen
+                    end
+                end
+                io.close_fd(cur_fd)
+            end
+        end
+
+        return ok and dq.overflow == 0 and pl.overflow == 0
+    end
+
+    function bucket_label(idx: u32): *const u8
+        if idx == 0 then return "boot              " end
+        if idx == 1 then return "src/l0_abi        " end
+        if idx == 2 then return "src/l1_hal        " end
+        if idx == 3 then return "src/l2_mm         " end
+        if idx == 4 then return "src/l3_core       " end
+        if idx == 5 then return "src/l4_dev        " end
+        return "src/l5_sys+spine  "
+    end
+
+    function print_pct(fd: u64, part: u64, total: u64)
+        local tenths: u64 = 0
+        if total > 0 then
+            local num: u64 = (part * 1000) + (total >> 1)
+            local q, _ = divmod_u64(num, total)
+            tenths = q
+        end
+        local whole, frac = divmod_u64(tenths, 10)
+        out_u64_width(fd, whole, 2)
+        out_cstr(fd, ".")
+        out_u64(fd, frac)
+        out_cstr(fd, "%")
+    end
+
+    function print_lint_error(st: *const lg1.LintState, idx: u32)
+        local e: *const lg1.LintErrorEntry = &st.errors_buf[idx]
+        out_cstr(2, "[G5 FAIL] ")
+        if e.rel_len > 0 then
+            out_bytes(2, &st.text_buf[e.rel_off as u64], e.rel_len as u64)
+        end
+        out_cstr(2, ":")
+        out_u64(2, e.lineno as u64)
+        out_cstr(2, ": ")
+
+        local det: *const u8 = &st.text_buf[e.detail_off as u64]
+        local dlen: u64 = e.detail_len as u64
+
+        if e.code == lg1.LINT_ERR_FORBIDDEN_STD then
+            out_cstr(2, "forbidden stdlib import `")
+            out_bytes(2, det, dlen)
+            out_cstr(2, "` (G5)\n")
+        elseif e.code == lg1.LINT_ERR_L0_IMPORT_LAYER then
+            out_cstr(2, "L0 module cannot import kernel layer L")
+            out_u64(2, e.dst_layer as u64)
+            out_cstr(2, " (`")
+            out_bytes(2, det, dlen)
+            out_cstr(2, "`)\n")
+        elseif e.code == lg1.LINT_ERR_DAG_VIOLATION then
+            out_cstr(2, "acyclic DAG violation: L")
+            out_u64(2, e.src_layer as u64)
+            out_cstr(2, " cannot import L")
+            out_u64(2, e.dst_layer as u64)
+            out_cstr(2, " (`")
+            out_bytes(2, det, dlen)
+            out_cstr(2, "`)\n")
+        elseif e.code == lg1.LINT_ERR_UNLAYERED_IMPORT then
+            out_cstr(2, "relative/unlayered import `")
+            out_bytes(2, det, dlen)
+            out_cstr(2, "` disallowed in L")
+            out_u64(2, e.src_layer as u64)
+            out_cstr(2, "\n")
+        elseif e.code == lg1.LINT_ERR_SLAB_LINUX then
+            out_cstr(2, "forbidden std/slab `linux` region emission (G5)\n")
+        elseif e.code == lg1.LINT_ERR_L0_REGION then
+            out_cstr(2, "L0 ABI module must emit 0 bytes (region disallowed)\n")
+        elseif e.code == lg1.LINT_ERR_ZERO_BYTE then
+            out_cstr(2, "zero-byte-on-import violation outside region/struct/contract: `")
+            out_bytes(2, det, dlen)
+            out_cstr(2, "`\n")
+        elseif e.code == lg1.LINT_ERR_NESTING_OVERFLOW then
+            out_cstr(2, "block nesting depth exceeded maximum (128): `")
+            out_bytes(2, det, dlen)
+            out_cstr(2, "`\n")
+        else
+            out_cstr(2, "line exceeded scratch buffer limit\n")
+        end
+    end
+
+    export function run_lint_repo(
+        root_path: *const u8,
+        bufs: *CliBuffers,
+        out_state: *lg1.LintState,
+        quiet: bool
+    ): i64
+        // Partition scratch_buf (requires >= 1 MiB):
+        //   [0 .. 64K)     line_buf
+        //   [64K .. 128K)  errors_buf (2048 * 32B)
+        //   [128K .. 384K) text_buf (256K)
+        //   [384K .. 400K) dirent_buf (16K)
+        //   [400K .. 408K) dir_entries (512 * 16B)
+        //   [408K .. 536K) dir_pool (128K)
+        //   [536K .. 552K) path_entries (2048 * 8B)
+        //   [552K .. end)  path_pool
+        if bufs.scratch_cap < (1024 * 1024) then
+            if not quiet then out_cstr(2, "[G5 FAIL] scratch buffer too small\n") end
+            return 1
+        end
+        local sb: *u8 = bufs.scratch_buf
+        local line_buf: *u8                   = &sb[0]
+        local errors_buf: *lg1.LintErrorEntry = (&sb[65536]) as *lg1.LintErrorEntry
+        local text_buf: *u8                   = &sb[131072]
+        local dirent_buf: *u8                 = &sb[393216]
+        local dir_entries: *DirQueueEntry     = (&sb[409600]) as *DirQueueEntry
+        local dir_pool: *u8                   = &sb[417792]
+        local path_entries: *PathSlice        = (&sb[548864]) as *PathSlice
+        local path_pool: *u8                  = &sb[565248]
+        local path_pool_cap: u64              = bufs.scratch_cap - 565248
+
+        lg1.lint_init(out_state, line_buf, 65536)
+        lg1.lint_set_error_bufs(out_state, errors_buf, MAX_LINT_ERRORS, text_buf, 262144)
+
+        local dq: DirQueue
+        dq.entries = dir_entries
+        dq.head = 0
+        dq.tail = 0
+        dq.cap = MAX_DIR_QUEUE
+        dq.overflow = 0
+        dq.pool = dir_pool
+        dq.pool_used = 0
+        dq.pool_cap = 131072
+
+        local pl: PathList
+        pl.entries = path_entries
+        pl.count = 0
+        pl.cap = MAX_LINT_FILES
+        pl.pool = path_pool
+        pl.pool_used = 0
+        pl.pool_cap = path_pool_cap
+        pl.overflow = 0
+        pl._pad0 = 0
+
+        local root_fd: i64 = io.open_dir_at(AT_FDCWD_I64, root_path, 0)
+        if root_fd < 0 then
+            if not quiet then
+                out_cstr(2, "[G5 FAIL] failed to open repo root: ")
+                out_cstr(2, root_path)
+                out_cstr(2, "\n")
+            end
+            return 1
+        end
+
+        local ok_src: bool = collect_asm_tree(root_fd, "src", dirent_buf, 16384, &dq, &pl)
+        local ok_boot: bool = collect_asm_tree(root_fd, "boot", dirent_buf, 16384, &dq, &pl)
+        if not ok_src or not ok_boot then
+            io.close_fd(root_fd)
+            if not quiet then
+                out_cstr(2, "[G5 FAIL] failed to enumerate src/ and boot/ .asm files\n")
+            end
+            return 1
+        end
+
+        sort_path_list(&pl)
+
+        local fi: u32 = 0
+        while fi < pl.count do
+            local ps_off: u64 = pl.entries[fi].off as u64
+            local rel_len: u64 = pl.entries[fi].len as u64
+            local rel_ptr: *const u8 = &pl.pool[ps_off]
+            local flen: i64 = io.read_file_at(root_fd, rel_ptr, bufs.in_buf, bufs.in_cap)
+            if flen < 0 then
+                io.close_fd(root_fd)
+                if not quiet then
+                    out_cstr(2, "[G5 FAIL] failed to read ")
+                    out_bytes(2, rel_ptr, rel_len)
+                    out_cstr(2, "\n")
+                end
+                return 1
+            end
+            lg1.lint_asm_source(out_state, rel_ptr, rel_len, bufs.in_buf, flen as u64)
+            fi += 1
+        end
+        io.close_fd(root_fd)
+
+        local total_loc: u64 = 0
+        local bi: u32 = 0
+        while bi < lg1.NUM_BUCKETS do
+            total_loc += out_state.loc_counts[bi]
+            bi += 1
+        end
+
+        if not quiet then
+            out_cstr(1, "[G5] Kernel LOC stewardship telemetry (non-blocking visibility):\n")
+            bi = 0
+            while bi < lg1.NUM_BUCKETS do
+                out_cstr(1, "  ")
+                out_cstr(1, bucket_label(bi))
+                out_cstr(1, ": ")
+                out_u64_width(1, out_state.loc_counts[bi], 5)
+                out_cstr(1, " LOC (")
+                print_pct(1, out_state.loc_counts[bi], total_loc)
+                out_cstr(1, ")\n")
+                bi += 1
+            end
+            out_cstr(1, "  TOTAL             : ")
+            out_u64_width(1, total_loc, 5)
+            out_cstr(1, " LOC (100.0%)\n")
+        end
+
+        if out_state.error_count > 0 or out_state.error_overflow > 0 then
+            if not quiet then
+                local ei: u32 = 0
+                while ei < out_state.error_count do
+                    print_lint_error(out_state, ei)
+                    ei += 1
+                end
+                if out_state.error_overflow > 0 then
+                    out_cstr(2, "[G5 FAIL] ... plus ")
+                    out_u64(2, out_state.error_overflow as u64)
+                    out_cstr(2, " additional errors truncated\n")
+                end
+            end
+            return 1
+        end
+
+        if not quiet then
+            out_cstr(1, "[G5 PASS] Acyclic L0-L5 DAG, zero-byte-on-import, and stdlib isolation OK.\n")
+        end
+        return 0
+    end
+
+    function cmd_lint(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        local root_path: *const u8 = "."
+        local i: u64 = 2
+        while i < argc do
+            local arg: *const u8 = argv[i]
+            if cstr_eq(arg, "--root") then
+                if (i + 1) >= argc then
+                    out_cstr(2, "[G5 FAIL] --root requires a path\n")
+                    return 1
+                end
+                i += 1
+                root_path = argv[i]
+            else
+                out_cstr(2, "[G5 FAIL] unknown argument: ")
+                out_cstr(2, arg)
+                out_cstr(2, "\n")
+                return 1
+            end
+            i += 1
+        end
+
+        local st: lg1.LintState
+        return run_lint_repo(root_path, bufs, &st, false)
+    end
+
+    // ========================================================================
+    // CLI Entry Point
+    // ========================================================================
+
+    function print_usage()
+        out_cstr(2, "gcheck — Groudon Native Static Verification Gate Suite\n")
+        out_cstr(2, "Usage:\n")
+        out_cstr(2, "  gcheck gex --arch <x86_64|aarch64> [--kind <kernel|user>] <file.gex> [...]\n")
+        out_cstr(2, "  gcheck uefi --arch <x86_64|aarch64> <BOOT.EFI>\n")
+        out_cstr(2, "  gcheck arm64-image --image <Image> --kernel-elf <groudon-arm64.gex>\n")
+        out_cstr(2, "  gcheck g1 [--kyogre <path>] [--spine <src/spine.asm>]\n")
+        out_cstr(2, "  gcheck lint [--root <dir>]\n")
+    end
+
+    export function run_cli(argc: u64, argv: *const *const u8, bufs: *CliBuffers): i64
+        if argc < 2 then
+            print_usage()
+            return 1
+        end
+        local cmd: *const u8 = argv[1]
+        if cstr_eq(cmd, "gex") then
+            return cmd_gex(argc, argv, bufs)
+        elseif cstr_eq(cmd, "uefi") then
+            return cmd_uefi(argc, argv, bufs)
+        elseif cstr_eq(cmd, "arm64-image") then
+            return cmd_arm64_image(argc, argv, bufs)
+        elseif cstr_eq(cmd, "g1") then
+            return cmd_g1(argc, argv, bufs)
+        elseif cstr_eq(cmd, "lint") then
+            return cmd_lint(argc, argv, bufs)
+        elseif cstr_eq(cmd, "-h") or cstr_eq(cmd, "--help") or cstr_eq(cmd, "help") then
+            print_usage()
+            return 0
+        end
+        out_cstr(2, "[gcheck] unknown subcommand: ")
+        out_cstr(2, cmd)
+        out_cstr(2, "\n")
+        print_usage()
+        return 1
+    end
+
+end

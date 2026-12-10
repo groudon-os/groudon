@@ -1,0 +1,909 @@
+// user/tools/gcheck/core/check_bins.hydro — Pure Dual-Arch Binary Verifiers for gcheck
+// Enforces 100% of:
+//   1. tools/ci/check_gex_wx.py   (G3 GEX1 strict W^X + CRC32C + segment/entry verification)
+//   2. tools/ci/check_pe_uefi.py  (M2 100% PIC PE32+ UEFI Application strict W^X + 0 imports + 0 abs relocs)
+//   3. tools/ci/check_arm64_image.py (Linux ARM64 Image header + verbatim embedded kernel GEX1)
+// Zero OS dependencies, --no-simd, contract-proven on sysv_x64 & aapcs64.
+// Compiled by: .kyogre-pinned/hydro compile -t portable -I . user/tools/gcheck/core/check_bins.hydro -o user/tools/gcheck/core/check_bins.asm
+
+import "std/hash/crc32c.asm" as crc32c
+
+// ---- Architecture & Image Kind Constants ----
+export const ARCH_X86_64: u32        = 1
+export const ARCH_AARCH64: u32       = 2
+export const KIND_KERNEL: u32        = 1
+export const KIND_USER: u32          = 2
+
+// ---- GEX1 Constants ----
+export const GEX_MAGIC: u32          = 0x31584547  // "GEX1"
+export const KERNEL_VBASE: u64       = 0xFFFFFFFF80000000
+export const PAGE_SIZE: u64          = 4096
+export const PAGE_MASK: u64          = 4095
+export const SEG_RX: u8              = 1
+export const SEG_RO: u8              = 2
+export const SEG_RO_REL: u8          = 3
+export const SEG_RW: u8              = 4
+export const GEX_MAX_SEGS: u32       = 8
+export const GEX_MAX_EXTS: u32       = 8
+
+// ---- PE32+ UEFI Constants ----
+const PE_MACHINE_X64: u16            = 0x8664
+const PE_MACHINE_AA64: u16           = 0xAA64
+const PE_FILE_RELOCS_STRIPPED: u16   = 0x0001
+const PE_FILE_EXECUTABLE_IMAGE: u16  = 0x0002
+const PE_FILE_DLL: u16               = 0x2000
+const PE_OPT_MAGIC_PE32PLUS: u16     = 0x020B
+const PE_SUBSYSTEM_EFI_APP: u16      = 10
+const PE_DLLCHAR_REQUIRED: u16       = 0x0160  // HIGH_ENTROPY_VA(0x20) | DYNAMIC_BASE(0x40) | NX_COMPAT(0x100)
+const PE_SCN_R: u32                  = 0x40000000
+const PE_SCN_W: u32                  = 0x80000000
+const PE_SCN_X: u32                  = 0x20000000
+const PE_SCN_DISCARD: u32            = 0x02000000
+
+// ---- ARM64 Linux Image Constants ----
+const ARM64_IMG_MAGIC: u32           = 0x644D5241  // "ARMd"
+const ARM64_BRANCH_OP: u32           = 0x05        // unconditional `b`
+const ARM64_IMG_FLAGS: u64           = 0x0A        // LE, 4K pages, load anywhere
+
+// ---- Unified Binary Checker Error Codes ----
+export const OK: u32                         = 0
+export const ERR_INVALID_ARG: u32            = 1
+
+// GEX1 errors (10..29)
+export const ERR_GEX_TOO_SMALL: u32          = 10
+export const ERR_GEX_BAD_MAGIC: u32          = 11
+export const ERR_GEX_BAD_ARCH: u32           = 12
+export const ERR_GEX_BAD_KIND: u32           = 13
+export const ERR_GEX_BAD_PAGE_SHIFT: u32     = 14
+export const ERR_GEX_BAD_COUNTS: u32         = 15
+export const ERR_GEX_NONZERO_RESERVED: u32   = 16
+export const ERR_GEX_BAD_FLAGS: u32          = 17
+export const ERR_GEX_BAD_ABI: u32            = 18
+export const ERR_GEX_BAD_STACK: u32          = 19
+export const ERR_GEX_BAD_IMAGE_BASE: u32     = 20
+export const ERR_GEX_BAD_FILE_BYTES: u32     = 21
+export const ERR_GEX_META_OOB: u32           = 22
+export const ERR_GEX_BAD_CRC: u32            = 23
+export const ERR_GEX_BAD_SEG: u32            = 24
+export const ERR_GEX_SEG_UNALIGNED: u32      = 25
+export const ERR_GEX_SEG_VA_LAYOUT: u32      = 26
+export const ERR_GEX_SEG_FILE_BACKING: u32   = 27
+export const ERR_GEX_SEG_FILE_OVERLAP: u32   = 28
+export const ERR_GEX_ENTRY_OUTSIDE_RX: u32   = 29
+
+// PE32+ UEFI errors (40..59)
+export const ERR_PE_BAD_SIZE: u32            = 40
+export const ERR_PE_NO_MZ: u32               = 41
+export const ERR_PE_NO_SIGNATURE: u32        = 42
+export const ERR_PE_BAD_MACHINE: u32         = 43
+export const ERR_PE_BAD_SEC_COUNT: u32       = 44
+export const ERR_PE_BAD_CHARS: u32           = 45
+export const ERR_PE_BAD_OPT_MAGIC: u32       = 46
+export const ERR_PE_BAD_SUBSYSTEM: u32       = 47
+export const ERR_PE_BAD_DLLCHARS: u32        = 48
+export const ERR_PE_BAD_ALIGN: u32           = 49
+export const ERR_PE_BAD_IMAGE_SIZE: u32      = 50
+export const ERR_PE_BAD_RVA_COUNT: u32       = 51
+export const ERR_PE_HAS_IMPORTS: u32         = 52
+export const ERR_PE_BAD_SEC_NAME: u32        = 53
+export const ERR_PE_BAD_SEC_LAYOUT: u32      = 54
+export const ERR_PE_BAD_SEC_WX: u32          = 55
+export const ERR_PE_SEC_END_MISMATCH: u32    = 56
+export const ERR_PE_ENTRY_OUTSIDE_TEXT: u32  = 57
+export const ERR_PE_BAD_RELOC_DIR: u32       = 58
+export const ERR_PE_BAD_RELOC_BLOCK: u32     = 59
+export const ERR_PE_ABS_RELOC: u32           = 60
+
+// ARM64 Image errors (70..79)
+export const ERR_IMG_TOO_SMALL: u32          = 70
+export const ERR_IMG_BAD_CODE0: u32          = 71
+export const ERR_IMG_BAD_MAGIC: u32          = 72
+export const ERR_IMG_BAD_TEXT_OFF: u32       = 73
+export const ERR_IMG_BAD_SIZE: u32           = 74
+export const ERR_IMG_BAD_FLAGS: u32          = 75
+export const ERR_IMG_KERNEL_MISSING: u32     = 76
+
+// ---- Report Structs ----
+
+export struct GexSegInfo
+    vaddr_rva: u64
+    mem_size:  u64
+    file_off:  u64
+    file_size: u32
+    kind:      u8
+    flags:     u8
+    _pad:      u16
+end
+const assert(sizeof(GexSegInfo) == 32)
+
+export struct GexReport
+    err:          u32
+    err_idx:      u32
+    hdr_crc:      u32
+    computed_crc: u32
+    seg_count:    u8
+    ext_count:    u8
+    arch:         u8
+    kind:         u8
+    _pad0:        u32
+    image_base:   u64
+    entry_rva:    u64
+    file_bytes:   u64
+    got_u64:      u64
+    exp_u64:      u64
+    segs:         [8]GexSegInfo
+end
+const assert(sizeof(GexReport) == 320)
+
+export struct UefiReport
+    err:            u32
+    err_idx:        u32
+    machine:        u16
+    subsystem:      u16
+    dll_chars:      u16
+    num_sec:        u16
+    entry_rva:      u32
+    size_of_image:  u32
+    text_va:        u32
+    text_sz:        u32
+    reloc_va:       u32
+    reloc_sz:       u32
+    reloc_blocks:   u32
+    bad_reloc_type: u32
+    bad_reloc_off:  u32
+    bad_flags:      u32
+end
+const assert(sizeof(UefiReport) == 56)
+
+export struct Arm64ImageReport
+    err:       u32
+    code0:     u32
+    magic:     u32
+    _pad0:     u32
+    text_off:  u64
+    img_size:  u64
+    flags:     u64
+    embed_off: u64
+end
+const assert(sizeof(Arm64ImageReport) == 48)
+
+region text
+
+    // ---- Little-Endian Unaligned Readers ----
+
+    function read_le16(p: *const u8): u16
+        local b0: u16 = p[0] as u16
+        local b1: u16 = (p[1] as u16) << 8
+        return b0 | b1
+    end
+
+    function read_le32(p: *const u8): u32
+        local b0: u32 = p[0] as u32
+        local b1: u32 = (p[1] as u32) << 8
+        local b2: u32 = (p[2] as u32) << 16
+        local b3: u32 = (p[3] as u32) << 24
+        return b0 | b1 | b2 | b3
+    end
+
+    function read_le64(p: *const u8): u64
+        local lo: u64 = read_le32(p) as u64
+        local hi: u64 = read_le32(&p[4]) as u64
+        return lo | (hi << 32)
+    end
+
+    function zero_bytes(dst: *u8, len: usize)
+        if dst == nil or len == 0 then return end
+        local i: usize = 0
+        while i < len do
+            dst[i] = 0
+            i += 1
+        end
+    end
+
+    // Checks raw[0..8] with trailing NUL bytes stripped equals exp[0..exp_len].
+    function sec_name_eq(raw: *const u8, exp: *const u8, exp_len: u64): bool
+        if exp_len > 8 then return false end
+        local i: u64 = 0
+        while i < exp_len do
+            if raw[i] ~= exp[i] then return false end
+            i += 1
+        end
+        while i < 8 do
+            if raw[i] ~= 0 then return false end
+            i += 1
+        end
+        return true
+    end
+
+    // ========================================================================
+    // 1. G3 GEX1 Strict W^X Binary Inspector (check_gex_wx.py parity)
+    // ========================================================================
+
+    export function check_gex_wx(
+        buf: *const u8,
+        len: u64,
+        arch: u32,
+        kind: u32,
+        out_report: *GexReport
+    ): u32
+        if out_report ~= nil then
+            zero_bytes(out_report as *u8, sizeof(GexReport))
+        end
+        if buf == nil then
+            if out_report ~= nil then out_report.err = ERR_INVALID_ARG end
+            return ERR_INVALID_ARG
+        end
+        if arch ~= ARCH_X86_64 and arch ~= ARCH_AARCH64 then
+            if out_report ~= nil then out_report.err = ERR_INVALID_ARG end
+            return ERR_INVALID_ARG
+        end
+        if kind ~= KIND_KERNEL and kind ~= KIND_USER then
+            if out_report ~= nil then out_report.err = ERR_INVALID_ARG end
+            return ERR_INVALID_ARG
+        end
+        if len < 64 then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_TOO_SMALL
+                out_report.got_u64 = len
+            end
+            return ERR_GEX_TOO_SMALL
+        end
+
+        // Header layout (<IBBBBBBBBIIIQQQQII):
+        //   +0  magic (u32)      +4  arch (u8)      +5  kind (u8)      +6  page_shift (u8)
+        //   +7  seg_count (u8)   +8  ext_count (u8) +9  p0 (u8)        +10 p1 (u8)
+        //   +11 p2 (u8)          +12 flags (u32)    +16 abi_ver (u32)  +20 stack_bytes (u32)
+        //   +24 image_base (u64) +32 entry_rva (u64)+40 image_span(u64)+48 file_bytes (u64)
+        //   +56 reserved0 (u32)  +60 hdr_crc (u32)
+        local magic: u32       = read_le32(&buf[0])
+        local hdr_arch: u8     = buf[4]
+        local hdr_kind: u8     = buf[5]
+        local page_shift: u8   = buf[6]
+        local seg_count: u8    = buf[7]
+        local ext_count: u8    = buf[8]
+        local p0: u8           = buf[9]
+        local p1: u8           = buf[10]
+        local p2: u8           = buf[11]
+        local flags: u32       = read_le32(&buf[12])
+        local abi_ver: u32     = read_le32(&buf[16])
+        local stack_bytes: u32 = read_le32(&buf[20])
+        local image_base: u64  = read_le64(&buf[24])
+        local entry_rva: u64   = read_le64(&buf[32])
+        local image_span: u64  = read_le64(&buf[40])
+        local file_bytes: u64  = read_le64(&buf[48])
+        local reserved0: u32   = read_le32(&buf[56])
+        local hdr_crc: u32     = read_le32(&buf[60])
+
+        if out_report ~= nil then
+            out_report.hdr_crc = hdr_crc
+            out_report.seg_count = seg_count
+            out_report.ext_count = ext_count
+            out_report.arch = hdr_arch
+            out_report.kind = hdr_kind
+            out_report.image_base = image_base
+            out_report.entry_rva = entry_rva
+            out_report.file_bytes = file_bytes
+        end
+
+        if magic ~= GEX_MAGIC then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_BAD_MAGIC
+                out_report.got_u64 = magic as u64
+                out_report.exp_u64 = GEX_MAGIC as u64
+            end
+            return ERR_GEX_BAD_MAGIC
+        end
+        if (hdr_arch as u32) ~= arch then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_BAD_ARCH
+                out_report.got_u64 = hdr_arch as u64
+                out_report.exp_u64 = arch as u64
+            end
+            return ERR_GEX_BAD_ARCH
+        end
+        if (hdr_kind as u32) ~= kind then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_BAD_KIND
+                out_report.got_u64 = hdr_kind as u64
+                out_report.exp_u64 = kind as u64
+            end
+            return ERR_GEX_BAD_KIND
+        end
+        if page_shift ~= 12 then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_BAD_PAGE_SHIFT
+                out_report.got_u64 = page_shift as u64
+                out_report.exp_u64 = 12
+            end
+            return ERR_GEX_BAD_PAGE_SHIFT
+        end
+        if seg_count < 1 or (seg_count as u32) > GEX_MAX_SEGS or (ext_count as u32) > GEX_MAX_EXTS then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_BAD_COUNTS
+                out_report.got_u64 = seg_count as u64
+                out_report.exp_u64 = ext_count as u64
+            end
+            return ERR_GEX_BAD_COUNTS
+        end
+        if ((p0 as u32) | (p1 as u32) | (p2 as u32) | reserved0) ~= 0 then
+            if out_report ~= nil then out_report.err = ERR_GEX_NONZERO_RESERVED end
+            return ERR_GEX_NONZERO_RESERVED
+        end
+
+        local exp_flags: u32 = 2
+        if kind == KIND_KERNEL then exp_flags = 1 end
+        if flags ~= exp_flags then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_BAD_FLAGS
+                out_report.got_u64 = flags as u64
+                out_report.exp_u64 = exp_flags as u64
+            end
+            return ERR_GEX_BAD_FLAGS
+        end
+        if (abi_ver >> 16) ~= 1 then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_BAD_ABI
+                out_report.got_u64 = abi_ver as u64
+            end
+            return ERR_GEX_BAD_ABI
+        end
+
+        if kind == KIND_KERNEL then
+            if stack_bytes ~= 0 then
+                if out_report ~= nil then
+                    out_report.err = ERR_GEX_BAD_STACK
+                    out_report.got_u64 = stack_bytes as u64
+                end
+                return ERR_GEX_BAD_STACK
+            end
+            if image_base ~= KERNEL_VBASE then
+                if out_report ~= nil then
+                    out_report.err = ERR_GEX_BAD_IMAGE_BASE
+                    out_report.got_u64 = image_base
+                    out_report.exp_u64 = KERNEL_VBASE
+                end
+                return ERR_GEX_BAD_IMAGE_BASE
+            end
+        else
+            if image_base ~= 0 then
+                if out_report ~= nil then
+                    out_report.err = ERR_GEX_BAD_IMAGE_BASE
+                    out_report.got_u64 = image_base
+                    out_report.exp_u64 = 0
+                end
+                return ERR_GEX_BAD_IMAGE_BASE
+            end
+        end
+
+        if file_bytes ~= len then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_BAD_FILE_BYTES
+                out_report.got_u64 = file_bytes
+                out_report.exp_u64 = len
+            end
+            return ERR_GEX_BAD_FILE_BYTES
+        end
+
+        local meta_end: u64 = 64 + ((seg_count as u64) * 32) + ((ext_count as u64) * 16)
+        if meta_end > PAGE_SIZE or meta_end > len then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_META_OOB
+                out_report.got_u64 = meta_end
+            end
+            return ERR_GEX_META_OOB
+        end
+
+        // Castagnoli CRC32C over [0 .. meta_end) with [0x3C .. 0x40) zeroed (streaming, zero mutation)
+        local zero4: [4]u8
+        zero4[0] = 0
+        zero4[1] = 0
+        zero4[2] = 0
+        zero4[3] = 0
+        local got_crc: u32 = crc32c.update(0, buf, 60 as usize)
+        got_crc = crc32c.update(got_crc, &zero4[0], 4 as usize)
+        if meta_end > 64 then
+            got_crc = crc32c.update(got_crc, &buf[64], (meta_end - 64) as usize)
+        end
+        if out_report ~= nil then
+            out_report.computed_crc = got_crc
+        end
+        if got_crc ~= hdr_crc then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_BAD_CRC
+                out_report.got_u64 = got_crc as u64
+                out_report.exp_u64 = hdr_crc as u64
+            end
+            return ERR_GEX_BAD_CRC
+        end
+
+        // Verify strictly ascending, disjoint, page-aligned W^X segments + header isolation
+        local prev_va_end: u64 = 0
+        local prev_fo_end: u64 = PAGE_SIZE
+        local entry_ok: bool = false
+        local i: u32 = 0
+        while i < (seg_count as u32) do
+            local off: u64 = 64 + ((i as u64) * 32)
+            local vaddr_rva: u64 = read_le64(&buf[off])
+            local mem_size: u64  = read_le64(&buf[off + 8])
+            local file_off: u64  = read_le64(&buf[off + 16])
+            local file_size: u32 = read_le32(&buf[off + 24])
+            local skind: u8      = buf[off + 28]
+            local sflags: u8     = buf[off + 29]
+            local spad: u16      = read_le16(&buf[off + 30])
+
+            if out_report ~= nil then
+                out_report.segs[i].vaddr_rva = vaddr_rva
+                out_report.segs[i].mem_size = mem_size
+                out_report.segs[i].file_off = file_off
+                out_report.segs[i].file_size = file_size
+                out_report.segs[i].kind = skind
+                out_report.segs[i].flags = sflags
+            end
+
+            if skind < SEG_RX or skind > SEG_RW or spad ~= 0 or mem_size == 0 then
+                if out_report ~= nil then
+                    out_report.err = ERR_GEX_BAD_SEG
+                    out_report.err_idx = i
+                    out_report.got_u64 = skind as u64
+                end
+                return ERR_GEX_BAD_SEG
+            end
+            if (vaddr_rva & PAGE_MASK) ~= 0 or (mem_size & PAGE_MASK) ~= 0 or (file_off & PAGE_MASK) ~= 0 then
+                if out_report ~= nil then
+                    out_report.err = ERR_GEX_SEG_UNALIGNED
+                    out_report.err_idx = i
+                end
+                return ERR_GEX_SEG_UNALIGNED
+            end
+            if vaddr_rva < prev_va_end or vaddr_rva > image_span or mem_size > (image_span - vaddr_rva) then
+                if out_report ~= nil then
+                    out_report.err = ERR_GEX_SEG_VA_LAYOUT
+                    out_report.err_idx = i
+                end
+                return ERR_GEX_SEG_VA_LAYOUT
+            end
+            prev_va_end = vaddr_rva + mem_size
+
+            local fsz64: u64 = file_size as u64
+            if fsz64 > mem_size then
+                if out_report ~= nil then
+                    out_report.err = ERR_GEX_SEG_FILE_BACKING
+                    out_report.err_idx = i
+                end
+                return ERR_GEX_SEG_FILE_BACKING
+            end
+            if skind == SEG_RX or skind == SEG_RO or skind == SEG_RO_REL then
+                if fsz64 ~= mem_size or file_off < PAGE_SIZE then
+                    if out_report ~= nil then
+                        out_report.err = ERR_GEX_SEG_FILE_BACKING
+                        out_report.err_idx = i
+                    end
+                    return ERR_GEX_SEG_FILE_BACKING
+                end
+            end
+            if file_size > 0 then
+                if file_off < prev_fo_end or file_off > file_bytes or fsz64 > (file_bytes - file_off) then
+                    if out_report ~= nil then
+                        out_report.err = ERR_GEX_SEG_FILE_OVERLAP
+                        out_report.err_idx = i
+                    end
+                    return ERR_GEX_SEG_FILE_OVERLAP
+                end
+                local fo_end: u64 = file_off + fsz64
+                if fo_end > (0xFFFFFFFFFFFFFFFF - PAGE_MASK) then
+                    if out_report ~= nil then
+                        out_report.err = ERR_GEX_SEG_FILE_OVERLAP
+                        out_report.err_idx = i
+                    end
+                    return ERR_GEX_SEG_FILE_OVERLAP
+                end
+                prev_fo_end = (fo_end + PAGE_MASK) & (~PAGE_MASK)
+            end
+            if skind == SEG_RX and entry_rva >= vaddr_rva and (entry_rva - vaddr_rva) < fsz64 then
+                entry_ok = true
+            end
+            i += 1
+        end
+
+        if not entry_ok then
+            if out_report ~= nil then
+                out_report.err = ERR_GEX_ENTRY_OUTSIDE_RX
+                out_report.got_u64 = entry_rva
+            end
+            return ERR_GEX_ENTRY_OUTSIDE_RX
+        end
+
+        if out_report ~= nil then out_report.err = OK end
+        return OK
+    end
+
+    // ========================================================================
+    // 2. M2 PIC PE32+ UEFI Application Verifier (check_pe_uefi.py parity)
+    // ========================================================================
+
+    export function check_pe_uefi(
+        buf: *const u8,
+        len: u64,
+        arch: u32,
+        out_report: *UefiReport
+    ): u32
+        if out_report ~= nil then
+            zero_bytes(out_report as *u8, sizeof(UefiReport))
+        end
+        if buf == nil then
+            if out_report ~= nil then out_report.err = ERR_INVALID_ARG end
+            return ERR_INVALID_ARG
+        end
+        if arch ~= ARCH_X86_64 and arch ~= ARCH_AARCH64 then
+            if out_report ~= nil then out_report.err = ERR_INVALID_ARG end
+            return ERR_INVALID_ARG
+        end
+        if len < PAGE_SIZE or (len & PAGE_MASK) ~= 0 then
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_SIZE end
+            return ERR_PE_BAD_SIZE
+        end
+        if buf[0] ~= 0x4D or buf[1] ~= 0x5A then  // "MZ"
+            if out_report ~= nil then out_report.err = ERR_PE_NO_MZ end
+            return ERR_PE_NO_MZ
+        end
+
+        local pe_off: u64 = read_le32(&buf[0x3C]) as u64
+        if pe_off > len or (len - pe_off) < 264 then
+            if out_report ~= nil then out_report.err = ERR_PE_NO_SIGNATURE end
+            return ERR_PE_NO_SIGNATURE
+        end
+        if buf[pe_off] ~= 0x50 or buf[pe_off + 1] ~= 0x45 or buf[pe_off + 2] ~= 0 or buf[pe_off + 3] ~= 0 then
+            if out_report ~= nil then out_report.err = ERR_PE_NO_SIGNATURE end
+            return ERR_PE_NO_SIGNATURE
+        end
+
+        // COFF header at pe_off + 4 (<HHIIIHH)
+        local machine: u16 = read_le16(&buf[pe_off + 4])
+        local num_sec: u16 = read_le16(&buf[pe_off + 6])
+        local opt_sz: u16  = read_le16(&buf[pe_off + 20])
+        local chars: u16   = read_le16(&buf[pe_off + 22])
+
+        if out_report ~= nil then
+            out_report.machine = machine
+            out_report.num_sec = num_sec
+        end
+
+        local exp_machine: u16 = PE_MACHINE_AA64
+        if arch == ARCH_X86_64 then exp_machine = PE_MACHINE_X64 end
+        if machine ~= exp_machine then
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_MACHINE end
+            return ERR_PE_BAD_MACHINE
+        end
+        if num_sec ~= 4 then
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_SEC_COUNT end
+            return ERR_PE_BAD_SEC_COUNT
+        end
+        if (chars & PE_FILE_EXECUTABLE_IMAGE) == 0
+            or (chars & PE_FILE_RELOCS_STRIPPED) ~= 0
+            or (chars & PE_FILE_DLL) ~= 0
+        then
+            if out_report ~= nil then
+                out_report.err = ERR_PE_BAD_CHARS
+                out_report.bad_flags = chars as u32
+            end
+            return ERR_PE_BAD_CHARS
+        end
+
+        local opt_off: u64 = pe_off + 24
+        if opt_sz < 240 or (len - opt_off) < (opt_sz as u64) then
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_OPT_MAGIC end
+            return ERR_PE_BAD_OPT_MAGIC
+        end
+        local sec_off: u64 = opt_off + (opt_sz as u64)
+        if (len - sec_off) < 160 then  // 4 * 40 bytes
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_SEC_LAYOUT end
+            return ERR_PE_BAD_SEC_LAYOUT
+        end
+
+        local magic: u16         = read_le16(&buf[opt_off])
+        local entry_rva: u32     = read_le32(&buf[opt_off + 16])
+        local sec_align: u32     = read_le32(&buf[opt_off + 32])
+        local file_align: u32    = read_le32(&buf[opt_off + 36])
+        local size_of_image: u32 = read_le32(&buf[opt_off + 56])
+        local size_of_hdrs: u32  = read_le32(&buf[opt_off + 60])
+        local subsystem: u16     = read_le16(&buf[opt_off + 68])
+        local dll_chars: u16     = read_le16(&buf[opt_off + 70])
+        local num_rva: u32       = read_le32(&buf[opt_off + 108])
+
+        if out_report ~= nil then
+            out_report.entry_rva = entry_rva
+            out_report.size_of_image = size_of_image
+            out_report.subsystem = subsystem
+            out_report.dll_chars = dll_chars
+        end
+
+        if magic ~= PE_OPT_MAGIC_PE32PLUS then
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_OPT_MAGIC end
+            return ERR_PE_BAD_OPT_MAGIC
+        end
+        if subsystem ~= PE_SUBSYSTEM_EFI_APP then
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_SUBSYSTEM end
+            return ERR_PE_BAD_SUBSYSTEM
+        end
+        if (dll_chars & PE_DLLCHAR_REQUIRED) ~= PE_DLLCHAR_REQUIRED then
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_DLLCHARS end
+            return ERR_PE_BAD_DLLCHARS
+        end
+        if sec_align ~= 0x1000 or file_align ~= 0x1000 or size_of_hdrs ~= 0x1000 then
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_ALIGN end
+            return ERR_PE_BAD_ALIGN
+        end
+        if (size_of_image as u64) ~= len then
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_IMAGE_SIZE end
+            return ERR_PE_BAD_IMAGE_SIZE
+        end
+        if num_rva < 16 then
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_RVA_COUNT end
+            return ERR_PE_BAD_RVA_COUNT
+        end
+
+        // DataDirectory[1] (Import) must be zero; DataDirectory[5] (BaseReloc) verified below
+        local dd_off: u64 = opt_off + 112
+        local imp_rva: u32   = read_le32(&buf[dd_off + 8])
+        local imp_sz: u32    = read_le32(&buf[dd_off + 12])
+        local reloc_rva: u32 = read_le32(&buf[dd_off + 40])
+        local reloc_sz: u32  = read_le32(&buf[dd_off + 44])
+
+        if out_report ~= nil then
+            out_report.reloc_va = reloc_rva
+            out_report.reloc_sz = reloc_sz
+        end
+        if imp_rva ~= 0 or imp_sz ~= 0 then
+            if out_report ~= nil then out_report.err = ERR_PE_HAS_IMPORTS end
+            return ERR_PE_HAS_IMPORTS
+        end
+
+        // Strict W^X 4-section identity layout: .text, .rdata, .data, .reloc
+        local prev_end: u64 = 0x1000
+        local text_va: u32  = 0
+        local text_sz: u32  = 0
+        local rel_sec_va: u32 = 0
+        local rel_sec_sz: u32 = 0
+
+        local si: u32 = 0
+        while si < 4 do
+            local raw: *const u8 = &buf[sec_off + ((si as u64) * 40)]
+            local name_ok: bool = false
+            local req_flg: u32  = 0
+            local forb_flg: u32 = 0
+
+            if si == 0 then
+                name_ok = sec_name_eq(raw, ".text", 5)
+                req_flg = PE_SCN_R | PE_SCN_X
+                forb_flg = PE_SCN_W
+            elseif si == 1 then
+                name_ok = sec_name_eq(raw, ".rdata", 6)
+                req_flg = PE_SCN_R
+                forb_flg = PE_SCN_W | PE_SCN_X
+            elseif si == 2 then
+                name_ok = sec_name_eq(raw, ".data", 5)
+                req_flg = PE_SCN_R | PE_SCN_W
+                forb_flg = PE_SCN_X
+            else
+                name_ok = sec_name_eq(raw, ".reloc", 6)
+                req_flg = PE_SCN_R | PE_SCN_DISCARD
+                forb_flg = PE_SCN_W | PE_SCN_X
+            end
+
+            if not name_ok then
+                if out_report ~= nil then
+                    out_report.err = ERR_PE_BAD_SEC_NAME
+                    out_report.err_idx = si
+                end
+                return ERR_PE_BAD_SEC_NAME
+            end
+
+            local vsize: u32 = read_le32(&raw[8])
+            local va: u32    = read_le32(&raw[12])
+            local rsize: u32 = read_le32(&raw[16])
+            local rptr: u32  = read_le32(&raw[20])
+            local sflg: u32  = read_le32(&raw[36])
+
+            if va ~= rptr
+                or (va as u64) ~= prev_end
+                or (va & 0xFFF) ~= 0
+                or vsize == 0
+                or (vsize & 0xFFF) ~= 0
+                or rsize ~= vsize
+            then
+                if out_report ~= nil then
+                    out_report.err = ERR_PE_BAD_SEC_LAYOUT
+                    out_report.err_idx = si
+                end
+                return ERR_PE_BAD_SEC_LAYOUT
+            end
+            if (sflg & req_flg) ~= req_flg or (sflg & forb_flg) ~= 0 then
+                if out_report ~= nil then
+                    out_report.err = ERR_PE_BAD_SEC_WX
+                    out_report.err_idx = si
+                    out_report.bad_flags = sflg
+                end
+                return ERR_PE_BAD_SEC_WX
+            end
+
+            if si == 0 then
+                text_va = va
+                text_sz = vsize
+            elseif si == 3 then
+                rel_sec_va = va
+                rel_sec_sz = vsize
+            end
+            prev_end = (va as u64) + (vsize as u64)
+            si += 1
+        end
+
+        if out_report ~= nil then
+            out_report.text_va = text_va
+            out_report.text_sz = text_sz
+        end
+
+        if prev_end ~= (size_of_image as u64) then
+            if out_report ~= nil then out_report.err = ERR_PE_SEC_END_MISMATCH end
+            return ERR_PE_SEC_END_MISMATCH
+        end
+        if entry_rva < text_va or (entry_rva as u64) >= ((text_va as u64) + (text_sz as u64)) then
+            if out_report ~= nil then out_report.err = ERR_PE_ENTRY_OUTSIDE_TEXT end
+            return ERR_PE_ENTRY_OUTSIDE_TEXT
+        end
+        if reloc_rva ~= rel_sec_va or reloc_sz < 8 or reloc_sz > rel_sec_sz then
+            if out_report ~= nil then out_report.err = ERR_PE_BAD_RELOC_DIR end
+            return ERR_PE_BAD_RELOC_DIR
+        end
+
+        // Walk every relocation block in [reloc_rva, reloc_rva + reloc_sz): enforce 0 absolute fixups
+        local pos: u64 = reloc_rva as u64
+        local end_pos: u64 = pos + (reloc_sz as u64)
+        local blocks: u32 = 0
+        while pos < end_pos do
+            if (end_pos - pos) < 8 then
+                if out_report ~= nil then
+                    out_report.err = ERR_PE_BAD_RELOC_BLOCK
+                    out_report.bad_reloc_off = pos as u32
+                end
+                return ERR_PE_BAD_RELOC_BLOCK
+            end
+            local blk_sz: u64 = read_le32(&buf[pos + 4]) as u64
+            if blk_sz < 8 or (blk_sz & 3) ~= 0 or blk_sz > (end_pos - pos) then
+                if out_report ~= nil then
+                    out_report.err = ERR_PE_BAD_RELOC_BLOCK
+                    out_report.bad_reloc_off = pos as u32
+                end
+                return ERR_PE_BAD_RELOC_BLOCK
+            end
+            local off: u64 = pos + 8
+            local blk_end: u64 = pos + blk_sz
+            while off < blk_end do
+                local val: u16 = read_le16(&buf[off])
+                local rtype: u32 = (val >> 12) as u32
+                if rtype ~= 0 then
+                    if out_report ~= nil then
+                        out_report.err = ERR_PE_ABS_RELOC
+                        out_report.bad_reloc_type = rtype
+                        out_report.bad_reloc_off = off as u32
+                    end
+                    return ERR_PE_ABS_RELOC
+                end
+                off += 2
+            end
+            pos = blk_end
+            blocks += 1
+        end
+
+        if out_report ~= nil then
+            out_report.reloc_blocks = blocks
+            out_report.err = OK
+        end
+        return OK
+    end
+
+    // ========================================================================
+    // 3. ARM64 Linux Image Header + Embedded Kernel Verifier (check_arm64_image.py)
+    // ========================================================================
+
+    function find_subslice(
+        hay: *const u8,
+        hay_len: u64,
+        needle: *const u8,
+        needle_len: u64
+    ): (u64, bool)
+        if needle_len == 0 then return 0, true end
+        if needle_len > hay_len then return 0, false end
+        local limit: u64 = hay_len - needle_len
+        local first: u8 = needle[0]
+        local last_idx: u64 = needle_len - 1
+        local last: u8 = needle[last_idx]
+        local pos: u64 = 0
+        while pos <= limit do
+            if hay[pos] == first and hay[pos + last_idx] == last then
+                local j: u64 = 1
+                local matched: bool = true
+                while j < last_idx do
+                    if hay[pos + j] ~= needle[j] then
+                        matched = false
+                        break
+                    end
+                    j += 1
+                end
+                if matched then
+                    return pos, true
+                end
+            end
+            pos += 1
+        end
+        return 0, false
+    end
+
+    export function check_arm64_image(
+        img_buf: *const u8,
+        img_len: u64,
+        kern_buf: *const u8,
+        kern_len: u64,
+        out_report: *Arm64ImageReport
+    ): u32
+        if out_report ~= nil then
+            zero_bytes(out_report as *u8, sizeof(Arm64ImageReport))
+        end
+        if img_buf == nil or kern_buf == nil then
+            if out_report ~= nil then out_report.err = ERR_INVALID_ARG end
+            return ERR_INVALID_ARG
+        end
+        if img_len < 64 then
+            if out_report ~= nil then out_report.err = ERR_IMG_TOO_SMALL end
+            return ERR_IMG_TOO_SMALL
+        end
+
+        // Header: code0(u32), code1(u32), text_off(u64), img_size(u64), flags(u64), ..., magic(u32 @ 56)
+        local code0: u32    = read_le32(&img_buf[0])
+        local text_off: u64 = read_le64(&img_buf[8])
+        local img_size: u64 = read_le64(&img_buf[16])
+        local flags: u64    = read_le64(&img_buf[24])
+        local magic: u32    = read_le32(&img_buf[56])
+
+        if out_report ~= nil then
+            out_report.code0 = code0
+            out_report.magic = magic
+            out_report.text_off = text_off
+            out_report.img_size = img_size
+            out_report.flags = flags
+        end
+
+        if (code0 >> 26) ~= ARM64_BRANCH_OP then
+            if out_report ~= nil then out_report.err = ERR_IMG_BAD_CODE0 end
+            return ERR_IMG_BAD_CODE0
+        end
+        if magic ~= ARM64_IMG_MAGIC then
+            if out_report ~= nil then out_report.err = ERR_IMG_BAD_MAGIC end
+            return ERR_IMG_BAD_MAGIC
+        end
+        if text_off ~= 0 then
+            if out_report ~= nil then out_report.err = ERR_IMG_BAD_TEXT_OFF end
+            return ERR_IMG_BAD_TEXT_OFF
+        end
+        if img_size <= img_len then
+            if out_report ~= nil then out_report.err = ERR_IMG_BAD_SIZE end
+            return ERR_IMG_BAD_SIZE
+        end
+        if flags ~= ARM64_IMG_FLAGS then
+            if out_report ~= nil then out_report.err = ERR_IMG_BAD_FLAGS end
+            return ERR_IMG_BAD_FLAGS
+        end
+
+        local embed_off, found = find_subslice(img_buf, img_len, kern_buf, kern_len)
+        if not found then
+            if out_report ~= nil then out_report.err = ERR_IMG_KERNEL_MISSING end
+            return ERR_IMG_KERNEL_MISSING
+        end
+
+        if out_report ~= nil then
+            out_report.embed_off = embed_off
+            out_report.err = OK
+        end
+        return OK
+    end
+
+end

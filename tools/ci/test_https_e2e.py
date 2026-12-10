@@ -238,7 +238,7 @@ def main() -> int:
             kyogre, "build", "--emit", "gex", "--target", "sysv_x64", "--prune",
             "-o", str(agent_gex), str(agent_test_src),
         ], check=True)
-        subprocess.run([sys.executable, "tools/ci/check_gex_wx.py", "--arch", "x86_64", "--kind", "user", str(agent_gex)], check=True)
+        subprocess.run(["build/gcheck", "gex", "--arch", "x86_64", "--kind", "user", str(agent_gex)], check=True)
 
         test_initrd = tmp / "initrd_https_e2e.img"
         subprocess.run([

@@ -1,0 +1,879 @@
+// user/tools/gcheck/tests/test_core.hydro — Comprehensive Native Host Test Suite for `gcheck`
+// Tests positive + adversarial negative cases across all 5 verification gates:
+//   G3 GEX1 W^X, M2 PE32+ UEFI, ARM64 Image, G5 Repo Linter, G1 Stack Verifier, and EOF truncation guard.
+// Compiled by: .kyogre-pinned/hydro compile -t portable -I . user/tools/gcheck/tests/test_core.hydro -o user/tools/gcheck/tests/test_core.asm
+
+import "std/hash/crc32c.asm" as crc32c
+import "user/tools/gcheck/core/check_bins.hydro" as bins
+import "user/tools/gcheck/core/lint_and_g1.hydro" as lg1
+import "user/tools/gcheck/cli/host_io.asm" as io
+import "user/tools/gcheck/cli/cli_core.hydro" as cli
+import "user/tools/gcheck/tests/test_io.asm" as tio
+
+struct TestStats
+    passed: u64
+    failed: u64
+end
+
+region text
+
+    function cstr_len(s: *const u8): u64
+        local n: u64 = 0
+        while s[n] ~= 0 do n += 1 end
+        return n
+    end
+
+    function out_cstr(s: *const u8)
+        io.write_fd(1, s, cstr_len(s))
+    end
+
+    function divmod10_u64(v: u64): (u64, u64)
+        local n: u64 = v
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u32 = 64
+        while i > 0 do
+            i -= 1
+            r = (r << 1) | ((n >> 63) & 1)
+            n = n << 1
+            q = q << 1
+            if r >= 10 then
+                r -= 10
+                q = q | 1
+            end
+        end
+        return q, r
+    end
+
+    function out_u64(v: u64)
+        local buf: [32]u8
+        local pos: u64 = 32
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            buf[pos] = 48
+        else
+            while cur > 0 do
+                local q, r = divmod10_u64(cur)
+                pos -= 1
+                buf[pos] = (48 + r) as u8
+                cur = q
+            end
+        end
+        io.write_fd(1, &buf[pos], 32 - pos)
+    end
+
+    function copy_bytes(dst: *u8, src: *const u8, len: u64)
+        local i: u64 = 0
+        while i < len do
+            dst[i] = src[i]
+            i += 1
+        end
+    end
+
+    function read_le16(p: *const u8): u16
+        return (p[0] as u16) | ((p[1] as u16) << 8)
+    end
+
+    function read_le32(p: *const u8): u32
+        return (p[0] as u32)
+            | ((p[1] as u32) << 8)
+            | ((p[2] as u32) << 16)
+            | ((p[3] as u32) << 24)
+    end
+
+    function write_le16(p: *u8, v: u16)
+        p[0] = (v & 0xFF) as u8
+        p[1] = ((v >> 8) & 0xFF) as u8
+    end
+
+    function write_le32(p: *u8, v: u32)
+        p[0] = (v & 0xFF) as u8
+        p[1] = ((v >> 8) & 0xFF) as u8
+        p[2] = ((v >> 16) & 0xFF) as u8
+        p[3] = ((v >> 24) & 0xFF) as u8
+    end
+
+    function write_le64(p: *u8, v: u64)
+        write_le32(p, (v & 0xFFFFFFFF) as u32)
+        write_le32(&p[4], ((v >> 32) & 0xFFFFFFFF) as u32)
+    end
+
+    function check(st: *TestStats, ok: bool, label: *const u8)
+        if ok then
+            st.passed += 1
+            out_cstr("  [PASS] ")
+            out_cstr(label)
+            out_cstr("\n")
+        else
+            st.failed += 1
+            out_cstr("  [FAIL] ")
+            out_cstr(label)
+            out_cstr("\n")
+        end
+    end
+
+    function check_eq_u32(st: *TestStats, got: u32, expect: u32, label: *const u8)
+        if got == expect then
+            st.passed += 1
+            out_cstr("  [PASS] ")
+            out_cstr(label)
+            out_cstr("\n")
+        else
+            st.failed += 1
+            out_cstr("  [FAIL] ")
+            out_cstr(label)
+            out_cstr(" (got=")
+            out_u64(got as u64)
+            out_cstr(", expect=")
+            out_u64(expect as u64)
+            out_cstr(")\n")
+        end
+    end
+
+    // Recomputes valid GEX1 header CRC32C after intentional test mutations so downstream checks are reached.
+    function resign_gex_crc(buf: *u8)
+        local seg_count: u64 = buf[7] as u64
+        local ext_count: u64 = buf[8] as u64
+        local meta_end: u64 = 64 + (seg_count * 32) + (ext_count * 16)
+        write_le32(&buf[60], 0)
+        local crc: u32 = crc32c.hash(buf, meta_end as usize)
+        write_le32(&buf[60], crc)
+    end
+
+    // ========================================================================
+    // Suite 1: GEX1 W^X Checker (Positive + Negative)
+    // ========================================================================
+
+    function test_gex_suite(st: *TestStats, bufs: *cli.CliBuffers)
+        out_cstr("\n[Suite 1] G3 GEX1 strict W^X verifier\n")
+        local rep: bins.GexReport
+
+        // Positive: x86_64 kernel
+        local k64_len: i64 = io.read_entire_file("build/groudon-x64.gex", bufs.in_buf, bufs.in_cap)
+        check(st, k64_len > 64, "read build/groudon-x64.gex")
+        if k64_len > 64 then
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(bufs.in_buf, k64_len as u64, bins.ARCH_X86_64, bins.KIND_KERNEL, &rep),
+                bins.OK,
+                "valid x86_64 kernel GEX1 passes"
+            )
+            // Negative: wrong arch
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(bufs.in_buf, k64_len as u64, bins.ARCH_AARCH64, bins.KIND_KERNEL, &rep),
+                bins.ERR_GEX_BAD_ARCH,
+                "x86_64 GEX1 rejected when expecting aarch64"
+            )
+            // Negative: wrong kind
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(bufs.in_buf, k64_len as u64, bins.ARCH_X86_64, bins.KIND_USER, &rep),
+                bins.ERR_GEX_BAD_KIND,
+                "kernel GEX1 rejected when expecting user kind"
+            )
+            // Negative: truncated (< 64 B)
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(bufs.in_buf, 32, bins.ARCH_X86_64, bins.KIND_KERNEL, &rep),
+                bins.ERR_GEX_TOO_SMALL,
+                "truncated GEX1 (<64 B) rejected"
+            )
+
+            // Mutated copy tests in in2_buf
+            local m: *u8 = bufs.in2_buf
+            local klen: u64 = k64_len as u64
+
+            // Negative: bad magic
+            copy_bytes(m, bufs.in_buf, klen)
+            m[0] = 0x58
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(m, klen, bins.ARCH_X86_64, bins.KIND_KERNEL, &rep),
+                bins.ERR_GEX_BAD_MAGIC,
+                "corrupted GEX1 magic rejected"
+            )
+
+            // Negative: bad CRC32C
+            copy_bytes(m, bufs.in_buf, klen)
+            m[60] = m[60] ^ 0x01
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(m, klen, bins.ARCH_X86_64, bins.KIND_KERNEL, &rep),
+                bins.ERR_GEX_BAD_CRC,
+                "corrupted GEX1 CRC32C rejected"
+            )
+
+            // Negative: forged RWX / invalid segment kind (re-signed CRC32C)
+            copy_bytes(m, bufs.in_buf, klen)
+            m[64 + 28] = 5  // forged RWX kind
+            resign_gex_crc(m)
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(m, klen, bins.ARCH_X86_64, bins.KIND_KERNEL, &rep),
+                bins.ERR_GEX_BAD_SEG,
+                "forged RWX segment kind (re-signed) rejected"
+            )
+
+            // Negative: entry_rva outside SEG_RX (re-signed CRC32C)
+            copy_bytes(m, bufs.in_buf, klen)
+            write_le64(&m[32], 0x22000)  // inside SEG_RO, outside SEG_RX
+            resign_gex_crc(m)
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(m, klen, bins.ARCH_X86_64, bins.KIND_KERNEL, &rep),
+                bins.ERR_GEX_ENTRY_OUTSIDE_RX,
+                "entry_rva outside SEG_RX (re-signed) rejected"
+            )
+
+            // Negative: header isolation violated (file_off = 0, re-signed CRC32C)
+            copy_bytes(m, bufs.in_buf, klen)
+            write_le64(&m[64 + 16], 0)
+            resign_gex_crc(m)
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(m, klen, bins.ARCH_X86_64, bins.KIND_KERNEL, &rep),
+                bins.ERR_GEX_SEG_FILE_BACKING,
+                "SEG_RX header-isolation violation (file_off=0) rejected"
+            )
+
+            // Negative: unaligned segment vaddr_rva (re-signed CRC32C)
+            copy_bytes(m, bufs.in_buf, klen)
+            write_le64(&m[64], 0x100)
+            resign_gex_crc(m)
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(m, klen, bins.ARCH_X86_64, bins.KIND_KERNEL, &rep),
+                bins.ERR_GEX_SEG_UNALIGNED,
+                "unaligned GEX1 segment rejected"
+            )
+
+            // Negative: non-zero reserved0
+            copy_bytes(m, bufs.in_buf, klen)
+            write_le32(&m[56], 1)
+            resign_gex_crc(m)
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(m, klen, bins.ARCH_X86_64, bins.KIND_KERNEL, &rep),
+                bins.ERR_GEX_NONZERO_RESERVED,
+                "non-zero reserved0 rejected"
+            )
+        end
+
+        // Positive: aarch64 kernel
+        local ka64_len: i64 = io.read_entire_file("build/groudon-arm64.gex", bufs.in_buf, bufs.in_cap)
+        check(st, ka64_len > 64, "read build/groudon-arm64.gex")
+        if ka64_len > 64 then
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(bufs.in_buf, ka64_len as u64, bins.ARCH_AARCH64, bins.KIND_KERNEL, &rep),
+                bins.OK,
+                "valid aarch64 kernel GEX1 passes"
+            )
+        end
+
+        // Positive: x86_64 user PIC GEX1 + negative non-zero image_base
+        local u64_len: i64 = io.read_entire_file("build/x64/overseer.gex", bufs.in_buf, bufs.in_cap)
+        check(st, u64_len > 64, "read build/x64/overseer.gex")
+        if u64_len > 64 then
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(bufs.in_buf, u64_len as u64, bins.ARCH_X86_64, bins.KIND_USER, &rep),
+                bins.OK,
+                "valid x86_64 user GEX1 (overseer.gex) passes"
+            )
+            copy_bytes(bufs.in2_buf, bufs.in_buf, u64_len as u64)
+            write_le64(&bufs.in2_buf[24], 0x400000)
+            resign_gex_crc(bufs.in2_buf)
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(bufs.in2_buf, u64_len as u64, bins.ARCH_X86_64, bins.KIND_USER, &rep),
+                bins.ERR_GEX_BAD_IMAGE_BASE,
+                "user PIC GEX1 with non-zero image_base rejected"
+            )
+        end
+
+        // Positive: aarch64 user PIC GEX1
+        local ua64_len: i64 = io.read_entire_file("build/arm64/overseer.gex", bufs.in_buf, bufs.in_cap)
+        check(st, ua64_len > 64, "read build/arm64/overseer.gex")
+        if ua64_len > 64 then
+            check_eq_u32(
+                st,
+                bins.check_gex_wx(bufs.in_buf, ua64_len as u64, bins.ARCH_AARCH64, bins.KIND_USER, &rep),
+                bins.OK,
+                "valid aarch64 user GEX1 (overseer.gex) passes"
+            )
+        end
+    end
+
+    // ========================================================================
+    // Suite 2: PE32+ UEFI Application Checker (Positive + Negative)
+    // ========================================================================
+
+    function test_uefi_suite(st: *TestStats, bufs: *cli.CliBuffers)
+        out_cstr("\n[Suite 2] M2 PE32+ UEFI Application verifier\n")
+        local rep: bins.UefiReport
+
+        // EOF-probe truncation guard test on host_io.read_entire_file
+        local trunc_res: i64 = io.read_entire_file("build/BOOTX64.EFI", bufs.in_buf, 4096)
+        check(st, trunc_res < 0, "read_entire_file refuses silent truncation (cap=4096 < 36864)")
+
+        local x64_len: i64 = io.read_entire_file("build/BOOTX64.EFI", bufs.in_buf, bufs.in_cap)
+        check(st, x64_len >= 4096, "read build/BOOTX64.EFI")
+        if x64_len >= 4096 then
+            local flen: u64 = x64_len as u64
+            check_eq_u32(
+                st,
+                bins.check_pe_uefi(bufs.in_buf, flen, bins.ARCH_X86_64, &rep),
+                bins.OK,
+                "valid build/BOOTX64.EFI passes"
+            )
+            check(st, rep.reloc_blocks >= 1, "BOOTX64.EFI has >= 1 valid no-op reloc block")
+
+            // Negative: wrong arch
+            check_eq_u32(
+                st,
+                bins.check_pe_uefi(bufs.in_buf, flen, bins.ARCH_AARCH64, &rep),
+                bins.ERR_PE_BAD_MACHINE,
+                "BOOTX64.EFI rejected when expecting aarch64"
+            )
+
+            local pe_off: u64 = read_le32(&bufs.in_buf[0x3C]) as u64
+            local opt_off: u64 = pe_off + 24
+            local opt_sz: u64 = read_le16(&bufs.in_buf[pe_off + 20]) as u64
+            local dd_off: u64 = opt_off + 112
+            local sec_off: u64 = opt_off + opt_sz
+            local reloc_rva: u64 = read_le32(&bufs.in_buf[dd_off + 40]) as u64
+            local m: *u8 = bufs.in2_buf
+
+            // Negative: forged Import DataDirectory
+            copy_bytes(m, bufs.in_buf, flen)
+            write_le32(&m[dd_off + 8], 0x2000)
+            write_le32(&m[dd_off + 12], 0x40)
+            check_eq_u32(
+                st,
+                bins.check_pe_uefi(m, flen, bins.ARCH_X86_64, &rep),
+                bins.ERR_PE_HAS_IMPORTS,
+                "forged PE import directory rejected"
+            )
+
+            // Negative: W^X violation (.text made writable)
+            copy_bytes(m, bufs.in_buf, flen)
+            local tflg: u32 = read_le32(&m[sec_off + 36])
+            write_le32(&m[sec_off + 36], tflg | 0x80000000)
+            check_eq_u32(
+                st,
+                bins.check_pe_uefi(m, flen, bins.ARCH_X86_64, &rep),
+                bins.ERR_PE_BAD_SEC_WX,
+                "PE .text RWX violation rejected"
+            )
+
+            // Negative: W^X violation (.data made executable)
+            copy_bytes(m, bufs.in_buf, flen)
+            local dflg: u32 = read_le32(&m[sec_off + 80 + 36])
+            write_le32(&m[sec_off + 80 + 36], dflg | 0x20000000)
+            check_eq_u32(
+                st,
+                bins.check_pe_uefi(m, flen, bins.ARCH_X86_64, &rep),
+                bins.ERR_PE_BAD_SEC_WX,
+                "PE .data RWX violation rejected"
+            )
+
+            // Negative: forged absolute relocation (IMAGE_REL_BASED_DIR64 = 10 << 12)
+            copy_bytes(m, bufs.in_buf, flen)
+            write_le16(&m[reloc_rva + 8], 0xA000)
+            check_eq_u32(
+                st,
+                bins.check_pe_uefi(m, flen, bins.ARCH_X86_64, &rep),
+                bins.ERR_PE_ABS_RELOC,
+                "forged PE absolute relocation (DIR64) rejected"
+            )
+
+            // Negative: EntryPoint outside .text
+            copy_bytes(m, bufs.in_buf, flen)
+            write_le32(&m[opt_off + 16], 0x8000)
+            check_eq_u32(
+                st,
+                bins.check_pe_uefi(m, flen, bins.ARCH_X86_64, &rep),
+                bins.ERR_PE_ENTRY_OUTSIDE_TEXT,
+                "PE EntryPoint outside .text rejected"
+            )
+
+            // Negative: RELOCS_STRIPPED set
+            copy_bytes(m, bufs.in_buf, flen)
+            local ch: u16 = read_le16(&m[pe_off + 22])
+            write_le16(&m[pe_off + 22], ch | 0x0001)
+            check_eq_u32(
+                st,
+                bins.check_pe_uefi(m, flen, bins.ARCH_X86_64, &rep),
+                bins.ERR_PE_BAD_CHARS,
+                "PE RELOCS_STRIPPED rejected"
+            )
+
+            // Negative: NX_COMPAT cleared in DllCharacteristics
+            copy_bytes(m, bufs.in_buf, flen)
+            local dc: u16 = read_le16(&m[opt_off + 70])
+            write_le16(&m[opt_off + 70], dc & 0xFEFF)
+            check_eq_u32(
+                st,
+                bins.check_pe_uefi(m, flen, bins.ARCH_X86_64, &rep),
+                bins.ERR_PE_BAD_DLLCHARS,
+                "PE missing NX_COMPAT rejected"
+            )
+        end
+
+        // Positive: build/BOOTAA64.EFI
+        local a64_len: i64 = io.read_entire_file("build/BOOTAA64.EFI", bufs.in_buf, bufs.in_cap)
+        check(st, a64_len >= 4096, "read build/BOOTAA64.EFI")
+        if a64_len >= 4096 then
+            check_eq_u32(
+                st,
+                bins.check_pe_uefi(bufs.in_buf, a64_len as u64, bins.ARCH_AARCH64, &rep),
+                bins.OK,
+                "valid build/BOOTAA64.EFI passes"
+            )
+        end
+    end
+
+    // ========================================================================
+    // Suite 3: ARM64 Linux Image Checker (Positive + Negative)
+    // ========================================================================
+
+    function test_arm64_image_suite(st: *TestStats, bufs: *cli.CliBuffers)
+        out_cstr("\n[Suite 3] ARM64 Linux Image verifier\n")
+        local rep: bins.Arm64ImageReport
+
+        local img_len: i64 = io.read_entire_file("build/Image", bufs.in_buf, bufs.in_cap)
+        local kern_len: i64 = io.read_entire_file("build/groudon-arm64.gex", bufs.in2_buf, bufs.in2_cap)
+        check(st, img_len >= 64 and kern_len >= 64, "read build/Image and build/groudon-arm64.gex")
+        if img_len >= 64 and kern_len >= 64 then
+            local ilen: u64 = img_len as u64
+            local klen: u64 = kern_len as u64
+            check_eq_u32(
+                st,
+                bins.check_arm64_image(bufs.in_buf, ilen, bufs.in2_buf, klen, &rep),
+                bins.OK,
+                "valid build/Image + verbatim groudon-arm64.gex passes"
+            )
+            local embed_off: u64 = rep.embed_off
+
+            // Copy Image into scratch_buf (4 MiB > 168 KiB) for negative mutations
+            local m: *u8 = bufs.scratch_buf
+
+            // Negative: bad magic
+            copy_bytes(m, bufs.in_buf, ilen)
+            write_le32(&m[56], 0xDEADBEEF)
+            check_eq_u32(
+                st,
+                bins.check_arm64_image(m, ilen, bufs.in2_buf, klen, &rep),
+                bins.ERR_IMG_BAD_MAGIC,
+                "ARM64 Image bad magic rejected"
+            )
+
+            // Negative: bad code0 (NOP instead of unconditional branch `b`)
+            copy_bytes(m, bufs.in_buf, ilen)
+            write_le32(&m[0], 0xD503201F)
+            check_eq_u32(
+                st,
+                bins.check_arm64_image(m, ilen, bufs.in2_buf, klen, &rep),
+                bins.ERR_IMG_BAD_CODE0,
+                "ARM64 Image non-branch code0 rejected"
+            )
+
+            // Negative: bad flags
+            copy_bytes(m, bufs.in_buf, ilen)
+            write_le64(&m[24], 0x02)
+            check_eq_u32(
+                st,
+                bins.check_arm64_image(m, ilen, bufs.in2_buf, klen, &rep),
+                bins.ERR_IMG_BAD_FLAGS,
+                "ARM64 Image bad flags rejected"
+            )
+
+            // Negative: image_size <= file size
+            copy_bytes(m, bufs.in_buf, ilen)
+            write_le64(&m[16], ilen)
+            check_eq_u32(
+                st,
+                bins.check_arm64_image(m, ilen, bufs.in2_buf, klen, &rep),
+                bins.ERR_IMG_BAD_SIZE,
+                "ARM64 Image size <= file size rejected"
+            )
+
+            // Negative: corrupted embedded kernel byte
+            copy_bytes(m, bufs.in_buf, ilen)
+            m[embed_off + 128] = m[embed_off + 128] ^ 0xFF
+            check_eq_u32(
+                st,
+                bins.check_arm64_image(m, ilen, bufs.in2_buf, klen, &rep),
+                bins.ERR_IMG_KERNEL_MISSING,
+                "ARM64 Image with tampered embedded kernel rejected"
+            )
+        end
+    end
+
+    // ========================================================================
+    // Suite 4: G5 Repo Linter (Real Repo + Synthetic Negative Cases)
+    // ========================================================================
+
+    function run_lint_case(
+        bufs: *cli.CliBuffers,
+        rel: *const u8,
+        src: *const u8,
+        out_code: *u32
+    ): u32
+        local sb: *u8 = bufs.scratch_buf
+        local lst: lg1.LintState
+        lg1.lint_init(&lst, &sb[0], 65536)
+        lg1.lint_set_error_bufs(
+            &lst,
+            (&sb[65536]) as *lg1.LintErrorEntry,
+            128,
+            &sb[131072],
+            65536
+        )
+        local nerr: u32 = lg1.lint_asm_source(&lst, rel, cstr_len(rel), src, cstr_len(src))
+        if lst.error_count > 0 then
+            out_code[0] = lst.errors_buf[0].code
+        else
+            out_code[0] = 0
+        end
+        return nerr
+    end
+
+    function test_lint_suite(st: *TestStats, bufs: *cli.CliBuffers)
+        out_cstr("\n[Suite 4] G5 Repo Linter (real repo + adversarial cases)\n")
+
+        // Positive: real repository lint
+        local lst: lg1.LintState
+        local rc: i64 = cli.run_lint_repo(".", bufs, &lst, true)
+        check(st, rc == 0 and lst.error_count == 0, "real repo `gcheck lint` passes with 0 errors")
+        local total_loc: u64 = 0
+        local bi: u32 = 0
+        while bi < lg1.NUM_BUCKETS do
+            total_loc += lst.loc_counts[bi]
+            bi += 1
+        end
+        check(st, total_loc > 40000 and lst.loc_counts[0] > 1000 and lst.loc_counts[1] > 500, "LOC telemetry non-zero across buckets")
+
+        // Negative synthetic cases
+        local err_code: u32 = 0
+        local n: u32 = 0
+
+        n = run_lint_case(bufs, "src/l2_mm/bad.asm", "import \"l3/core.asm\" as c\n", &err_code)
+        check(st, n == 1 and err_code == lg1.LINT_ERR_DAG_VIOLATION, "L2 importing L3 caught as DAG violation")
+
+        n = run_lint_case(bufs, "src/l0_abi/bad.asm", "import \"src/l1_hal/x.asm\" as x\n", &err_code)
+        check(st, n == 1 and err_code == lg1.LINT_ERR_L0_IMPORT_LAYER, "L0 importing L1 caught")
+
+        n = run_lint_case(bufs, "src/l0_abi/bad.asm", "region text\n    nop\nend\n", &err_code)
+        check(st, n == 1 and err_code == lg1.LINT_ERR_L0_REGION, "L0 region emission caught")
+
+        n = run_lint_case(bufs, "src/l3_core/bad.asm", "import \"std/simd/vec.asm\" as v\n", &err_code)
+        check(st, n == 1 and err_code == lg1.LINT_ERR_FORBIDDEN_STD, "forbidden std/simd/ import caught")
+
+        n = run_lint_case(bufs, "src/l2_mm/bad.asm", "region text\n    emit slab.linux\nend\n", &err_code)
+        check(st, n == 1 and err_code == lg1.LINT_ERR_SLAB_LINUX, "forbidden emit slab.linux caught")
+
+        n = run_lint_case(bufs, "src/l1_hal/bad.asm", "FOO = 1\n    mov rax, rbx\n", &err_code)
+        check(st, n == 1 and err_code == lg1.LINT_ERR_ZERO_BYTE, "instruction outside region caught (zero-byte-on-import)")
+
+        n = run_lint_case(bufs, "src/l2_mm/bad.asm", "import \"user/foo.asm\" as f\n", &err_code)
+        check(st, n == 1 and err_code == lg1.LINT_ERR_UNLAYERED_IMPORT, "unlayered import in L2 caught")
+
+        n = run_lint_case(
+            bufs,
+            "src/l0_abi/ok.asm",
+            "/* region text */\n// import \"std/os/linux.asm\" as bad\nFOO = 42\nstruct S\n    a: u64\nend\n",
+            &err_code
+        )
+        check(st, n == 0, "comment-stripped L0 declarations pass with 0 errors")
+    end
+
+    // ========================================================================
+    // Suite 5: G1 Stack Verifier (Real `kyogre check` + Synthetic Negative Cases)
+    // ========================================================================
+
+    function append_cstr(dst: *u8, pos: u64, s: *const u8): u64
+        local n: u64 = cstr_len(s)
+        copy_bytes(&dst[pos], s, n)
+        return pos + n
+    end
+
+    function build_g1_fixture(
+        dst: *u8,
+        x64_fg: *const u8,
+        x64_irq: *const u8,
+        x64_sum: *const u8,
+        include_a64_irq: bool
+    ): u64
+        local p: u64 = 0
+        p = append_cstr(dst, p, "# target: sysv_x64\n")
+        p = append_cstr(dst, p, "[PROVEN  ] kmain_mod.kmain_init (a:1) - x; stack peak=")
+        p = append_cstr(dst, p, x64_fg)
+        p = append_cstr(dst, p, ", net=0\n")
+        p = append_cstr(dst, p, "[PROVEN  ] ktest_mod.ktest_main (a:2) - x; stack peak=100, net=0\n")
+        p = append_cstr(dst, p, "[PROVEN  ] smp_core.ap_entry_high (a:3) - x; stack peak=100, net=0\n")
+        p = append_cstr(dst, p, "[PROVEN  ] traps.x64_trap_common (a:4) - x; stack peak=")
+        p = append_cstr(dst, p, x64_irq)
+        p = append_cstr(dst, p, ", net=0\n")
+        p = append_cstr(dst, p, "[PROVEN  ] traps.x64_syscall_entry (a:5) - x; stack peak=100, net=0\n")
+        p = append_cstr(dst, p, x64_sum)
+        p = append_cstr(dst, p, "# target: aapcs64\n")
+        p = append_cstr(dst, p, "[PROVEN  ] kmain_mod.kmain_init (a:1) - x; stack peak=100, net=0\n")
+        p = append_cstr(dst, p, "[PROVEN  ] ktest_mod.ktest_main (a:2) - x; stack peak=100, net=0\n")
+        p = append_cstr(dst, p, "[PROVEN  ] smp_core.ap_entry_high (a:3) - x; stack peak=100, net=0\n")
+        p = append_cstr(dst, p, "[PROVEN  ] traps.a64_vec_spx_sync (a:4) - x; stack peak=100, net=0\n")
+        if include_a64_irq then
+            p = append_cstr(dst, p, "[PROVEN  ] traps.a64_vec_spx_irq (a:5) - x; stack peak=100, net=0\n")
+        end
+        p = append_cstr(dst, p, "# check summary: 5 proven, 0 violated, 0 unproven, 0 findings\n")
+        return p
+    end
+
+    function test_g1_suite(st: *TestStats, bufs: *cli.CliBuffers)
+        out_cstr("\n[Suite 5] G1 Stack Safety Verifier (real kyogre + adversarial cases)\n")
+
+        local rep: lg1.G1Report
+        local rc: i64 = cli.run_g1_check(".kyogre-pinned/kyogre", "src/spine.asm", bufs, &rep, true)
+        check(st, rc == 0, "real `gcheck g1` passes on src/spine.asm")
+        check(
+            st,
+            rep.x64.proven > 400 and rep.x64.total <= lg1.G1_LIMIT_BYTES and rep.arm64.proven > 400 and rep.arm64.total <= lg1.G1_LIMIT_BYTES,
+            "both sysv_x64 and aapcs64 G1 stack bounds proven <= 12288 B"
+        )
+
+        local ok_sum: *const u8 = "# check summary: 5 proven, 0 violated, 0 unproven, 0 findings\n"
+        local bad_sum: *const u8 = "# check summary: 5 proven, 0 violated, 0 unproven, 1 findings\n"
+
+        // Synthetic negative 1: stack bound exceeded on sysv_x64 (10000 + 2000 + 384 = 12384 > 12288)
+        local n1: u64 = build_g1_fixture(bufs.scratch_buf, "10000", "2000", ok_sum, true)
+        check_eq_u32(
+            st,
+            lg1.parse_and_check_g1(bufs.scratch_buf, n1, &rep),
+            lg1.G1_ERR_STACK_EXCEEDED,
+            "G1 rejects stack bound > 12288 B"
+        )
+
+        // Synthetic negative 2: non-zero findings
+        local n2: u64 = build_g1_fixture(bufs.scratch_buf, "100", "100", bad_sum, true)
+        check_eq_u32(
+            st,
+            lg1.parse_and_check_g1(bufs.scratch_buf, n2, &rep),
+            lg1.G1_ERR_CONTRACT_FAIL,
+            "G1 rejects non-zero findings"
+        )
+
+        // Synthetic negative 3: missing IRQ root on aapcs64
+        local n3: u64 = build_g1_fixture(bufs.scratch_buf, "100", "100", ok_sum, false)
+        check_eq_u32(
+            st,
+            lg1.parse_and_check_g1(bufs.scratch_buf, n3, &rep),
+            lg1.G1_ERR_MISSING_IRQ_ROOT,
+            "G1 rejects missing required IRQ root on aapcs64"
+        )
+
+        // Regression 4a: 2^64 violated count (18446744073709551616) must NEVER wrap to 0!
+        local wrap_viol_sum: *const u8 = "# check summary: 5 proven, 18446744073709551616 violated, 0 unproven, 0 findings\n"
+        local n4: u64 = build_g1_fixture(bufs.scratch_buf, "100", "100", wrap_viol_sum, true)
+        check_eq_u32(
+            st,
+            lg1.parse_and_check_g1(bufs.scratch_buf, n4, &rep),
+            lg1.G1_ERR_CONTRACT_FAIL,
+            "G1 rejects 2^64 violated count without u64 wrap-to-zero"
+        )
+
+        // Regression 4b: (2^64 - 16) + 16 stack peak wraparound must NEVER pass <= 12288!
+        local n5: u64 = build_g1_fixture(bufs.scratch_buf, "18446744073709551600", "16", ok_sum, true)
+        check_eq_u32(
+            st,
+            lg1.parse_and_check_g1(bufs.scratch_buf, n5, &rep),
+            lg1.G1_ERR_STACK_EXCEEDED,
+            "G1 rejects (2^64 - 16) + 16 stack wraparound"
+        )
+
+        // Regression 4c: 2^64 stack peak saturates to UINT64_MAX instead of wrapping to 0
+        local n6: u64 = build_g1_fixture(bufs.scratch_buf, "18446744073709551616", "100", ok_sum, true)
+        check_eq_u32(
+            st,
+            lg1.parse_and_check_g1(bufs.scratch_buf, n6, &rep),
+            lg1.G1_ERR_STACK_EXCEEDED,
+            "G1 rejects 2^64 stack peak without wrap-to-zero"
+        )
+    end
+
+    // ========================================================================
+    // Suite 6: Review Regressions (25+ sibling dirs, DT_LNK .asm, O_NOFOLLOW,
+    //          4-byte `.asm`, nesting overflow, and FIFO immediate rejection)
+    // ========================================================================
+
+    function make_sib_path(dst: *u8, idx: u32, with_file: bool)
+        local p: u64 = 0
+        p = append_cstr(dst, p, "/tmp/opencode/gcheck_reg/src/l2_mm/d")
+        local tens: u32 = 0
+        local rem: u32 = idx
+        while rem >= 10 do
+            tens += 1
+            rem -= 10
+        end
+        dst[p] = (48 + tens) as u8
+        p += 1
+        dst[p] = (48 + rem) as u8
+        p += 1
+        if with_file then
+            p = append_cstr(dst, p, "/ok.asm")
+        end
+        dst[p] = 0
+    end
+
+    function test_regressions_suite(st: *TestStats, bufs: *cli.CliBuffers)
+        out_cstr("\n[Suite 6] Adversarial review regressions\n")
+
+        // Regression 5: 4-byte filename `.asm` matches `*.asm`
+        check(st, cli.ends_with_asm(".asm", 4), "ends_with_asm matches 4-byte `.asm`")
+        check(st, not cli.ends_with_asm("asm", 3), "ends_with_asm rejects `asm`")
+
+        // Regression 6: block nesting overflow (> 128 nested `do` blocks) emits explicit error
+        local p: u64 = 0
+        local di: u32 = 0
+        while di < 132 do
+            p = append_cstr(bufs.in_buf, p, "do\n")
+            di += 1
+        end
+        bufs.in_buf[p] = 0
+        local err_code: u32 = 0
+        local n_nest: u32 = run_lint_case(bufs, "src/l1_hal/deep.asm", bufs.in_buf, &err_code)
+        check(
+            st,
+            n_nest >= 1 and err_code == lg1.LINT_ERR_NESTING_OVERFLOW,
+            "lint catches >128 nested blocks with LINT_ERR_NESTING_OVERFLOW"
+        )
+
+        // Setup temporary fixture repo in /tmp/opencode/gcheck_reg
+        tio.mkdir_one("/tmp/opencode/gcheck_reg")
+        tio.mkdir_one("/tmp/opencode/gcheck_reg/boot")
+        tio.mkdir_one("/tmp/opencode/gcheck_reg/src")
+        tio.mkdir_one("/tmp/opencode/gcheck_reg/src/l2_mm")
+
+        // Clean any leftover artifacts from an interrupted run
+        tio.unlink_one("/tmp/opencode/gcheck_reg/src/l2_mm/loop_dir")
+        tio.unlink_one("/tmp/opencode/gcheck_reg/src/l2_mm/bad_link.asm")
+        tio.unlink_one("/tmp/opencode/gcheck_reg/src/l2_mm/.asm")
+        tio.unlink_one("/tmp/opencode/gcheck_reg/outside_bad.asm")
+        tio.unlink_one("/tmp/opencode/gcheck_reg/test.fifo")
+
+        // Create 25 sibling directories at depth 2, each with a valid `.asm` file (2 LOC each)
+        local path_buf: [256]u8
+        local ok_src: *const u8 = "FOO = 1\nBAR = 2\n"
+        local si: u32 = 0
+        while si < 25 do
+            make_sib_path(&path_buf[0], si, false)
+            tio.mkdir_one(&path_buf[0])
+            make_sib_path(&path_buf[0], si, true)
+            tio.write_file(&path_buf[0], ok_src, cstr_len(ok_src))
+            si += 1
+        end
+
+        // Create 4-byte filename `.asm` (1 LOC) + symlinked directory loop `loop_dir -> ..`
+        tio.write_file("/tmp/opencode/gcheck_reg/src/l2_mm/.asm", "DOT_ASM = 1\n", 12)
+        tio.symlink_one("..", "/tmp/opencode/gcheck_reg/src/l2_mm/loop_dir")
+
+        // Phase A: 25 sibling dirs + `.asm` + symlinked dir loop must PASS with exact LOC = 25*2 + 1 = 51!
+        local lst: lg1.LintState
+        local rc_ok: i64 = cli.run_lint_repo("/tmp/opencode/gcheck_reg", bufs, &lst, true)
+        check(
+            st,
+            rc_ok == 0 and lst.error_count == 0 and lst.loc_counts[3] == 51,
+            "25 sibling dirs + `.asm` + symlinked dir loop (O_NOFOLLOW) pass with exact 51 LOC"
+        )
+
+        // Phase B: Add a symlinked `.asm` file containing an L2->L3 DAG violation -> must be caught!
+        local bad_src: *const u8 = "import \"l3/core.asm\" as c\n"
+        tio.write_file("/tmp/opencode/gcheck_reg/outside_bad.asm", bad_src, cstr_len(bad_src))
+        tio.symlink_one("/tmp/opencode/gcheck_reg/outside_bad.asm", "/tmp/opencode/gcheck_reg/src/l2_mm/bad_link.asm")
+
+        local rc_bad: i64 = cli.run_lint_repo("/tmp/opencode/gcheck_reg", bufs, &lst, true)
+        check(
+            st,
+            rc_bad ~= 0 and lst.error_count == 1 and lst.errors_buf[0].code == lg1.LINT_ERR_DAG_VIOLATION,
+            "symlinked DT_LNK `.asm` file resolved and caught by G5 DAG check"
+        )
+
+        // Phase C: FIFO rejected immediately (< 100 ms, never hangs) by read_entire_file AND `build/gcheck gex`
+        local fifo_rc: i64 = tio.mkfifo_one("/tmp/opencode/gcheck_reg/test.fifo")
+        check(st, fifo_rc == 0, "created test FIFO /tmp/opencode/gcheck_reg/test.fifo")
+        if fifo_rc == 0 then
+            local t0: u64 = io.clock_monotonic_ns()
+            local r_fifo: i64 = io.read_entire_file("/tmp/opencode/gcheck_reg/test.fifo", bufs.in_buf, 4096)
+            local dt_ns: u64 = io.clock_monotonic_ns() - t0
+            check(
+                st,
+                r_fifo < 0 and dt_ns < 100000000,
+                "read_entire_file rejects FIFO immediately (< 100 ms, O_NONBLOCK + S_IFREG)"
+            )
+
+            // Also verify `build/gcheck gex --arch x86_64 /tmp/opencode/gcheck_reg/test.fifo` fails immediately!
+            local gex_argv: [6]u64
+            gex_argv[0] = ("./build/gcheck" as *const u8) as u64
+            gex_argv[1] = ("gex" as *const u8) as u64
+            gex_argv[2] = ("--arch" as *const u8) as u64
+            gex_argv[3] = ("x86_64" as *const u8) as u64
+            gex_argv[4] = ("/tmp/opencode/gcheck_reg/test.fifo" as *const u8) as u64
+            gex_argv[5] = 0
+            local wstat: i32 = 0
+            local t1: u64 = io.clock_monotonic_ns()
+            local cap_n: i64 = io.spawn_capture("./build/gcheck", &gex_argv[0], bufs.envp, bufs.in2_buf, 4096, &wstat)
+            local dt2_ns: u64 = io.clock_monotonic_ns() - t1
+            local exit_code: u32 = ((wstat as u32) >> 8) & 0xFF
+            check(
+                st,
+                cap_n >= 0 and exit_code == 1 and dt2_ns < 500000000,
+                "`gcheck gex` rejects FIFO immediately with exit 1 (< 500 ms)"
+            )
+        end
+
+        // Cleanup all temporary fixture files & directories
+        tio.unlink_one("/tmp/opencode/gcheck_reg/test.fifo")
+        tio.unlink_one("/tmp/opencode/gcheck_reg/src/l2_mm/bad_link.asm")
+        tio.unlink_one("/tmp/opencode/gcheck_reg/outside_bad.asm")
+        tio.unlink_one("/tmp/opencode/gcheck_reg/src/l2_mm/loop_dir")
+        tio.unlink_one("/tmp/opencode/gcheck_reg/src/l2_mm/.asm")
+        si = 0
+        while si < 25 do
+            make_sib_path(&path_buf[0], si, true)
+            tio.unlink_one(&path_buf[0])
+            make_sib_path(&path_buf[0], si, false)
+            tio.rmdir_one(&path_buf[0])
+            si += 1
+        end
+        tio.rmdir_one("/tmp/opencode/gcheck_reg/src/l2_mm")
+        tio.rmdir_one("/tmp/opencode/gcheck_reg/src")
+        tio.rmdir_one("/tmp/opencode/gcheck_reg/boot")
+        tio.rmdir_one("/tmp/opencode/gcheck_reg")
+    end
+
+    export function run_all_tests(bufs: *cli.CliBuffers): i64
+        local st: TestStats
+        st.passed = 0
+        st.failed = 0
+
+        out_cstr("=== gcheck Native Host Verification Test Suite ===\n")
+        test_gex_suite(&st, bufs)
+        test_uefi_suite(&st, bufs)
+        test_arm64_image_suite(&st, bufs)
+        test_lint_suite(&st, bufs)
+        test_g1_suite(&st, bufs)
+        test_regressions_suite(&st, bufs)
+
+        out_cstr("\n=== Summary: ")
+        out_u64(st.passed)
+        out_cstr(" passed, ")
+        out_u64(st.failed)
+        out_cstr(" failed ===\n")
+
+        if st.failed > 0 then return 1 end
+        return 0
+    end
+
+end

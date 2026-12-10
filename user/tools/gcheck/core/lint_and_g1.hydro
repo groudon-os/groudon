@@ -1,0 +1,1015 @@
+// user/tools/gcheck/core/lint_and_g1.hydro — Pure Dual-Arch G5 Repo Linter & G1 Stack Verifier
+// Enforces 100% of:
+//   4. tools/ci/check_g1_stack.py (G1 worst-case kernel stack <= 12 KiB proof parser & evaluator)
+//   5. tools/ci/lint_repo.py      (G5 acyclic L0..L5 DAG, zero-byte-on-import, stdlib isolation, LOC telemetry)
+// Zero OS dependencies, --no-simd, contract-proven on sysv_x64 & aapcs64.
+// Compiled by: .kyogre-pinned/hydro compile -t portable -I . user/tools/gcheck/core/lint_and_g1.hydro -o user/tools/gcheck/core/lint_and_g1.asm
+
+// ---- G5 Lint Constants ----
+export const BUCKET_BOOT: i32          = 0
+export const BUCKET_L0: i32            = 1
+export const BUCKET_L1: i32            = 2
+export const BUCKET_L2: i32            = 3
+export const BUCKET_L3: i32            = 4
+export const BUCKET_L4: i32            = 5
+export const BUCKET_L5_SPINE: i32      = 6
+export const NUM_BUCKETS: u32          = 7
+export const BUCKET_NONE: i32          = -1
+export const LAYER_NONE: i32           = -1
+export const LAYER_SPINE: i32          = 6
+
+export const LINT_ERR_FORBIDDEN_STD: u32     = 1
+export const LINT_ERR_L0_IMPORT_LAYER: u32   = 2
+export const LINT_ERR_DAG_VIOLATION: u32     = 3
+export const LINT_ERR_UNLAYERED_IMPORT: u32  = 4
+export const LINT_ERR_SLAB_LINUX: u32        = 5
+export const LINT_ERR_L0_REGION: u32         = 6
+export const LINT_ERR_ZERO_BYTE: u32         = 7
+export const LINT_ERR_LINE_TOO_LONG: u32     = 8
+export const LINT_ERR_NESTING_OVERFLOW: u32  = 9
+
+const BLK_NON_EMIT: u8   = 1  // region, struct, enum, contract
+const BLK_OTHER: u8      = 2  // do, frame, while, match, if..then, if_arch/abi/const/gpu
+const MAX_BLK_DEPTH: u32 = 128
+
+const UINT64_MAX: u64       = 0xFFFFFFFFFFFFFFFF
+const UINT64_MAX_DIV10: u64 = 1844674407370955161
+const UINT64_MAX_MOD10: u64 = 5
+
+// ---- G1 Stack Constants ----
+export const G1_LIMIT_BYTES: u64       = 12288
+export const TRAPFRAME_X64: u64        = 192
+export const TRAPFRAME_ARM64: u64      = 304
+
+export const G1_OK: u32                      = 0
+export const G1_ERR_MISSING_SUMMARY: u32     = 1
+export const G1_ERR_CONTRACT_FAIL: u32       = 2
+export const G1_ERR_MISSING_FG_ROOT: u32     = 3
+export const G1_ERR_MISSING_IRQ_ROOT: u32    = 4
+export const G1_ERR_STACK_EXCEEDED: u32      = 5
+
+// ---- Structs ----
+
+export struct LintErrorEntry
+    code:       u32
+    lineno:     u32
+    src_layer:  i32
+    dst_layer:  i32
+    rel_off:    u32
+    rel_len:    u32
+    detail_off: u32
+    detail_len: u32
+end
+const assert(sizeof(LintErrorEntry) == 32)
+
+export struct LintState
+    loc_counts:     [7]u64
+    error_count:    u32
+    error_overflow: u32
+    text_used:      u64
+    text_cap:       u64
+    text_buf:       *u8
+    errors_buf:     *LintErrorEntry
+    errors_cap:     u32
+    cur_layer:      i32
+    line_buf:       *u8
+    line_cap:       u64
+    cur_rel:        *const u8
+    cur_rel_len:    u64
+end
+const assert(sizeof(LintState) == 136)
+
+export struct G1TargetReport
+    err:          u32
+    has_summary:  u32
+    fg_mask:      u32
+    irq_mask:     u32
+    missing_idx:  u32
+    _pad0:        u32
+    proven:       u64
+    violated:     u64
+    unproven:     u64
+    findings:     u64
+    fg_peaks:     [3]u64
+    irq_peaks:    [2]u64
+    max_fg:       u64
+    max_irq:      u64
+    tf2:          u64
+    total:        u64
+    headroom:     u64
+end
+const assert(sizeof(G1TargetReport) == 136)
+
+export struct G1Report
+    err:        u32
+    bad_target: u32  // 0 = sysv_x64, 1 = aapcs64
+    x64:        G1TargetReport
+    arm64:      G1TargetReport
+end
+const assert(sizeof(G1Report) == 280)
+
+region text
+
+    // ---- Low-Level Slice Helpers ----
+
+    function zero_bytes(dst: *u8, len: usize)
+        if dst == nil or len == 0 then return end
+        local i: usize = 0
+        while i < len do
+            dst[i] = 0
+            i += 1
+        end
+    end
+
+    function is_space(ch: u8): bool
+        return ch == 32 or ch == 9 or ch == 13 or ch == 10 or ch == 11 or ch == 12
+    end
+
+    function is_horiz_space(ch: u8): bool
+        return ch == 32 or ch == 9
+    end
+
+    function is_alpha(ch: u8): bool
+        return (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+    end
+
+    function is_digit(ch: u8): bool
+        return ch >= 48 and ch <= 57
+    end
+
+    function is_word(ch: u8): bool
+        return is_alpha(ch) or is_digit(ch)
+    end
+
+    function slice_eq(a: *const u8, alen: u64, b: *const u8, blen: u64): bool
+        if alen ~= blen then return false end
+        local i: u64 = 0
+        while i < alen do
+            if a[i] ~= b[i] then return false end
+            i += 1
+        end
+        return true
+    end
+
+    function starts_with(s: *const u8, slen: u64, pfx: *const u8, plen: u64): bool
+        if slen < plen then return false end
+        local i: u64 = 0
+        while i < plen do
+            if s[i] ~= pfx[i] then return false end
+            i += 1
+        end
+        return true
+    end
+
+    // Slash-normalizing prefix compare (treats '\' as '/' in s)
+    function norm_starts_with(s: *const u8, slen: u64, pfx: *const u8, plen: u64): bool
+        if slen < plen then return false end
+        local i: u64 = 0
+        while i < plen do
+            local ch: u8 = s[i]
+            if ch == 92 then ch = 47 end
+            if ch ~= pfx[i] then return false end
+            i += 1
+        end
+        return true
+    end
+
+    function ends_with(s: *const u8, slen: u64, sfx: *const u8, xlen: u64): bool
+        if slen < xlen then return false end
+        local off: u64 = slen - xlen
+        local i: u64 = 0
+        while i < xlen do
+            if s[off + i] ~= sfx[i] then return false end
+            i += 1
+        end
+        return true
+    end
+
+    // Returns trimmed (start_offset, trimmed_len)
+    function trim_slice(s: *const u8, slen: u64): (u64, u64)
+        local lo: u64 = 0
+        while lo < slen and is_space(s[lo]) do
+            lo += 1
+        end
+        local hi: u64 = slen
+        while hi > lo and is_space(s[hi - 1]) do
+            hi -= 1
+        end
+        return lo, hi - lo
+    end
+
+    // ========================================================================
+    // 1. G5 Repository Linter Core (lint_repo.py 100% parity)
+    // ========================================================================
+
+    export function lint_init(
+        st: *LintState,
+        line_buf: *u8,
+        line_cap: u64
+    )
+        if st == nil then return end
+        zero_bytes(st as *u8, sizeof(LintState))
+        st.line_buf = line_buf
+        st.line_cap = line_cap
+    end
+
+    export function lint_set_error_bufs(
+        st: *LintState,
+        errors_buf: *LintErrorEntry,
+        errors_cap: u32,
+        text_buf: *u8,
+        text_cap: u64
+    )
+        if st == nil then return end
+        st.errors_buf = errors_buf
+        st.errors_cap = errors_cap
+        st.text_buf = text_buf
+        st.text_cap = text_cap
+    end
+
+    function intern_text(st: *LintState, src: *const u8, len: u64): (u32, u32)
+        if st.text_buf == nil or len == 0 then
+            return 0, 0
+        end
+        local copy_len: u64 = len
+        if copy_len > 256 then copy_len = 256 end
+        if st.text_used >= st.text_cap or (st.text_cap - st.text_used) < copy_len then
+            return 0, 0
+        end
+        local off: u64 = st.text_used
+        local i: u64 = 0
+        while i < copy_len do
+            st.text_buf[off + i] = src[i]
+            i += 1
+        end
+        st.text_used = off + copy_len
+        return off as u32, copy_len as u32
+    end
+
+    function push_lint_error(
+        st: *LintState,
+        code: u32,
+        lineno: u32,
+        dst_layer: i32,
+        detail: *const u8,
+        detail_len: u64
+    )
+        if st.errors_buf == nil or st.error_count >= st.errors_cap then
+            st.error_overflow += 1
+            return
+        end
+        local idx: u32 = st.error_count
+        st.error_count += 1
+        local roff, rlen = intern_text(st, st.cur_rel, st.cur_rel_len)
+        local doff, dlen = intern_text(st, detail, detail_len)
+        st.errors_buf[idx].code = code
+        st.errors_buf[idx].lineno = lineno
+        st.errors_buf[idx].src_layer = st.cur_layer
+        st.errors_buf[idx].dst_layer = dst_layer
+        st.errors_buf[idx].rel_off = roff
+        st.errors_buf[idx].rel_len = rlen
+        st.errors_buf[idx].detail_off = doff
+        st.errors_buf[idx].detail_len = dlen
+    end
+
+    export function classify_rel_path(rel: *const u8, rel_len: u64): (i32, i32)
+        if slice_eq(rel, rel_len, "src/spine.asm", 13) then
+            return BUCKET_L5_SPINE, LAYER_SPINE
+        end
+        if starts_with(rel, rel_len, "boot/", 5) then
+            return BUCKET_BOOT, LAYER_NONE
+        end
+        if starts_with(rel, rel_len, "src/l0_abi/", 11) then
+            return BUCKET_L0, 0
+        end
+        if starts_with(rel, rel_len, "src/l1_hal/", 11) then
+            return BUCKET_L1, 1
+        end
+        if starts_with(rel, rel_len, "src/l2_mm/", 10) then
+            return BUCKET_L2, 2
+        end
+        if starts_with(rel, rel_len, "src/l3_core/", 12) then
+            return BUCKET_L3, 3
+        end
+        if starts_with(rel, rel_len, "src/l4_dev/", 11) then
+            return BUCKET_L4, 4
+        end
+        if starts_with(rel, rel_len, "src/l5_sys/", 11) then
+            return BUCKET_L5_SPINE, 5
+        end
+        return BUCKET_NONE, LAYER_NONE
+    end
+
+    export function target_layer(imp: *const u8, imp_len: u64): i32
+        if norm_starts_with(imp, imp_len, "src/", 4) then
+            if norm_starts_with(imp, imp_len, "src/l0_abi/", 11) then return 0 end
+            if norm_starts_with(imp, imp_len, "src/l1_hal/", 11) then return 1 end
+            if norm_starts_with(imp, imp_len, "src/l2_mm/", 10) then return 2 end
+            if norm_starts_with(imp, imp_len, "src/l3_core/", 12) then return 3 end
+            if norm_starts_with(imp, imp_len, "src/l4_dev/", 11) then return 4 end
+            if norm_starts_with(imp, imp_len, "src/l5_sys/", 11) then return 5 end
+        end
+        // Head before first '/' (or '\\')
+        local hlen: u64 = 0
+        while hlen < imp_len and imp[hlen] ~= 47 and imp[hlen] ~= 92 do
+            hlen += 1
+        end
+        if hlen == 2 and imp[0] == 108 then  // 'l'
+            local d: u8 = imp[1]
+            if d >= 48 and d <= 53 then      // '0'..'5'
+                return (d - 48) as i32
+            end
+        end
+        return LAYER_NONE
+    end
+
+    // Matches ^\s*(?:import|include(?:\s+once)?)\s+"([^"]+)"
+    // Writes (start_off, imp_len) via out-params and returns true if matched.
+    function match_import_line(
+        ln: *const u8,
+        ln_len: u64,
+        out_off: *u64,
+        out_len: *u64
+    ): bool
+        local p: u64 = 0
+        while p < ln_len and is_space(ln[p]) do p += 1 end
+        if p >= ln_len then return false end
+
+        if starts_with(&ln[p], ln_len - p, "import", 6) then
+            p += 6
+            if p >= ln_len or not is_space(ln[p]) then return false end
+            while p < ln_len and is_space(ln[p]) do p += 1 end
+        elseif starts_with(&ln[p], ln_len - p, "include", 7) then
+            p += 7
+            if p >= ln_len or not is_space(ln[p]) then return false end
+            while p < ln_len and is_space(ln[p]) do p += 1 end
+            if starts_with(&ln[p], ln_len - p, "once", 4) then
+                local after_once: u64 = p + 4
+                if after_once < ln_len and is_space(ln[after_once]) then
+                    p = after_once
+                    while p < ln_len and is_space(ln[p]) do p += 1 end
+                end
+            end
+        else
+            return false
+        end
+
+        if p >= ln_len or ln[p] ~= 34 then return false end  // '"'
+        p += 1
+        local start: u64 = p
+        while p < ln_len and ln[p] ~= 34 do
+            p += 1
+        end
+        if p >= ln_len or p == start then return false end
+        out_off[0] = start
+        out_len[0] = p - start
+        return true
+    end
+
+    // Matches \bemit\s+[A-Za-z0-9_]+\.linux\b
+    function has_emit_slab_linux(ln: *const u8, ln_len: u64): bool
+        if ln_len < 12 then return false end
+        local i: u64 = 0
+        while i + 4 <= ln_len do
+            if ln[i] == 101 and ln[i + 1] == 109 and ln[i + 2] == 105 and ln[i + 3] == 116 then  // "emit"
+                local prev_ok: bool = (i == 0) or (not is_word(ln[i - 1]))
+                if prev_ok then
+                    local p: u64 = i + 4
+                    if p < ln_len and is_space(ln[p]) then
+                        while p < ln_len and is_space(ln[p]) do p += 1 end
+                        local id_start: u64 = p
+                        while p < ln_len and is_word(ln[p]) do p += 1 end
+                        if p > id_start and (ln_len - p) >= 6 then
+                            if starts_with(&ln[p], ln_len - p, ".linux", 6) then
+                                local after: u64 = p + 6
+                                if after == ln_len or not is_word(ln[after]) then
+                                    return true
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            i += 1
+        end
+        return false
+    end
+
+    function is_forbidden_std(imp: *const u8, imp_len: u64): bool
+        if starts_with(imp, imp_len, "std/simd/", 9) then return true end
+        if starts_with(imp, imp_len, "std/os/", 7) then return true end
+        if starts_with(imp, imp_len, "std/net/", 8) then return true end
+        if starts_with(imp, imp_len, "std/crypto/", 11) then return true end
+        return false
+    end
+
+    // Matches ^[A-Za-z_][A-Za-z0-9_]*\s*=
+    function is_const_assign(s: *const u8, slen: u64): bool
+        if slen < 2 then return false end
+        if not is_alpha(s[0]) then return false end
+        local i: u64 = 1
+        while i < slen and is_word(s[i]) do i += 1 end
+        while i < slen and is_space(s[i]) do i += 1 end
+        return i < slen and s[i] == 61  // '='
+    end
+
+    function is_zero_byte_top_prefix(s: *const u8, slen: u64): bool
+        if starts_with(s, slen, "import ", 7) then return true end
+        if starts_with(s, slen, "include ", 8) then return true end
+        if starts_with(s, slen, "struct ", 7) then return true end
+        if starts_with(s, slen, "enum ", 5) then return true end
+        if starts_with(s, slen, "contract ", 9) then return true end
+        if starts_with(s, slen, "pin ", 4) then return true end
+        if starts_with(s, slen, "assert ", 7) then return true end
+        if starts_with(s, slen, "bits ", 5) then return true end
+        if starts_with(s, slen, "if_arch ", 8) then return true end
+        if starts_with(s, slen, "elseif_arch ", 12) then return true end
+        if starts_with(s, slen, "if_abi ", 7) then return true end
+        if starts_with(s, slen, "elseif_abi ", 11) then return true end
+        if starts_with(s, slen, "if_const ", 9) then return true end
+        if starts_with(s, slen, "elseif_const ", 13) then return true end
+        if starts_with(s, slen, "else", 4) then return true end
+        if starts_with(s, slen, "end", 3) then return true end
+        if starts_with(s, slen, "region ", 7) then return true end
+        if starts_with(s, slen, "alias ", 6) then return true end
+        if starts_with(s, slen, "export ", 7) then return true end
+        if starts_with(s, slen, "extern ", 7) then return true end
+        return false
+    end
+
+    // Strips comments from a single raw line into dst, updating in_block_ptr.
+    // Returns (written_len, truncated).
+    function strip_line_comments(
+        raw: *const u8,
+        raw_len: u64,
+        dst: *u8,
+        dst_cap: u64,
+        in_block_ptr: *u8
+    ): (u64, bool)
+        local in_block: bool = in_block_ptr[0] ~= 0
+        local in_str: bool = false
+        local in_chr: bool = false
+        local i: u64 = 0
+        local out: u64 = 0
+        local trunc: bool = false
+
+        while i < raw_len do
+            if in_block then
+                if (i + 1) < raw_len and raw[i] == 42 and raw[i + 1] == 47 then  // "*/"
+                    in_block = false
+                    i += 2
+                else
+                    i += 1
+                end
+            else
+                local ch: u8 = raw[i]
+                if in_str then
+                    if out < dst_cap then
+                        dst[out] = ch
+                        out += 1
+                    else
+                        trunc = true
+                    end
+                    if ch == 92 and (i + 1) < raw_len then  // '\'
+                        if out < dst_cap then
+                            dst[out] = raw[i + 1]
+                            out += 1
+                        else
+                            trunc = true
+                        end
+                        i += 2
+                    else
+                        if ch == 34 then in_str = false end
+                        i += 1
+                    end
+                elseif in_chr then
+                    if out < dst_cap then
+                        dst[out] = ch
+                        out += 1
+                    else
+                        trunc = true
+                    end
+                    if ch == 92 and (i + 1) < raw_len then
+                        if out < dst_cap then
+                            dst[out] = raw[i + 1]
+                            out += 1
+                        else
+                            trunc = true
+                        end
+                        i += 2
+                    else
+                        if ch == 39 then in_chr = false end
+                        i += 1
+                    end
+                else
+                    if (i + 1) < raw_len and ch == 47 and raw[i + 1] == 47 then  // "//"
+                        break
+                    elseif (i + 1) < raw_len and ch == 47 and raw[i + 1] == 42 then  // "/*"
+                        in_block = true
+                        i += 2
+                    else
+                        if ch == 34 then
+                            in_str = true
+                        elseif ch == 39 then
+                            in_chr = true
+                        end
+                        if out < dst_cap then
+                            dst[out] = ch
+                            out += 1
+                        else
+                            trunc = true
+                        end
+                        i += 1
+                    end
+                end
+            end
+        end
+
+        if in_block then in_block_ptr[0] = 1 else in_block_ptr[0] = 0 end
+        return out, trunc
+    end
+
+    export function lint_asm_source(
+        st: *LintState,
+        rel: *const u8,
+        rel_len: u64,
+        src: *const u8,
+        src_len: u64
+    ): u32
+        if st == nil or rel == nil or st.line_buf == nil or st.line_cap == 0 then
+            return 1
+        end
+        local bucket, layer = classify_rel_path(rel, rel_len)
+        if bucket < 0 then
+            return 0
+        end
+
+        st.cur_rel = rel
+        st.cur_rel_len = rel_len
+        st.cur_layer = layer
+
+        local errs_before: u32 = st.error_count + st.error_overflow
+        local in_block: u8 = 0
+        local blk_stack: [128]u8
+        local blk_depth: u32 = 0
+
+        local pos: u64 = 0
+        local lineno: u32 = 0
+        while pos < src_len do
+            lineno += 1
+            local line_start: u64 = pos
+            while pos < src_len and src[pos] ~= 10 and src[pos] ~= 13 do
+                pos += 1
+            end
+            local raw_len: u64 = pos - line_start
+            if pos < src_len then
+                if src[pos] == 13 and (pos + 1) < src_len and src[pos + 1] == 10 then
+                    pos += 2
+                else
+                    pos += 1
+                end
+            end
+
+            local ln_len, trunc = strip_line_comments(
+                &src[line_start],
+                raw_len,
+                st.line_buf,
+                st.line_cap,
+                &in_block
+            )
+            if trunc then
+                push_lint_error(st, LINT_ERR_LINE_TOO_LONG, lineno, -1, nil, 0)
+            end
+
+            local trim_off, s_len = trim_slice(st.line_buf, ln_len)
+            if s_len > 0 then
+                st.loc_counts[bucket as u32] += 1
+            end
+
+            // Check imports & stdlib isolation
+            local imp_off: u64 = 0
+            local imp_len: u64 = 0
+            if match_import_line(st.line_buf, ln_len, &imp_off, &imp_len) then
+                local imp_ptr: *const u8 = &st.line_buf[imp_off]
+                if is_forbidden_std(imp_ptr, imp_len) then
+                    push_lint_error(st, LINT_ERR_FORBIDDEN_STD, lineno, -1, imp_ptr, imp_len)
+                end
+                if layer >= 0 then
+                    local dst: i32 = target_layer(imp_ptr, imp_len)
+                    if dst >= 0 then
+                        if layer == 0 then
+                            push_lint_error(st, LINT_ERR_L0_IMPORT_LAYER, lineno, dst, imp_ptr, imp_len)
+                        elseif layer <= 5 and dst >= layer then
+                            push_lint_error(st, LINT_ERR_DAG_VIOLATION, lineno, dst, imp_ptr, imp_len)
+                        end
+                    else
+                        if not starts_with(imp_ptr, imp_len, "std/", 4) and layer <= 5 then
+                            push_lint_error(st, LINT_ERR_UNLAYERED_IMPORT, lineno, -1, imp_ptr, imp_len)
+                        end
+                    end
+                end
+            end
+
+            if has_emit_slab_linux(st.line_buf, ln_len) then
+                push_lint_error(st, LINT_ERR_SLAB_LINUX, lineno, -1, nil, 0)
+            end
+
+            // Zero-byte-on-import check for L0..L5 (excludes spine.asm & boot/)
+            if layer >= 0 and layer <= 5 and s_len > 0 then
+                local s: *const u8 = &st.line_buf[trim_off]
+                if starts_with(s, s_len, "region ", 7) then
+                    if layer == 0 then
+                        push_lint_error(st, LINT_ERR_L0_REGION, lineno, -1, s, s_len)
+                    end
+                    if blk_depth < MAX_BLK_DEPTH then
+                        blk_stack[blk_depth] = BLK_NON_EMIT
+                        blk_depth += 1
+                    else
+                        push_lint_error(st, LINT_ERR_NESTING_OVERFLOW, lineno, -1, s, s_len)
+                    end
+                elseif starts_with(s, s_len, "struct ", 7)
+                    or starts_with(s, s_len, "enum ", 5)
+                    or starts_with(s, s_len, "contract ", 9)
+                then
+                    if blk_depth < MAX_BLK_DEPTH then
+                        blk_stack[blk_depth] = BLK_NON_EMIT
+                        blk_depth += 1
+                    else
+                        push_lint_error(st, LINT_ERR_NESTING_OVERFLOW, lineno, -1, s, s_len)
+                    end
+                elseif slice_eq(s, s_len, "do", 2) or starts_with(s, s_len, "do ", 3)
+                    or slice_eq(s, s_len, "frame", 5) or starts_with(s, s_len, "frame ", 6)
+                    or starts_with(s, s_len, "while ", 6)
+                    or starts_with(s, s_len, "match ", 6)
+                    or (starts_with(s, s_len, "if ", 3) and ends_with(s, s_len, " then", 5))
+                    or starts_with(s, s_len, "if_arch ", 8)
+                    or starts_with(s, s_len, "if_abi ", 7)
+                    or starts_with(s, s_len, "if_const ", 9)
+                    or starts_with(s, s_len, "if_gpu ", 7)
+                then
+                    if blk_depth < MAX_BLK_DEPTH then
+                        blk_stack[blk_depth] = BLK_OTHER
+                        blk_depth += 1
+                    else
+                        push_lint_error(st, LINT_ERR_NESTING_OVERFLOW, lineno, -1, s, s_len)
+                    end
+                elseif starts_with(s, s_len, "elseif_arch ", 12)
+                    or starts_with(s, s_len, "elseif_abi ", 11)
+                    or starts_with(s, s_len, "elseif_const ", 13)
+                    or starts_with(s, s_len, "elseif_gpu ", 11)
+                    or starts_with(s, s_len, "elseif ", 7)
+                    or starts_with(s, s_len, "else", 4)
+                then
+                    // stays at current block depth
+                elseif slice_eq(s, s_len, "end", 3) then
+                    if blk_depth > 0 then blk_depth -= 1 end
+                else
+                    local in_non_emit: bool = false
+                    local bi: u32 = 0
+                    while bi < blk_depth do
+                        if blk_stack[bi] == BLK_NON_EMIT then
+                            in_non_emit = true
+                            break
+                        end
+                        bi += 1
+                    end
+                    if not in_non_emit then
+                        if not is_const_assign(s, s_len) and not is_zero_byte_top_prefix(s, s_len) then
+                            push_lint_error(st, LINT_ERR_ZERO_BYTE, lineno, -1, s, s_len)
+                        end
+                    end
+                end
+            end
+        end
+
+        return (st.error_count + st.error_overflow) - errs_before
+    end
+
+    // ========================================================================
+    // 2. G1 Stack Proof Parser & Evaluator (check_g1_stack.py 100% parity)
+    // ========================================================================
+
+    // Overflow-safe decimal u64 parser: saturates to UINT64_MAX on overflow (never wraps to 0).
+    function parse_u64_at(s: *const u8, slen: u64, pos: u64, out_pos: *u64): (u64, bool)
+        if pos >= slen or not is_digit(s[pos]) then
+            out_pos[0] = pos
+            return 0, false
+        end
+        local v: u64 = 0
+        local p: u64 = pos
+        local sat: bool = false
+        while p < slen and is_digit(s[p]) do
+            local d: u64 = (s[p] - 48) as u64
+            if sat or v > UINT64_MAX_DIV10 or (v == UINT64_MAX_DIV10 and d > UINT64_MAX_MOD10) then
+                v = UINT64_MAX
+                sat = true
+            else
+                v = (v * 10) + d
+            end
+            p += 1
+        end
+        out_pos[0] = p
+        return v, true
+    end
+
+    // Parses: ^\[PROVEN\s*\]\s+(\S+)\s+\([^)]+\)\s+.*stack peak=(\d+),
+    function parse_proven_line(
+        ln: *const u8,
+        ln_len: u64,
+        out_sym_off: *u64,
+        out_sym_len: *u64,
+        out_peak: *u64
+    ): bool
+        if not starts_with(ln, ln_len, "[PROVEN", 7) then
+            return false
+        end
+        local p: u64 = 7
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+        if p >= ln_len or ln[p] ~= 93 then return false end  // ']'
+        p += 1
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+
+        local sym_start: u64 = p
+        while p < ln_len and not is_space(ln[p]) do p += 1 end
+        local sym_len: u64 = p - sym_start
+        if sym_len == 0 then return false end
+
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+        if p >= ln_len or ln[p] ~= 40 then return false end  // '('
+        p += 1
+        local loc_start: u64 = p
+        while p < ln_len and ln[p] ~= 41 do p += 1 end  // ')'
+        if p == loc_start or p >= ln_len then return false end
+        p += 1
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+
+        // Scan remainder for "stack peak=<digits>,"
+        while (p + 12) <= ln_len do
+            if starts_with(&ln[p], ln_len - p, "stack peak=", 11) then
+                local after: u64 = 0
+                local peak, ok = parse_u64_at(ln, ln_len, p + 11, &after)
+                if ok and after < ln_len and ln[after] == 44 then  // ','
+                    out_sym_off[0] = sym_start
+                    out_sym_len[0] = sym_len
+                    out_peak[0] = peak
+                    return true
+                end
+            end
+            p += 1
+        end
+        return false
+    end
+
+    // Parses: ^#\s+check summary:\s+(\d+)\s+proven,\s+(\d+)\s+violated,\s+(\d+)\s+unproven,\s+(\d+)\s+findings
+    function parse_summary_line(
+        ln: *const u8,
+        ln_len: u64,
+        tgt: *G1TargetReport
+    ): bool
+        if ln_len < 20 or ln[0] ~= 35 then return false end  // '#'
+        local p: u64 = 1
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+        if not starts_with(&ln[p], ln_len - p, "check summary:", 14) then return false end
+        p += 14
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+
+        local next_p: u64 = 0
+        local v_prov, ok1 = parse_u64_at(ln, ln_len, p, &next_p)
+        if not ok1 then return false end
+        p = next_p
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+        if not starts_with(&ln[p], ln_len - p, "proven,", 7) then return false end
+        p += 7
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+
+        local v_viol, ok2 = parse_u64_at(ln, ln_len, p, &next_p)
+        if not ok2 then return false end
+        p = next_p
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+        if not starts_with(&ln[p], ln_len - p, "violated,", 9) then return false end
+        p += 9
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+
+        local v_unp, ok3 = parse_u64_at(ln, ln_len, p, &next_p)
+        if not ok3 then return false end
+        p = next_p
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+        if not starts_with(&ln[p], ln_len - p, "unproven,", 9) then return false end
+        p += 9
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+
+        local v_find, ok4 = parse_u64_at(ln, ln_len, p, &next_p)
+        if not ok4 then return false end
+        p = next_p
+        if p >= ln_len or not is_horiz_space(ln[p]) then return false end
+        while p < ln_len and is_horiz_space(ln[p]) do p += 1 end
+        if not starts_with(&ln[p], ln_len - p, "findings", 8) then return false end
+
+        tgt.proven = v_prov
+        tgt.violated = v_viol
+        tgt.unproven = v_unp
+        tgt.findings = v_find
+        tgt.has_summary = 1
+        return true
+    end
+
+    function record_g1_root(
+        tgt: *G1TargetReport,
+        is_arm64: bool,
+        sym: *const u8,
+        sym_len: u64,
+        peak: u64
+    )
+        // Foreground roots (same on both sysv_x64 and aapcs64)
+        if slice_eq(sym, sym_len, "kmain_mod.kmain_init", 20) then
+            tgt.fg_peaks[0] = peak
+            tgt.fg_mask = tgt.fg_mask | 1
+            return
+        end
+        if slice_eq(sym, sym_len, "ktest_mod.ktest_main", 20) then
+            tgt.fg_peaks[1] = peak
+            tgt.fg_mask = tgt.fg_mask | 2
+            return
+        end
+        if slice_eq(sym, sym_len, "smp_core.ap_entry_high", 22) then
+            tgt.fg_peaks[2] = peak
+            tgt.fg_mask = tgt.fg_mask | 4
+            return
+        end
+
+        // Trap/IRQ roots (target-specific)
+        if not is_arm64 then
+            if slice_eq(sym, sym_len, "traps.x64_trap_common", 21) then
+                tgt.irq_peaks[0] = peak
+                tgt.irq_mask = tgt.irq_mask | 1
+                return
+            end
+            if slice_eq(sym, sym_len, "traps.x64_syscall_entry", 23) then
+                tgt.irq_peaks[1] = peak
+                tgt.irq_mask = tgt.irq_mask | 2
+                return
+            end
+        else
+            if slice_eq(sym, sym_len, "traps.a64_vec_spx_sync", 22) then
+                tgt.irq_peaks[0] = peak
+                tgt.irq_mask = tgt.irq_mask | 1
+                return
+            end
+            if slice_eq(sym, sym_len, "traps.a64_vec_spx_irq", 21) then
+                tgt.irq_peaks[1] = peak
+                tgt.irq_mask = tgt.irq_mask | 2
+                return
+            end
+        end
+    end
+
+    function evaluate_g1_target(tgt: *G1TargetReport, tf_size: u64): u32
+        if tgt.has_summary == 0 then
+            tgt.err = G1_ERR_MISSING_SUMMARY
+            return G1_ERR_MISSING_SUMMARY
+        end
+        if tgt.violated ~= 0 or tgt.unproven ~= 0 or tgt.findings ~= 0 then
+            tgt.err = G1_ERR_CONTRACT_FAIL
+            return G1_ERR_CONTRACT_FAIL
+        end
+        if (tgt.fg_mask & 1) == 0 then
+            tgt.missing_idx = 0
+            tgt.err = G1_ERR_MISSING_FG_ROOT
+            return G1_ERR_MISSING_FG_ROOT
+        end
+        if (tgt.fg_mask & 2) == 0 then
+            tgt.missing_idx = 1
+            tgt.err = G1_ERR_MISSING_FG_ROOT
+            return G1_ERR_MISSING_FG_ROOT
+        end
+        if (tgt.fg_mask & 4) == 0 then
+            tgt.missing_idx = 2
+            tgt.err = G1_ERR_MISSING_FG_ROOT
+            return G1_ERR_MISSING_FG_ROOT
+        end
+        if (tgt.irq_mask & 1) == 0 then
+            tgt.missing_idx = 0
+            tgt.err = G1_ERR_MISSING_IRQ_ROOT
+            return G1_ERR_MISSING_IRQ_ROOT
+        end
+        if (tgt.irq_mask & 2) == 0 then
+            tgt.missing_idx = 1
+            tgt.err = G1_ERR_MISSING_IRQ_ROOT
+            return G1_ERR_MISSING_IRQ_ROOT
+        end
+
+        local max_fg: u64 = tgt.fg_peaks[0]
+        if tgt.fg_peaks[1] > max_fg then max_fg = tgt.fg_peaks[1] end
+        if tgt.fg_peaks[2] > max_fg then max_fg = tgt.fg_peaks[2] end
+
+        local max_irq: u64 = tgt.irq_peaks[0]
+        if tgt.irq_peaks[1] > max_irq then max_irq = tgt.irq_peaks[1] end
+
+        local tf2: u64 = tf_size * 2
+        local budget: u64 = G1_LIMIT_BYTES - tf2
+
+        tgt.max_fg = max_fg
+        tgt.max_irq = max_irq
+        tgt.tf2 = tf2
+
+        // Check bounds strictly before adding so u64 wraparound (e.g. 2^64-16 + 16) can never bypass G1.
+        if max_fg > budget or max_irq > (budget - max_fg) then
+            if max_fg <= (UINT64_MAX - tf2) and max_irq <= (UINT64_MAX - tf2 - max_fg) then
+                tgt.total = max_fg + max_irq + tf2
+            else
+                tgt.total = UINT64_MAX
+            end
+            tgt.headroom = 0
+            tgt.err = G1_ERR_STACK_EXCEEDED
+            return G1_ERR_STACK_EXCEEDED
+        end
+
+        local total: u64 = max_fg + max_irq + tf2
+        tgt.total = total
+        tgt.headroom = G1_LIMIT_BYTES - total
+        tgt.err = G1_OK
+        return G1_OK
+    end
+
+    export function parse_and_check_g1(
+        out_buf: *const u8,
+        out_len: u64,
+        report: *G1Report
+    ): u32
+        if report == nil then return G1_ERR_MISSING_SUMMARY end
+        zero_bytes(report as *u8, sizeof(G1Report))
+
+        local cur_tgt: i32 = -1
+        local pos: u64 = 0
+        while pos < out_len do
+            local line_start: u64 = pos
+            while pos < out_len and out_buf[pos] ~= 10 and out_buf[pos] ~= 13 do
+                pos += 1
+            end
+            local ln_len: u64 = pos - line_start
+            if pos < out_len then
+                if out_buf[pos] == 13 and (pos + 1) < out_len and out_buf[pos + 1] == 10 then
+                    pos += 2
+                else
+                    pos += 1
+                end
+            end
+
+            local ln: *const u8 = &out_buf[line_start]
+            if starts_with(ln, ln_len, "# target:", 9) then
+                local toff, tlen = trim_slice(&ln[9], ln_len - 9)
+                local tname: *const u8 = &ln[toff + 9]
+                if slice_eq(tname, tlen, "sysv_x64", 8) then
+                    cur_tgt = 0
+                elseif slice_eq(tname, tlen, "aapcs64", 7) then
+                    cur_tgt = 1
+                else
+                    cur_tgt = -1
+                end
+            elseif cur_tgt >= 0 then
+                local tgt_ptr: *G1TargetReport = &report.x64
+                local is_arm64: bool = false
+                if cur_tgt == 1 then
+                    tgt_ptr = &report.arm64
+                    is_arm64 = true
+                end
+
+                local sym_off: u64 = 0
+                local sym_len: u64 = 0
+                local peak: u64 = 0
+                if parse_proven_line(ln, ln_len, &sym_off, &sym_len, &peak) then
+                    record_g1_root(tgt_ptr, is_arm64, &ln[sym_off], sym_len, peak)
+                else
+                    parse_summary_line(ln, ln_len, tgt_ptr)
+                end
+            end
+        end
+
+        local e_x64: u32 = evaluate_g1_target(&report.x64, TRAPFRAME_X64)
+        local e_arm: u32 = evaluate_g1_target(&report.arm64, TRAPFRAME_ARM64)
+        if e_x64 ~= G1_OK then
+            report.err = e_x64
+            report.bad_target = 0
+            return e_x64
+        end
+        if e_arm ~= G1_OK then
+            report.err = e_arm
+            report.bad_target = 1
+            return e_arm
+        end
+
+        report.err = G1_OK
+        return G1_OK
+    end
+
+end

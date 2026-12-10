@@ -185,7 +185,7 @@ def check_static_and_dual_arch_gex(tmp: Path) -> None:
     for tgt, arch in (("sysv_x64", "x86_64"), ("aapcs64", "aarch64")):
         out_gex = tmp / f"tls_smoke_{arch}.gex"
         run_cmd([str(KYOGRE), "build", "--emit", "gex", "--target", tgt, "--prune", "-o", str(out_gex), str(gex_smoke)])
-        run_cmd([sys.executable, str(ROOT / "tools/ci/check_gex_wx.py"), "--arch", arch, "--kind", "user", str(out_gex)])
+        run_cmd([str(ROOT / "build" / "gcheck"), "gex", "--arch", arch, "--kind", "user", str(out_gex)])
     print("PASS: Dual-arch GEX1 W^X user binaries built & verified on x86_64 and aarch64")
 
 

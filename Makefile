@@ -64,6 +64,7 @@ GVEC_TOOL        := $(BUILD_DIR)/gvec-tool
 GPACK_X64        := $(BUILD_DIR)/x64/gpack.gex
 GPACK_ARM64      := $(BUILD_DIR)/arm64/gpack.gex
 GPACK_TOOL       := $(BUILD_DIR)/gpack-tool
+GCHECK_TOOL      := $(BUILD_DIR)/gcheck
 PORYGON_X64      := $(BUILD_DIR)/x64/porygon.gex
 PORYGON_ARM64    := $(BUILD_DIR)/arm64/porygon.gex
 WINGULL_X64      := $(BUILD_DIR)/x64/wingull.gex
@@ -137,7 +138,7 @@ export KYOGRE HYDRO OVMF_CODE OVMF_VARS AAVMF_CODE AAVMF_VARS QEMU_X64 QEMU_ARM6
 
 KAHLUA_SENTINEL  := user/kahlua/kahlua/kahlua_lib.asm
 
-.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui fonts icons test-gfx test-font test-gfnt test-gimg test-gpack test-gvec test-phase1 test-milotic test-porygon test-rayquaza test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-unit test-gfs-exec test-tls test-panes test-reclaim test-hw-stress test-sec test-k3 test-k4-baremetal test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
+.PHONY: all doctor kernel direct uefi user initrd check lint wx run run-gui fonts icons test-gfx test-font test-gfnt test-gimg test-gpack test-gcheck test-gvec test-phase1 test-milotic test-porygon test-rayquaza test-console test-kahlua test-ai test-network test-live-llm test-gfs test-gfs-unit test-gfs-exec test-tls test-panes test-reclaim test-hw-stress test-sec test-k3 test-k4-baremetal test-m0 test-m0-neg test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 clean
 
 all: kernel direct uefi initrd $(HELLO_X64) $(HELLO_ARM64) $(INFO_X64) $(INFO_ARM64)
 
@@ -312,65 +313,69 @@ $(LUA_X64): user/apps/lua.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*
 $(LUA_ARM64): user/apps/lua.asm $(KAHLUA_SENTINEL) $(wildcard user/kahlua/kahlua/*.asm) $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
 
-$(HELLO_X64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(GCHECK_TOOL): user/tools/gcheck/cli/gcheck_host.asm user/tools/gcheck/cli/host_io.asm user/tools/gcheck/cli/cli_core.asm $(wildcard user/tools/gcheck/core/*.asm) | $(BUILD_DIR)
+	$(KYOGRE) build --target sysv_x64 -I . -o $@ $<
+	@chmod +x $@
+
+$(HELLO_X64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch x86_64 --kind user $@
 
-$(HELLO_ARM64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(HELLO_ARM64): user/apps/hello.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch aarch64 --kind user $@
 
-$(INFO_X64): user/apps/info.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(INFO_X64): user/apps/info.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch x86_64 --kind user $@
 
-$(INFO_ARM64): user/apps/info.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(INFO_ARM64): user/apps/info.asm $(wildcard user/lib/*.asm) $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch aarch64 --kind user $@
 
-$(GFNT_X64): user/gfnt/cli/gfnt_groudon.asm $(wildcard user/gfnt/core/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(GFNT_X64): user/gfnt/cli/gfnt_groudon.asm $(wildcard user/gfnt/core/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch x86_64 --kind user $@
 
-$(GFNT_ARM64): user/gfnt/cli/gfnt_groudon.asm $(wildcard user/gfnt/core/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(GFNT_ARM64): user/gfnt/cli/gfnt_groudon.asm $(wildcard user/gfnt/core/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch aarch64 --kind user $@
 
 $(GFNT_TOOL): user/gfnt/cli/gfnt_host.asm user/gfnt/cli/host_io.asm user/gfnt/cli/cli_core.asm $(wildcard user/gfnt/core/*.asm) | $(BUILD_DIR)
 	$(KYOGRE) build --target sysv_x64 -I . -o $@ $<
 	@chmod +x $@
 
-$(GIMG_X64): user/tools/gimg/cli/gimg_groudon.asm $(wildcard user/tools/gimg/core/*.asm) user/lib/gfx/jpeg.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(GIMG_X64): user/tools/gimg/cli/gimg_groudon.asm $(wildcard user/tools/gimg/core/*.asm) user/lib/gfx/jpeg.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch x86_64 --kind user $@
 
-$(GIMG_ARM64): user/tools/gimg/cli/gimg_groudon.asm $(wildcard user/tools/gimg/core/*.asm) user/lib/gfx/jpeg.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(GIMG_ARM64): user/tools/gimg/cli/gimg_groudon.asm $(wildcard user/tools/gimg/core/*.asm) user/lib/gfx/jpeg.asm user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch aarch64 --kind user $@
 
 $(GIMG_TOOL): user/tools/gimg/cli/gimg_host.asm user/tools/gimg/cli/host_io.asm user/tools/gimg/cli/cli_core.asm $(wildcard user/tools/gimg/core/*.asm) user/lib/gfx/jpeg.asm | $(BUILD_DIR)
 	$(KYOGRE) build --target sysv_x64 -I . -o $@ $<
 	@chmod +x $@
 
-$(GVEC_X64): user/gvec/cli/gvec_groudon.asm $(wildcard user/gvec/*.asm) $(wildcard user/gvec/pack/*.asm) $(wildcard user/lib/gfx/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(GVEC_X64): user/gvec/cli/gvec_groudon.asm $(wildcard user/gvec/*.asm) $(wildcard user/gvec/pack/*.asm) $(wildcard user/lib/gfx/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch x86_64 --kind user $@
 
-$(GVEC_ARM64): user/gvec/cli/gvec_groudon.asm $(wildcard user/gvec/*.asm) $(wildcard user/gvec/pack/*.asm) $(wildcard user/lib/gfx/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(GVEC_ARM64): user/gvec/cli/gvec_groudon.asm $(wildcard user/gvec/*.asm) $(wildcard user/gvec/pack/*.asm) $(wildcard user/lib/gfx/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch aarch64 --kind user $@
 
 $(GVEC_TOOL): user/gvec/cli/gvec_host.asm user/gvec/cli/host_io.asm user/gvec/cli/cli_core.asm $(wildcard user/gvec/*.asm) $(wildcard user/gvec/pack/*.asm) $(wildcard user/lib/gfx/*.asm) | $(BUILD_DIR)
 	$(KYOGRE) build --target sysv_x64 -I . -o $@ $<
 	@chmod +x $@
 
-$(GPACK_X64): user/tools/gpack/cli/gpack_groudon.asm $(wildcard user/tools/gpack/core/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/milotic/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(GPACK_X64): user/tools/gpack/cli/gpack_groudon.asm $(wildcard user/tools/gpack/core/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/milotic/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch x86_64 --kind user $@
 
-$(GPACK_ARM64): user/tools/gpack/cli/gpack_groudon.asm $(wildcard user/tools/gpack/core/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/milotic/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) | $(BUILD_DIR)
+$(GPACK_ARM64): user/tools/gpack/cli/gpack_groudon.asm $(wildcard user/tools/gpack/core/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/milotic/*.asm) user/lib/system_calls.asm $(wildcard src/l0_abi/*.asm) $(GCHECK_TOOL) | $(BUILD_DIR)
 	$(BUILD_USER_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $@
+	./$(GCHECK_TOOL) gex --arch aarch64 --kind user $@
 
 $(GPACK_TOOL): user/tools/gpack/cli/gpack_host.asm user/tools/gpack/cli/host_io.asm user/tools/gpack/cli/cli_core.asm $(wildcard user/tools/gpack/core/*.asm) $(wildcard user/gvec/*.asm) $(wildcard user/lib/gfx/*.asm) $(wildcard user/lib/milotic/*.asm) | $(BUILD_DIR)
 	$(KYOGRE) build --target sysv_x64 -I . -o $@ $<
@@ -486,56 +491,30 @@ $(CODE_APP_ARM64): user/apps/code/app.toml user/apps/code/icon.gvec $(CODE_ARM64
 
 initrd: $(INITRD_X64) $(INITRD_ARM64)
 
-$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETWORK_X64) $(STORAGE_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(RAYQUAZA_X64) $(PORYGON_X64) $(WINGULL_X64) $(PELIPPER_X64) $(MILOTIC_X64) $(TERMINAL_X64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua $(GPACK_TOOL)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(OVERSEER_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(M4CHK_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(NETWORK_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(STORAGE_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(SHELL_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(AGENT_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(CLOCK_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(LUA_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(RAYQUAZA_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(PORYGON_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(WINGULL_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(PELIPPER_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(MILOTIC_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 --kind user $(TERMINAL_X64)
+$(INITRD_X64): $(OVERSEER_X64) $(M4CHK_X64) $(NETWORK_X64) $(STORAGE_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(RAYQUAZA_X64) $(PORYGON_X64) $(WINGULL_X64) $(PELIPPER_X64) $(MILOTIC_X64) $(TERMINAL_X64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua $(GPACK_TOOL) $(GCHECK_TOOL)
+	./$(GCHECK_TOOL) gex --arch x86_64 --kind user $(OVERSEER_X64) $(M4CHK_X64) $(NETWORK_X64) $(STORAGE_X64) $(SHELL_X64) $(AGENT_X64) $(CLOCK_X64) $(LUA_X64) $(RAYQUAZA_X64) $(PORYGON_X64) $(WINGULL_X64) $(PELIPPER_X64) $(MILOTIC_X64) $(TERMINAL_X64)
 	./$(GPACK_TOOL) initrd -o $@ overseer.gex=$(OVERSEER_X64) m4_check.gex=$(M4CHK_X64) network.gex=$(NETWORK_X64) storage.gex=$(STORAGE_X64) shell.gex=$(SHELL_X64) agent.gex=$(AGENT_X64) clock.gex=$(CLOCK_X64) lua.gex=$(LUA_X64) rayquaza.gex=$(RAYQUAZA_X64) porygon.gex=$(PORYGON_X64) wingull.gex=$(WINGULL_X64) pelipper.gex=$(PELIPPER_X64) milotic.gex=$(MILOTIC_X64) terminal.gex=$(TERMINAL_X64) rayquaza.grd=$(RAYQUAZA_GRD) boot.toml=user/boot.toml startup.lua=user/startup.lua
 
-$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(STORAGE_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(RAYQUAZA_ARM64) $(PORYGON_ARM64) $(WINGULL_ARM64) $(PELIPPER_ARM64) $(MILOTIC_ARM64) $(TERMINAL_ARM64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua $(GPACK_TOOL)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(OVERSEER_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(M4CHK_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(NETWORK_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(STORAGE_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(SHELL_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(AGENT_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(CLOCK_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(LUA_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(RAYQUAZA_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(PORYGON_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(WINGULL_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(PELIPPER_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(MILOTIC_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 --kind user $(TERMINAL_ARM64)
+$(INITRD_ARM64): $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(STORAGE_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(RAYQUAZA_ARM64) $(PORYGON_ARM64) $(WINGULL_ARM64) $(PELIPPER_ARM64) $(MILOTIC_ARM64) $(TERMINAL_ARM64) $(RAYQUAZA_GRD) user/boot.toml user/startup.lua $(GPACK_TOOL) $(GCHECK_TOOL)
+	./$(GCHECK_TOOL) gex --arch aarch64 --kind user $(OVERSEER_ARM64) $(M4CHK_ARM64) $(NETWORK_ARM64) $(STORAGE_ARM64) $(SHELL_ARM64) $(AGENT_ARM64) $(CLOCK_ARM64) $(LUA_ARM64) $(RAYQUAZA_ARM64) $(PORYGON_ARM64) $(WINGULL_ARM64) $(PELIPPER_ARM64) $(MILOTIC_ARM64) $(TERMINAL_ARM64)
 	./$(GPACK_TOOL) initrd -o $@ overseer.gex=$(OVERSEER_ARM64) m4_check.gex=$(M4CHK_ARM64) network.gex=$(NETWORK_ARM64) storage.gex=$(STORAGE_ARM64) shell.gex=$(SHELL_ARM64) agent.gex=$(AGENT_ARM64) clock.gex=$(CLOCK_ARM64) lua.gex=$(LUA_ARM64) rayquaza.gex=$(RAYQUAZA_ARM64) porygon.gex=$(PORYGON_ARM64) wingull.gex=$(WINGULL_ARM64) pelipper.gex=$(PELIPPER_ARM64) milotic.gex=$(MILOTIC_ARM64) terminal.gex=$(TERMINAL_ARM64) rayquaza.grd=$(RAYQUAZA_GRD) boot.toml=user/boot.toml startup.lua=user/startup.lua
 
 # ---- Static Gates (G0 contracts + --no-simd + [pin-clobber], G3 GEX1 W^X, G5 DAG/LOC/Stdlib) ----
-lint:
-	$(PYTHON) tools/ci/lint_repo.py
+lint: $(GCHECK_TOOL)
+	./$(GCHECK_TOOL) lint
 
-check: lint kernel
-	$(PYTHON) tools/ci/check_g1_stack.py --kyogre $(KYOGRE) --spine src/spine.asm
+check: lint kernel $(GCHECK_TOOL)
+	./$(GCHECK_TOOL) g1 --kyogre $(KYOGRE) --spine src/spine.asm
 	$(KYOGRE) check --no-simd --target sysv_x64,aapcs64 --contracts tools/ci/boot_common_check.asm
 	$(MAKE) wx
 
-wx: $(KERNEL_X64) $(KERNEL_ARM64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch x86_64 $(KERNEL_X64)
-	$(PYTHON) tools/ci/check_gex_wx.py --arch aarch64 $(KERNEL_ARM64)
+wx: $(KERNEL_X64) $(KERNEL_ARM64) $(GCHECK_TOOL)
+	./$(GCHECK_TOOL) gex --arch x86_64 $(KERNEL_X64)
+	./$(GCHECK_TOOL) gex --arch aarch64 $(KERNEL_ARM64)
 
 # ---- Milestone M0 Direct-Boot Tests ----
-test-m0: check direct
-	$(PYTHON) tools/ci/check_arm64_image.py --image $(IMG_ARM64) --kernel-elf $(KERNEL_ARM64)
+test-m0: check direct $(GCHECK_TOOL)
+	./$(GCHECK_TOOL) arm64-image --image $(IMG_ARM64) --kernel-elf $(KERNEL_ARM64)
 	$(PYTHON) tools/ci/run_qemu.py --arch x86_64 --image $(PVH_X64) --expect "[GROUDON] M0 OK arch=x86_64"
 	@if command -v $(QEMU_ARM64) >/dev/null 2>&1; then \
 		$(PYTHON) tools/ci/run_qemu.py --arch aarch64 --image $(IMG_ARM64) --expect "[GROUDON] M0 OK arch=aarch64"; \
@@ -557,9 +536,9 @@ test-m1: check direct
 	fi
 
 # ---- Milestone M2 UEFI PE32+ Bootloaders & Live OVMF/AAVMF Parity Suite ----
-test-m2: check uefi
-	$(PYTHON) tools/ci/check_pe_uefi.py --arch x86_64 $(UEFI_X64)
-	$(PYTHON) tools/ci/check_pe_uefi.py --arch aarch64 $(UEFI_ARM64)
+test-m2: check uefi $(GCHECK_TOOL)
+	./$(GCHECK_TOOL) uefi --arch x86_64 $(UEFI_X64)
+	./$(GCHECK_TOOL) uefi --arch aarch64 $(UEFI_ARM64)
 	@rm -rf $(ESP_X64) && mkdir -p $(ESP_X64)/EFI/BOOT
 	@cp $(UEFI_X64) $(ESP_X64)/EFI/BOOT/BOOTX64.EFI
 	@cp $(KERNEL_X64) $(ESP_X64)/groudon.gex
@@ -822,6 +801,12 @@ test-gpack: $(GPACK_TOOL) $(SETTINGS_APP) $(TERMINAL_APP_X64) $(HELLO_X64) $(GPA
 	$(KYOGRE) build --target sysv_x64 -I . -o $(BUILD_DIR)/gpack_host_test user/tools/gpack/tests/gpack_host_test.asm
 	@chmod +x $(BUILD_DIR)/gpack_host_test
 	./$(BUILD_DIR)/gpack_host_test
+
+test-gcheck: $(GCHECK_TOOL) $(KERNEL_X64) $(KERNEL_ARM64) $(UEFI_X64) $(UEFI_ARM64) $(IMG_ARM64) $(OVERSEER_X64) $(OVERSEER_ARM64) | $(BUILD_DIR)
+	$(KYOGRE) check --no-simd --contracts --target sysv_x64,aapcs64 -I . user/tools/gcheck/core/check_all.asm
+	$(KYOGRE) build --target sysv_x64 -I . -o $(BUILD_DIR)/gcheck_host_test user/tools/gcheck/tests/gcheck_host_test.asm
+	@chmod +x $(BUILD_DIR)/gcheck_host_test
+	./$(BUILD_DIR)/gcheck_host_test
 
 test-gfx: | $(BUILD_DIR)
 	$(KYOGRE) build --target sysv_x64 -I . -o $(BUILD_DIR)/gfx_host_test user/tests/gfx_host_test.asm
