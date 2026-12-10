@@ -1151,12 +1151,43 @@ test_elevation_shadow:
     lea rdi, [rip + canvas_surf]
     call effects.draw_elevation_shadow
 
-    // 1. Interior skip: (32, 24) MUST be untouched 0xFFFFFFFF
+    // 1. Full caster rounded-rect cutout: center, edge strips & corner interior MUST be untouched 0xFFFFFFFF
+    //    (prevents dark shadow bleeding behind translucent dock capsules and tooltips)
     mov edi, 32
     mov esi, 24
     call get_pixel
     cmp eax, 0xFFFFFFFF
     jne .fail
+    mov edi, 17                 // left edge strip inside caster [16, 48)
+    mov esi, 24
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+    mov edi, 46                 // right edge strip inside caster
+    mov esi, 24
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+    mov edi, 32
+    mov esi, 13                 // top edge strip inside caster [12, 36)
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+    mov edi, 32
+    mov esi, 35                 // bottom edge strip inside caster
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+    mov edi, 19                 // inside TL rounded corner arc (r=4 around (20, 16))
+    mov esi, 15
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    jne .fail
+    mov edi, 16                 // outside TL rounded corner arc -> MUST receive shadow (< 0xFFFFFFFF)
+    mov esi, 12
+    call get_pixel
+    cmp eax, 0xFFFFFFFF
+    je .fail
 
     // 2. Monotonic falloff below shadow bottom edge (x=32, y=40, 42, 44, 46, 48, 52)
     // Closer to caster -> darker (smaller blue/RGB channel)

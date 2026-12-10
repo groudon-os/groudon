@@ -10,6 +10,8 @@ honoring explicit environment overrides.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 import platform
 import shlex
@@ -240,9 +242,29 @@ def probe_qemu_caps(arch: str = "x86_64") -> dict[str, object]:
             "accels": [],
             "accel_usable": "none",
         }
-    dev_help, dev_err = _qemu_query(cmd, "-device")
-    disp_help, disp_err = _qemu_query(cmd, "-display")
-    accel_help, accel_err = _qemu_query(cmd, "-accel")
+    exe_real = os.path.realpath(exe)
+    cache_path = ROOT / "build" / f".qemu-caps-{arch}.json"
+    stat_key: list[object] | None = None
+    try:
+        st = os.stat(exe_real)
+        stat_key = [exe_real, st.st_mtime_ns, st.st_size, cmd]
+        if cache_path.is_file():
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("stat_key") == stat_key and isinstance(cached.get("caps"), dict):
+                caps = dict(cached["caps"])
+                caps["accel_usable"] = _accel_usable(arch, list(caps.get("accels", [])))
+                return caps
+    except Exception:
+        pass
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_dev = pool.submit(_qemu_query, cmd, "-device")
+        f_disp = pool.submit(_qemu_query, cmd, "-display")
+        f_acc = pool.submit(_qemu_query, cmd, "-accel")
+        dev_help, dev_err = f_dev.result()
+        disp_help, disp_err = f_disp.result()
+        accel_help, accel_err = f_acc.result()
+
     gui_backends = []
     local_gui = []
     for line in disp_help.splitlines():
@@ -257,7 +279,7 @@ def probe_qemu_caps(arch: str = "x86_64") -> dict[str, object]:
         if tok in ("kvm", "hvf", "tcg", "whpx", "xen", "qtest"):
             accels.append(tok)
     probe_err = dev_err or disp_err or accel_err
-    return {
+    result: dict[str, object] = {
         "arch": arch,
         "exe": exe,
         "probe_error": probe_err,
@@ -268,6 +290,13 @@ def probe_qemu_caps(arch: str = "x86_64") -> dict[str, object]:
         "accels": accels,
         "accel_usable": _accel_usable(arch, accels),
     }
+    if probe_err is None and stat_key is not None:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps({"stat_key": stat_key, "caps": result}), encoding="utf-8")
+        except Exception:
+            pass
+    return result
 
 
 def probe_qemu_x64_caps() -> dict[str, object]:

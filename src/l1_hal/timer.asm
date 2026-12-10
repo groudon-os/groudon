@@ -21,6 +21,12 @@ region bss, nobits, align=16
     hpet_last_64:       reserve u64             // Lock-free 64-bit wrap accumulator for 32-bit HPET (x64)
     timer_x2apic_en:    reserve u32             // 1 if x86_64 x2APIC (IA32_APIC_BASE[10]) is active
     timer_hpet_32bit:   reserve u32             // 1 if HPET GCAP_ID.COUNT_SIZE_CAP (bit 13) == 0
+    tsc_cal_base:       reserve u64             // Cached Invariant TSC base from unified HPET window
+    tsc_cal_mono_ns:    reserve u64             // Cached monotonic ns base from unified HPET window
+    tsc_cal_mult:       reserve u64             // Cached (dns << 24) / dtsc multiplier
+    tsc_cal_shift:      reserve u64             // Cached shift (24)
+    tsc_cal_valid:      reserve u32             // 1 if unified timer_init calibrated Invariant TSC
+    tsc_cal_pad:        reserve u32
 end
 
 region text
@@ -257,13 +263,17 @@ end
                 mov qword [@p], rax
             .hpet_seed_done:
 
-                // 4. Calibrate LAPIC timer (DIV=16, LVT masked) over exact 5 ms (5e12 / period_fs ticks)
+                // 4. Calibrate LAPIC timer (DIV=16, LVT masked) AND Invariant TSC simultaneously
+                //    over a single exact 2 ms HPET window (2e12 / period_fs ticks = 28k..200k ticks)
+                lea @p, [rel tsc_cal_valid]
+                mov dword [@p], 0
+
                 lea @p, [rel timer_x2apic_en]
                 cmp dword [@p], 0
                 jne .cal_start_x2
                 mov dword [@ctrl + 0x3e0], 0x3          // DIV = 16
                 mov dword [@ctrl + 0x320], 0x10000      // LVT_TIMER masked
-                jmp .cal_prep_hpet
+                jmp .cal_check_tsc
             .cal_start_x2:
                 xor edx, edx
                 mov eax, 0x3
@@ -273,6 +283,23 @@ end
                 mov ecx, 0x832                          // x2APIC LVT_TIMER masked
                 wrmsr
 
+            .cal_check_tsc:
+                push rbx
+                push rbp
+                // Check Invariant TSC (CPUID 0x80000007 EDX bit 8) -> ebp = 1 if supported
+                mov eax, 0x80000000
+                cpuid
+                cmp eax, 0x80000007
+                jb .cal_no_inv_tsc
+                mov eax, 0x80000007
+                cpuid
+                test edx, (1 << 8)
+                jz .cal_no_inv_tsc
+                mov ebp, 1
+                jmp .cal_prep_hpet
+            .cal_no_inv_tsc:
+                xor ebp, ebp
+
             .cal_prep_hpet:
                 mov r8, qword [@aux + 0xf0]             // hpet start (if 32-bit, mask low 32)
                 lea @p, [rel timer_hpet_32bit]
@@ -280,10 +307,18 @@ end
                 je .cal_start_64
                 mov r8d, r8d
             .cal_start_64:
-                // target delta = 5_000_000_000_000 fs / period_fs (exact!)
-                mov rax, 5000000000000
+                lfence
+                rdtsc
+                shl rdx, 32
+                or rax, rdx
+                mov rbx, rax                            // rbx = tsc_start
+
+                // target delta = 2_000_000_000_000 fs / period_fs (exact!)
+                lea @p, [rel hpet_period_fs]
+                mov r10, qword [@p]
+                mov rax, 2000000000000
                 xor edx, edx
-                div r10                                 // rax = hpet ticks for 5 ms
+                div r10                                 // rax = hpet ticks for 2 ms
                 mov r11, rax                            // r11 = delta_ticks
 
                 lea @p, [rel timer_x2apic_en]
@@ -306,13 +341,23 @@ end
                 mov eax, eax
                 cmp rax, r11
                 jb .cal_wait
-                jmp .cal_read_ccr
+                jmp .cal_got_end
             .cal_cmp_64:
                 sub rax, r8
                 cmp rax, r11
                 jb .cal_wait
 
-            .cal_read_ccr:
+            .cal_got_end:
+                mov r11, rax                            // r11 = actual dhpet
+                lfence
+                rdtsc
+                shl rdx, 32
+                or rax, rdx
+                mov r10, rax                            // r10 = tsc_end
+                sub r10, rbx                            // r10 = dtsc
+                mov rbx, rax                            // rbx = tsc_end
+
+                // Read LAPIC CCR & stop countdown
                 lea @p, [rel timer_x2apic_en]
                 cmp dword [@p], 0
                 jne .cal_stop_x2
@@ -322,26 +367,67 @@ end
             .cal_stop_x2:
                 mov ecx, 0x839                          // x2APIC CCR
                 rdmsr                                   // eax = current count
-                mov r8d, eax
+                mov ecx, eax
                 xor eax, eax
                 xor edx, edx
+                push rcx
                 mov ecx, 0x838                          // x2APIC ICR = 0
                 wrmsr
-                mov eax, r8d
+                pop rax
 
             .cal_compute:
                 mov ecx, 0xffffffff
-                sub ecx, eax                            // elapsed LAPIC ticks in 5 ms
+                sub ecx, eax                            // elapsed LAPIC ticks in 2 ms
                 mov eax, ecx
-                xor edx, edx
-                mov ecx, 5
-                div rcx                                 // ticks_per_ms
+                shr eax, 1                              // ticks_per_ms = elapsed / 2
                 test rax, rax
                 jnz .cal_ok
                 mov eax, 1000
             .cal_ok:
                 lea @p, [rel timer_ticks_per_ms]
                 mov qword [@p], rax
+
+                // Cache Invariant TSC calibration from this same 2 ms HPET window (0 ms extra boot spin!)
+                test ebp, ebp
+                jz .cal_tsc_done
+                test r10, r10
+                jz .cal_tsc_done
+                // dns = (dhpet * hpet_mult_s24) >> 24
+                mov rax, r11
+                lea @p, [rel hpet_mult_s24]
+                mov rcx, qword [@p]
+                mul rcx
+                shrd rax, rdx, 24                       // rax = dns
+                test rax, rax
+                jz .cal_tsc_done
+                // mult = (dns << 24) / dtsc (#DE guarded)
+                mov rdx, rax
+                shl rax, 24
+                shr rdx, 40
+                cmp rdx, r10
+                jae .cal_tsc_done
+                div r10                                 // rax = clock_mult
+                test rax, rax
+                jz .cal_tsc_done
+                mov r10, rax                            // save clock_mult in r10
+                // mono_base_ns = ((hpet_start + dhpet) * hpet_mult_s24) >> 24
+                mov rax, r8
+                add rax, r11                            // hpet_end_64
+                mul rcx
+                shrd rax, rdx, 24                       // rax = mono_base_ns
+                lea @p, [rel tsc_cal_base]
+                mov qword [@p], rbx
+                lea @p, [rel tsc_cal_mono_ns]
+                mov qword [@p], rax
+                lea @p, [rel tsc_cal_mult]
+                mov qword [@p], r10
+                lea @p, [rel tsc_cal_shift]
+                mov qword [@p], 24
+                lea @p, [rel tsc_cal_valid]
+                mov dword [@p], 1
+            .cal_tsc_done:
+                pop rbp
+                pop rbx
 
                 // Arm LVT_TIMER in one-shot mode on VEC_TIMER_X64 (32), unmasked
                 lea @p, [rel timer_x2apic_en]
@@ -628,6 +714,25 @@ end
         do
             let out @ abi.arg0
             if_arch x86
+                // Fast path: reuse unified 2 ms HPET+TSC hardware calibration from timer_init (0 ms extra spin!)
+                lea r10, [rel tsc_cal_valid]
+                cmp dword [r10], 0
+                je .x64_cal_live
+                lea r10, [rel tsc_cal_base]
+                mov rax, qword [r10]
+                mov qword [@out + 0], rax
+                lea r10, [rel tsc_cal_mono_ns]
+                mov rax, qword [r10]
+                mov qword [@out + 8], rax
+                lea r10, [rel tsc_cal_mult]
+                mov rax, qword [r10]
+                mov qword [@out + 16], rax
+                lea r10, [rel tsc_cal_shift]
+                mov rax, qword [r10]
+                mov qword [@out + 24], rax
+                mov eax, 1                              // SYSPAGE_CLOCK_USERSPACE_SAFE
+                ret
+            .x64_cal_live:
                 push rbx
                 push rbp
                 mov r8, @out

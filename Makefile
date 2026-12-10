@@ -2,16 +2,18 @@
 # Zero external linker or bootloader dependencies — 100% Kyogre (--emit gex / --emit bin)
 
 # Auto-discover toolchain & firmware across Linux distros and macOS; all remain overridable.
-_KYOGRE_DEFAULT := $(firstword $(abspath $(wildcard \
+_KYOGRE_LOCAL := $(firstword $(abspath $(wildcard \
 	.kyogre-pinned/kyogre \
 	../kyogre/kyogre \
 	$(HOME)/projects/kyogre/kyogre \
-	$(HOME)/Projects/kyogre/kyogre)) $(shell command -v kyogre 2>/dev/null) $(abspath ../kyogre/kyogre))
-_HYDRO_DEFAULT  := $(firstword $(abspath $(wildcard \
+	$(HOME)/Projects/kyogre/kyogre)))
+_KYOGRE_DEFAULT := $(if $(_KYOGRE_LOCAL),$(_KYOGRE_LOCAL),$(firstword $(shell command -v kyogre 2>/dev/null) $(abspath ../kyogre/kyogre)))
+_HYDRO_LOCAL := $(firstword $(abspath $(wildcard \
 	.kyogre-pinned/hydro \
 	../kyogre/hydro \
 	$(HOME)/projects/kyogre/hydro \
-	$(HOME)/Projects/kyogre/hydro)) $(shell command -v hydro 2>/dev/null) $(abspath ../kyogre/hydro))
+	$(HOME)/Projects/kyogre/hydro)))
+_HYDRO_DEFAULT := $(if $(_HYDRO_LOCAL),$(_HYDRO_LOCAL),$(firstword $(shell command -v hydro 2>/dev/null) $(abspath ../kyogre/hydro)))
 
 KYOGRE      ?= $(_KYOGRE_DEFAULT)
 HYDRO       ?= $(_HYDRO_DEFAULT)
@@ -357,12 +359,18 @@ $(CODE_ARM64): user/apps/code/code.asm user/apps/code/code_core.asm $(wildcard u
 	$(BUILD_USER_ARM64)
 
 # ---- Rayquaza Desktop Asset Archive & Self-Contained .app Bundles ----
-$(RAYQUAZA_GRD): assets/rayquaza/fonts/fonts.gfnt assets/rayquaza/icons/icons.gvp assets/rayquaza/wallpapers/default_light.png assets/rayquaza/wallpapers/default_dark.png tools/mkinitrd.py | $(BUILD_DIR)
+$(BUILD_DIR)/default_light.qoi: assets/rayquaza/wallpapers/default_light.png tools/mkwallpapers.py | $(BUILD_DIR)
+	$(PYTHON) tools/mkwallpapers.py --png-to-qoi $< $@
+
+$(BUILD_DIR)/default_dark.qoi: assets/rayquaza/wallpapers/default_dark.png tools/mkwallpapers.py | $(BUILD_DIR)
+	$(PYTHON) tools/mkwallpapers.py --png-to-qoi $< $@
+
+$(RAYQUAZA_GRD): assets/rayquaza/fonts/fonts.gfnt assets/rayquaza/icons/icons.gvp $(BUILD_DIR)/default_light.qoi $(BUILD_DIR)/default_dark.qoi tools/mkinitrd.py | $(BUILD_DIR)
 	$(PYTHON) tools/mkinitrd.py -o $@ \
 		fonts.gfnt=assets/rayquaza/fonts/fonts.gfnt \
 		icons.gvp=assets/rayquaza/icons/icons.gvp \
-		default_light.png=assets/rayquaza/wallpapers/default_light.png \
-		default_dark.png=assets/rayquaza/wallpapers/default_dark.png
+		default_light.qoi=$(BUILD_DIR)/default_light.qoi \
+		default_dark.qoi=$(BUILD_DIR)/default_dark.qoi
 
 $(SHOWCASE_APP): $(wildcard user/apps/showcase/*) tools/mkapp.py | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/apps
@@ -866,14 +874,14 @@ RUN_DISK       := $(DISK_IMG_X64)
 RUN_EXTRA_DEVS := -device isa-debug-exit,iobase=0xf4,iosize=0x04
 RUN_GUI_VGA    := -vga none
 ifeq ($(_RUN_ACCEL),tcg)
-GUI_CPU_FLAGS  = -accel tcg -cpu qemu64,+smep,+smap,+nx
+GUI_CPU_FLAGS  := -accel tcg -cpu qemu64,+smep,+smap,+nx
 else ifeq ($(_RUN_ACCEL),kvm)
-GUI_CPU_FLAGS  = -accel kvm -cpu host
+GUI_CPU_FLAGS  := -accel kvm -cpu host
 else ifeq ($(_RUN_ACCEL),hvf)
 $(error ACCEL=hvf is not supported for x86_64 guest on $(_HOST_ARCH); use ARCH=aarch64 or ACCEL=tcg)
 else
-GUI_CPU_FLAGS  = $(shell \
-	if [ "$(_HOST_ARCH)" = "x86_64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ] && $(QEMU_X64) -accel help 2>/dev/null | grep -qx kvm; then \
+GUI_CPU_FLAGS  := $(shell \
+	if [ "$(_HOST_ARCH)" = "x86_64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then \
 		echo "-accel kvm -cpu host"; \
 	else \
 		echo "-cpu qemu64,+smep,+smap,+nx"; \
@@ -881,14 +889,16 @@ GUI_CPU_FLAGS  = $(shell \
 endif
 endif
 
-GUI_DISPLAY ?= $(shell \
-	if $(RUN_QEMU) -display help 2>/dev/null | grep -qx gtk; then \
+ifndef GUI_DISPLAY
+GUI_DISPLAY := $(shell d="$$($(RUN_QEMU) -display help 2>/dev/null)"; \
+	if printf '%s\n' "$$d" | grep -qx gtk; then \
 		echo "-display gtk,zoom-to-fit=off,show-menubar=off"; \
-	elif $(RUN_QEMU) -display help 2>/dev/null | grep -qx cocoa; then \
+	elif printf '%s\n' "$$d" | grep -qx cocoa; then \
 		echo "-display cocoa,zoom-to-fit=off,show-cursor=off,left-command-key=off"; \
-	elif $(RUN_QEMU) -display help 2>/dev/null | grep -qx sdl; then \
+	elif printf '%s\n' "$$d" | grep -qx sdl; then \
 		echo "-display sdl"; \
 	fi)
+endif
 
 run: $(RUN_KERNEL) $(RUN_INITRD) $(RUN_DISK)
 	$(RUN_QEMU) $(RUN_MACHINE) $(GUI_CPU_FLAGS) -smp $(SMP) -m $(MEM) \

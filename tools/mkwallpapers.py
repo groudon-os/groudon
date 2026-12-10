@@ -374,10 +374,118 @@ def verify_png(path: Path, expected_w: int = WIDTH, expected_h: int = HEIGHT) ->
     print(f"[mkwallpapers] verified {path} ({expected_w}x{expected_h} RGB8 PNG, CRC+IDAT OK)")
 
 
+def _decode_png_rgb(path: Path) -> tuple[int, int, bytes]:
+    data = path.read_bytes()
+    if not data.startswith(PNG_SIGNATURE):
+        raise ValueError(f"{path}: bad PNG signature")
+    pos = 8
+    idat_parts: list[bytes] = []
+    w = h = 0
+    while pos + 12 <= len(data):
+        ln = struct.unpack_from(">I", data, pos)[0]
+        tag = data[pos + 4 : pos + 8]
+        payload = data[pos + 8 : pos + 8 + ln]
+        pos += 12 + ln
+        if tag == b"IHDR":
+            w, h, bd, ct, cm, fm, im = struct.unpack(">IIBBBBB", payload)
+            if (bd, ct, cm, fm, im) != (8, 2, 0, 0, 0):
+                raise ValueError(f"{path}: unsupported PNG format {(bd, ct, cm, fm, im)}")
+        elif tag == b"IDAT":
+            idat_parts.append(payload)
+        elif tag == b"IEND":
+            break
+    raw = zlib.decompress(b"".join(idat_parts))
+    stride = w * 3
+    out = bytearray(h * stride)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(h):
+        ft = raw[p]
+        p += 1
+        row = bytearray(raw[p : p + stride])
+        p += stride
+        if ft == 1:
+            for i in range(3, stride):
+                row[i] = (row[i] + row[i - 3]) & 0xFF
+        elif ft == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ft == 3:
+            for i in range(stride):
+                a = row[i - 3] if i >= 3 else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ft == 4:
+            for i in range(stride):
+                a = row[i - 3] if i >= 3 else 0
+                b = prev[i]
+                c = prev[i - 3] if i >= 3 else 0
+                pa = abs(b - c)
+                pb = abs(a - c)
+                pc = abs(a + b - 2 * c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        out[y * stride : (y + 1) * stride] = row
+        prev = row
+    return w, h, bytes(out)
+
+
+def encode_qoi_rgb(width: int, height: int, rgb: bytes) -> bytes:
+    """Lossless QOI encoder (3-channel RGB, sRGB) for fast boot-time wallpaper decode."""
+    out = bytearray(struct.pack(">4sIIBB", b"qoif", width, height, 3, 0))
+    index = [(0, 0, 0, 0)] * 64
+    pr = pg = pb = 0
+    run = 0
+    n = width * height
+    last_off = (n - 1) * 3
+    for off in range(0, n * 3, 3):
+        r = rgb[off]
+        g = rgb[off + 1]
+        b = rgb[off + 2]
+        if r == pr and g == pg and b == pb:
+            run += 1
+            if run == 62 or off == last_off:
+                out.append(0xC0 | (run - 1))
+                run = 0
+        else:
+            if run > 0:
+                out.append(0xC0 | (run - 1))
+                run = 0
+            hidx = (r * 3 + g * 5 + b * 7 + 255 * 11) & 63
+            if index[hidx] == (r, g, b, 255):
+                out.append(hidx)
+            else:
+                index[hidx] = (r, g, b, 255)
+                dr = ((r - pr + 128) & 255) - 128
+                dg = ((g - pg + 128) & 255) - 128
+                db = ((b - pb + 128) & 255) - 128
+                dgr = dr - dg
+                dgb = db - dg
+                if -2 <= dr <= 1 and -2 <= dg <= 1 and -2 <= db <= 1:
+                    out.append(0x40 | ((dr + 2) << 4) | ((dg + 2) << 2) | (db + 2))
+                elif -32 <= dg <= 31 and -8 <= dgr <= 7 and -8 <= dgb <= 7:
+                    out.append(0x80 | (dg + 32))
+                    out.append(((dgr + 8) << 4) | (dgb + 8))
+                else:
+                    out.extend((0xFE, r, g, b))
+            pr, pg, pb = r, g, b
+    out.extend(b"\x00\x00\x00\x00\x00\x00\x00\x01")
+    return bytes(out)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate deterministic Rayquaza 1920x1080 wallpapers")
     ap.add_argument("-o", "--outdir", type=Path, default=Path("assets/rayquaza/wallpapers"))
+    ap.add_argument("--png-to-qoi", nargs=2, metavar=("SRC_PNG", "DST_QOI"),
+                    help="Losslessly transcode an RGB8 PNG wallpaper into a fast-decode QOI file")
     args = ap.parse_args()
+    if args.png_to_qoi:
+        src = Path(args.png_to_qoi[0])
+        dst = Path(args.png_to_qoi[1])
+        w, h, rgb = _decode_png_rgb(src)
+        qoi = encode_qoi_rgb(w, h, rgb)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(qoi)
+        return 0
     args.outdir.mkdir(parents=True, exist_ok=True)
     for theme in (LIGHT_THEME, DARK_THEME):
         out_path = args.outdir / theme.filename

@@ -983,6 +983,18 @@ end
                         goto .done_bringup
                     end
 
+                    // Send INIT IPI to all discovered APs first, then perform ONE Intel-MP-spec 10 ms reset settle wait
+                    // (Intel SDM Vol. 3A §11.4.4.1) instead of serializing 10 ms per AP!
+                    cid = 1
+                    while cid <=u ap_cnt do
+                        addr @t1, ap_hw_ids
+                        a0 = mem64[t1 + cid * 8]
+                        invoke timer.timer_send_init
+                        cid += 1
+                    end
+                    movi @a0, 10000
+                    invoke timer.timer_busy_wait_us
+
                     cid = 1
                     while cid <=u ap_cnt do
                         // Populate ApBootInfo mailbox at HHDM + (tramp_pa + 0x200)
@@ -1016,19 +1028,34 @@ end
                         a1 = 0
                         invoke atom.store_release_u64
 
-                        // INIT -> 10 ms -> SIPI #1 -> 200 us -> optional SIPI #2 (SIPI vector = tramp_pa >> 12)
-                        addr @t1, ap_hw_ids
-                        a0 = mem64[t1 + cid * 8]
-                        invoke timer.timer_send_init
-                        movi @a0, 10000
-                        invoke timer.timer_busy_wait_us
-
+                        // SIPI #1 -> poll ap_ack_flags[cid] >= 2 up to 200 us -> optional SIPI #2 + 100 ms ack wait
                         addr @t1, ap_hw_ids
                         a0 = mem64[t1 + cid * 8]
                         movi @a1, smp_hal.AP_TRAMP_PA_X64 >> 12
                         invoke timer.timer_send_sipi
-                        a0 = 200
-                        invoke timer.timer_busy_wait_us
+
+                        invoke timer.timer_now_ns
+                        movi @t0, 200000
+                        r0 += t0
+                        mem64[stack + frame.madt_va] = r0   // deadline_ns = now + 200 us
+                    .poll_sipi:
+                        addr @a0, ap_ack_flags
+                        t0 = cid
+                        t0 <<= 3
+                        a0 += t0
+                        invoke atom.load_acquire_u64
+                        if r0 <u 2 then
+                            invoke timer.timer_now_ns
+                            t0 = mem64[stack + frame.madt_va]
+                            if r0 <u t0 then
+                                if_arch x86
+                                    pause
+                                elseif_arch aarch64
+                                    yield
+                                end
+                                goto .poll_sipi
+                            end
+                        end
 
                         addr @a0, ap_ack_flags
                         t0 = cid
@@ -1040,11 +1067,10 @@ end
                             a0 = mem64[t1 + cid * 8]
                             movi @a1, smp_hal.AP_TRAMP_PA_X64 >> 12
                             invoke timer.timer_send_sipi
+                            // Wait up to 100 ms for AP to report ack_flag == 2 (online + IPI ready)
+                            a0 := cid
+                            invoke smp_wait_ap_ack
                         end
-
-                        // Wait up to 100 ms for AP to report ack_flag == 2 (online + IPI ready)
-                        a0 := cid
-                        invoke smp_wait_ap_ack
                         cid += 1
                     end
 

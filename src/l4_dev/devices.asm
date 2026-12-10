@@ -2454,7 +2454,7 @@ region text
             let boot @ abi.s0, pdev @ abi.s1, vd @ abi.s2, bus_i @ abi.s3, fn_lim @ abi.s4
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fn_i: u64, bdf_s: u64, bus_start: u64, bus_end: u64, ecam_acpi: u64), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(fn_i: u64, bdf_s: u64, bus_start: u64, bus_end: u64, bus_limit: u64, ecam_acpi: u64), align 16
                 boot = in_boot
                 addr @a0, dev_lock
                 invoke lck.lock_init
@@ -2495,17 +2495,14 @@ region text
                         mem32[t1] = a0:32
                         addr @t1, pci_ecam_bus_end
                         mem32[t1] = a1:32
-                        // Cap scanned buses to min(ecam_bus_end, min(255, ecam_bus_start + 31))!
-                        t1 = a0
-                        t1 += 31
-                        if t1 >u 255 then
-                            t1 = 255
-                        end
-                        if a1 >u t1 then
-                            a1 := t1
+                        // Bridge-aware enumeration: start with root bus [bus_start..bus_start], dynamically
+                        // expanding bus_end up to ecam_bus_end (max 255) whenever Type-1 PCI-to-PCI bridges exist!
+                        if a1 >u 255 then
+                            a1 = 255
                         end
                         mem64[stack + frame.bus_start] = a0
-                        mem64[stack + frame.bus_end] = a1
+                        mem64[stack + frame.bus_end] = a0
+                        mem64[stack + frame.bus_limit] = a1
                         goto .pci_scan_start
                     end
                 end
@@ -2517,17 +2514,19 @@ region text
                 t0 = PCI_HAS_LEGACY_PIO
                 if t0 ~= 0 then
                     mem64[stack + frame.bus_start] = a0
-                    a1 = 31
-                    mem64[stack + frame.bus_end] = a1
+                    mem64[stack + frame.bus_end] = a0
+                    a1 = 255
+                    mem64[stack + frame.bus_limit] = a1
                 else
                     a0 = 1
                     mem64[stack + frame.bus_start] = a0
                     a1 = 0
                     mem64[stack + frame.bus_end] = a1
+                    mem64[stack + frame.bus_limit] = a1
                 end
 
             .pci_scan_start:
-                // Scan PCIe buses [bus_start..min(bus_end, min(255, bus_start + 31))], mapping 1 MiB ECAM window per bus lazily!
+                // Bridge-aware PCIe bus scan: maps 1 MiB ECAM window only for root bus & discovered bridge buses!
                 bus_i = mem64[stack + frame.bus_start]
                 t1 = mem64[stack + frame.bus_end]
                 while bus_i <=u t1 do
@@ -2580,16 +2579,41 @@ region text
                                 end
                                 goto .next_fn
                             end
-                            // On function 0, inspect Header Type (+0x0E) bit 7 for multi-function devices
+                            // Inspect Header Type (+0x0E): bit 7 (multi-function on fn 0) & bits [6:0] == 1 (PCI-to-PCI bridge)
+                            a0 = mem64[stack + frame.bdf_s]
+                            a1 = 0x0c
+                            invoke pci_cfg_read32
+                            r0 >>= 16
                             t1 = mem64[stack + frame.fn_i]
                             if t1 == 0 then
-                                a0 = mem64[stack + frame.bdf_s]
-                                a1 = 0x0c
-                                invoke pci_cfg_read32
-                                r0 >>= 16
-                                r0 &= 0x80
-                                if r0 ~= 0 then
+                                t0 := r0
+                                t0 &= 0x80
+                                if t0 ~= 0 then
                                     fn_lim = 8
+                                end
+                            end
+                            t0 := r0
+                            t0 &= 0x7f
+                            if t0 == 1 then
+                                // Type-1 PCI-to-PCI Bridge / PCIe Root Port: expand scan to Subordinate Bus (+0x18[23:16])
+                                a0 = mem64[stack + frame.bdf_s]
+                                a1 = 0x18
+                                invoke pci_cfg_read32
+                                t0 := r0
+                                t0 >>= 8
+                                t0 &= 0xff              // secondary bus
+                                r0 >>= 16
+                                r0 &= 0xff              // subordinate bus
+                                if t0 >u r0 then
+                                    r0 := t0
+                                end
+                                t1 = mem64[stack + frame.bus_limit]
+                                if r0 >u t1 then
+                                    r0 := t1
+                                end
+                                t1 = mem64[stack + frame.bus_end]
+                                if r0 >u t1 then
+                                    mem64[stack + frame.bus_end] = r0
                                 end
                             end
                             t0 = vd
